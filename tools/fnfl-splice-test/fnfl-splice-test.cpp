@@ -529,6 +529,70 @@ int main() {
         put("slot IDs (SSF1): in range or -1 for any, whole-string path IDs", ok, got);
     }
 
+    {
+        bool ok = true;
+        std::string got;
+        // 25 pages of 16384 = 409600 cells, 4 slots
+        tu_kv_pool_view p;
+        p.total_pages = 25;
+        p.page_cells  = 16384;
+        p.n_slots     = 4;
+
+        // Case 1: exact 3:07 PM scenario: slot 0 active (9p), slot 2 active (5p), 11p free; slot 1 needs 12p (190433+69)
+        p.free_pages = 11;
+        p.mapped[0] = 9; p.busy[0] = true;
+        p.mapped[1] = 0; p.busy[1] = false;
+        p.mapped[2] = 5; p.busy[2] = true;
+        p.mapped[3] = 0; p.busy[3] = false;
+        auto c1 = tu_kv_can_admit(p, 1, 190433 + 69);
+        if (c1.decision != tu_kv_decision::wait || c1.need_pages != 12 || c1.avail_pages != 11 || c1.active_others != 2) {
+            ok = false; got += " case1";
+        }
+
+        // Case 2: slot 2 finishes (now idle, 5p reclaimable): avail = 11 + 5 = 16 >= 12 + 1 -> admit!
+        p.busy[2] = false;
+        auto c2 = tu_kv_can_admit(p, 1, 190433 + 69);
+        if (c2.decision != tu_kv_decision::admit || c2.avail_pages != 16 || c2.active_others != 1) {
+            ok = false; got += " case2";
+        }
+
+        // Case 3: exact boundary headroom: slot 0 active (13p), 12p free; slot 1 needs 12p -> waits for 1p writer headroom
+        p.free_pages = 12;
+        p.mapped[0] = 13; p.busy[0] = true;
+        p.mapped[1] = 0;  p.busy[1] = false;
+        p.mapped[2] = 0;  p.busy[2] = false;
+        p.mapped[3] = 0;  p.busy[3] = false;
+        auto c3 = tu_kv_can_admit(p, 1, 190433 + 69);
+        if (c3.decision != tu_kv_decision::wait) {
+            ok = false; got += " case3";
+        }
+
+        // Case 4: slot 0 finishes (active_others == 0) -> full 25p request admits immediately (no deadlock!)
+        p.busy[0] = false;
+        auto c4 = tu_kv_can_admit(p, 1, 25 * 16384);
+        if (c4.decision != tu_kv_decision::admit) {
+            ok = false; got += " case4";
+        }
+
+        // Case 5: permanently too large (> 25p = 409600 cells) -> too_big even when active_others > 0
+        p.busy[0] = true;
+        auto c5 = tu_kv_can_admit(p, 1, 25 * 16384 + 1);
+        if (c5.decision != tu_kv_decision::too_big) {
+            ok = false; got += " case5";
+        }
+
+        // Case 6: small slot 3 (4p) can still admit while large slot 1 waits (no head-of-line blocking)
+        p.free_pages = 11;
+        p.mapped[0] = 9; p.busy[0] = true;
+        p.mapped[2] = 5; p.busy[2] = true;
+        auto c6 = tu_kv_can_admit(p, 3, 50000 + 69);
+        if (c6.decision != tu_kv_decision::admit || c6.need_pages != 4) {
+            ok = false; got += " case6";
+        }
+
+        put("KV pool admission gate (transient wait, headroom, no deadlock, too_big)", ok, got);
+    }
+
     std::printf("fnfl-splice-test: %s\n", n_fail == 0 ? "all PASS" : "FAIL");
     return n_fail == 0 ? 0 : 1;
 }

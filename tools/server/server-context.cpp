@@ -110,6 +110,8 @@ struct server_slot {
     bool    tu_cancel      = false;
     // PRD1 item 9 (the split): the front's read ended, its back halves are out; out of the reader order, polled
     bool    tu_finishing      = false;
+    // Deferred admission while active slots temporarily hold too many KV pool pages
+    bool    tu_kv_wait        = false;
 
     server_slot_stats stats;
 
@@ -142,6 +144,7 @@ struct server_slot {
         stats = {};
 
         n_predict_max = -1;
+        tu_kv_wait    = false;
     }
 
     // returns -1 if the generation is limitless
@@ -1134,6 +1137,7 @@ private:
         slot.tu_last_read_seq  = 0;
         slot.tu_cancel         = false;
         slot.tu_finishing      = false;
+        slot.tu_kv_wait        = false;
 
         SLT_INF(slot, "%s", "processing task\n");
         return true;
@@ -2089,7 +2093,7 @@ private:
         const int32_t fast_limit = tu_policy.fast_limit;
         std::vector<tu_reader> readers;
         for (auto & slot : slots) {
-            const bool reading = slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT;
+            const bool reading = (slot.state == SLOT_STATE_STARTED && !slot.tu_kv_wait) || slot.state == SLOT_STATE_PROCESSING_PROMPT;
             if (reading && tu_eligible(slot)) {
                 tu_reader r;
                 r.slot      = slot.id;
@@ -2151,29 +2155,69 @@ private:
         tu_pick_prev = tu_pick;
     }
 
+    enum class tu_admit_res { admitted, deferred, finished };
+
+    // Check whether the KV pool can currently hold this slot's prompt (without failing on transient contention).
+    tu_kv_check tu_kv_check_slot(const server_slot & slot) const {
+        fnfl_pool_report pr;
+        if (engine == nullptr || !fnfl_pool(engine, pr) || !pr.on || pr.page_cells <= 0) {
+            return {};
+        }
+        tu_kv_pool_view v;
+        v.total_pages = pr.pages;
+        v.page_cells  = pr.page_cells;
+        v.free_pages  = pr.free_pages;
+        v.n_slots     = std::min<int32_t>(static_cast<int32_t>(slots.size()), 8);
+        for (int32_t i = 0; i < v.n_slots; ++i) {
+            v.mapped[i] = pr.mapped[i];
+            v.busy[i]   = pr.busy[i];
+        }
+        // runtime.cpp: step_cells = max_step_tokens (5) + 64 = 69
+        constexpr int64_t step_cells = 69;
+        const int64_t need_cells = slot.task ? static_cast<int64_t>(slot.task->n_tokens()) + step_cells : 0;
+        return tu_kv_can_admit(v, slot.id, need_cells);
+    }
+
     // a started slot's read begun as a job (start_prompt's first half): the request's sampling, the reused prefix
-    // (capped at what the engine still holds: a reclaimed slot holds nothing), the progress headers, then
-    // fnfl_read_begin. false: the slot was answered and released
-    bool tu_admit(server_slot & slot) {
+    // (capped at what the engine still holds: a reclaimed slot holds nothing), fnfl_read_begin, then progress headers.
+    tu_admit_res tu_admit(server_slot & slot) {
         const auto & input_tokens = slot.task->tokens;
-        slot.stats.update_prompt_start();
         if (input_tokens.empty()) {
+            slot.stats.update_prompt_start();
             SLT_WRN(slot, "%s", "empty prompt - releasing slot\n");
             slot.stats.update_prompt_last();
             slot.print_timings();
             send_final_response(slot);
             slot.release();
-            return false;
+            return tu_admit_res::finished;
         }
         if (slot.task->n_tokens() >= slot.n_ctx) {
+            slot.stats.update_prompt_start();
             send_error(slot,
                        string_format("request (%d tokens) exceeds the available context size (%d "
                                      "tokens), try increasing it",
                                      slot.task->n_tokens(), slot.n_ctx),
                        ERROR_TYPE_EXCEED_CONTEXT_SIZE);
             slot.release();
-            return false;
+            return tu_admit_res::finished;
         }
+        const tu_kv_check kv = tu_kv_check_slot(slot);
+        if (kv.decision == tu_kv_decision::wait) {
+            if (!slot.tu_kv_wait) {
+                slot.tu_kv_wait = true;
+                SLT_INF(slot,
+                        "KV pool busy: needs %d pages (%d extra for %d tokens), %d available (%d active slot(s)); "
+                        "waiting to admit\n",
+                        kv.need_pages, kv.extra_pages, slot.task->n_tokens(), kv.avail_pages, kv.active_others);
+            }
+            return tu_admit_res::deferred;
+        }
+        if (slot.tu_kv_wait) {
+            SLT_INF(slot, "KV pool ready: admitting waiting slot (%d pages needed, %d available)\n",
+                    kv.need_pages, kv.avail_pages);
+            slot.tu_kv_wait = false;
+        }
+        slot.stats.update_prompt_start();
         {
             const common_params_sampling & sp = slot.task->params.sampling;
             fnfl_sampling fs;
@@ -2192,7 +2236,7 @@ private:
             if (fnfl_set_sampling(engine, slot.id, fs, err) != FNFL_OK) {
                 send_error(slot, "FNFL: " + err, ERROR_TYPE_INVALID_REQUEST);
                 slot.release();
-                return false;
+                return tu_admit_res::finished;
             }
         }
         // MU1: the engine may hold fewer tokens than the slot's record (its pages were reclaimed while it was idle)
@@ -2210,39 +2254,48 @@ private:
         const fnfl_status st_trunc = fnfl_truncate(engine, slot.id, n_past);
         if (st_trunc != FNFL_OK) {
             engine_failed(slot, st_trunc);
-            return false;
+            return tu_admit_res::finished;
         }
         prompt_keep_first(slot, n_past);
         if (!fnfl_check_state(slot, "truncate")) {
             send_error(slot, "FNFL state check: mismatch after truncate", ERROR_TYPE_SERVER);
             prompt_clear(slot);
             slot.release();
-            return false;
+            return tu_admit_res::finished;
         }
         slot.stats.n_prompt_cached    = n_past;
         slot.stats.n_prompt_processed = 0;
         const llama_tokens & all = input_tokens.get_tokens();
         const int32_t n_new = slot.task->n_tokens() - n_past;
+        int32_t n_processed = n_new;
+        const std::vector<fnfl_prompt_image> im          = prompt_images(slot);  // VIS1 Stage B
+        const int32_t r = fnfl_read_begin_images(engine, slot.id, all.data() + n_past, n_new, n_past, im.data(),
+                                                 int32_t(im.size()), &n_processed);
+        if (r == 1) {
+            const tu_kv_check kv_after = tu_kv_check_slot(slot);
+            if (kv_after.active_others > 0 && kv_after.decision != tu_kv_decision::too_big) {
+                if (!slot.tu_kv_wait) {
+                    slot.tu_kv_wait = true;
+                    SLT_INF(slot, "KV pool busy on read_begin (%s); waiting for %d active slot(s)\n",
+                            fnfl_last_error(engine).c_str(), kv_after.active_others);
+                }
+                return tu_admit_res::deferred;
+            }
+            send_error(slot, "FNFL: " + fnfl_last_error(engine) + " (the KV pool or the context cannot hold the request)",
+                       ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+            slot.release();
+            return tu_admit_res::finished;
+        }
+        if (r != 0) {
+            engine_failed(slot, FNFL_ERROR);
+            return tu_admit_res::finished;
+        }
         if (slot.task->params.stream) {
             if (slot.task->params.return_progress) {
                 send_progress(slot, n_past, n_past);
             } else {
                 send_partial_response(slot, {}, false, true);
             }
-        }
-        int32_t n_processed = n_new;
-        const std::vector<fnfl_prompt_image> im          = prompt_images(slot);  // VIS1 Stage B
-        const int32_t r = fnfl_read_begin_images(engine, slot.id, all.data() + n_past, n_new, n_past, im.data(),
-                                                 int32_t(im.size()), &n_processed);
-        if (r == 1) {
-            send_error(slot, "FNFL: " + fnfl_last_error(engine) + " (the KV pool or the context cannot hold the request)",
-                       ERROR_TYPE_EXCEED_CONTEXT_SIZE);
-            slot.release();
-            return false;
-        }
-        if (r != 0) {
-            engine_failed(slot, FNFL_ERROR);
-            return false;
         }
         slot.tu_n_past      = n_past;
         slot.tu_n_new       = n_new;
@@ -2251,7 +2304,7 @@ private:
         slot.state          = SLOT_STATE_PROCESSING_PROMPT;
         SLT_INF(slot, "read job begun: %d tokens kept, %d new, %d to process\n", n_past, n_new, n_processed);
         log_admission(slot, n_past, slot.task->n_tokens() - n_processed, n_processed, all.data() + n_past, n_new);
-        return true;
+        return tu_admit_res::admitted;
     }
 
     // the generating slots' steps, each once, in slot order (decode first: TU1's round before any slice)
@@ -2474,7 +2527,7 @@ private:
             }
             n_writers += slot.state == SLOT_STATE_GENERATING ? 1 : 0;
             n_readers +=
-                (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT) && !slot.tu_finishing ?
+                ((slot.state == SLOT_STATE_STARTED && !slot.tu_kv_wait) || slot.state == SLOT_STATE_PROCESSING_PROMPT) && !slot.tu_finishing ?
                     1 :
                     0;
         }
@@ -2686,7 +2739,11 @@ private:
                 writer = &slot;
             }
             n_reading += slot.state == SLOT_STATE_PROCESSING_PROMPT && !slot.tu_finishing ? 1 : 0;
-            n_started += slot.state == SLOT_STATE_STARTED ? 1 : 0;
+            if (slot.state == SLOT_STATE_STARTED) {
+                if (!slot.tu_kv_wait || tu_kv_check_slot(slot).decision != tu_kv_decision::wait) {
+                    ++n_started;
+                }
+            }
         }
         if (tu_resident && tu_lone_writer(n_writers, n_reading + n_started, tu_job[0].active || tu_job[1].active)) {
             // a lone writer: the one-slot loop's body (I2)
@@ -2710,8 +2767,11 @@ private:
                 if (tu_resident && !tu_admit_more(busy, n_admitted)) {
                     break;
                 }
-                ++n_admitted;
-                tu_timed(tp_admit, [&]() { tu_admit(slot); });
+                tu_admit_res res = tu_admit_res::finished;
+                tu_timed(tp_admit, [&]() { res = tu_admit(slot); });
+                if (res == tu_admit_res::admitted) {
+                    ++n_admitted;
+                }
             }
         }
         // a cancelled read with no chunk in progress stops now (BG1: no chunk started for it)

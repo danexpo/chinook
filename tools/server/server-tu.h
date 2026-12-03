@@ -151,6 +151,69 @@ template <typename J> inline bool tu_pause_parse(const J & v, int32_t & out, std
     return true;
 }
 
+// KV pool admission gate: decide whether a slot needing need_cells can be admitted now, must wait for an active slot
+// to finish and free pages (transient contention), or permanently exceeds the pool's total capacity.
+// When other slots are actively busy in the engine, reserve 1 spare page (when need_pages < total_pages) so an active
+// writer crossing a page boundary during decode does not fail mid-request.
+struct tu_kv_pool_view {
+    int32_t total_pages = 0;
+    int32_t page_cells  = 0;
+    int32_t free_pages  = 0;
+    int32_t n_slots     = 0;
+    int32_t mapped[8]   = {};
+    bool    busy[8]     = {};
+};
+
+enum class tu_kv_decision {
+    admit,
+    wait,
+    too_big,
+};
+
+struct tu_kv_check {
+    tu_kv_decision decision      = tu_kv_decision::admit;
+    int32_t        need_pages    = 0;
+    int32_t        extra_pages   = 0;
+    int32_t        avail_pages   = 0;
+    int32_t        active_others = 0;
+};
+
+inline tu_kv_check tu_kv_can_admit(const tu_kv_pool_view & p, int32_t slot_id, int64_t need_cells) {
+    tu_kv_check out;
+    if (p.total_pages <= 0 || p.page_cells <= 0 || slot_id < 0 || slot_id >= p.n_slots || p.n_slots > 8) {
+        return out;
+    }
+    const int64_t np = need_cells <= 0 ? 0 : (need_cells + p.page_cells - 1) / p.page_cells;
+    out.need_pages   = np > 2147483647 ? 2147483647 : static_cast<int32_t>(np);
+    if (out.need_pages > p.total_pages) {
+        out.decision = tu_kv_decision::too_big;
+        return out;
+    }
+    const int32_t have = p.mapped[slot_id];
+    out.extra_pages    = std::max<int32_t>(0, out.need_pages - have);
+    int32_t avail      = p.free_pages;
+    int32_t active     = 0;
+    for (int32_t i = 0; i < p.n_slots; ++i) {
+        if (i == slot_id) {
+            continue;
+        }
+        if (p.busy[i]) {
+            ++active;
+        } else {
+            avail += p.mapped[i];
+        }
+    }
+    out.avail_pages       = avail;
+    out.active_others     = active;
+    const int32_t reserve = (active > 0 && out.need_pages < p.total_pages) ? 1 : 0;
+    if (active > 0 && out.extra_pages + reserve > avail) {
+        out.decision = tu_kv_decision::wait;
+        return out;
+    }
+    out.decision = tu_kv_decision::admit;
+    return out;
+}
+
 // FMU1: a lone writer (one generating slot, no reader, admission or job) runs the one-slot loop's body
 inline bool tu_lone_writer(int32_t n_writers, int32_t n_readers, bool job_active) {
     return n_writers == 1 && n_readers == 0 && !job_active;
