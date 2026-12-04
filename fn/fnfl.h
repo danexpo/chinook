@@ -45,6 +45,8 @@ struct fnfl_config {
     // DFlash2: native CUDA parallel block speculative drafter (replaces MTP when set)
     std::string dflash2_path;
     bool        dflash2_tap_pre = false;
+    float       dflash2_tau     = 0.0f; // >0: stop at prob < tau; <0: EV-optimal with scale=-tau; 0: off
+    float       mtp_tau         = 0.0f; // >0: MTP prob cutoff; <0: EV-optimal with scale=-tau; 0: off
     // MUP1 (--fnfl-small-read-rows N, 0 .. 8192; 0 off): beside writers a read of at most N rows runs in one step
     int32_t     small_read_rows = 512;
     // SP2's switch (--fnfl-draft-attention dense|sparse; empty: dense): the draft's attention over its cells; it

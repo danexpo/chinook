@@ -20,6 +20,7 @@
 #include <time.h>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -163,6 +164,7 @@ target::~target() {
     cudaFreeHost(ring_);
     cudaFreeHost(flag_);
     cudaFreeHost(done_);
+    cudaFreeHost(draft_conf_);
     cudaFreeHost(e_host_);
 }
 
@@ -233,6 +235,8 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
         !cuda_ok(cudaHostAlloc(reinterpret_cast<void **>(&flag_), 64, fl), "start flag", err) ||
         !cuda_ok(cudaHostAlloc(reinterpret_cast<void **>(&done_), sizeof(fn::round::done) * 2, fl),
                  "completion records", err) ||
+        !cuda_ok(cudaHostAlloc(reinterpret_cast<void **>(&draft_conf_), sizeof(float) * 16, fl),
+                 "draft confidence", err) ||
         !cuda_ok(cudaHostAlloc(reinterpret_cast<void **>(&e_host_), sizeof(float) * fn::round::ring * max_b * E,
                                cudaHostAllocPortable),
                  "PLE upload staging", err)) {
@@ -241,12 +245,15 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
     std::memset(ring_, 0, sizeof(fn::round::desc) * fn::round::ring);
     std::memset(flag_, 0, 64);
     std::memset(done_, 0, sizeof(fn::round::done) * 2);
+    std::memset(draft_conf_, 0, sizeof(float) * 16);
     fn::round::desc * ring_dev = nullptr;
     uint64_t * flag_dev = nullptr;
     fn::round::done * done_dev = nullptr;
+    float * draft_conf_dev = nullptr;
     if (!cuda_ok(cudaHostGetDevicePointer(reinterpret_cast<void **>(&ring_dev), ring_, 0), "ring pointer", err) ||
         !cuda_ok(cudaHostGetDevicePointer(reinterpret_cast<void **>(&flag_dev), flag_, 0), "flag pointer", err) ||
-        !cuda_ok(cudaHostGetDevicePointer(reinterpret_cast<void **>(&done_dev), done_, 0), "done pointer", err)) {
+        !cuda_ok(cudaHostGetDevicePointer(reinterpret_cast<void **>(&done_dev), done_, 0), "done pointer", err) ||
+        !cuda_ok(cudaHostGetDevicePointer(reinterpret_cast<void **>(&draft_conf_dev), draft_conf_, 0), "draft conf pointer", err)) {
         return false;
     }
     for (int32_t c = 0; c < 2; ++c) {
@@ -271,6 +278,9 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
         v_.bind(c, m.device[c], s, &p_[c].rstate->cur, &p_[c].rstate->gdn);
         if (o.draft.on && !model::draft_init(m, p_[c], dc_[c], err)) {
             return false;
+        }
+        if (o.draft.on && o.mtp_tau != 0.0f) {
+            dc_[c].conf_out = draft_conf_dev + c * 8;
         }
         if (o.draft.on) {
             void * cs = nullptr;
@@ -2375,12 +2385,64 @@ bool target::draft_step_check(int32_t d, std::string & err) const {
     return true;
 }
 
-bool target::draft_step(int32_t d, round_result & r, std::string & err) {
+bool target::draft_step(int32_t d, round_result & r, std::string & err, bool allow_trunc) {
     nvtx_range nr("target.draft_step");
     if (dflash2_on()) {
-        return dflash2_step(d, r, err);
+        return dflash2_step(d, r, err, allow_trunc);
     }
-    return draft_step_check(d, err) && draft_round(step_kind, d, draft_n_, 0, r, err);
+    if (!draft_step_check(d, err) || !draft_round(step_kind, d, draft_n_, 0, r, err)) {
+        return false;
+    }
+    int32_t d_eff = d;
+    if (allow_trunc && o_.mtp_tau != 0.0f && d > 1 && draft_conf_ != nullptr) {
+        float sel_probs[model::draft_max_steps] = {};
+        for (int32_t j = 0; j < d; ++j) {
+            const float m0 = draft_conf_[0 * 8 + 2 * j + 0];
+            const float s0 = draft_conf_[0 * 8 + 2 * j + 1];
+            const float m1 = draft_conf_[1 * 8 + 2 * j + 0];
+            const float s1 = draft_conf_[1 * 8 + 2 * j + 1];
+            const float m = m0 > m1 ? m0 : m1;
+            const float denom = s0 * std::exp(m0 - m) + s1 * std::exp(m1 - m);
+            const float p1 = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+            sel_probs[j] = p1;
+        }
+        if (o_.mtp_tau > 0.0f) {
+            d_eff = 1;
+            for (int32_t j = 1; j < d; ++j) {
+                if (sel_probs[j] < o_.mtp_tau) {
+                    break;
+                }
+                d_eff = j + 1;
+            }
+        } else {
+            // V100-calibrated MTP expected-throughput maximization over k in 1..d
+            static constexpr float k_vdelta_ms[5] = {0.f, 0.f, 0.80f, 0.93f, 0.95f};
+            const float scale = -o_.mtp_tau;
+            float wall = 6.62f + 0.35f * float(d);
+            float surv = 1.0f;
+            float etok = 1.0f;
+            float best_rate = -1.0f;
+            int32_t best_k = 1;
+            for (int32_t k = 1; k <= d; ++k) {
+                if (k >= 2) {
+                    wall += k_vdelta_ms[k];
+                }
+                float pk = sel_probs[k - 1] * scale;
+                if (pk > 1.0f) pk = 1.0f;
+                if (pk < 0.0f) pk = 0.0f;
+                surv *= pk;
+                etok += surv;
+                const float rate = etok / wall;
+                if (rate > best_rate) {
+                    best_rate = rate;
+                    best_k = k;
+                }
+            }
+            d_eff = best_k;
+        }
+        r.n_out = d_eff;
+    }
+    return true;
 }
 
 bool target::init_dflash2_mask(std::string & err) {
@@ -2435,7 +2497,7 @@ bool target::dflash2_catchup(int32_t rows, round_result & r, std::string & err) 
     return true;
 }
 
-bool target::dflash2_step(int32_t d, round_result & r, std::string & err) {
+bool target::dflash2_step(int32_t d, round_result & r, std::string & err, bool allow_trunc) {
     r = round_result();
     if (d < 1 || d > fn::round::max_rows - 1) {
         return fail(err, "dflash2 step: d out of range: " + std::to_string(d));
@@ -2540,20 +2602,72 @@ bool target::dflash2_step(int32_t d, round_result & r, std::string & err) {
     fn::dflash2::engine::merge_top_k(d, K, h_v[0], h_i[0], h_v[1], h_i[1], merged_v, merged_i);
 
     int32_t prop[fn::dflash2::max_draft_out] = {};
+    float   sel_probs[fn::dflash2::max_draft_out] = {};
+    int32_t q_ids[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+    float   q_probs[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+    int32_t q_n[fn::dflash2::max_draft_out] = {};
     const bool sampled = o_.sample && o_.sampling.temp > 0.0f;
     if (!sampled) {
-        if (!df2.select_tokens(l_.pending, d, hp_host, merged_v, merged_i, prop)) {
+        if (!df2.select_tokens(l_.pending, d, hp_host, merged_v, merged_i, prop, sel_probs)) {
             return fail(err, "dflash2: select_tokens failed");
         }
     } else {
-        int32_t q_ids[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
-        float   q_probs[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
-        int32_t q_n[fn::dflash2::max_draft_out] = {};
         if (!df2.select_tokens_sampled(l_.pending, d, hp_host, merged_v, merged_i,
                                        o_.sampling.temp, o_.sampling.top_p, o_.sampling.min_p,
                                        df2_rng_, prop, q_ids, q_probs, q_n)) {
             return fail(err, "dflash2: select_tokens_sampled failed");
         }
+        for (int32_t j = 0; j < d; ++j) {
+            float p_ch = 0.0f;
+            for (int32_t k = 0; k < q_n[j]; ++k) {
+                if (q_ids[j * K + k] == prop[j]) {
+                    p_ch = q_probs[j * K + k];
+                    break;
+                }
+            }
+            sel_probs[j] = p_ch;
+        }
+    }
+
+    int32_t d_eff = d;
+    if (allow_trunc && o_.dflash2_tau != 0.0f && d > 1) {
+        if (o_.dflash2_tau > 0.0f) {
+            d_eff = 1;
+            for (int32_t j = 1; j < d; ++j) {
+                if (sel_probs[j] < o_.dflash2_tau) {
+                    break;
+                }
+                d_eff = j + 1;
+            }
+        } else {
+            // V100-calibrated expected-throughput maximization over k in 1..d
+            static constexpr float k_delta_ms[8] = {0.f, 0.f, 0.89f, 0.76f, 1.18f, 1.19f, 1.22f, 1.05f};
+            const float scale = -o_.dflash2_tau;
+            float wall = 9.39f + 0.047f * float(d - 1);
+            float surv = 1.0f;
+            float etok = 1.0f;
+            float best_rate = -1.0f;
+            int32_t best_k = 1;
+            for (int32_t k = 1; k <= d; ++k) {
+                if (k >= 2) {
+                    wall += k_delta_ms[k];
+                }
+                float pk = sel_probs[k - 1] * scale;
+                if (pk > 1.0f) pk = 1.0f;
+                if (pk < 0.0f) pk = 0.0f;
+                surv *= pk;
+                etok += surv;
+                const float rate = etok / wall;
+                if (rate > best_rate) {
+                    best_rate = rate;
+                    best_k = k;
+                }
+            }
+            d_eff = best_k;
+        }
+    }
+
+    if (sampled) {
         // Upload exact top-16 proposal distribution into FNFL's target sampler (q_list for top-k, q_shard for full)
         const bool is_topk = fn::samp::path_of(o_.sampling) == fn::samp::path::topk;
         for (int32_t c = 0; c < 2; ++c) {
@@ -2561,7 +2675,7 @@ bool target::dflash2_step(int32_t d, round_result & r, std::string & err) {
             if (!cuda_ok(cudaSetDevice(m_->device[c]), "setDevice q", err)) return false;
             fn::samp::qlist ql[fn::dflash2::max_draft_out];
             if (is_topk) {
-                for (int32_t j = 0; j < d; ++j) {
+                for (int32_t j = 0; j < d_eff; ++j) {
                     std::memset(&ql[j], 0, sizeof(ql[j]));
                     ql[j].n = q_n[j];
                     for (int32_t k = 0; k < q_n[j]; ++k) {
@@ -2577,11 +2691,11 @@ bool target::dflash2_step(int32_t d, round_result & r, std::string & err) {
                 const int32_t id_lo = c * fn::samp::n_card;
                 const int32_t id_hi = id_lo + fn::samp::n_card;
                 if (!cuda_ok(cudaMemsetAsync(p_[c].samp.q_shard, 0,
-                                             static_cast<size_t>(d) * fn::samp::n_card * sizeof(float), sc),
+                                             static_cast<size_t>(d_eff) * fn::samp::n_card * sizeof(float), sc),
                              "dflash2 q_shard zero", err)) {
                     return false;
                 }
-                for (int32_t j = 0; j < d; ++j) {
+                for (int32_t j = 0; j < d_eff; ++j) {
                     float * row_dst = p_[c].samp.q_shard + static_cast<size_t>(j) * fn::samp::n_card;
                     for (int32_t k = 0; k < q_n[j]; ++k) {
                         const int32_t gid = q_ids[j * K + k];
@@ -2601,10 +2715,11 @@ bool target::dflash2_step(int32_t d, round_result & r, std::string & err) {
         }
     }
 
-    for (int32_t j = 0; j < d; ++j) {
+    for (int32_t j = 0; j < d_eff; ++j) {
         r.argmax[0][j] = prop[j];
         r.argmax[1][j] = prop[j];
     }
+    r.n_out = d_eff;
     r.t_done_s = std::chrono::duration<double>(clock_t_::now().time_since_epoch()).count();
     return true;
 }

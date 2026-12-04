@@ -373,4 +373,64 @@ bool greedy_decide(int32_t rows, const decide_args & a, void * stream) {
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
+__global__ void __launch_bounds__(256) row_softmax_stats_kernel(const float * __restrict__ logits, int32_t n,
+                                                                 float * __restrict__ out_max_sum) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t warp = tid >> 5;
+    const int32_t lane = tid & 31;
+    const float * src = logits + static_cast<int64_t>(row) * n;
+
+    float local_max = -1e38f;
+    for (int32_t i = tid; i < n; i += 256) {
+        const float v = src[i];
+        if (v > local_max) local_max = v;
+    }
+    for (int32_t off = 16; off > 0; off >>= 1) {
+        const float o = __shfl_xor_sync(0xffffffffu, local_max, off);
+        if (o > local_max) local_max = o;
+    }
+    __shared__ float sm[8];
+    if (lane == 0) sm[warp] = local_max;
+    __syncthreads();
+    if (warp == 0) {
+        float m = lane < 8 ? sm[lane] : -1e38f;
+        for (int32_t off = 4; off > 0; off >>= 1) {
+            const float o = __shfl_xor_sync(0xffffffffu, m, off);
+            if (o > m) m = o;
+        }
+        if (lane == 0) sm[0] = m;
+    }
+    __syncthreads();
+    const float row_max = sm[0];
+
+    float local_sum = 0.0f;
+    for (int32_t i = tid; i < n; i += 256) {
+        local_sum += __expf(src[i] - row_max);
+    }
+    for (int32_t off = 16; off > 0; off >>= 1) {
+        local_sum += __shfl_xor_sync(0xffffffffu, local_sum, off);
+    }
+    if (lane == 0) sm[warp] = local_sum;
+    __syncthreads();
+    if (warp == 0) {
+        float s = lane < 8 ? sm[lane] : 0.0f;
+        for (int32_t off = 4; off > 0; off >>= 1) {
+            s += __shfl_xor_sync(0xffffffffu, s, off);
+        }
+        if (lane == 0) {
+            out_max_sum[2 * row + 0] = row_max;
+            out_max_sum[2 * row + 1] = s;
+        }
+    }
+}
+
+bool row_softmax_stats(int32_t rows, const float * logits, int32_t n, float * out_max_sum, void * stream) {
+    if (stream == nullptr || rows < 1 || rows > max_rows || logits == nullptr || n < 1 || out_max_sum == nullptr) {
+        return false;
+    }
+    row_softmax_stats_kernel<<<rows, 256, 0, static_cast<cudaStream_t>(stream)>>>(logits, n, out_max_sum);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
 } // namespace fn::head

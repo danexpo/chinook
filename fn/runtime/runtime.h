@@ -120,7 +120,7 @@ int32_t lookup_min_props();
 int32_t lookup_propose(const std::vector<int32_t> & tok, int32_t m, int32_t max_n, int32_t * prop);
 // lookup: --fnfl-lookup may replace the draft step (off in the joint rounds, whose lanes share one draft depth)
 bool step_propose(target & t, int32_t budget, int32_t d, std::chrono::steady_clock::time_point t0, step_info & s,
-                  std::string & err, const after_draft_fn * after_draft = nullptr, bool lookup = true);
+                  std::string & err, const after_draft_fn * after_draft = nullptr, bool lookup = true, bool allow_trunc = true);
 bool step_close(target & t, const std::vector<int32_t> & eog, const round_result & rv,
                 std::chrono::steady_clock::time_point t0, step_info & s, std::string & err);
 // step_close's halves (FMS2 build item 2: a joint catch-up's members take theirs in between): step_cut, the step's
@@ -155,6 +155,8 @@ struct engine_config {
     // DFlash2: native CUDA parallel block drafter (replaces MTP when set)
     std::string dflash2_path;
     bool        dflash2_tap_pre = false;
+    float       dflash2_tau     = 0.0f;
+    float       mtp_tau         = 0.0f;
     // ME3 (--ex-executor, --fnfl-expert-executor): false, the graph executor (the default, cached or not, one device
     // or two); true, the eager paired enqueue (the explicit diagnostic and ME3's base arm). experts, when set, makes
     // the routed experts' service (fn/runtime/expert_cache.h) after every other allocation of the engine, which then

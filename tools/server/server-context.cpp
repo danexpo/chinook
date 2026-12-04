@@ -741,6 +741,8 @@ private:
         lp.config.adaptive_margin   = params_base.fnfl.adaptive_margin;
         lp.config.dflash2_path      = params_base.fnfl.dflash2_path;
         lp.config.dflash2_tap_pre   = params_base.fnfl.dflash2_tap_pre;
+        lp.config.dflash2_tau       = params_base.fnfl.dflash2_tau;
+        lp.config.mtp_tau           = params_base.fnfl.mtp_tau;
         lp.config.small_read_rows     = params_base.fnfl.small_read_rows;  // MUP1
         lp.config.draft_attention = params_base.fnfl.draft_attention;
         lp.config.hmix_route      = params_base.fnfl.hmix_route;

@@ -4644,6 +4644,42 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--fnfl-dflash2-tau"}, "VAL",
+        "FNFL: DFlash2 per-step confidence gate for verify depth 1..d: 0 (off), >0 (prob cutoff, e.g. 0.4), "
+        "or ev / negative scale (e.g. ev or -0.85) for V100 EV-optimal throughput truncation",
+        [](common_params & params, const std::string & value) {
+            if (value == "off" || value == "none" || value == "0") {
+                params.fnfl.dflash2_tau = 0.0f;
+            } else if (value == "ev") {
+                params.fnfl.dflash2_tau = -1.0f;
+            } else {
+                const float v = std::stof(value);
+                if (v < -2.0f || v > 1.0f) {
+                    throw std::invalid_argument("--fnfl-dflash2-tau: expected 0, (0..1], or [-2..0) / ev");
+                }
+                params.fnfl.dflash2_tau = v;
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-mtp-tau"}, "VAL",
+        "FNFL: MTP per-step confidence gate for verify depth 1..d: 0 (off), >0 (prob cutoff, e.g. 0.5), "
+        "or ev / negative scale (e.g. ev or -1.0) for V100 EV-optimal throughput truncation",
+        [](common_params & params, const std::string & value) {
+            if (value == "off" || value == "none" || value == "0") {
+                params.fnfl.mtp_tau = 0.0f;
+            } else if (value == "ev") {
+                params.fnfl.mtp_tau = -1.0f;
+            } else {
+                const float v = std::stof(value);
+                if (v < -2.0f || v > 1.0f) {
+                    throw std::invalid_argument("--fnfl-mtp-tau: expected 0, (0..1], or [-2..0) / ev");
+                }
+                params.fnfl.mtp_tau = v;
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--fnfl-pc"},
         "FNFL PC1: keep each answered or evicted prompt's engine state blob in RAM (budgeted by --fit \"cache\" /"
         " cache_ram_mib MiB, -1: no limit) and adopt it when a later prompt extends it, resuming instead of"

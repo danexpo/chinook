@@ -16,7 +16,9 @@ SLOTS="${FNFL_PARALLEL:-4}"
 CTX="${FNFL_CTX:-1048576}"
 DFLASH2="${FNFL_DFLASH2:-}"
 DFLASH2_TAP="${FNFL_DFLASH2_TAP:-block-input}"
-SPEC_D="${FNFL_SPEC_D:-$([ -n "$DFLASH2" ] && echo 4 || echo 2)}"
+DFLASH2_TAU="${FNFL_DFLASH2_TAU:-ev}"
+MTP_TAU="${FNFL_MTP_TAU:-ev}"
+SPEC_D="${FNFL_SPEC_D:-$([ -n "$DFLASH2" ] && echo 7 || echo 2)}"
 ADAPTIVE_D="${FNFL_ADAPTIVE_D:-1}"
 LOOKUP="${FNFL_LOOKUP:-6}"
 PROMPT_CACHE="${FNFL_PC:-evict}"
@@ -33,7 +35,9 @@ export LD_LIBRARY_PATH="${FNFL_DIR}/build-fnfl-dev/bin:/usr/local/cuda-12.9/lib6
 
 DFLASH2_ARGS=()
 if [ -n "$DFLASH2" ]; then
-  DFLASH2_ARGS=(--fnfl-dflash2 "$DFLASH2" --fnfl-dflash2-tap "$DFLASH2_TAP")
+  DFLASH2_ARGS=(--fnfl-dflash2 "$DFLASH2" --fnfl-dflash2-tap "$DFLASH2_TAP" --fnfl-dflash2-tau "$DFLASH2_TAU")
+elif [ -n "$MTP_TAU" ] && [ "$MTP_TAU" != "0" ] && [ "$MTP_TAU" != "off" ]; then
+  DFLASH2_ARGS=(--fnfl-mtp-tau "$MTP_TAU")
 fi
 
 PC_ARGS=()

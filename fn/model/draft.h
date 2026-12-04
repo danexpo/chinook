@@ -75,6 +75,7 @@ struct draft_card {
     uint16_t * idx_keys = nullptr; // BF16 [max_cells][128]
     float * idx_summ = nullptr;    // tiled F32 summaries
     int32_t * sel_depth = nullptr; // device: n_before - 1, step 0's select depth
+    float * conf_out = nullptr;    // mapped host device ptr [8]: greedy (max,sum)*4, sampled q_prob*4 (optional)
 };
 
 // Resolves the draft weights (pack_draft must have run), the buffers and the KV cache of card p.c.card; zeroes the

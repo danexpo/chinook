@@ -610,7 +610,15 @@ bool phase(pass_card & p, draft_card & d, int32_t kind, int32_t rows, int32_t ph
                 return false;
             }
             u.sub++;
-            return j < rows - 1 || finish(p, err);
+            if (j < rows - 1) {
+                return true;
+            }
+            if (d.conf_out != nullptr) {
+                if (!fn::head::row_softmax_stats(rows, d.logits, NV, d.conf_out, p.c.stream)) {
+                    return fail(err, "draft row_softmax_stats");
+                }
+            }
+            return finish(p, err);
     }
 }
 

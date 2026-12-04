@@ -80,6 +80,8 @@ struct target_options {
     uint64_t * ple_use = nullptr;
     model::use_counters * eager_uses = nullptr;
     fn::dflash2::engine * dflash2 = nullptr; // DFlash2: native CUDA drafter (replaces MTP when non-null)
+    float                 dflash2_tau = 0.0f;
+    float                 mtp_tau     = 0.0f;
 };
 
 // false with the reason unless the draft settings are buildable (draft_options::attention)
@@ -411,7 +413,7 @@ class target {
     // token at N), writing d speculative cells without advancing draft_n(); the proposals are r.argmax[0][0 .. d - 1].
     // Neither touches the target's state or versions; a draft round's error word is cleared and the round fails.
     bool draft_catchup(int32_t rows, round_result & r, std::string & err);
-    bool draft_step(int32_t d, round_result & r, std::string & err);
+    bool draft_step(int32_t d, round_result & r, std::string & err, bool allow_trunc = true);
     int64_t draft_n() const { return draft_n_; }
     int64_t batch_start() const { return batch_start_; }
     // SP2 (draft attention sparse; temporary at SP2's disposition): the draft rounds' form, between requests (no
@@ -528,6 +530,7 @@ class target {
     fn::round::desc * ring_ = nullptr; // mapped host memory [ring]
     uint64_t * flag_ = nullptr;        // mapped host memory
     fn::round::done * done_ = nullptr; // mapped host memory [2]
+    float * draft_conf_ = nullptr;     // mapped host memory [2][8] (MTP per-step confidence)
     float * e_host_ = nullptr;         // pinned [ring][5][2560]
     // [variant][B][card] graph executables; variant 0: no sampler or its greedy path, 1: the other paths (SV1); B 1..5
     void * exec_[2][fn::round::max_rows + 1][2] = {};
@@ -582,7 +585,7 @@ class target {
     std::unique_ptr<model::kv_tier> tier_; // ME1 (--kv-host)
     model::pass_record_layer df2_recs_[2][fn::dflash2::max_taps];
     uint64_t df2_rng_ = 0x5eed1234abcd9876ULL;
-    bool dflash2_step(int32_t d, round_result & r, std::string & err);
+    bool dflash2_step(int32_t d, round_result & r, std::string & err, bool allow_trunc = true);
     bool dflash2_catchup(int32_t rows, round_result & r, std::string & err);
 };
 

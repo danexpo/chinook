@@ -135,6 +135,8 @@ bool    pack_draft_head(const uint8_t * vocab,
 bool logits(int32_t rows, const logits_args & a, void * stream);
 bool greedy_reduce(int32_t rows, const reduce_args & a, void * stream);
 bool greedy_decide(int32_t rows, const decide_args & a, void * stream);
+// Per-row (max_logit, sum_exp) over [rows][n] logits -> out_max_sum [rows][2] F32 (for MTP confidence gating)
+bool row_softmax_stats(int32_t rows, const float * logits, int32_t n, float * out_max_sum, void * stream);
 
 // FMU2: the logits of 2..4 lanes of max_rows rows in one launch that reads the card's vocabulary rows once
 // (dense::product_joint, lane outputs). a[k]: lane k's arguments, its X-HMIX slot lane 0's plus k hmix_lane_floats and
