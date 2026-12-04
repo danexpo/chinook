@@ -5,6 +5,10 @@
 #include "fn/fnfl.h"
 #include "fn/kernels/qsa/qsa.h"
 #include "fn/loader/run_load.h"
+#include "fn/kernels/dense/dense_prompt.h"
+#include "fn/kernels/hc/hc.h"
+#include "fn/kernels/hc/hc_prompt.h"
+#include "fn/model/graph_rec.h"
 #include "fn/model/kv_pool.h"
 #include "fn/model/model.h"
 #include "fn/model/prompt.h"
@@ -17,11 +21,13 @@
 #include "fn/vision/image.h"
 #include "fn/xchg/link.h"
 #include "fn/xchg/slow.h"
+#include "fn/xchg/xchg.h"
 
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 
 static_assert(sizeof(fnfl_step_result::tokens) / sizeof(int32_t) == fn::runtime::max_step_tokens,
@@ -391,6 +397,12 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     }
     fprintf(stderr, "FNFL: %s", sv_text.c_str());
     c.eager = sv.executor == "eager"; // ME3: --fnfl-expert-executor (the graphs unless eager)
+    // FNFL_JOINT_ROUTER_TC=0 (test switch): the joint rounds' router as the lone launch (bitwise), so every joint lane's
+    // tokens are its lone run's and outputs do not depend on which rounds ran jointly
+    if (const char * e = std::getenv("FNFL_JOINT_ROUTER_TC"); e != nullptr && e[0] == '0') {
+        c.joint_router_tc = false;
+        fprintf(stderr, "FNFL: joint router on the lone (bitwise) launch (FNFL_JOINT_ROUTER_TC=0)\n");
+    }
     c.short_read = cached ? sv.short_read : 0;
     c.prompt_chunk = sv.prompt_chunk;
     if (cached) { // ME1: one device or cached TP, the routed experts from the expert cache
@@ -478,6 +490,40 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
         err = "--fnfl-ple-table is lazy or full, not '" + params.config.ple_table + "'";
         return nullptr;
     }
+    // the exchange switches, before the rings are made (fn/xchg/xchg.h)
+    if (!params.config.hmix_route.empty() && params.config.hmix_route != "peer" && params.config.hmix_route != "host") {
+        err = "--fnfl-hmix-route is peer or host, not '" + params.config.hmix_route + "'";
+        return nullptr;
+    }
+    fn::xchg::set_hmix_host(params.config.hmix_route == "host");
+    fn::xchg::set_hc_packed(params.config.hc_packed);
+    const std::string & hc_route = params.config.hc_route;
+    if (!hc_route.empty() && hc_route != "peer" && hc_route != "pull" && hc_route != "host") {
+        err = "--fnfl-hc-route is peer, pull or host, not '" + hc_route + "'";
+        return nullptr;
+    }
+    if (!hc_route.empty() && hc_route != "peer" && !params.config.hc_packed) {
+        err = "--fnfl-hc-route " + hc_route + " needs --fnfl-hc-packed on";
+        return nullptr;
+    }
+    fn::xchg::set_hc_host(hc_route == "host");
+    fn::hc::set_hc_pull(hc_route == "pull");
+    if (params.config.lookup >= 0) {
+        fn::runtime::set_lookup(params.config.lookup);
+    }
+    fprintf(stderr, "FNFL: --fnfl-lookup %d (lookup drafts: %s)\n", fn::runtime::lookup_min_match(),
+            fn::runtime::lookup_min_match() > 0 ? "on" : "off");
+    fn::model::graph_copy_skip(params.config.graph_copy_skip);
+    fn::model::prompt_graphs(params.config.prompt_graphs);
+    fn::hc::set_hc_up_staged(params.config.hc_up_staged);
+    fn::dense::set_dense_grouped(params.config.dense_grouped);
+    fprintf(stderr,
+            "FNFL: --fnfl-hmix-route %s; --fnfl-hc-packed %s; --fnfl-hc-route %s; --fnfl-graph-copy-skip %s; "
+            "--fnfl-prompt-graphs %s; --fnfl-hc-up-staged %s; --fnfl-dense-grouped %s\n",
+            params.config.hmix_route.empty() ? "peer (default)" : params.config.hmix_route.c_str(),
+            params.config.hc_packed ? "on" : "off (default)", hc_route.empty() ? "peer (default)" : hc_route.c_str(), params.config.graph_copy_skip ? "on" : "off (default)",
+            params.config.prompt_graphs ? "on (default)" : "off", params.config.hc_up_staged ? "on" : "off (default)",
+            params.config.dense_grouped ? "on" : "off (default)");
     fn::loader::run_load_report lr;
     auto m = std::make_unique<fn::model::model>();
     if (!fn::loader::load_for_run(lp, c.n_ctx_slot, *m, lr, err)) {

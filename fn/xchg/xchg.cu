@@ -7,6 +7,14 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#ifdef FNFL_WAIT_STATS
+#include <chrono>
+#include <cstdlib>
+#include <string>
+#include <thread>
+#endif
 
 namespace fn::xchg {
 namespace {
@@ -93,6 +101,16 @@ rings::rings(int32_t dev0, int32_t dev1) {
         device_scope ds(dev_[c]);
         ok = ds.ok && cuda_ok(cudaMalloc(&buf_[c], size_t(card_words) * sizeof(float)), "cudaMalloc rings") &&
              cuda_ok(cudaMalloc(&err_[c], sizeof(uint32_t)), "cudaMalloc err");
+        if (ok && dev_[0] != dev_[1] && hmix_host_enabled()) { // one device: one stream, the landing would deadlock
+            ok = cuda_ok(cudaHostAlloc(&hbuf_[c], size_t(n_slot) * slot_bytes(msg::hmix),
+                                       cudaHostAllocPortable | cudaHostAllocMapped),
+                         "cudaHostAlloc hmix");
+        }
+        if (ok && dev_[0] != dev_[1] && hc_host_enabled()) {
+            ok = cuda_ok(cudaHostAlloc(&hcbuf_[c], size_t(n_slot) * hc_own_at * sizeof(float),
+                                       cudaHostAllocPortable | cudaHostAllocMapped),
+                         "cudaHostAlloc hc");
+        }
     }
     ok_ = ok && reset_all();
 }
@@ -105,22 +123,58 @@ rings::rings(int32_t dev0, int32_t dev1, float * const buf[2], uint32_t * const 
         buf_[c] = buf[c];
         err_[c] = err[c];
     }
-    ok_ = buf_[0] != nullptr && buf_[1] != nullptr && err_[0] != nullptr && err_[1] != nullptr;
+    bool ok = buf_[0] != nullptr && buf_[1] != nullptr && err_[0] != nullptr && err_[1] != nullptr;
+    // the host routes' slots are the view's own (pinned host memory, freed by the view): a joint round's lanes take
+    // --fnfl-hmix-route host and --fnfl-hc-route host like the lone ring (fn/model/layer.cpp hc_joint)
+    for (int32_t c = 0; c < 2 && ok && dev_[0] != dev_[1]; ++c) {
+        device_scope ds(dev_[c]);
+        if (hmix_host_enabled()) {
+            ok = ds.ok && cuda_ok(cudaHostAlloc(&hbuf_[c], size_t(n_slot) * slot_bytes(msg::hmix),
+                                                cudaHostAllocPortable | cudaHostAllocMapped),
+                                  "cudaHostAlloc hmix (view)");
+        }
+        if (ok && hc_host_enabled()) {
+            ok = ds.ok && cuda_ok(cudaHostAlloc(&hcbuf_[c], size_t(n_slot) * hc_own_at * sizeof(float),
+                                                cudaHostAllocPortable | cudaHostAllocMapped),
+                                  "cudaHostAlloc hc (view)");
+        }
+    }
+    ok_ = ok;
 }
 
 rings::~rings() {
-    for (int32_t c = 0; c < 2 && owns_; ++c) {
-        if (buf_[c] == nullptr && err_[c] == nullptr) {
+    for (int32_t c = 0; c < 2; ++c) {
+        if (buf_[c] == nullptr && err_[c] == nullptr && hbuf_[c] == nullptr && hcbuf_[c] == nullptr) {
             continue;
         }
         device_scope ds(dev_[c]);
-        if (buf_[c] != nullptr) {
+        if (owns_ && buf_[c] != nullptr) {
             cudaFree(buf_[c]);
         }
-        if (err_[c] != nullptr) {
+        if (owns_ && err_[c] != nullptr) {
             cudaFree(err_[c]);
         }
+        if (hbuf_[c] != nullptr) { // a view's host slots are its own
+            cudaFreeHost(hbuf_[c]);
+        }
+        if (hcbuf_[c] != nullptr) {
+            cudaFreeHost(hcbuf_[c]);
+        }
     }
+}
+
+float * rings::host_hmix(int32_t card, int32_t s) const {
+    if (card < 0 || card > 1 || s < 0 || s >= n_slot || hbuf_[card] == nullptr) {
+        return nullptr;
+    }
+    return hbuf_[card] + int64_t(s) * slot_words(msg::hmix);
+}
+
+float * rings::host_hc(int32_t card, int32_t s) const {
+    if (card < 0 || card > 1 || s < 0 || s >= n_slot || hcbuf_[card] == nullptr) {
+        return nullptr;
+    }
+    return hcbuf_[card] + int64_t(s) * hc_own_at;
 }
 
 float * rings::slot(int32_t card, msg m, int32_t s) const {
@@ -144,6 +198,13 @@ bool rings::reset_all() const {
                                     size_t(hmix_layout::code_words) * sizeof(float)),
                          "prefill codes")) {
                 return false;
+            }
+            if (float * h = host_hc(c, s); h != nullptr) {
+                std::memset(h, 0xff, size_t(hc_own_at) * sizeof(float));
+            }
+            if (float * h = host_hmix(c, s); h != nullptr) {
+                std::memset(h, 0xff, size_t(slot_bytes(msg::hmix)));
+                std::memset(h + hmix_layout::code_at, 0x80, size_t(hmix_layout::code_words) * sizeof(float));
             }
         }
         if (!cuda_ok(cudaDeviceSynchronize(), "prefill sync")) {
@@ -190,6 +251,13 @@ joint_rings::joint_rings(int32_t dev0, int32_t dev1) {
         device_scope ds(dev_[c]);
         ok = ds.ok && cuda_ok(cudaMalloc(&buf_[c], size_t(joint_card_words) * sizeof(float)), "cudaMalloc joint") &&
              cuda_ok(cudaMalloc(&err_[c], size_t(joint_err_words) * sizeof(uint32_t)), "cudaMalloc joint err");
+        // --fnfl-hmix-route host: the joint X-A and X-F slots in pinned host memory too (slot() hands them out), so
+        // the lanes' destination halves (2 .. 20 rows) stay off the collapsing peer link
+        if (ok && dev_[0] != dev_[1] && hmix_host_enabled()) {
+            ok = cuda_ok(cudaHostAlloc(&hbuf_[c], size_t(2 * n_slot * joint_slot_words) * sizeof(float),
+                                       cudaHostAllocPortable | cudaHostAllocMapped),
+                         "cudaHostAlloc joint X-A/X-F");
+        }
     }
     for (int32_t u = 0; u < max_lanes && ok; ++u) {
         float * const b[2] = {buf_[0] + u * card_words, buf_[1] + u * card_words};
@@ -215,6 +283,9 @@ joint_rings::~joint_rings() {
         if (err_[c] != nullptr) {
             cudaFree(err_[c]);
         }
+        if (hbuf_[c] != nullptr) {
+            cudaFreeHost(hbuf_[c]);
+        }
     }
 }
 
@@ -222,7 +293,8 @@ float * joint_rings::slot(int32_t card, msg m, int32_t s) const {
     if (card < 0 || card > 1 || (m != msg::a && m != msg::f) || s < 0 || s >= n_slot || buf_[card] == nullptr) {
         return nullptr;
     }
-    return buf_[card] + max_lanes * card_words + ((m == msg::f ? n_slot : 0) + s) * joint_slot_words;
+    const int64_t at = ((m == msg::f ? n_slot : 0) + s) * joint_slot_words;
+    return hbuf_[card] != nullptr ? hbuf_[card] + at : buf_[card] + max_lanes * card_words + at;
 }
 
 bool joint_rings::reset_all() const {
@@ -234,6 +306,9 @@ bool joint_rings::reset_all() const {
                      "joint prefill") ||
             !cuda_ok(cudaMemset(err_[c], 0, size_t(joint_err_words) * sizeof(uint32_t)), "joint err clear")) {
             return false;
+        }
+        if (hbuf_[c] != nullptr) {
+            std::memset(hbuf_[c], 0xff, size_t(2 * n_slot * joint_slot_words) * sizeof(float));
         }
     }
     for (int32_t u = 0; u < max_lanes; ++u) {
@@ -486,4 +561,174 @@ bool test_recv(msg m, int32_t rows, int32_t sender, uint32_t k, float * slot, ui
     }
 }
 
+#ifdef FNFL_WAIT_STATS
+namespace {
+constexpr int32_t ws_codes = 32;
+constexpr int32_t ws_max_units = 256;
+wait_collector ws_units[ws_max_units];
+std::atomic<int32_t> ws_n{0};
+
+const char * ws_name(int32_t bit) {
+    switch (bit) {
+        case 0: return "X-HC";
+        case 1: return "X-HMIX";
+        case 3: return "X-A";
+        case 4: return "X-F";
+        case 5: return "X-ROUTE";
+        case 6: return "X-SELECT";
+        case 7: return "X-PLE";
+        case 10: return "T-GREEDY";
+        case 11: return "round start";
+        case 12: return "sampler";
+        case 13: return "X-DRAFT-IN";
+        case 14: return "X-HC-own";
+        default: return "other";
+    }
+}
+
+void ws_dump(const std::string & dir) {
+    std::string path = dir + "/wait-stats.txt";
+    FILE * f = fopen(path.c_str(), "w");
+    if (f == nullptr) {
+        return;
+    }
+    int32_t n_dev = 0;
+    cudaGetDeviceCount(&n_dev);
+    fprintf(f, "# lane 0 of each polling warp; cycles at the SM clock\n");
+    fprintf(f, "%-4s %-12s %14s %14s %18s %14s\n", "dev", "message", "polls", "waited", "cycles_waited", "max_cycles");
+    for (int32_t d = 0; d < n_dev && d < 2; ++d) {
+        unsigned long long acc[ws_codes][4] = {};
+        const int32_t n = ws_n.load();
+        for (int32_t i = 0; i < n && i < ws_max_units; ++i) {
+            ws_units[i](d, acc);
+        }
+        for (int32_t c = 0; c < ws_codes; ++c) {
+            if (acc[c][0] != 0) {
+                fprintf(f, "%-4d %-12s %14llu %14llu %18llu %14llu\n", d, ws_name(c), acc[c][0], acc[c][1], acc[c][2],
+                        acc[c][3]);
+            }
+        }
+    }
+    fclose(f);
+}
+
+void ws_thread() {
+    const char * dir = getenv("FNFL_WAIT_STATS_DIR");
+    if (dir == nullptr) {
+        return;
+    }
+    const std::string d = dir, req = d + "/dump-request";
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        FILE * f = fopen(req.c_str(), "r");
+        if (f != nullptr) {
+            fclose(f);
+            ws_dump(d);
+            remove(req.c_str());
+        }
+    }
+}
+} // namespace
+
+void wait_stats_register(wait_collector c) {
+    const int32_t i = ws_n.fetch_add(1);
+    if (i < ws_max_units) {
+        ws_units[i] = c;
+    }
+    if (i == 0) {
+        std::thread(ws_thread).detach();
+    }
+}
+#endif
+
+} // namespace fn::xchg
+
+// ---- X-HMIX through host memory (xchg.h land_hmix; --fnfl-hmix-route host) ----
+namespace fn::xchg {
+namespace {
+constexpr int32_t land_row_u4 = words_hmix / 4 + words_hmix / 16 + words_hmix / 32 * 2 / 4; // 320 + 80 + 20
+static_assert(land_row_u4 == hmix_layout::half_payload_bytes / 16, "the peer half");
+
+__global__ void __launch_bounds__(256) land_hmix_kernel(int32_t rows, int32_t p, float * host, float * slot,
+                                                        uint32_t * err) {
+    const int32_t n = rows * land_row_u4;
+    uint4 * h4 = reinterpret_cast<uint4 *>(host);
+    uint4 * s4 = reinterpret_cast<uint4 *>(slot);
+    for (int32_t u = blockIdx.x * blockDim.x + threadIdx.x; u < n; u += gridDim.x * blockDim.x) {
+        const int32_t b = u / land_row_u4, i = u - b * land_row_u4;
+        int32_t at;
+        uint32_t sent = sentinel;
+        if (i < words_hmix / 4) { // F32
+            at = (b * hmix_layout::width + p * words_hmix) / 4 + i;
+        } else if (i < words_hmix / 4 + words_hmix / 16) { // codes
+            at = (hmix_layout::code_at + (b * hmix_layout::width + p * words_hmix) / 4) / 4 + (i - words_hmix / 4);
+            sent = code_sentinel;
+        } else { // scales: {d, s} of runs p*40 .. p*40+39
+            at = (hmix_layout::scale_at + 2 * (b * hmix_layout::runs + p * (words_hmix / 32))) / 4 +
+                 (i - words_hmix / 4 - words_hmix / 16);
+        }
+        const uint4 * const pp[1] = {h4 + at};
+        uint4 v[1];
+        poll<1>(pp, v, err, err_poll_hmix, sent);
+        s4[at] = v[0];
+        reset4(h4 + at, sent);
+    }
+}
+} // namespace
+
+namespace {
+// -1: unset (the environment decides on first use), 0 off, 1 on
+std::atomic<int32_t> g_hmix_host{-1};
+std::atomic<int32_t> g_hc_packed{-1};
+std::atomic<int32_t> g_hc_host{-1};
+
+bool switch_on(std::atomic<int32_t> & v, const char * env, const char * what) {
+    int32_t cur = v.load();
+    if (cur < 0) {
+        const char * e = std::getenv(env);
+        const int32_t want = e != nullptr && e[0] == '1' ? 1 : 0;
+        if (v.compare_exchange_strong(cur, want)) {
+            cur = want;
+            if (want == 1) {
+                std::fprintf(stderr, "fn::xchg: %s on (%s=1)\n", what, env);
+            }
+        }
+    }
+    return cur == 1;
+}
+} // namespace
+
+void set_hmix_host(bool on) {
+    g_hmix_host.store(on ? 1 : 0);
+}
+
+bool hmix_host_enabled() {
+    return switch_on(g_hmix_host, "FNFL_HMIX_HOST", "X-HMIX via host memory");
+}
+
+void set_hc_packed(bool on) {
+    g_hc_packed.store(on ? 1 : 0);
+}
+
+bool hc_packed_enabled() {
+    return switch_on(g_hc_packed, "FNFL_HC_PACKED", "X-HC packed");
+}
+
+void set_hc_host(bool on) {
+    g_hc_host.store(on ? 1 : 0);
+}
+
+bool hc_host_enabled() {
+    return switch_on(g_hc_host, "FNFL_HC_HOST", "X-HC via host memory");
+}
+
+bool land_hmix(int32_t rows, int32_t peer_half, float * host, float * slot, uint32_t * err, void * stream) {
+    if (rows < 1 || rows > max_rows || (peer_half != 0 && peer_half != 1) || host == nullptr || slot == nullptr ||
+        err == nullptr) {
+        return false;
+    }
+    const int32_t n = rows * land_row_u4;
+    land_hmix_kernel<<<(n + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(rows, peer_half, host, slot, err);
+    return cudaGetLastError() == cudaSuccess;
+}
 } // namespace fn::xchg

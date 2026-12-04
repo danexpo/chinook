@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Morning launcher for fnfl-qwen4 llama-server (Qwen4-35B-A3B UD-Q8_K_XL + MTP Q8_0 + CPU vision).
+# Launcher for fnfl-qwen4 llama-server (Qwen4-35B-A3B UD-Q8_K_XL + MTP Q8_0 + CPU vision).
 # Ensure both V100 GPUs are free before launching.
 # Default: 4 shared slots, 524,288 pooled q8 KV cells (32 pages of 16,384; up to 262,144/slot),
-# ~24.62 GiB / 32 GiB per V100 (~7.38 GiB/card headroom for prompt CUDA graphs).
+# ~24.62 GiB / 32 GiB per V100 (~6.45 GiB/card free after graphs), direct peer P2P routes,
+# staged prompt HC up, grouped prompt dense, graph-copy-skip, and 4-gram lookup drafting.
 set -euo pipefail
 
 FNFL_DIR="${FNFL_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
@@ -14,6 +15,7 @@ PORT="${FNFL_PORT:-8082}"
 SLOTS="${FNFL_PARALLEL:-4}"
 CTX="${FNFL_CTX:-524288}"
 SPEC_D="${FNFL_SPEC_D:-2}"
+LOOKUP="${FNFL_LOOKUP:-4}"
 WRITER_PAUSE_MS="${FNFL_WRITER_PAUSE_MS:-100}"
 REASONING_BUDGET="${FNFL_REASONING_BUDGET:-16384}"
 TEMP="${FNFL_TEMP:-1.0}"
@@ -37,6 +39,10 @@ exec "$BIN" \
   --fnfl-draft-attention sparse \
   --fnfl-ple-table lazy \
   --fnfl-writer-pause-ms "$WRITER_PAUSE_MS" \
+  --fnfl-graph-copy-skip on \
+  --fnfl-hc-up-staged on \
+  --fnfl-dense-grouped on \
+  --fnfl-lookup "$LOOKUP" \
   --jinja \
   -np "$SLOTS" \
   -c "$CTX" \

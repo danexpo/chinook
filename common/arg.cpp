@@ -4470,6 +4470,108 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--fnfl-hmix-route"}, "peer|host",
+        "FNFL: how each card sends its half of the mixed row (X-HMIX) to the other: peer writes straight into the "
+        "other card's memory; host writes pinned host memory, from which a small kernel on the receiving card lands "
+        "it once. host helps on platforms whose GPU-to-GPU writes collapse under load (docs/fnfl/decode-headroom.md); "
+        "two devices only. Outputs are bitwise the same (default: peer)",
+        [](common_params & params, const std::string & value) {
+            if (value != "peer" && value != "host") {
+                throw std::invalid_argument("--fnfl-hmix-route is peer or host");
+            }
+            params.fnfl.hmix_route = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-hc-packed"}, "on|off",
+        "FNFL: send each HC block's moments (X-HC) to the other card as one contiguous run instead of a short run a "
+        "row, so the link sees fewer, larger writes (docs/fnfl/decode-headroom.md). Outputs are bitwise the same "
+        "(default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value != "on" && value != "off") {
+                throw std::invalid_argument("--fnfl-hc-packed is on or off");
+            }
+            params.fnfl.hc_packed = value == "on";
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-lookup"}, "N",
+        "FNFL: lookup (n-gram) drafts. When the last N tokens occurred earlier in the context, a speculative step "
+        "proposes the 4 tokens that followed there instead of running the draft head (agents rewriting or quoting "
+        "text already in the context); otherwise the draft head proposes as before. 0 turns it off. 6 is the measured "
+        "best on this box (docs/fnfl/decode-headroom.md). Greedy outputs are bitwise the same; sampled outputs keep "
+        "the target's distribution (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 64) {
+                throw std::invalid_argument("--fnfl-lookup is 0 .. 64");
+            }
+            params.fnfl.lookup = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-hc-route"}, "peer|pull|host",
+        "FNFL, with --fnfl-hc-packed on: how the HC moments (X-HC) reach the other card in decode. peer writes them "
+        "into the other card's memory; pull lets the receiving card read them from the sender's memory; host writes "
+        "pinned host memory. pull and host are landed inside the HC launch by its blocks that are idle in the up "
+        "phase, and avoid the GPU-to-GPU write collapse of some platforms (docs/fnfl/decode-headroom.md); host needs "
+        "two devices. Outputs are bitwise the same (default: peer)",
+        [](common_params & params, const std::string & value) {
+            if (value != "peer" && value != "pull" && value != "host") {
+                throw std::invalid_argument("--fnfl-hc-route is peer, pull or host");
+            }
+            params.fnfl.hc_route = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-graph-copy-skip"}, "on|off",
+        "FNFL: when a prompt chunk's unit graph is replayed, leave a card-to-card copy node alone if its parameters "
+        "are unchanged instead of re-setting them. On some platforms a re-set copy node falls off the copy engine "
+        "onto a far slower path, which made prompt pieces of 512 rows or fewer 2-2.6x slower "
+        "(docs/fnfl/prefill-headroom.md). Outputs are bitwise the same (default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value != "on" && value != "off") {
+                throw std::invalid_argument("--fnfl-graph-copy-skip is on or off");
+            }
+            params.fnfl.graph_copy_skip = value == "on";
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-prompt-graphs"}, "on|off",
+        "FNFL: run prompt pieces of 512 rows or fewer as CUDA graphs (on) or as direct launches (off); the same "
+        "kernels, so outputs are bitwise the same. Also live through POST /props {\"prompt_graphs\": false}. On the "
+        "X299 development box off is fastest (docs/fnfl/prefill-headroom.md) (default: on)",
+        [](common_params & params, const std::string & value) {
+            if (value != "on" && value != "off") {
+                throw std::invalid_argument("--fnfl-prompt-graphs is on or off");
+            }
+            params.fnfl.prompt_graphs = value == "on";
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-hc-up-staged"}, "on|off",
+        "FNFL: run the prompt path's HC up product on a smaller tile with its epilogue staged in shared memory, so the "
+        "streams and outputs are read and written in contiguous runs; each HC sublayer of a 4,096-row half runs ~18% "
+        "faster on V100 (docs/fnfl/prefill-headroom.md). Outputs are bitwise the same (default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value != "on" && value != "off") {
+                throw std::invalid_argument("--fnfl-hc-up-staged is on or off");
+            }
+            params.fnfl.hc_up_staged = value == "on";
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-dense-grouped"}, "on|off",
+        "FNFL: run the prompt path's large dense products with their thread blocks in groups of row tiles, so a wave "
+        "of blocks shares the same weight slices in L2 instead of streaming the whole matrix again "
+        "(docs/fnfl/prefill-headroom.md). Outputs are bitwise the same (default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value != "on" && value != "off") {
+                throw std::invalid_argument("--fnfl-dense-grouped is on or off");
+            }
+            params.fnfl.dense_grouped = value == "on";
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--fnfl-check-state"},
         "FNFL TEST (SV1): after every engine call, compare the engine's tokens with the slot's; fail the request on a mismatch",
         [](common_params & params) { params.fnfl.check_state = true; }

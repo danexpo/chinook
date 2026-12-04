@@ -41,6 +41,31 @@ struct fnfl_config {
     // SP2's switch (--fnfl-draft-attention dense|sparse; empty: dense): the draft's attention over its cells; it
     // expires at Fable's disposition of SP2
     std::string draft_attention;
+    // The card-to-card exchanges on platforms whose SM-issued peer stores collapse (docs/fnfl/decode-headroom.md):
+    // --fnfl-hmix-route peer|host (empty: peer), X-HMIX straight to the peer or through pinned host memory with a
+    // landing kernel on the receiver (two devices only); --fnfl-hc-packed on|off (off), X-HC's moments as one
+    // contiguous run a block. Outputs are bitwise the same either way.
+    std::string hmix_route;
+    bool hc_packed = false;
+    // --fnfl-hc-route peer|pull|host (empty: peer), with --fnfl-hc-packed on: X-HC pushed into the peer's memory,
+    // pulled by the receiver from the sender's memory, or sent through pinned host memory; both pull and host are
+    // landed inside the HC launch (fn/kernels/hc/hc.h sub). Bitwise the same.
+    std::string hc_route;
+    // --fnfl-lookup N (0 off; -1 unset: FNFL_LOOKUP decides): lookup (n-gram) drafts when the last N tokens occurred
+    // earlier in the context (fn/runtime/runtime.h set_lookup). Greedy outputs are bitwise the same.
+    int32_t lookup = -1;
+    // --fnfl-graph-copy-skip on|off (off): a prompt unit graph's copy nodes are not re-set on replay when their
+    // parameters are unchanged (fn/model/graph_rec.h); bitwise the same
+    bool graph_copy_skip = false;
+    // --fnfl-prompt-graphs on|off (on): prompt pieces of at most 512 rows as unit graphs or direct launches
+    // (fn::model::prompt_graphs; also POST /props); bitwise the same
+    bool prompt_graphs = true;
+    // --fnfl-hc-up-staged on|off (off): the prompt HC up product with its epilogue staged and coalesced
+    // (fn/kernels/hc/hc_prompt.h set_hc_up_staged); bitwise the same
+    bool hc_up_staged = false;
+    // --fnfl-dense-grouped on|off (off): the prompt dense products' CTAs in groups of row tiles (L2 reuse;
+    // fn/kernels/dense/dense_prompt.h set_dense_grouped); bitwise the same
+    bool dense_grouped = false;
     bool check_state = false;      // TEST (--fnfl-check-state): the shell compares fnfl_slot_tokens after every call
     std::vector<int32_t> test_eog; // TEST (--fnfl-test-eog ID): more end-of-generation IDs
     int32_t test_fail_step = 0;    // TEST (--fnfl-test-fail-step K): step K of the next request fails once; 0 off

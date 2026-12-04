@@ -10,6 +10,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 namespace fn::hc {
 namespace {
@@ -123,6 +125,74 @@ __device__ __forceinline__ float sigmoid(float z) {
 }
 
 } // namespace
+
+// Diagnostic build (-DFNFL_HC_TL in CMAKE_CUDA_FLAGS, as FNFL_WAIT_STATS): hc_sub_kernel's per-block phase timestamps.
+// t0 the block's start; down phase: t1 staging issued, t2 activations staged, t3 dot products done, t4 moments sent;
+// up phase (blocks 0..39): t5 weights issued, t9 both cards' moments polled, t6 low-rank formed, t7 dot products
+// done, t8 mixed row sent; landers (blocks 40..71, pull and host routes): t10 the first thread's pair landed, t11 the
+// block's. Every launch adds to per-B sums and 1 us histograms (t4, t9, t11); hc_tl_dump prints them at exit
+// (stderr, "hc-tl"). hc_tl_read gives the last launch's raw clock64 values (fnfl-bench hc2-bench 0 1 tl).
+#ifdef FNFL_HC_TL
+__device__ unsigned long long g_hc_tl[n_block][12];
+__device__ unsigned long long g_hc_hist[3][6][48]; // [t9 of up blocks, t11 of lander blocks, t4 of up blocks][B][1 us bins]
+__device__ unsigned long long g_hc_sum[6][12]; // [B][point]: sums over up blocks of (t_i - t_0); [B][0] the launches
+#define HC_TL(i)                                                                     \
+    do {                                                                             \
+        if (threadIdx.x == 0) {                                                      \
+            const unsigned long long c_ = clock64();                                 \
+            g_hc_tl[blockIdx.x][i] = c_;                                             \
+            if ((i) == 0 && blockIdx.x == 0) {                                       \
+                atomicAdd(&g_hc_sum[B][0], 1ull);                                    \
+            } else if ((i) != 0 && (blockIdx.x < n_up_block) == ((i) < 10)) {                \
+                atomicAdd(&g_hc_sum[B][i], c_ - g_hc_tl[blockIdx.x][0]);             \
+                if ((i) == 9 || (i) == 11 || (i) == 4) {                             \
+                    atomicAdd(&g_hc_hist[(i) == 11 ? 1 : (i) == 4 ? 2 : 0][B][min(47ull, (c_ - g_hc_tl[blockIdx.x][0]) / 1380)], 1ull); \
+                }                                                                    \
+            }                                                                        \
+        }                                                                            \
+    } while (0)
+bool hc_tl_read(unsigned long long * out) {
+    return cudaMemcpyFromSymbol(out, g_hc_tl, sizeof(g_hc_tl)) == cudaSuccess;
+}
+void hc_tl_dump() {
+    for (int dev = 0; dev < 2; ++dev) {
+        unsigned long long sum[6][12];
+        if (cudaSetDevice(dev) != cudaSuccess || cudaMemcpyFromSymbol(sum, g_hc_sum, sizeof(sum)) != cudaSuccess) {
+            continue;
+        }
+        for (int b = 1; b <= 5; ++b) {
+            if (sum[b][0] == 0) {
+                continue;
+            }
+            std::fprintf(stderr, "hc-tl dev %d B%d launches %llu:", dev, b, sum[b][0]);
+            for (int i = 1; i <= 11; ++i) {
+                std::fprintf(stderr, " t%d %.2f", i, double(sum[b][i]) / double(sum[b][0]) / (i < 10 ? double(n_up_block) : double(n_block - n_up_block)) / 1380.0);
+            }
+            std::fprintf(stderr, "\n");
+            unsigned long long h[3][6][48];
+            if (cudaMemcpyFromSymbol(h, g_hc_hist, sizeof(h)) == cudaSuccess) {
+                for (int k = 0; k < 3; ++k) {
+                    std::fprintf(stderr, "hc-tl dev %d B%d %s us histogram:", dev, b,
+                                 k == 1 ? "t11 (landers)" : k == 2 ? "t4 (down done)" : "t9 (up polls)");
+                    for (int i = 0; i < 48; ++i) {
+                        std::fprintf(stderr, " %llu", h[k][b][i]);
+                    }
+                    std::fprintf(stderr, "\n");
+                }
+            }
+        }
+    }
+}
+void hc_tl_register() {
+    static const int once = (std::atexit(hc_tl_dump), 0);
+    (void) once;
+}
+#else
+#define HC_TL(i)
+bool hc_tl_read(unsigned long long *) {
+    return false;
+}
+#endif
 
 // Block (s, g): stream s, rows 18g .. 18g+17 over all 1,280 own features, so every moment is finished in one block
 // and no cross-block reduction is needed. The block stages its stream's x*gamma itself (18 blocks a stream repeat it,
@@ -315,6 +385,7 @@ __device__ __forceinline__ void down_phase(const typename down_param<X, Q>::type
     // Every staging load goes out before any weight load (HX13: staging queued behind the weights waited for the
     // stream). ptxas reorders loads freely but cannot move coherent loads across a barrier; .nc loads would cross it.
     __syncthreads();
+    if constexpr (FUSED) { HC_TL(1); }
     const int32_t c = warp % n_col;
     const int32_t rg = warp / n_col;
     const int32_t row0 = s * n_rows_w + g * down_rows + rg * rpw;
@@ -398,6 +469,7 @@ __device__ __forceinline__ void down_phase(const typename down_param<X, Q>::type
         }
     }
     __syncthreads();
+    if constexpr (FUSED) { HC_TL(2); }
     if constexpr (FUSED) {
         if (warp < B) { // the block's moment senders: the resets above (every thread's) before any moment store
             __threadfence();
@@ -449,12 +521,38 @@ __device__ __forceinline__ void down_phase(const typename down_param<X, Q>::type
         }
     }
     __syncthreads();
+    if constexpr (FUSED) { HC_TL(3); }
 
     if constexpr (X) {
         // Warp b sums row b's moments in HC1c's order (lane r: row 18g + r) and sends them as each block finishes
         // them: 16-byte stores to the peer's X-HC slot and to this card's own copy (xchg::put_hc_rows). The moments
         // are stored as their canonical bits (xchg.h: NaNs canonicalized), so both cards hold the same words.
-        if (warp < B) {
+        // --fnfl-hc-packed: the block's moments of every row as one contiguous run (the joint layout, xchg.h hcj_run_at)
+        const bool pk = FUSED && !H && x_args(p).hc_packed != 0;
+        __shared__ uint32_t pimg[fn::xchg::hcj_block_words];
+        if (pk) {
+            static_assert(H || down_rows == fn::xchg::hcj_rows_block, "the joint layout's block rows");
+            if (warp < B && lane < down_rows) {
+                float v = redx[warp][0][lane];
+#pragma unroll
+                for (int32_t cc = 1; cc < n_col; ++cc) {
+                    v += redx[warp][cc][lane];
+                }
+                pimg[warp * down_rows + lane] = fn::xchg::canonical(v);
+            }
+            __syncthreads();
+            if (warp == 0) {
+                // --fnfl-hc-route pull (hc_packed bit value 2): no send; the peer's landers read the own region
+                if ((x_args(p).hc_packed & 2) != 0) {
+                    fn::xchg::put_words(nullptr, reinterpret_cast<uint32_t *>(own_mom), fn::xchg::hcj_run_at(vb, 0),
+                                        B * down_rows, pimg);
+                } else {
+                    fn::xchg::put_words(reinterpret_cast<uint32_t *>(own_mom),
+                                        reinterpret_cast<uint32_t *>(x_args(p).hc_peer), fn::xchg::hcj_run_at(vb, 0),
+                                        B * down_rows, pimg);
+                }
+            }
+        } else if (warp < B) {
             const int32_t b = warp;
             const int32_t r = lane < down_rows ? lane : 0;
             float v = redx[b][0][r];
@@ -476,9 +574,13 @@ __device__ __forceinline__ void down_phase(const typename down_param<X, Q>::type
                 v += ssp[b][i];
             }
             const uint32_t bits = fn::xchg::canonical(v);
-            reinterpret_cast<uint32_t *>(FUSED ? own_mom : a.mom)[b * mom_w + s] = bits; // F32 moment as its bits
-            reinterpret_cast<uint32_t *>(x_args(p).hc_peer)[b * mom_w + s] = bits;
+            const int32_t vat = pk ? 4 * b + s : b * mom_w + s; // packed: the joint layout's v words
+            reinterpret_cast<uint32_t *>(FUSED ? own_mom : a.mom)[vat] = bits; // F32 moment as its bits
+            if (!pk || (x_args(p).hc_packed & 2) == 0) {
+                reinterpret_cast<uint32_t *>(x_args(p).hc_peer)[vat] = bits;
+            }
         }
+        if constexpr (FUSED) { HC_TL(4); }
         if constexpr (!FUSED) {
             // release: this card's X-HC slot of the previous sublayer, whose readers (hc_up) have finished (xchg.h);
             // every row of it and both regions (R2, HC4): the previous sublayer may have had more rows than this one,
@@ -1175,6 +1277,7 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
         w[q] = __ldcs(wrow + q * row_u4);
     }
     __syncthreads();
+    if constexpr (FUSED) { HC_TL(5); }
 
     constexpr int32_t mrow4 = (H ? n_mom_head : n_mom) / 4;
     constexpr int32_t q4 = (4 + n_stream * n_down) / 4;
@@ -1240,7 +1343,54 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
                                                     mp4 + at4[3],     op4 + lb * mrow4, op4 + at4[0], op4 + at4[1],
                                                     op4 + at4[2],     op4 + at4[3]};
             uint4 v[2 * (1 + n_stream)];
+            if (!H && a.hc_packed != 0) {
+                // --fnfl-hc-packed: the joint layout; each stream's 4 words as two 8-byte pairs (a group never straddles
+                // more than two runs, and every run starts 8-byte aligned)
+                const int32_t j0 = lower ? 4 * j4 : n_down; // u words, or the injector's q words
+                const uint4 * p4[2] = {mp4 + lb, op4 + lb}; // v: words 4 lb .. 4 lb + 3
+                const uint2 * mq2 = reinterpret_cast<const uint2 *>(a.hc_ring);
+                const uint2 * oq2 = reinterpret_cast<const uint2 *>(own_ring);
+                const uint2 * p2[4 * n_stream];
+#pragma unroll
+                for (int32_t si = 0; si < n_stream; ++si) {
+                    const int32_t w0 = fn::xchg::hcp_at(si, j0, lb) / 2, w1 = fn::xchg::hcp_at(si, j0 + 2, lb) / 2;
+                    p2[2 * si] = mq2 + w0;
+                    p2[2 * si + 1] = mq2 + w1;
+                    p2[2 * n_stream + 2 * si] = oq2 + w0;
+                    p2[2 * n_stream + 2 * si + 1] = oq2 + w1;
+                }
+                uint4 v4[2];
+                uint2 v2[4 * n_stream];
+                fn::xchg::poll_mixed<2, 4 * n_stream>(p4, v4, p2, v2, a.err, fn::xchg::err_poll_hc);
+                v[0] = v4[0];
+                v[1 + n_stream] = v4[1];
+#pragma unroll
+                for (int32_t si = 0; si < n_stream; ++si) {
+                    v[1 + si] = make_uint4(v2[2 * si].x, v2[2 * si].y, v2[2 * si + 1].x, v2[2 * si + 1].y);
+                    v[2 + n_stream + si] = make_uint4(v2[2 * n_stream + 2 * si].x, v2[2 * n_stream + 2 * si].y,
+                                                      v2[2 * n_stream + 2 * si + 1].x, v2[2 * n_stream + 2 * si + 1].y);
+                }
+            } else {
+#ifdef FNFL_WAIT_STATS
+            // diagnostic build: this card's own moments first (counted under bit 14), then the peer's (X-HC), so the
+            // second wait is what the peer adds beyond this card's own down phase
+            {
+                const uint4 * po[1 + n_stream] = {pp[5], pp[6], pp[7], pp[8], pp[9]};
+                const uint4 * pq[1 + n_stream] = {pp[0], pp[1], pp[2], pp[3], pp[4]};
+                uint4 vo5[1 + n_stream], vq5[1 + n_stream];
+                fn::xchg::poll<1 + n_stream>(po, vo5, a.err, 1u << 14);
+                fn::xchg::poll<1 + n_stream>(pq, vq5, a.err, fn::xchg::err_poll_hc);
+#pragma unroll
+                for (int32_t i = 0; i < 1 + n_stream; ++i) {
+                    v[i] = vq5[i];
+                    v[1 + n_stream + i] = vo5[i];
+                }
+            }
+#else
             fn::xchg::poll<2 * (1 + n_stream)>(pp, v, a.err, fn::xchg::err_poll_hc);
+#endif
+            }
+            HC_TL(9); // FUSED only (this branch)
 #pragma unroll
             for (int32_t i = 0; i < 1 + n_stream; ++i) {
                 pv[i] = v[i];
@@ -1307,6 +1457,7 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
         }
     }
     __syncthreads();
+    if constexpr (FUSED) { HC_TL(6); }
 
     float4 a0[B], a1[B];
 #pragma unroll
@@ -1343,6 +1494,7 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
         }
     }
     __syncthreads();
+    if constexpr (FUSED) { HC_TL(7); }
 
     // Warp b finishes row b (lane f: feature c0 + f, arm 0's order), sends the run's F32 values (X-HMIX, canonical
     // bits, xchg.h) into the peer's slot and this card's, then quantizes the run (act.h, lanes 0..7) and sends its
@@ -1377,6 +1529,7 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
         fn::act::quantize_run8(real ? v : zero4, packed, ds);
         fn::xchg::hmix_put_run(a.hmix_own, a.hmix_peer, b, a.card * n_runs_card + g, packed, ds, real);
     }
+    if constexpr (FUSED) { HC_TL(8); }
 }
 
 template <int B, bool H> __global__ void __launch_bounds__(n_thread_up, 1) hc_up3_kernel(const up2_args a) {
@@ -1394,12 +1547,48 @@ struct sub_params {
     const float * hx;
     const float * hpost;
     float * own; // this card's own region of the X-HC slot (xchg.h hc_own_at)
+    // --fnfl-hc-route pull (hc_packed bit value 2: the peer's own region) or host (4: this card's host slot): the
+    // words blocks 40..71 land into u.hc_ring
+    float * land_src = nullptr;
 };
 
 template <int B, bool H>
 __global__ void __launch_bounds__(n_thread_up, 1) hc_sub_kernel(const sub_params p, int32_t mode) {
+    HC_TL(0);
     if ((mode & 1) != 0) {
         down_phase<B, shipped_depth_down, true, H, false, true, n_thread_up>(p.d, p.own, blockIdx.x);
+    }
+    if constexpr (!H) {
+        if ((mode & 2) != 0 && blockIdx.x >= n_up_block && (p.u.hc_packed & 6) != 0) {
+            // --fnfl-hc-route pull or host: blocks 40..71 (idle in the up phase) land the peer's moments, the joint
+            // layout's rows 0 .. B - 1 (the v words, then each down block's run of 18 B words), from land_src into
+            // this card's slot, one 8-byte pair a thread, coalesced; the up phase polls them there as before. Pull
+            // reads the peer's own region of its slot (the peer resets it with its slot); host reads this card's host
+            // slot, which the peer's down phase wrote, and resets each pair after landing it.
+            constexpr int32_t v_pairs = 2 * B, run_pairs = (fn::xchg::hcj_rows_block / 2) * B;
+            constexpr int32_t n_pairs = v_pairs + fn::xchg::hcj_blocks * run_pairs;
+            static_assert(n_pairs <= (n_block - n_up_block) * n_thread_up, "a pair a lander thread");
+            const int32_t t = (blockIdx.x - n_up_block) * n_thread_up + threadIdx.x;
+            if (t < n_pairs) {
+                const int32_t w = t < v_pairs ? 2 * t
+                                              : fn::xchg::hcj_run_at((t - v_pairs) / run_pairs, 0) +
+                                                    2 * ((t - v_pairs) % run_pairs);
+                uint2 * src = reinterpret_cast<uint2 *>(p.land_src + w);
+                const uint2 v = fn::xchg::poll2(src, p.u.err, fn::xchg::err_poll_hc);
+                asm volatile("st.global.v2.u32 [%0], {%1, %2};" ::"l"(p.u.hc_ring + w), "r"(v.x), "r"(v.y)
+                             : "memory");
+                if ((p.u.hc_packed & 4) != 0) { // the host route: the receiver resets its host slot
+                    fn::xchg::reset2(src);
+                }
+            }
+#ifdef FNFL_HC_TL
+            if (threadIdx.x == 0) { // lander blocks: when the first thread's pair landed (t10), the block's (t11)
+                atomicAdd(&g_hc_sum[B][10], clock64() - g_hc_tl[blockIdx.x][0]);
+            }
+            __syncthreads();
+            HC_TL(11);
+#endif
+        }
     }
     if ((mode & 2) != 0 && blockIdx.x < n_up_block) {
         up_phase<B, H, true>(p.u, p.hres, p.hx, p.hpost, p.own, blockIdx.x, gridDim.x == n_block ? 0u : ~0u);
@@ -2213,6 +2402,33 @@ __global__ void __launch_bounds__(n_thread_up, 1) hc_sub_joint_kernel(const __gr
         if ((mode & 1) != 0) {
             __syncthreads(); // the down phase's finish reads of the region before the up phase's stores
         }
+        if constexpr (!H) {
+            if ((p.p[0].u.hc_packed & 4) != 0) {
+                // --fnfl-hc-route host: the peer's down phase wrote every lane's moments (the joint layout, rows
+                // 0 .. LR - 1: the v words, then each down block's run of 18 LR words) into this card's host slots.
+                // Every block lands its share of every lane's 8-byte pairs into the lane's device slot, where the up
+                // phase polls them as before, and resets each host pair after landing it. A block lands before its
+                // own up work and waits only on the peer's sends, so the co-resident grid cannot deadlock.
+                constexpr int32_t v_pairs = 2 * LR, run_pairs = (fn::xchg::hcj_rows_block / 2) * LR;
+                constexpr int32_t n_pairs = v_pairs + fn::xchg::hcj_blocks * run_pairs;
+                const int32_t     t0      = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+                const int32_t     nt      = static_cast<int32_t>(gridDim.x * blockDim.x);
+#pragma unroll
+                for (int32_t k = 0; k < U; ++k) {
+                    for (int32_t t = t0; t < n_pairs; t += nt) {
+                        const int32_t w = t < v_pairs ? 2 * t
+                                                      : fn::xchg::hcj_run_at((t - v_pairs) / run_pairs, 0) +
+                                                            2 * ((t - v_pairs) % run_pairs);
+                        uint2 *       src = reinterpret_cast<uint2 *>(p.p[k].land_src + w);
+                        const uint2   v   = fn::xchg::poll2(src, p.p[k].u.err, fn::xchg::err_poll_hc);
+                        asm volatile("st.global.v2.u32 [%0], {%1, %2};" ::"l"(p.p[k].u.hc_ring + w), "r"(v.x),
+                                     "r"(v.y)
+                                     : "memory");
+                        fn::xchg::reset2(src);
+                    }
+                }
+            }
+        }
         up_wide<U, LR, H>(p);
     }
 }
@@ -2557,6 +2773,9 @@ template <int B> bool launch_up2(up_arm arm, const up2_args & a, cudaStream_t st
 template <int B, bool H> bool launch_sub(const sub_params & p, int32_t mode, cudaStream_t stream) {
     sub_params q = p;
     int32_t m = mode;
+#ifdef FNFL_HC_TL
+    hc_tl_register();
+#endif
     void * args[] = {&q, &m};
     return cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(hc_sub_kernel<B, H>), dim3(n_block),
                                        dim3(n_thread_up), args, sub_dyn_bytes<B>(), stream) == cudaSuccess;
@@ -2577,6 +2796,8 @@ sub_params sub_of(const sub_args & a) {
     p.d.hc_reset = a.hc_reset;
     p.d.hmix_reset = a.hmix_reset;
     p.u = {a.w_up, nullptr, a.hc_ring, nullptr, a.gamma, a.inject, a.hmix_own, a.hmix_peer, nullptr, a.err, a.card};
+    p.d.hc_packed = a.hc_packed; // --fnfl-hc-packed
+    p.u.hc_packed = a.hc_packed;
     p.hres = a.hres;
     p.hx = a.hx;
     p.hpost = a.hpost;
@@ -3055,11 +3276,42 @@ bool ready(int32_t rows, const ready_args & a, void * stream) {
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
+namespace {
+std::atomic<int32_t> g_pull{-1}; // -1: unset (FNFL_HC_PULL decides on first use)
+} // namespace
+
+void set_hc_pull(bool on) {
+    g_pull.store(on ? 1 : 0);
+}
+
+bool hc_pull() {
+    int32_t cur = g_pull.load(std::memory_order_relaxed);
+    if (cur < 0) {
+        const char * e = std::getenv("FNFL_HC_PULL");
+        const int32_t want = e != nullptr && e[0] == '1' ? 1 : 0;
+        if (g_pull.compare_exchange_strong(cur, want) && want != 0) {
+            std::fprintf(stderr, "fn::hc: X-HC pulled by the receiver (FNFL_HC_PULL=1)\n");
+        }
+        return want != 0;
+    }
+    return cur != 0;
+}
+
 bool sub(int32_t rows, int32_t mode, const sub_args & a, void * stream) {
     if (!sub_ok(rows, mode, a, stream, false)) {
         return false;
     }
-    const sub_params p = sub_of(a);
+    sub_params p = sub_of(a);
+    if (a.hc_packed != 0 && a.hc_host_peer != nullptr && a.hc_host_in != nullptr) { // --fnfl-hc-route host
+        p.d.hc_peer = a.hc_host_peer;
+        p.land_src = a.hc_host_in;
+        p.d.hc_packed |= 4;
+        p.u.hc_packed |= 4;
+    } else if (a.hc_packed != 0 && hc_pull()) { // --fnfl-hc-pull: packed only
+        p.land_src = a.hc_peer + fn::xchg::hc_own_at;
+        p.d.hc_packed |= 2;
+        p.u.hc_packed |= 2;
+    }
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     switch (rows) {
         case 1:
@@ -3125,8 +3377,20 @@ bool sub_joint_ok(int32_t lanes, int32_t rows, int32_t mode, const sub_args * a,
 template <int U, int LR, bool H, bool Q>
 bool launch_sub_joint_ur(int32_t mode, const sub_args * a, cudaStream_t stream) {
     sub_joint_params q = {};
+    // --fnfl-hc-route host: every lane's host slots set (the layer sets all or none), not the head form, not Q8_0
+    bool host = !H && !Q;
+    for (int32_t k = 0; k < U; ++k) {
+        host = host && a[k].hc_host_peer != nullptr && a[k].hc_host_in != nullptr;
+    }
     for (int32_t k = 0; k < U; ++k) {
         q.p[k] = sub_of(a[k]);
+        q.p[k].u.hc_packed = 0; // the joint form's X-HC is always the joint layout; bit 4 alone marks the host route
+        q.p[k].d.hc_packed = 0;
+        if (host) {
+            q.p[k].d.hc_peer = a[k].hc_host_peer;
+            q.p[k].land_src = a[k].hc_host_in;
+            q.p[k].u.hc_packed = 4;
+        }
         if (H) {
             q.p[k].u.inject = nullptr;
         }

@@ -361,11 +361,26 @@ bool hc_phase(card_ctx & c, const hc_module & h, int32_t set, const float * hres
         if (fused && part == 1) {
             return true;
         }
-        const fn::hc::sub_args a = hc_sub_args(c, h, set, hres, hpost, hx, u);
+        fn::hc::sub_args a = hc_sub_args(c, h, set, hres, hpost, hx, u);
+        a.hc_packed = fused && fn::xchg::hc_packed_enabled() ? 1 : 0; // --fnfl-hc-packed (hc.h sub_args)
+        float * const host_in = rg.host_hmix(r, s); // --fnfl-hmix-route host (xchg.h land_hmix); null: the peer route
+        if (host_in != nullptr) {
+            a.hmix_peer = rg.host_hmix(1 - r, s);
+        }
+        if (a.hc_packed != 0 && rg.host_hc(r, s) != nullptr) { // --fnfl-hc-route host (hc.h sub_args)
+            a.hc_host_in = rg.host_hc(r, s);
+            a.hc_host_peer = rg.host_hc(1 - r, s);
+        }
         if (!fn::hc::sub(rows, fused ? 3 : part + 1, a, c.stream)) {
             return fail(err, "hc sub");
         }
         note(c, fused ? "hc.sub" : part == 0 ? "hc.sub.down" : "hc.sub.up");
+        if (host_in != nullptr && (fused || part == 1)) {
+            if (!fn::xchg::land_hmix(rows, 1 - r, host_in, rg.slot(r, fn::xchg::msg::hmix, s), rg.err(r), c.stream)) {
+                return fail(err, "land hmix");
+            }
+            note(c, "xchg.land_hmix");
+        }
         return true;
     }
     if (part == 0) {
@@ -2362,10 +2377,20 @@ bool hc_joint(const joint_lanes & j, const layer_weights & w, const layer_input 
         return true;
     }
     fn::hc::sub_args ha[fn::xchg::max_lanes];
+    float * host_in[fn::xchg::max_lanes] = {}; // --fnfl-hmix-route host: each lane's host X-HMIX slot, landed below
+    const int32_t s = hc_slot(u, u.sub);
     for (int32_t k = 0; k < j.lanes; ++k) {
         const card_ctx & c = *j.lane[k];
         const layer_input hi = hc_input(c, in[k], sub);
         ha[k] = hc_sub_args(c, hm, sub, hi.hres, hi.hpost, hi.hx, u);
+        host_in[k] = c.rings->host_hmix(c.card, s);
+        if (host_in[k] != nullptr) {
+            ha[k].hmix_peer = c.rings->host_hmix(1 - c.card, s);
+        }
+        if (c.rings->host_hc(c.card, s) != nullptr) { // --fnfl-hc-route host: hc.cu hc_sub_joint_kernel lands it
+            ha[k].hc_host_in = c.rings->host_hc(c.card, s);
+            ha[k].hc_host_peer = c.rings->host_hc(1 - c.card, s);
+        }
     }
     // TTTS4 item 3: the UD-Q4_K_XL target's Q8_0 sublayer (the mixed down layout) takes the same joint launch on its
     // Q8_0 weights, each lane bitwise its lone down2_q8_mix and up2_q8 at the round's rows
@@ -2376,6 +2401,19 @@ bool hc_joint(const joint_lanes & j, const layer_weights & w, const layer_input 
         return err.empty() ? fail(err, q8 ? "hc sub_joint_q8" : "hc sub_joint") : false;
     }
     note(*j.lane[0], q8 ? "hc.sub_joint.q8" : "hc.sub_joint");
+    if ((mode & 2) != 0) { // the up phase wrote the peer halves: land each lane's (xchg.h land_hmix)
+        for (int32_t k = 0; k < j.lanes; ++k) {
+            const card_ctx & c = *j.lane[k];
+            if (host_in[k] != nullptr &&
+                !fn::xchg::land_hmix(j.rows, 1 - c.card, host_in[k], c.rings->slot(c.card, fn::xchg::msg::hmix, s),
+                                     c.rings->err(c.card), j.lane[0]->stream)) {
+                return fail(err, "land hmix (lanes)");
+            }
+        }
+        if (host_in[0] != nullptr) {
+            note(*j.lane[0], "xchg.land_hmix.lanes");
+        }
+    }
     return true;
 }
 
