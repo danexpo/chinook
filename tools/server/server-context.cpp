@@ -507,10 +507,11 @@ private:
                 return;
             }
         }
+        const size_t n_kept = e.tokens.size();
         fnfl_pc_bytes += bytes;
         fnfl_pc.push_back(std::move(e));
         SRV_INF("fnfl-pc (%s, slot %d): kept %zu tokens (%lld bytes), %zu entries, %lld MiB, dump %.1f ms\n",
-                why, slot.id, tokens.size(), (long long) bytes, fnfl_pc.size(),
+                why, slot.id, n_kept, (long long) bytes, fnfl_pc.size(),
                 (long long) (fnfl_pc_bytes / (1024 * 1024)), (ggml_time_us() - t_dump0) / 1000.0);
         fnfl_pc_evict(why);
     }
@@ -536,6 +537,16 @@ private:
             }
             if (e.size() <= n_slot_held) {
                 continue; // the slot itself already carries it; the engine resumes in place
+            }
+            bool crosses_image = false;
+            for (const auto & im : slot.task->images) {
+                if (im.first < (int64_t) e.size()) {
+                    crosses_image = true;
+                    break;
+                }
+            }
+            if (crosses_image) {
+                continue; // text-only state blobs cannot cover an image span (images after e.size() still adopt cleanly)
             }
             if (pick == fnfl_pc.size() || e.size() > fnfl_pc[pick].tokens.size()) {
                 pick = i;

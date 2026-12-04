@@ -2321,9 +2321,6 @@ bool prefiller::state_adopt(target & t, const uint8_t * blob, int64_t bytes, con
     if (busy_[0] >= 0 || busy_[1] >= 0) {
         return fail(err, "state adopt: a chunk is in progress (the slot is not idle)");
     }
-    if (!t.images().empty()) {
-        return fail(err, "state adopt: a slot holding images does not adopt (v1)");
-    }
     ctx_blob_head             h;
     std::vector<ctx_blob_sec> secs;
     if (!ctx_blob_read(blob, bytes, h, secs, err)) {
@@ -2349,7 +2346,7 @@ bool prefiller::state_adopt(target & t, const uint8_t * blob, int64_t bytes, con
         return fail(err, "state adopt: " + std::to_string(tokens.size()) + " prefix tokens for a blob of " +
                              std::to_string(h.n));
     }
-    const uint64_t pfx_key = t.prompt_key(tokens.data(), h.n);
+    const uint64_t pfx_key = image_rows{}.key(tokens.data(), h.n); // v1 blobs are text-only; ignore stale prior-slot images
     if (pfx_key != h.key) {
         return fail(err, "state adopt: the prefix's key " + std::to_string(pfx_key) +
                              " is not the blob's " + std::to_string(h.key) + " at " + std::to_string(h.n));
@@ -2361,6 +2358,7 @@ bool prefiller::state_adopt(target & t, const uint8_t * blob, int64_t bytes, con
     if (!t.reset(err)) {
         return false;
     }
+    t.keep_images(0); // state blobs are text-only (v1); drop any previous conversation's image spans and pos_offset
     const int32_t e = book_.slot_for(h.n, owner); // an empty entry: the owner holds none after the clear
     if (e < 0 || size_t(e) >= ck_.size()) {
         return fail(err, "state adopt: no book entry at " + std::to_string(h.n));

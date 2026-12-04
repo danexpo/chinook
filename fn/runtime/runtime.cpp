@@ -1602,6 +1602,7 @@ run_status engine::state_adopt(int32_t slot, const void * blob, int64_t bytes,
     x.valid = false;
     x.keep.assign(tokens.begin(), tokens.begin() + size_t(n));
     x.ended = false;
+    x.adapt_d.reset_memory(); // restored conversation should not inherit the evicted slot's adaptive depth
     return run_status::ok;
 }
 
