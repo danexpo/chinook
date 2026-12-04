@@ -473,6 +473,9 @@ struct server_metrics {
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
     std::vector<uint64_t> n_accepted_per_pos; // Accepted tokens per draft position
+    // J12 (adaptive depth): spec_d actually used per MTP speculative step + depth policy changes
+    uint64_t fnfl_adaptive_d_hist[5] = {0, 0, 0, 0, 0};
+    uint64_t fnfl_adaptive_changes   = 0;
 
     void init() {
         t_start = ggml_time_us();

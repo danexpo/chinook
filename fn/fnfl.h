@@ -36,6 +36,12 @@ struct fnfl_config {
     // once loaded; it expires when the engineer decides lazy residency keeps the warm as its only path
     bool        ple_warm = true;
     int32_t spec_d = 2;       // SP2: the drafts a speculative step proposes, 1..4 (--fnfl-spec-d)
+    // J12 (--fnfl-adaptive-d 0|1, --fnfl-adaptive-window/cooldown/margin): adaptive spec_d controller.
+    // Default false: fixed --fnfl-spec-d semantics verbatim.
+    bool    adaptive_d        = false;
+    int32_t adaptive_window   = 64;
+    int32_t adaptive_cooldown = 64;
+    int32_t adaptive_margin   = 50;
     // MUP1 (--fnfl-small-read-rows N, 0 .. 8192; 0 off): beside writers a read of at most N rows runs in one step
     int32_t     small_read_rows = 512;
     // SP2's switch (--fnfl-draft-attention dense|sparse; empty: dense): the draft's attention over its cells; it
@@ -207,6 +213,11 @@ struct fnfl_step_result {
     int32_t tokens[5] = {};
     int32_t n_tokens = 0;
     bool end = false;
+    // J11-M (draft telemetry): step's draft proposals and accepted count (speculative steps; 0 otherwise).
+    // lookup: true when proposals came from --fnfl-lookup n-gram match instead of the MTP draft head.
+    int32_t d = 0;
+    int32_t a = 0;
+    bool lookup = false;
     // GLFL16 thinking budget: the reasoning tokens tokens[i] added to the request's count (think_add[i]; 0 when the
     // request named no reasoning sequences) and whether the budget forced it (bit i of think_forced: a token of the
     // message, of the forced close's lead, of the closing sequence or of the forced close's tail)
@@ -495,3 +506,21 @@ int32_t     fnfl_read_begin_images(fnfl_engine *             engine,
                                    const fnfl_prompt_image * images,
                                    int32_t                   n_images,
                                    int32_t *                 n_processed = nullptr);
+
+// P1 (<internal-notes> notes/02): a slot's whole state as one blob, for the server's prompt
+// cache - the retention layer its adoption needs (state travels by prompt, not by slot). The slot
+// must be idle; the config resident (no ME1 tier); the prompt holds no images (v1); the blob is
+// format-bound (fn/runtime/state_blob.h). bytes: -1 with the reason in err, else the size for a
+// dump of the slot's current state. dump fills the caller's buffer at that exact size. adopt
+// resets an idle slot, uploads the blob's rows, stores the checkpoint's bytes into a book entry
+// and records it at the blob's n, so the next fnfl_prefill / fnfl_read_begin with n_reuse equal to
+// that n restores through the ordinary path (the w158-proven one) - the tokens themselves are not
+// part of the blob, only their prompt_key travels beside the state.
+// P1c: those tokens travel beside the blob too (pfx, its first n of them at least). adopt checks
+// their key before it touches the slot and then publishes the depth as the tokens the slot holds,
+// which is what makes that n_reuse legal at the guard: a depth the slot does not speak for is a
+// depth it cannot resume from (engine::state_adopt, w161-micro)
+int64_t     fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & err);
+fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int64_t bytes, std::string & err);
+fnfl_status fnfl_state_adopt(fnfl_engine * engine, int32_t slot, const void * src, int64_t bytes,
+                             const int32_t * pfx, int64_t n_pfx, std::string & err);

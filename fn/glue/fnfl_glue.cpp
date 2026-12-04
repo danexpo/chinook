@@ -434,6 +434,10 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     // SP2's switch: dense (DA-TC) unless the server names sparse
     c.draft.attention = params.config.draft_attention.empty() ? "dense" : params.config.draft_attention;
     c.spec_d = params.config.spec_d;
+    c.adaptive_d        = params.config.adaptive_d;
+    c.adaptive_window   = params.config.adaptive_window;
+    c.adaptive_cooldown = params.config.adaptive_cooldown;
+    c.adaptive_margin   = params.config.adaptive_margin;
     c.small_read_rows = params.config.small_read_rows;  // MUP1
     c.draft.subset = params.config.draft_subset.empty() ? default_subset : params.config.draft_subset;
     c.eog = params.eog_ids;
@@ -777,6 +781,53 @@ uint32_t fnfl_think_utf8_entry(int32_t token, const char * bytes, size_t n) {
     return fn::think::utf8_entry(token, bytes, n);
 }
 
+// P1: the state blob for the server's prompt cache; the split pipe (TTTS1) does not carry blobs
+int64_t fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & err) {
+    if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots()) {
+        err = "state bytes: no such slot";
+        return -1;
+    }
+    if (engine->split != nullptr) {
+        err = "state blob: the split pipe (TTTS1) does not carry blobs";
+        return -1;
+    }
+    return engine->rt.prefill_driver().state_bytes(engine->rt.test_target(slot), err);
+}
+
+fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int64_t bytes, std::string & err) {
+    if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots() || dst == nullptr || bytes < 1) {
+        err = "state dump: no such slot or buffer";
+        return FNFL_BAD_REQUEST;
+    }
+    if (engine->split != nullptr) {
+        err = "state blob: the split pipe (TTTS1) does not carry blobs";
+        return FNFL_NOT_BUILT;
+    }
+    return engine->rt.prefill_driver().state_dump(engine->rt.test_target(slot),
+                                                  static_cast<uint8_t *>(dst), bytes, err)
+               ? FNFL_OK
+               : FNFL_ERROR;
+}
+
+fnfl_status fnfl_state_adopt(fnfl_engine * engine, int32_t slot, const void * src, int64_t bytes,
+                             const int32_t * pfx, int64_t n_pfx, std::string & err) {
+    if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots() || src == nullptr || bytes < 1 ||
+        pfx == nullptr || n_pfx < 1) {
+        err = "state adopt: no such slot, blob or prefix";
+        return FNFL_BAD_REQUEST;
+    }
+    if (engine->split != nullptr) {
+        err = "state blob: the split pipe (TTTS1) does not carry blobs";
+        return FNFL_NOT_BUILT;
+    }
+    const fnfl_status st =
+        to_status(engine->rt.state_adopt(slot, src, bytes, std::vector<int32_t>(pfx, pfx + n_pfx)));
+    if (st != FNFL_OK) {
+        err = engine->rt.error();
+    }
+    return st;
+}
+
 fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & result) {
     result = fnfl_step_result();
     if (engine == nullptr) {
@@ -791,10 +842,14 @@ fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & res
         }
         result.n_tokens = out.n_out;
         result.end      = out.end;
+        result.d        = out.d;
+        result.a        = out.a;
+        result.lookup   = out.lookup;
         think_of(engine, slot, result);
         return to_status(out.st);
     }
-    const fnfl_status st = to_status(engine->rt.step(slot, result.tokens, result.n_tokens, result.end));
+    const fnfl_status st = to_status(engine->rt.step(slot, result.tokens, result.n_tokens, result.end,
+                                                     &result.d, &result.a, &result.lookup));
     think_of(engine, slot, result);
     return st;
 }
@@ -824,6 +879,9 @@ fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t
         }
         results[k].n_tokens = out[k].n_out;
         results[k].end      = out[k].end;
+        results[k].d        = out[k].d;
+        results[k].a        = out[k].a;
+        results[k].lookup   = out[k].lookup;
         status[k]           = to_status(out[k].st);
         errors[k]           = out[k].why;
         think_of(engine, slots[k], results[k]);
@@ -871,6 +929,9 @@ fnfl_status fnfl_step_pipe(fnfl_engine *      engine,
         }
         results[k].n_tokens = out[k].n_out;
         results[k].end = out[k].end;
+        results[k].d = out[k].d;
+        results[k].a = out[k].a;
+        results[k].lookup = out[k].lookup;
         status[k] = to_status(out[k].st);
         errors[k] = out[k].why;
         think_of(engine, slots[k], results[k]);

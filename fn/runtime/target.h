@@ -427,6 +427,10 @@ class target {
     bool set_expert_map(int32_t map, std::string & err);
     int32_t expert_map() const { return p_[0].c.ex_map; }
     int64_t index_n() const { return index_n_; }
+    // P1 (<internal-notes> notes/02): an adopted blob's draft index rows are uploaded and
+    // valid to here; restored clamps index_n_ to the rewound slot's 0, and the begin that follows
+    // an adopt reapplies this right after it (prefiller::begin, the SP2 clamp stays the truth)
+    void restore_index_n(int64_t n) { index_n_ = std::min(index_n_ > 0 ? index_n_ : n, draft_n_); }
     // model-bench's draft timing: draft_n() and batch_start() at depth (a synthetic draft history; set_depth first;
     // SP2: in the sparse form the draft index's cells too, holding what the memory holds, as the K and V do)
     bool draft_set_depth(int64_t depth, std::string & err);

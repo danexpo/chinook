@@ -20,6 +20,7 @@
 // with its message and forgets the checkpoints; the next prefill resets the slot (target::reset) and re-prefills.
 
 #include "fn/kernels/samp/samp.h"
+#include "fn/runtime/adaptive_depth.h" // J12
 #include "fn/runtime/joint.h"
 #include "fn/runtime/pace.h"
 #include "fn/runtime/prefill.h"
@@ -146,6 +147,11 @@ struct engine_config {
     float top_p = 0.95f;
     float min_p = 0.05f;
     int32_t spec_d = spec_d_default; // SP2: the drafts a speculative step proposes, 1..4 (--fnfl-spec-d)
+    // J12 (--fnfl-adaptive-d/window/cooldown/margin): lagging accept-rate controller for spec_d
+    bool    adaptive_d        = false;
+    int32_t adaptive_window   = 64;
+    int32_t adaptive_cooldown = 64;
+    int32_t adaptive_margin   = 50;
     // ME3 (--ex-executor, --fnfl-expert-executor): false, the graph executor (the default, cached or not, one device
     // or two); true, the eager paired enqueue (the explicit diagnostic and ME3's base arm). experts, when set, makes
     // the routed experts' service (fn/runtime/expert_cache.h) after every other allocation of the engine, which then
@@ -200,6 +206,9 @@ struct joint_step_out {
     int32_t n_out = 0;
     bool end = false;
     bool joint = false; // its verify round was a joint round's lane
+    int32_t d = 0;      // J11-M: step's draft proposals (speculative step; 0 otherwise)
+    int32_t a = 0;      // J11-M: accepted drafts
+    bool lookup = false; // true when --fnfl-lookup proposed instead of the draft head
     // GLFL16 thinking budget: the reasoning tokens out[j] added to the request's count, and bit j: out[j] was a
     // closing token the budget forced (engine::think_step)
     int32_t think_add[max_step_tokens] = {};
@@ -339,12 +348,19 @@ class engine {
                                      const std::vector<prompt_image> * images   = nullptr);
     // out holds max_step_tokens tokens. MU1: the slot's next cells mapped first (the KV pool; an idle slot reclaimed
     // when the pool is full; no_context when it stays full)
-    run_status step(int32_t slot, int32_t * out, int32_t & n_out, bool & end);
+    run_status step(int32_t slot, int32_t * out, int32_t & n_out, bool & end, int32_t * d_out = nullptr,
+                    int32_t * a_out = nullptr, bool * lookup_out = nullptr);
     // FMU2: one step of each of n distinct slots (1..4), as step each: the slots whose step is a speculative one at
     // d = 4 take their verify rounds as one joint round (fn/runtime/joint.h) when two or more do, between their own
     // draft steps and catch-ups; every other slot's step runs alone. res[k] is slots[k]'s (step's outputs and status)
     void step_joint(const int32_t * slots, int32_t n, joint_step_out * res);
     run_status truncate(int32_t slot, int32_t n_keep);
+    // P1c (<internal-notes> §9c): adopt a state blob AND publish its depth as the tokens the slot
+    // holds (`!valid` + keep), which is the slot's own vocabulary for "resume me from here". P1b
+    // installed the state but published nothing, so the depth was unusable: every PC1 return was
+    // refused at prefill's `n_reuse > held` guard (w161-micro, run 20261120-124217). tokens: the rows
+    // the blob stands for, verified against the blob's key before the slot is touched.
+    run_status state_adopt(int32_t slot, const void * blob, int64_t bytes, const std::vector<int32_t> & tokens);
     // TTTS1: the split's truncate agreement. in_place: the slot's state matches its ledger (the cut kept it; false:
     // the next prefill restores a checkpoint or re-prefills). to_restore: an in-place slot restores at the next
     // prefill instead (its other box could not keep it), holding the same tokens
@@ -526,6 +542,7 @@ class engine {
         double t_span_s = 0;                           // from it to the last step's end
         request_summary sum;
         std::string sum_line, cache_line;
+        adaptive_depth adapt_d; // J12: per-slot adaptive spec_d controller (inert when off)
         pf_run_stats pf_stats;
         std::string phase_line;
         // ME4: the target's submissions at the request's prefill entry and at decode-ready
@@ -550,7 +567,8 @@ class engine {
     run_status failed(run_status s, const std::string & what);
     // step's halves around its rounds: the checks and cells (b: the budget), and the record of a step that ran or not
     run_status step_enter(int32_t slot, const int32_t * out, int32_t & b);
-    run_status step_leave(int32_t slot, bool ran, const step_info & s, int32_t * out, int32_t & n_out, bool & end);
+    run_status step_leave(int32_t slot, bool ran, const step_info & s, int32_t * out, int32_t & n_out, bool & end,
+                          int32_t * d_out = nullptr, int32_t * a_out = nullptr, bool * lookup_out = nullptr);
     // the slot's open request's closing check and summary (ended: why it ended)
     void finish(slot_rt & x, const char * ended);
     int32_t budget(const slot_rt & x) const;

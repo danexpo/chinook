@@ -4576,6 +4576,60 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "FNFL TEST (SV1): after every engine call, compare the engine's tokens with the slot's; fail the request on a mismatch",
         [](common_params & params) { params.fnfl.check_state = true; }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    // FNFL (J12): adaptive speculative depth from the lagging accept-rate stream (fn/runtime/adaptive_depth.h).
+    // 0 off: fixed --fnfl-spec-d semantics, bit-identical.
+    add_opt(common_arg(
+        {"--fnfl-adaptive-d"}, "N",
+        "FNFL (J12): 0 off (default: fixed --fnfl-spec-d) | "
+        "1 on: lagging accept-rate controller adjusts speculative depth around --fnfl-spec-d "
+        "(AIMD shape, bounds 1..4, per-slot, host-side only; see --fnfl-adaptive-window/cooldown/margin)",
+        [](common_params & params, int value) {
+            if (value != 0 && value != 1) {
+                throw std::invalid_argument("--fnfl-adaptive-d is 0|1");
+            }
+            params.fnfl.adaptive_d = value == 1;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-adaptive-window"}, "N",
+        "FNFL (J12): adaptive controller accept-rate / per-position EMA time constant in speculative steps "
+        "(8..512; default: 64)",
+        [](common_params & params, int value) {
+            if (value < 8 || value > 512) {
+                throw std::invalid_argument("--fnfl-adaptive-window is 8..512");
+            }
+            params.fnfl.adaptive_window = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-adaptive-cooldown"}, "N",
+        "FNFL (J12): speculative steps the adaptive controller must wait between depth changes "
+        "(4..512; default: 64)",
+        [](common_params & params, int value) {
+            if (value < 4 || value > 512) {
+                throw std::invalid_argument("--fnfl-adaptive-cooldown is 4..512");
+            }
+            params.fnfl.adaptive_cooldown = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-adaptive-margin"}, "N",
+        "FNFL (J12): EV hysteresis band a depth change must clear, per-mille of accepted tokens a step "
+        "(0..400; default: 50)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 400) {
+                throw std::invalid_argument("--fnfl-adaptive-margin is 0..400");
+            }
+            params.fnfl.adaptive_margin = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-pc"},
+        "FNFL PC1: keep each answered or evicted prompt's engine state blob in RAM (budgeted by --fit \"cache\" /"
+        " cache_ram_mib MiB, -1: no limit) and adopt it when a later prompt extends it, resuming instead of"
+        " re-prefilling (default off)",
+        [](common_params & params) { params.fnfl.prompt_cache = true; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--fnfl-test-eog"}, "ID",
         "FNFL TEST (SV1): add token ID to the end-of-generation set (repeatable)",

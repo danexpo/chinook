@@ -488,6 +488,14 @@ struct common_params_fnfl {
     std::vector<std::pair<std::string, std::string>> settings;
     int32_t              expert_reserve_mib = 768;
     std::string          kv_format;                // KV8: bf16 or q8; empty: the engine's default (bf16)
+    // PC1 (--fnfl-pc, default off): the server keeps each answered or diverged-away prompt's engine state
+    // blob (fn/fnfl.h fnfl_state_*) in RAM within --fit "cache" / cache_ram_mib MiB (-1: no limit) and adopts
+    // a matching entry when a later task's prompt extends it, so the engine resumes instead of re-prefilling
+    bool                 prompt_cache = false;
+    bool                 adaptive_d        = false; // J12: adaptive spec_d (0|1): --fnfl-adaptive-d
+    int32_t              adaptive_window   = 64;    // J12: accept-rate EMA time constant, spec steps
+    int32_t              adaptive_cooldown = 64;    // J12: spec steps between policy changes
+    int32_t              adaptive_margin   = 50;    // J12: EV hysteresis band, per-mille
     // TTTS1: the split across two boxes at layer K (0: one box), its follower's address and port, X-HELLO's commit
     // and device-code digest
     int32_t                                          split_layer = 0;

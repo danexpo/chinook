@@ -119,7 +119,9 @@ add_library(fnfl-runtime STATIC
     runtime/pace.h
     runtime/pace_test.cpp
     runtime/pipe.cpp
-    runtime/pipe.h)
+    runtime/pipe.h
+    runtime/state_blob.cpp
+    runtime/state_blob.h)
 fnfl_target_flags(fnfl-runtime)
 target_link_libraries(fnfl-runtime PUBLIC fnfl-model fnfl-vision fnfl-borrowed fnfl-quant fnfl-kernels-embed fnfl-link
     CUDA::nvtx3)  # TTTS7: the host phases' ranges (header-only NVTX 3)
@@ -171,6 +173,13 @@ add_dependencies(fnfl-link fnfl-check-includes)
 # test hooks compiled in (FNFL_LIFETIME, FNFL_TEST_HOOKS; never in serving). FNFL_SANITIZE on its own build directory:
 # address (ASan + UBSan, use-after-scope and use-after-return instrumented) or thread (TSan)
 set(FNFL_SANITIZE "" CACHE STRING "fnfl-safety's sanitizer: address, thread or empty")
+# J12: adaptive-depth controller CPU-only unit test (pure integer logic, fn/runtime/adaptive_depth.h)
+add_executable(fnfl-adaptive-test EXCLUDE_FROM_ALL
+    runtime/adaptive_depth_test.cpp
+    runtime/adaptive_depth.h
+)
+target_include_directories(fnfl-adaptive-test PRIVATE "${CMAKE_SOURCE_DIR}")
+
 add_executable(fnfl-safety EXCLUDE_FROM_ALL
     tools/fnfl_safety.cpp
     xchg/life.cpp
@@ -182,7 +191,9 @@ add_executable(fnfl-safety EXCLUDE_FROM_ALL
     runtime/pipe.cpp
     runtime/safety_test.cpp
     runtime/safety_test.h
-    runtime/stage_wire.cpp)
+    runtime/stage_wire.cpp
+    runtime/state_blob.cpp
+    runtime/state_blob.h)
 fnfl_target_flags(fnfl-safety)
 target_compile_definitions(fnfl-safety PRIVATE FNFL_LIFETIME=1 FNFL_TEST_HOOKS=1 FNFL_LINK_TEST_HOST_ONLY=1)
 target_link_libraries(fnfl-safety PRIVATE PkgConfig::UCX Threads::Threads)

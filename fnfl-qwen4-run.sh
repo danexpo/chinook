@@ -3,7 +3,8 @@
 # Ensure both V100 GPUs are free before launching.
 # Default: 4 shared slots, 524,288 pooled q8 KV cells (32 pages of 16,384; up to 262,144/slot),
 # ~24.62 GiB / 32 GiB per V100 (~6.45 GiB/card free after graphs), direct peer P2P routes,
-# staged prompt HC up, grouped prompt dense, graph-copy-skip, and 4-gram lookup drafting.
+# staged prompt HC up, grouped prompt dense, graph-copy-skip, 4-gram lookup drafting,
+# and host-RAM prompt state cache (--fnfl-pc, 8 GiB budget).
 set -euo pipefail
 
 FNFL_DIR="${FNFL_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
@@ -15,7 +16,10 @@ PORT="${FNFL_PORT:-8082}"
 SLOTS="${FNFL_PARALLEL:-4}"
 CTX="${FNFL_CTX:-524288}"
 SPEC_D="${FNFL_SPEC_D:-2}"
+ADAPTIVE_D="${FNFL_ADAPTIVE_D:-0}"
 LOOKUP="${FNFL_LOOKUP:-4}"
+PROMPT_CACHE="${FNFL_PC:-1}"
+CACHE_RAM="${FNFL_CACHE_RAM:-8192}"
 WRITER_PAUSE_MS="${FNFL_WRITER_PAUSE_MS:-100}"
 REASONING_BUDGET="${FNFL_REASONING_BUDGET:-16384}"
 TEMP="${FNFL_TEMP:-1.0}"
@@ -24,6 +28,11 @@ TOP_K="${FNFL_TOP_K:-20}"
 MIN_P="${FNFL_MIN_P:-0.0}"
 
 export LD_LIBRARY_PATH="${FNFL_DIR}/build-fnfl-dev/bin:/usr/local/cuda-12.9/lib64:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+PC_ARGS=()
+if [ "$PROMPT_CACHE" = "1" ]; then
+  PC_ARGS=(--fnfl-pc --cache-ram "$CACHE_RAM")
+fi
 
 exec "$BIN" \
   --host "$HOST" \
@@ -36,6 +45,7 @@ exec "$BIN" \
   --fnfl-vision-host \
   --fnfl-vision-host-threads 8 \
   --fnfl-spec-d "$SPEC_D" \
+  --fnfl-adaptive-d "$ADAPTIVE_D" \
   --fnfl-draft-attention sparse \
   --fnfl-ple-table lazy \
   --fnfl-writer-pause-ms "$WRITER_PAUSE_MS" \
@@ -43,6 +53,7 @@ exec "$BIN" \
   --fnfl-hc-up-staged on \
   --fnfl-dense-grouped on \
   --fnfl-lookup "$LOOKUP" \
+  "${PC_ARGS[@]}" \
   --jinja \
   -np "$SLOTS" \
   -c "$CTX" \

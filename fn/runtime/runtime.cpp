@@ -1,4 +1,5 @@
 #include "fn/runtime/runtime.h"
+#include "fn/runtime/state_blob.h"
 
 #include "fn/model/kv_pool.h"
 #include "fn/model/model.h"
@@ -482,6 +483,9 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         if (!s_[size_t(i)].t->init(*m_, o, err)) {
             return n > 1 ? fail(err, "slot " + std::to_string(i) + ": " + err) : false;
         }
+        adaptive_cascade unused_c;
+        fnfl_arm_adaptive(s_[size_t(i)].adapt_d, unused_c, c_.adaptive_d, c_.adaptive_window,
+                          c_.adaptive_cooldown, c_.adaptive_margin, false);
     }
     target * const t0 = s_[0].t.get();
     // ME2b: the expert cache before the prefiller: on one card it lends PB1's arena and PF1's staging to its pool (the
@@ -577,14 +581,15 @@ std::string engine::settings() const {
              "end-of-generation IDs [%s]; launch sampler T %.2f top-k %d top-p %.2f min-p %.2f (per request: "
              "fnfl_set_sampling); decision variants captured: 2 (the second: %d graphs, %.3f s, %.1f / %.1f MiB on "
              "cards 0 / 1); test-fail-step %d (SV1 test switch, 0 off); step log %s (SV1 test switch); executor %s "
-             "(ME3; graphs %.1f / %.1f MiB on cards 0 / 1)",
+             "(ME3; graphs %.1f / %.1f MiB on cards 0 / 1); adaptive depth %s (J12: window %d, cooldown %d, margin %d per-mille)",
              n_slots(), c_.n_ctx_slot, c_.draft.attention.c_str(), c_.spec_d, c_.draft.subset.c_str(), eog.c_str(),
              s_.empty() ? 0.0 : double(s_[0].req.sampling.temp), s_.empty() ? 0 : s_[0].req.sampling.top_k,
              s_.empty() ? 0.0 : double(s_[0].req.sampling.top_p), s_.empty() ? 0.0 : double(s_[0].req.sampling.min_p),
              t ? t->variant_captures() : 0, t ? t->variant_capture_s() : 0.0,
              t ? double(t->variant_bytes(0)) / 1048576.0 : 0.0, t ? double(t->variant_bytes(1)) / 1048576.0 : 0.0,
              c_.test_fail_step, c_.log_steps ? "on" : "off", t && t->graph_executor() ? "graph" : "eager",
-             t ? double(t->graph_bytes(0)) / 1048576.0 : 0.0, t ? double(t->graph_bytes(1)) / 1048576.0 : 0.0);
+             t ? double(t->graph_bytes(0)) / 1048576.0 : 0.0, t ? double(t->graph_bytes(1)) / 1048576.0 : 0.0,
+             c_.adaptive_d ? "on" : "off", c_.adaptive_window, c_.adaptive_cooldown, c_.adaptive_margin);
     std::string out = buf;
     if (n_slots() > 1) {
         // MU1: each slot's graphs (captured against its own frame)
@@ -687,6 +692,26 @@ void engine::finish(slot_rt & x, const char * ended) {
         }
     }
     x.unchecked = false;
+    if (c_.adaptive_d) {
+        int32_t adapt_spec = 0;
+        for (const step_info & st : x.steps) {
+            adapt_spec += (st.kind == 2 && !st.lookup) ? 1 : 0;
+        }
+        if (adapt_spec > 0) {
+            fprintf(stderr,
+                    "FNFL adaptive: policy window %d, cooldown %d, margin %d per-mille; d used, speculative "
+                    "steps 1:%lld 2:%lld 3:%lld 4:%lld; policy changes: spec_d %lld\n",
+                    c_.adaptive_window, c_.adaptive_cooldown, c_.adaptive_margin,
+                    static_cast<long long>(x.adapt_d.d_used[1]), static_cast<long long>(x.adapt_d.d_used[2]),
+                    static_cast<long long>(x.adapt_d.d_used[3]), static_cast<long long>(x.adapt_d.d_used[4]),
+                    static_cast<long long>(x.adapt_d.changes));
+            fflush(stderr);
+        }
+    }
+    x.adapt_d.changes = 0;
+    for (int32_t j = 1; j <= 4; ++j) {
+        x.adapt_d.d_used[j] = 0;
+    }
     request_summary s;
     s.ended = ended;
     std::vector<double> wall, ph[4];
@@ -1151,9 +1176,13 @@ run_status engine::step_enter(int32_t slot, const int32_t * out, int32_t & b) {
     return run_status::ok;
 }
 
-run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end) {
+run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end, int32_t * d_out,
+                        int32_t * a_out, bool * lookup_out) {
     n_out = 0;
     end = false;
+    if (d_out != nullptr) { *d_out = 0; }
+    if (a_out != nullptr) { *a_out = 0; }
+    if (lookup_out != nullptr) { *lookup_out = false; }
     const double     t0 = pace::clock_ms();
     int32_t b = 0;
     const run_status rs = step_enter(slot, out, b);
@@ -1162,10 +1191,17 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
         pace_steps(&slot, 1, t0, &left);
         return rs;
     }
+    slot_rt & x = s_[size_t(slot)];
+    if (x.adapt_d.on != c_.adaptive_d || x.adapt_d.window != c_.adaptive_window ||
+        x.adapt_d.cooldown != c_.adaptive_cooldown || x.adapt_d.margin != c_.adaptive_margin) {
+        adaptive_cascade unused_c;
+        fnfl_arm_adaptive(x.adapt_d, unused_c, c_.adaptive_d, c_.adaptive_window,
+                          c_.adaptive_cooldown, c_.adaptive_margin, false);
+    }
+    const int32_t spec_d = x.adapt_d.depth_or(c_.spec_d);
     step_info s;
-    const bool ran = runtime::step(*s_[size_t(slot)].t, b, c_.spec_d, eog(slot), s, err_, nullptr,
-                                   &s_[size_t(slot)].think);
-    const run_status st   = step_leave(slot, ran, s, out, n_out, end);
+    const bool ran = runtime::step(*x.t, b, spec_d, eog(slot), s, err_, nullptr, &x.think);
+    const run_status st   = step_leave(slot, ran, s, out, n_out, end, d_out, a_out, lookup_out);
     const bool       left = st != run_status::ok || end;
     pace_steps(&slot, 1, t0, &left);
     return st;
@@ -1209,8 +1245,12 @@ void engine::step_joint(const int32_t * slots, int32_t n, joint_step_out * res) 
     }
 }
 
-run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32_t * out, int32_t & n_out, bool & end) {
+run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32_t * out, int32_t & n_out, bool & end,
+                              int32_t * d_out, int32_t * a_out, bool * lookup_out) {
     slot_rt & x = s_[size_t(slot)];
+    if (d_out != nullptr) { *d_out = 0; }
+    if (a_out != nullptr) { *a_out = 0; }
+    if (lookup_out != nullptr) { *lookup_out = false; }
     x.think_forced = 0;
     for (int32_t j = 0; j < max_step_tokens; ++j) {
         x.think_add[j] = 0;
@@ -1229,6 +1269,14 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
     x.unchecked = true;
     x.n_gen += s.n_out;
     x.steps.push_back(s);
+    if (s.kind == 2) {
+        if (d_out != nullptr) { *d_out = s.d; }
+        if (a_out != nullptr) { *a_out = s.a; }
+        if (lookup_out != nullptr) { *lookup_out = s.lookup; }
+        if (c_.adaptive_d && !s.lookup) {
+            x.adapt_d.observe(c_.spec_d, s.d, s.a, s.wall_s * 1e3);
+        }
+    }
     // GLFL16 thinking budget: the step's tokens counted (each emitted token once: a rejected proposal never is);
     // FBH1 A3: counted without a budget too, when the request names the reasoning sequences
     for (int32_t j = 0; j < s.n_out && x.think.tracks(); ++j) {
@@ -1305,10 +1353,12 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
             res[k].why = err_;
             continue;
         }
-        const target & t = *s_[size_t(slots[k])].t;
+        slot_rt &      xk = s_[size_t(slots[k])];
+        const target & t  = *xk.t;
+        const int32_t  dk = xk.adapt_d.depth_or(c_.spec_d);  // J12 (off: c_.spec_d exactly)
         const bool     lane = joint_ != nullptr && !joint_off_ && t.graph_executor() != joint_->eager() &&
                               t.slot().u != 0 && b[k] >= 2 &&
-                              std::min(c_.spec_d, b[k] - 1) == c_.spec_d;  // FMS13: the round's full d, any d in 1 .. 4
+                              std::min(dk, b[k] - 1) == dk;  // FMS13: the round's full d, any d in 1 .. 4
         (lane ? mem : alone).push_back(k);
     }
     if (mem.size() < 2) {
@@ -1316,7 +1366,8 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
         mem.clear();
     }
     const auto leave = [&](int32_t k, bool ran, const step_info & s) {
-        res[k].st = step_leave(slots[k], ran, s, res[k].out, res[k].n_out, res[k].end);
+        res[k].st = step_leave(slots[k], ran, s, res[k].out, res[k].n_out, res[k].end,
+                               &res[k].d, &res[k].a, &res[k].lookup);
         res[k].why = res[k].st == run_status::ok ? std::string() : err_;
     };
     if (!mem.empty()) {
@@ -1326,14 +1377,16 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
         step_info s[fn::xchg::max_lanes];
         std::vector<int32_t> go;
         target * dt[fn::xchg::max_lanes] = {};
+        int32_t dd = max_spec_d; // J12: shared joint depth = shallowest member's policy depth (off: c_.spec_d)
         for (size_t i = 0; i < mem.size(); ++i) {
-            dt[i] = s_[size_t(slots[mem[i]])].t.get();
+            slot_rt & xm = s_[size_t(slots[mem[i]])];
+            dt[i] = xm.t.get();
             s[mem[i]].n_before = dt[i]->slot().n;
+            dd = std::min(dd, xm.adapt_d.depth_or(c_.spec_d));
         }
         const int32_t nm = static_cast<int32_t>(mem.size());
         bool drafted = false;
         if (joint_frame::draft_fits(dt, nm)) {
-            const int32_t dd = c_.spec_d;  // every member's min(spec_d, budget - 1) (FMS13: any d)
             round_result rr[fn::xchg::max_lanes];
             bool dok[fn::xchg::max_lanes] = {};
             std::string dwhy[fn::xchg::max_lanes], derr;
@@ -1359,7 +1412,7 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
         }
         for (int32_t i = 0; i < nm && !drafted; ++i) {
             const int32_t k = mem[size_t(i)];
-            if (!step_propose(*dt[i], b[k], c_.spec_d, t0, s[k], err_, nullptr, false)) {
+            if (!step_propose(*dt[i], b[k], dd, t0, s[k], err_, nullptr, false)) {
                 leave(k, false, s[k]);
                 continue;
             }
@@ -1370,7 +1423,7 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
         for (size_t i = 0; i < go.size();) {
             const int32_t k = go[i];
             think_cut(s_[size_t(slots[k])].think, s[k]);
-            if (s[k].d == c_.spec_d) {
+            if (s[k].d == dd) {
                 ++i;
                 continue;
             }
@@ -1466,7 +1519,8 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
     for (int32_t k : alone) {
         step_info s;
         slot_rt &  x   = s_[size_t(slots[k])];
-        const bool ran = runtime::step(*x.t, b[k], c_.spec_d, eog(slots[k]), s, err_, nullptr, &x.think);
+        const int32_t dk = x.adapt_d.depth_or(c_.spec_d);
+        const bool ran = runtime::step(*x.t, b[k], dk, eog(slots[k]), s, err_, nullptr, &x.think);
         leave(k, ran, s);
     }
 }
@@ -1505,6 +1559,47 @@ int32_t engine::split_budget(int32_t slot) const {
     const int32_t   b = budget(x);
     // a request's first step (the bootstrap) always returns its token; GLFL16: the reasoning budget's limit
     return think_budget(x, b < 1 && x.steps.empty() ? 1 : b);
+}
+
+run_status engine::state_adopt(int32_t slot, const void * blob, int64_t bytes,
+                               const std::vector<int32_t> & tokens) {
+    if (!slot_ok(slot) || blob == nullptr || bytes < 1 || tokens.empty()) {
+        return failed(run_status::bad_request, "state adopt: no such slot, blob or prefix");
+    }
+    slot_rt & x = s_[size_t(slot)];
+    if (x.job.live) { // as truncate: a slot with a read in progress is not adoptable
+        return failed(run_status::bad_request,
+                      "state adopt: slot " + std::to_string(slot) + "'s read is in progress");
+    }
+    pace_leave(slot); // APF1: a request boundary: the slot is out of the writers
+    finish(x, "a state blob takes the slot");
+    if (m_->pool != nullptr) {
+        ctx_blob_head h_peek;
+        std::vector<ctx_blob_sec> s_peek;
+        std::string pe;
+        if (ctx_blob_read(static_cast<const uint8_t *>(blob), bytes, h_peek, s_peek, pe) && h_peek.n > 0) {
+            bool full = false;
+            const int64_t need = std::max(h_peek.n, std::max(h_peek.draft_n, h_peek.index_n));
+            if (!ensure_cells(slot, need, full, pe)) {
+                return failed(full ? run_status::no_context : run_status::error, "state adopt: " + pe);
+            }
+        }
+    }
+    int64_t    n = 0;
+    std::string e;
+    if (!pf_->state_adopt(*x.t, static_cast<const uint8_t *>(blob), bytes, tokens, n, e)) {
+        return failed(run_status::error, "state adopt: " + e);
+    }
+    // THE PLUMBING P1b LEFT OUT. The engine holds the blob's rows from here, so the slot says so in
+    // the words its own guard reads: !valid, keep = the blob's tokens. history(), truncate's !valid
+    // branch, SV1's state check and the prefill's held/held_tok all agree on that one view, so the
+    // next prefill arrives with n_reuse = n, passes, and begin() restores through the ordinary path
+    // (rewind keeps the KV just uploaded, load installs the checkpoint's GDN, restored sets N = n).
+    // keep is cleared by that request the way an extension's is, and the ledger owns the depth after.
+    x.valid = false;
+    x.keep.assign(tokens.begin(), tokens.begin() + size_t(n));
+    x.ended = false;
+    return run_status::ok;
 }
 
 run_status engine::truncate(int32_t slot, int32_t n_keep) {

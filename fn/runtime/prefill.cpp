@@ -3,6 +3,7 @@
 #include "fn/kernels/ple/ple.h"
 #include "fn/model/pass.h"
 #include "fn/model/state.h"
+#include "fn/runtime/state_blob.h"
 #include "fn/xchg/slow.h"
 
 #include <cuda_runtime.h>
@@ -239,6 +240,7 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
     book_ = checkpoint_book(n_owner, per_slot);
     ck_.assign(size_t(n_owner) * size_t(per_slot), std::array<uint8_t *, 2>{nullptr, nullptr});
     ck_gdn_steps_.assign(ck_.size(), 0);
+    adopted_index_.assign(ck_.size(), -1);
     model::state_params sp;
     sp.ple_conv_kernel = m.ple_conv_kernel;
     sp.ple_ngram = m.ple_ngram;
@@ -488,20 +490,15 @@ bool prefiller::upload(int32_t s, int32_t rows, std::string & err) {
     return true;
 }
 
-bool prefiller::save(target & t, int32_t slot, std::string & err) {
-    if (slot < 0 || size_t(slot) >= ck_.size()) {
-        return fail(err, "prefill: checkpoint entry " + std::to_string(slot) + " (the slot's book)");
-    }
+bool prefiller::state_copy_out(target & t, uint8_t * q, int32_t c, std::string & err) {
     const uint32_t cur = t.slot().cur; // version 0 is slot cur (SR1)
     // ME11: the committed GDN matrix is the selector's bank with its k live records; both are copied with k
     const uint32_t gsel = t.slot().gdn;
     const int64_t bank = fn::round::gdn_bank(gsel), set = fn::round::gdn_set(gsel);
-    const int32_t steps = fn::round::gdn_steps(gsel);
-    ck_gdn_steps_[size_t(slot)] = steps;
-    for (int32_t c = 0; c < 2; ++c) {
+    const int32_t steps = fn::round::gdn_steps(gsel); // ME11: k live records travel with the copy
+    {
         model::pass_card & p = t.card(c);
         cudaStream_t s = static_cast<cudaStream_t>(t.stream(c));
-        uint8_t * q = ck_[size_t(slot)][size_t(c)];
         int64_t off = 0;
         int32_t gdn = 0;
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err)) {
@@ -539,6 +536,20 @@ bool prefiller::save(target & t, int32_t slot, std::string & err) {
         if (t.draft_on() &&
             !cuda_ok(cudaMemcpyAsync(q + off, t.draft(c).carry_prev, size_t(carry_bytes), cudaMemcpyDefault, s),
                      "checkpoint retained carry", err)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool prefiller::save(target & t, int32_t slot, std::string & err) {
+    if (slot < 0 || size_t(slot) >= ck_.size()) {
+        return fail(err, "prefill: checkpoint entry " + std::to_string(slot) + " (the slot's book)");
+    }
+    ck_gdn_steps_[size_t(slot)] = fn::round::gdn_steps(t.slot().gdn);
+    adopted_index_[size_t(slot)] = -1; // P1: the entry holds a fresh checkpoint now, not an adopted blob
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!state_copy_out(t, ck_[slot][c], c, err)) {
             return false;
         }
     }
@@ -632,6 +643,10 @@ bool prefiller::begin(target & t, const std::vector<int32_t> & all, int64_t n_re
     if (!t.rewind(err) || !load(t, slot, err) || !t.restored(c, all, ck_gdn_steps_[size_t(slot)], err)) {
         book_.clear_owner(owner); // the slot's state is unknown
         return false;
+    }
+    if (adopted_index_[slot] >= 0) { // P1: an adopted blob's index rows travel with its restore
+        t.restore_index_n(adopted_index_[slot]);
+        adopted_index_[slot] = -1;
     }
     book_.drop_after(c, owner); // the re-prefill rewrites the state past c
     from = c;
@@ -2151,6 +2166,242 @@ void prefiller::job_abandon(target & t, pf_job & j) {
     }
     j.lane = -1;
     j.group = -1;
+}
+
+
+// ---------- P1 (<internal-notes> notes/02): the state's dump and adopt ----------
+namespace {
+
+// The slot's classes as blob plan inputs. v1's guard (notes/02): the resident config only - the
+// tier by name, and any class that is host-backed or pooled (a mapped prefix is not the whole
+// history) refuses before the engine is touched. err names the reason; on true err is untouched
+bool blob_classes(model::model & m, int32_t slot, std::vector<const model::buffer_class *> & out, std::string & err) {
+    if (m.state_class("KV tier (ME1)") != nullptr) {
+        return fail(err, "state blob: the host-backed tier does not travel (the resident config is the arm of record)");
+    }
+    const model::slot_scope bind(m, slot); // MU1: this slot's classes, as clear_slot binds (target.cpp:964)
+    out.clear();
+    for (const char * name : ctx_class_names()) {
+        const model::reserved_class * rc = m.state_class(name);
+        if (rc == nullptr) {
+            out.push_back(nullptr); // absent here (TTTS1's back, ME6 without the tier): no sections travel
+            continue;
+        }
+        for (int32_t c = 0; c < 2; ++c) {
+            for (size_t p = 0; p < rc->plan.parts.size(); ++p) {
+                if (rc->buf[c].host()) {
+                    return fail(err, std::string("state blob: ") + name + " card " + std::to_string(c) +
+                                     " part " + std::to_string(p) +
+                                     " is host-backed; only resident/pooled device bytes travel");
+                }
+            }
+        }
+        out.push_back(&rc->plan);
+    }
+    return true;
+}
+
+// The slot's three counters as the plan reads them; the draft's sentinel -1 (target.cpp:2027) refuses
+bool blob_rows(const target & t, ctx_rows & rows, std::string & err) {
+    rows.n       = t.slot().n;
+    rows.draft_n = t.draft_n();
+    rows.index_n = t.index_n();
+    if (rows.n < 1) {
+        return fail(err, "state blob: nothing is processed into the slot");
+    }
+    if (rows.draft_n < 0 || rows.draft_n > rows.n || rows.index_n < 0 || rows.index_n > rows.n) {
+        return fail(err, "state blob: draft " + std::to_string(rows.draft_n) + " / index " +
+                         std::to_string(rows.index_n) + " do not fit the processed " + std::to_string(rows.n));
+    }
+    if (t.draft_on() && rows.draft_n != rows.n) {
+        return fail(err, "state blob: draft depth " + std::to_string(rows.draft_n) +
+                         " lags target " + std::to_string(rows.n));
+    }
+    return true;
+}
+
+}  // namespace
+
+int64_t prefiller::state_bytes(target & t, std::string & err) {
+    err.clear();
+    if (busy_[0] >= 0 || busy_[1] >= 0) {
+        fail(err, "state blob: a chunk is in progress (the slot is not idle)");
+        return -1;
+    }
+    if (!t.images().empty()) {
+        fail(err, "state blob: a slot holding images does not travel (v1)");
+        return -1;
+    }
+    ctx_rows rows;
+    if (!blob_rows(t, rows, err)) {
+        return -1;
+    }
+    std::vector<const model::buffer_class *> cls;
+    if (!blob_classes(*m_, t.slot_index(), cls, err)) {
+        return -1;
+    }
+    std::vector<ctx_blob_sec> secs;
+    int64_t                   total = 0;
+    if (!ctx_blob_plan(secs, total, cls, m_->n_cells, rows, ck_bytes_, err)) {
+        return -1;
+    }
+    return total;
+}
+
+bool prefiller::state_dump(target & t, uint8_t * dst, int64_t bytes, std::string & err) {
+    const int64_t want = state_bytes(t, err);
+    if (want < 0 || dst == nullptr || bytes != want) {
+        return err.empty() ? fail(err, "state dump: the buffer does not match the state's bytes") : false;
+    }
+    ctx_rows rows;
+    if (!blob_rows(t, rows, err)) {
+        return false;
+    }
+    std::vector<const model::buffer_class *> cls;
+    if (!blob_classes(*m_, t.slot_index(), cls, err)) {
+        return false;
+    }
+    std::vector<ctx_blob_sec> secs;
+    int64_t                   total = 0;
+    if (!ctx_blob_plan(secs, total, cls, m_->n_cells, rows, ck_bytes_, err)) {
+        return false;
+    }
+    const ledger & l = t.slot();
+    ctx_blob_head  h;
+    h.fmt         = m_->kv_q8 ? int32_t(ctx_kv_fmt::resident_q8) : int32_t(ctx_kv_fmt::resident_bf16);
+    h.cells       = m_->n_cells;
+    h.n           = rows.n;
+    h.key         = t.prompt_key(l.tok.data(), rows.n);
+    h.draft_n     = rows.draft_n;
+    h.index_n     = rows.index_n;
+    h.prompt_len  = int64_t(l.tok.size());
+    h.cur         = l.cur;
+    h.gdn_steps   = fn::round::gdn_steps(l.gdn);
+    h.state_bytes = ck_bytes_;
+    ctx_blob_write(dst, h, secs);
+    const model::slot_scope bind(*m_, t.slot_index()); // classes beside the slot, as clear_slot binds
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "state dump: device", err)) {
+            return false;
+        }
+        cudaStream_t s = static_cast<cudaStream_t>(t.stream(c));
+        int64_t state_off = -1; // the state section: exactly the bytes save writes into a ck_ entry, live
+        for (const ctx_blob_sec & sec : secs) {
+            if (sec.cls == ctx_cls_state) {
+                if (sec.card == c) {
+                    state_off = sec.offset;
+                }
+                continue;
+            }
+            if (sec.card != c || sec.bytes < 1) {
+                continue;
+            }
+            const model::reserved_class * rc = m_->state_class(ctx_class_names()[size_t(sec.cls)]);
+            if (rc == nullptr || rc->live_bytes(sec.part, c) < sec.bytes) {
+                return fail(err, "state dump: part unmapped or shorter than section bytes");
+            }
+            if (!cuda_ok(cudaMemcpyAsync(dst + sec.offset, rc->part_ptr(sec.part, c), size_t(sec.bytes),
+                                         cudaMemcpyDeviceToHost, s),
+                         "state dump: part", err)) {
+                return false;
+            }
+        }
+        if (state_off < 0 || !state_copy_out(t, dst + state_off, c, err) ||
+            !cuda_ok(cudaStreamSynchronize(s), "state dump: sync", err)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool prefiller::state_adopt(target & t, const uint8_t * blob, int64_t bytes, const std::vector<int32_t> & tokens,
+                            int64_t & n_adopted, std::string & err) {
+    err.clear();
+    n_adopted = 0;
+    if (busy_[0] >= 0 || busy_[1] >= 0) {
+        return fail(err, "state adopt: a chunk is in progress (the slot is not idle)");
+    }
+    if (!t.images().empty()) {
+        return fail(err, "state adopt: a slot holding images does not adopt (v1)");
+    }
+    ctx_blob_head             h;
+    std::vector<ctx_blob_sec> secs;
+    if (!ctx_blob_read(blob, bytes, h, secs, err)) {
+        return false;
+    }
+    std::vector<const model::buffer_class *> cls;
+    if (!blob_classes(*m_, t.slot_index(), cls, err)) {
+        return false;
+    }
+    const ctx_kv_fmt fmt = m_->kv_q8 ? ctx_kv_fmt::resident_q8 : ctx_kv_fmt::resident_bf16;
+    if (!ctx_blob_adopt_check(h, secs, cls, m_->n_cells, fmt, ck_bytes_, err)) {
+        return false;
+    }
+    if (h.gdn_steps < 0 || h.gdn_steps > fn::round::gdn_max_steps) {
+        return fail(err, "state adopt: GDN steps " + std::to_string(h.gdn_steps) + " outside 0 .. 5");
+    }
+    // The prefix the blob's rows stand for, verified BEFORE anything is touched: adopting a blob
+    // against the wrong prompt would overwrite the live KV and then have begin() drop the book entry
+    // on its key check, leaving a slot whose ledger speaks for tokens its state never saw. The key is
+    // the same function the book records with (target::prompt_key), so passing here is exactly what
+    // makes begin()'s restore match; failing here costs the slot nothing.
+    if (tokens.empty() || static_cast<int64_t>(tokens.size()) < h.n) {
+        return fail(err, "state adopt: " + std::to_string(tokens.size()) + " prefix tokens for a blob of " +
+                             std::to_string(h.n));
+    }
+    const uint64_t pfx_key = t.prompt_key(tokens.data(), h.n);
+    if (pfx_key != h.key) {
+        return fail(err, "state adopt: the prefix's key " + std::to_string(pfx_key) +
+                             " is not the blob's " + std::to_string(h.key) + " at " + std::to_string(h.n));
+    }
+    const int32_t owner = t.slot_index();
+    // the adopt owns the replacement: book and slot go empty first, so any later failure is only a
+    // colder slot (the begin that follows simply re-prefills from 0)
+    book_.clear_owner(owner);
+    if (!t.reset(err)) {
+        return false;
+    }
+    const int32_t e = book_.slot_for(h.n, owner); // an empty entry: the owner holds none after the clear
+    if (e < 0 || size_t(e) >= ck_.size()) {
+        return fail(err, "state adopt: no book entry at " + std::to_string(h.n));
+    }
+    const model::slot_scope bind(*m_, owner);
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "state adopt: device", err)) {
+            return false;
+        }
+        cudaStream_t s = static_cast<cudaStream_t>(t.stream(c));
+        for (const ctx_blob_sec & sec : secs) {
+            if (sec.card != c || sec.bytes < 1) {
+                continue;
+            }
+            if (sec.cls == ctx_cls_state) {
+                if (!cuda_ok(cudaMemcpyAsync(ck_[e][c], blob + sec.offset, size_t(sec.bytes), cudaMemcpyHostToDevice,
+                                             s),
+                             "state adopt: checkpoint", err)) {
+                    return false;
+                }
+                continue;
+            }
+            const model::reserved_class * rc = m_->state_class(ctx_class_names()[size_t(sec.cls)]);
+            if (rc == nullptr || rc->live_bytes(sec.part, c) < sec.bytes) {
+                return fail(err, "state adopt: part unmapped or shorter than section bytes");
+            }
+            if (!cuda_ok(cudaMemcpyAsync(rc->part_ptr(sec.part, c), blob + sec.offset, size_t(sec.bytes),
+                                         cudaMemcpyHostToDevice, s),
+                         "state adopt: part", err)) {
+                return false;
+            }
+        }
+        if (!cuda_ok(cudaStreamSynchronize(s), "state adopt: sync", err)) {
+            return false;
+        }
+    }
+    ck_gdn_steps_[e]  = h.gdn_steps;
+    adopted_index_[e] = h.index_n; // applied and cleared by the begin that restores this entry
+    book_.record(e, h.n, h.key, owner);
+    n_adopted = h.n; // the depth the engine now holds; engine::state_adopt publishes it to the slot
+    return true;
 }
 
 } // namespace fn::runtime
