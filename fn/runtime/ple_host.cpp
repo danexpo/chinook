@@ -93,11 +93,22 @@ bool read_ple_params(const std::string & first_shard, ple_params & p, std::strin
         }
         for (const fnfl_gguf_tensor & t : dir.tensors) {
             if (t.name == "per_layer_token_embd.weight") {
-                if (t.type_name != "iq4_nl" || t.ne[0] != ple_head_dim || t.ne[2] != 1 ||
-                    t.bytes != uint64_t(t.ne[1]) * ple_row_bytes) {
-                    err = "per_layer_token_embd.weight is not IQ4_NL with 160 values a row";
+                fn::quant::wfmt wf = fn::quant::wfmt::q8_0;
+                int32_t rb = 0;
+                if (t.type_name == "q8_0") {
+                    wf = fn::quant::wfmt::q8_0;
+                    rb = ple_head_dim / 32 * 34;
+                } else if (t.type_name == "iq4_nl") {
+                    wf = fn::quant::wfmt::iq4_nl;
+                    rb = ple_head_dim / 32 * 18;
+                }
+                if (rb == 0 || t.ne[0] != ple_head_dim || t.ne[2] != 1 ||
+                    t.bytes != uint64_t(t.ne[1]) * uint64_t(rb)) {
+                    err = "per_layer_token_embd.weight is not Q8_0 or IQ4_NL with " + std::to_string(ple_head_dim) + " values a row";
                     return false;
                 }
+                p.wfmt = wf;
+                p.row_bytes = rb;
                 p.table_rows = t.ne[1];
             }
         }
@@ -430,7 +441,7 @@ bool ple_gather(const ple_params & p, const uint8_t * table, const int32_t * idx
         for (int32_t h = 0; h < ple_heads; ++h) {
             const int32_t r = idx[t * ple_heads + h];
             if (r < 0 || r >= p.table_rows ||
-                !fn::quant::decode_row(fn::quant::wfmt::iq4_nl, table + int64_t(r) * ple_row_bytes,
+                !fn::quant::decode_row(p.wfmt, table + int64_t(r) * p.row_bytes,
                                        e + int64_t(t) * ple_input + int64_t(h) * ple_head_dim, ple_head_dim)) {
                 return false;
             }
@@ -452,7 +463,7 @@ bool ple_prefetch(const ple_params & p, const uint8_t * table, const int32_t * i
         return true;
     }
     static const long page_l = sysconf(_SC_PAGESIZE);
-    if (page_l <= 0 || (page_l & (page_l - 1)) != 0 || page_l < ple_row_bytes) {
+    if (page_l <= 0 || (page_l & (page_l - 1)) != 0 || page_l < p.row_bytes) {
         err = "PLE prefetch: page size " + std::to_string(page_l);
         return false;
     }
@@ -467,8 +478,8 @@ bool ple_prefetch(const ple_params & p, const uint8_t * table, const int32_t * i
             err = "PLE prefetch: row " + std::to_string(r) + " outside the table";
             return false;
         }
-        const uintptr_t first = base + uintptr_t(r) * uintptr_t(ple_row_bytes);
-        const uintptr_t last = first + uintptr_t(ple_row_bytes) - 1;
+        const uintptr_t first = base + uintptr_t(r) * uintptr_t(p.row_bytes);
+        const uintptr_t last = first + uintptr_t(p.row_bytes) - 1;
         for (uintptr_t pg = first / page; pg <= last / page; ++pg) {
             pages[n++] = pg;
         }

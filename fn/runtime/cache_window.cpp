@@ -80,7 +80,7 @@ bool window_service::enqueue(model::card_ctx * const c[2], const model::layer_we
         }
         const cudaStream_t cs = static_cast<cudaStream_t>(s);
         if (d == 0 &&
-            (!cuda_ok(cudaMemcpyAsync(ids_h_ + layer * max_b * 10, ga[0].ids, size_t(rows) * 10 * 4,
+            (!cuda_ok(cudaMemcpyAsync(ids_h_ + layer * max_b * fn::n_expert_used, ga[0].ids, size_t(rows) * fn::n_expert_used * 4,
                                       cudaMemcpyDeviceToHost, cs),
                       "ids", err) ||
              !cuda_ok(cudaMemcpyAsync(x_codes_h_ + int64_t(layer) * max_b * D, xc, size_t(rows) * D,

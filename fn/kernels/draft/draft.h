@@ -85,12 +85,12 @@
 namespace fn::draft {
 
 constexpr int32_t max_rows = 5; // SP2: the catch-up's B_c up to 5 (a verify of four drafts)
-constexpr int32_t half = 1280;     // a card's features of one stream
+constexpr int32_t half = 1024;     // a card's features of one stream
 constexpr int32_t n_stream = 4;    // HC streams
-constexpr int32_t in_width = 5120; // eh_proj's input a stream: [e | h_s]
+constexpr int32_t in_width = 4096; // eh_proj's input a stream: [e | h_s]
 constexpr int32_t in_runs = in_width / 32;
 constexpr int32_t n_seg = 5;   // X-DRAFT-IN segments: e, h_0 .. h_3
-constexpr int32_t n_head = 12; // query heads a card
+constexpr int32_t n_head = 8; // query heads a card
 constexpr int32_t head_dim = 256;
 constexpr int32_t q_stride = 512;                               // qfull: [q | gate] a head
 constexpr int32_t out_width = n_head * head_dim;                // 3,072

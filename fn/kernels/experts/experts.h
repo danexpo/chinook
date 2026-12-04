@@ -90,10 +90,10 @@ namespace fn::experts {
 // q8_0: gate/up and down. ME1: q4_k, q5_k (gate/up) and q5_1 (down), the Unsloth Q4 candidate's routed formats
 enum class fmt : int32_t { iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, q2_0, iq4_nl, q8_0, q4_k, q5_k, q5_1 };
 
-constexpr int32_t n_ff_card = 320; // channels a card owns per expert
+constexpr int32_t n_ff_card = 256; // channels a card owns per expert
 constexpr int32_t max_rows = 5;     // SP2: the five-row verification pass
-constexpr int32_t max_slots = 50;   // routed (expert, row) pairs at B = 5
-constexpr int32_t glu_slots = max_slots + max_rows; // and the shared expert's rows
+constexpr int32_t max_slots = 40;   // routed (expert, row) pairs at B = 5 (8 x 5)
+constexpr int32_t glu_slots = max_slots + max_rows; // and the shared expert's rows (45)
 // SP2: the routing layout (the meta struct, the unit order, the down kernel's staging) a launch of B rows uses: its
 // capacity, 4 for B <= 4 (the layout and code those launches had before SP2) and 5 for B = 5
 FN_EXPERTS_HD constexpr int32_t cap_of(int32_t rows) {
@@ -107,28 +107,25 @@ constexpr int32_t n_ws = 9;
 // XB2: the launch's routing meta (experts_meta.cuh): the distinct experts, their rows and slots, then the units'
 // order. XB3: gate_up builds it in every block (as 71b92a9's build_meta), block 0 writes the struct here and each block
 // its own ranks of the order; down reads the struct at entry instead of building it
-constexpr int32_t meta_bytes = 1840; // SP2: the capacity-5 region (1,836 bytes, 16-aligned); capacity 4 uses 1,476
+constexpr int32_t meta_bytes = 1312; // SP2: the capacity-5 region (656 + 2*328 = 1,312 bytes, 16-aligned)
 // the region's I32 words as a host reads them: n_u, n_slots, bad (0 or 1), e[S] (u < n_u), mask[S] (rows of u, bit
-// b; 0 from n_u on), slot_base[S] (u < n_u), u_of[S] (entry p = 10 b + k < 10 B), S = 10 cap_of(B) slots; other words
+// b; 0 from n_u on), slot_base[S] (u < n_u), u_of[S] (entry p = 8 b + k < 8 B), S = 8 cap_of(B) slots; other words
 // are unspecified. meta_w_*: capacity 4 (B <= 4); meta_view_of gives either capacity's.
-constexpr int32_t meta_w_n_u = 0, meta_w_n_slots = 1, meta_w_bad = 2, meta_w_e = 3, meta_w_mask = 43,
-                  meta_w_slot_base = 83, meta_w_u_of = 123;
-// XB2 (d): gate_up's unit order, U16 entries from byte meta_order on: entry r (r < 10 U + 10) is the launch's unit at
-// rank r, routed unit (u, g) as 10 u + g and shared unit g as order_shared + g. The ranks sort the units by cost
-// class, heaviest first (unit_order); block i of the 72 runs ranks 72 k + i (k even) and 72 k + 71 - i (k odd).
-// meta_order, order_shared and max_units: capacity 4; the _of forms give either capacity's.
-constexpr int32_t meta_order = 656;
-constexpr int32_t unit_groups = n_ff_card / 32;           // gate/up units of an expert on a card (32 channels)
-constexpr int32_t order_shared = 40 * unit_groups;        // 400
-constexpr int32_t max_units = order_shared + unit_groups; // 410
+constexpr int32_t meta_w_n_u = 0, meta_w_n_slots = 1, meta_w_bad = 2, meta_w_e = 3, meta_w_mask = 35,
+                  meta_w_slot_base = 67, meta_w_u_of = 99;
+// XB2 (d): gate_up's unit order, U16 entries from byte meta_order on.
+constexpr int32_t meta_order = 528;
+constexpr int32_t unit_groups = n_ff_card / 32;           // gate/up units of an expert on a card (8)
+constexpr int32_t order_shared = 32 * unit_groups;        // 256
+constexpr int32_t max_units = order_shared + unit_groups; // 264
 FN_EXPERTS_HD constexpr int32_t meta_order_of(int32_t cap) {
-    return cap <= 4 ? 656 : 816;
+    return cap <= 4 ? 528 : 656;
 }
 FN_EXPERTS_HD constexpr int32_t order_shared_of(int32_t cap) {
-    return 10 * cap * unit_groups; // 400, 500
+    return 8 * cap * unit_groups; // 256, 320
 }
 FN_EXPERTS_HD constexpr int32_t max_units_of(int32_t cap) {
-    return order_shared_of(cap) + unit_groups; // 410, 510
+    return order_shared_of(cap) + unit_groups; // 264, 328
 }
 static_assert(meta_order_of(4) + 2 * max_units_of(4) <= meta_bytes &&
                   meta_order_of(5) + 2 * max_units_of(5) <= meta_bytes,
@@ -140,7 +137,7 @@ struct meta_view {
     int32_t slots;                                       // S
 };
 FN_EXPERTS_HD constexpr meta_view meta_view_of(int32_t rows) {
-    const int32_t s = 10 * cap_of(rows);
+    const int32_t s = 8 * cap_of(rows);
     return {0, 1, 2, 3, 3 + s, 3 + 2 * s, 3 + 3 * s, meta_order_of(cap_of(rows)), s};
 }
 static_assert(meta_view_of(4).mask == meta_w_mask && meta_view_of(4).slot_base == meta_w_slot_base &&

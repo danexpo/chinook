@@ -753,8 +753,8 @@ bool cu_regions(md::model & m, int32_t slot, std::vector<cu_region> & out) {
                           {"round and pass (TG1)", "hidden carry (FC-HEAD3, B <= 5)"},
                           {"round and pass (TG1)", "embedding boundary (B <= 5)"},
                           {"draft KV (F16)", nullptr},
-                          {"draft index (SP2)", "L48 keys"},
-                          {"draft index (SP2)", "L48 summaries"}};
+                          {"draft index (SP2)", "L40 keys"},
+                          {"draft index (SP2)", "L40 summaries"}};
     for (const want & w : wants) {
         const md::reserved_class * rc = m.state_class(w.cls);
         if (rc == nullptr) {
@@ -784,7 +784,7 @@ bool cu_seed_weights(md::model & m, int64_t & bytes) {
                                     std::vector<uint8_t>(m.regions[1].size(), 0)};
     for (int32_t t = 0; t < int32_t(m.region_of.size()); ++t) {
         const std::string nm = md::tensors[t].name;
-        const bool draft = nm.rfind("blk.48.", 0) == 0 && nm.find("_exps") == std::string::npos;
+        const bool draft = nm.rfind("blk." + std::to_string(fn::n_layer) + ".", 0) == 0 && nm.find("_exps") == std::string::npos;
         if (!draft && nm != "token_embd.weight") {
             continue;
         }

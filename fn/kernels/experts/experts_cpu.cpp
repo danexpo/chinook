@@ -30,6 +30,7 @@
 // packed 6-bit scales and mins (get_scale_min_k4's inverse).
 
 #include "fn/kernels/experts/experts_cpu.h"
+#include "fn/model/shapes.h"
 #include "fn/quant/formats.h"
 
 #include <pthread.h>
@@ -50,8 +51,9 @@ namespace {
 
 // ---- the packed gate/up layout (experts_dev.cuh: gu_layout_k, tile_bytes, aux8_off, sc8_off, d_off, sm_off,
 // dmin_off at 727735b) ----
-constexpr int32_t gu_threads = 640; // records a tile: rec = 8 j + rs
 constexpr int32_t n_sub = d_model / 32;
+constexpr int32_t n_sbk = d_model / 256;
+constexpr int32_t gu_threads = n_sub * 8; // records a tile: rec = 8 j + rs
 
 struct layout {
     int32_t block_bytes, chunks;
@@ -87,12 +89,12 @@ constexpr int64_t sm_off(fmt f) {
     return aux8_off(f);
 }
 constexpr int64_t dmin_off(fmt f) {
-    return d_off(f) + 10 * 8 * 16;
+    return d_off(f) + n_sbk * 8 * 16;
 }
-static_assert(d_off(fmt::iq3_s) + 10 * 8 * 16 == tile_bytes(fmt::iq3_s), "IQ3_S tile");
-static_assert(d_off(fmt::iq2_s) + 10 * 8 * 16 == tile_bytes(fmt::iq2_s), "IQ2_S tile");
-static_assert(dmin_off(fmt::q4_k) + 10 * 8 * 16 == tile_bytes(fmt::q4_k), "Q4_K tile");
-static_assert(dmin_off(fmt::q5_k) + 10 * 8 * 16 == tile_bytes(fmt::q5_k), "Q5_K tile");
+static_assert(d_off(fmt::iq3_s) + n_sbk * 8 * 16 == tile_bytes(fmt::iq3_s), "IQ3_S tile");
+static_assert(d_off(fmt::iq2_s) + n_sbk * 8 * 16 == tile_bytes(fmt::iq2_s), "IQ2_S tile");
+static_assert(dmin_off(fmt::q4_k) + n_sbk * 8 * 16 == tile_bytes(fmt::q4_k), "Q4_K tile");
+static_assert(dmin_off(fmt::q5_k) + n_sbk * 8 * 16 == tile_bytes(fmt::q5_k), "Q5_K tile");
 
 // GGUF bytes a 256-weight block (the K-quants' are 4 fewer than their packed blocks: the scales stay packed)
 constexpr int32_t gguf_block(fmt f) {
@@ -100,7 +102,7 @@ constexpr int32_t gguf_block(fmt f) {
 }
 
 // ---- the packed down layout (experts.cu pack_down at 727735b): D output rows, 5 items of 64 columns a card ----
-constexpr int32_t n_item_k = 5;
+constexpr int32_t n_item_k = n_ch / 64;
 
 inline void cp(uint8_t * dst, const uint8_t * src, size_t n) {
     std::memcpy(dst, src, n);
@@ -109,7 +111,7 @@ inline void cp(uint8_t * dst, const uint8_t * src, size_t n) {
 // tile -> 64 native rows; the GGUF block of record (j, row r) is dst + r rb + (j >> 3) bb
 template <fmt F> void unpack_tile(const uint8_t * tile, uint8_t * dst) {
     constexpr int32_t bb = gguf_block(F);
-    constexpr int64_t rb = int64_t(10) * bb;
+    constexpr int64_t rb = int64_t(n_sbk) * bb;
     if constexpr (is_kq(F)) {
         std::memset(dst, 0, size_t(64 * rb)); // the scale bytes and nibbles are set field by field
     }
@@ -235,7 +237,7 @@ void unpack_down_card(fmt f, const uint8_t * w, int32_t n0, int32_t n, uint8_t *
 } // namespace
 
 bool gate_up_supported(fmt f) {
-    return layout_of(f).block_bytes > 0 && gate_up_bytes(f) == 10 * tile_bytes(f);
+    return layout_of(f).block_bytes > 0 && gate_up_bytes(f) == (n_ch / 32) * tile_bytes(f);
 }
 
 bool down_supported(fmt f) {
@@ -243,11 +245,11 @@ bool down_supported(fmt f) {
 }
 
 int64_t gu_row_bytes(fmt f) {
-    return gate_up_supported(f) ? int64_t(10) * gguf_block(f) : 0;
+    return gate_up_supported(f) ? int64_t(n_sbk) * gguf_block(f) : 0;
 }
 
 int64_t dn_row_bytes(fmt f) {
-    return f == fmt::q2_0 ? 180 : f == fmt::iq4_nl ? 360 : f == fmt::q5_1 ? 480 : f == fmt::q8_0 ? 680 : 0;
+    return f == fmt::q2_0 ? (n_ff / 64) * 18 : f == fmt::iq4_nl ? (n_ff / 32) * 18 : f == fmt::q5_1 ? (n_ff / 32) * 24 : f == fmt::q8_0 ? (n_ff / 32) * 34 : 0;
 }
 
 int64_t gu_scratch_bytes(fmt f) {
@@ -391,9 +393,9 @@ void down_rows(fmt f, const uint8_t * rows, int64_t row_bytes, int32_t n, const 
 
 int32_t window_meta(const int32_t * ids, int32_t rows, int32_t * e, int32_t * mask, int32_t * base, int32_t & n_slots) {
     int32_t n_u = 0;
-    for (int32_t p = 0; p < rows * 10; ++p) {
+    for (int32_t p = 0; p < rows * fn::n_expert_used; ++p) {
         const int32_t id = ids[p];
-        if (id < 0 || id >= 512) {
+        if (id < 0 || id >= fn::n_expert) {
             continue;
         }
         int32_t u = 0;
@@ -405,7 +407,7 @@ int32_t window_meta(const int32_t * ids, int32_t rows, int32_t * e, int32_t * ma
             mask[n_u] = 0;
             ++n_u;
         }
-        mask[u] |= 1 << (p / 10);
+        mask[u] |= 1 << (p / fn::n_expert_used);
     }
     n_slots = 0;
     for (int32_t u = 0; u < n_u; ++u) {

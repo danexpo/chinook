@@ -55,7 +55,7 @@ bool read_profile(const std::string & path, int32_t n_layers, std::vector<int32_
     if (std::memcmp(magic, "STRP", 4) != 0 || version != 1 || int32_t(nl) != n_layers || ne != uint32_t(n_expert) ||
         n_ranked > want || n_ranked > uint32_t(n_layers) * n_expert) {
         std::fclose(f);
-        err = "profile: " + path + " is not a version 1 STRP profile of " + std::to_string(n_layers) + " x 512";
+        err = "profile: " + path + " is not a version 1 STRP profile of " + std::to_string(n_layers) + " x " + std::to_string(n_expert);
         return false;
     }
     std::vector<uint16_t> raw(size_t(n_ranked) * 2);

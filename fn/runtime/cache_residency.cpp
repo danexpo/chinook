@@ -1144,15 +1144,15 @@ bool residency::adm_test_evict(const cache::devices & dv, const std::vector<int3
     if (!adm_on_) {
         return fail(err, "adm_test_evict: admission is off (two devices)");
     }
-    if (routed.size() != size_t(fn::n_layer) * 10) {
+    if (routed.size() != size_t(fn::n_layer) * fn::n_expert_used) {
         return fail(err, "adm_test_evict: the routed experts of every layer");
     }
     const bool ok = adm_batch(dv, 1, nullptr, [&](int32_t * idx, uint64_t * val) {
         int32_t n = 0;
         for (int32_t l = 0; l < fn::n_layer; ++l) {
             int32_t best = -1;
-            for (int32_t i = 0; i < 10; ++i) {
-                const int32_t e = routed[size_t(l) * 10 + size_t(i)];
+            for (int32_t i = 0; i < fn::n_expert_used; ++i) {
+                const int32_t e = routed[size_t(l) * fn::n_expert_used + size_t(i)];
                 const int32_t key = l * n_ex + e;
                 if (e >= 0 && e < n_ex && entry_slot_[size_t(key)] >= 0 && !adm_.in_flight(key) &&
                     (best < 0 || usage_[size_t(key)] > usage_[size_t(best)])) {

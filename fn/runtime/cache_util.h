@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fn/model/shapes.h"
+
 // ME3 (the cleanup): what the expert cache's units (expert_cache.h) share and nothing else: error and clock helpers,
 // the caller's device kept, the driver's stream memory operations, thread pinning, the devices fixed at init, and one
 // unit's allocations. Implementation only: included by the units' sources and headers, never outside fn/runtime.
@@ -14,8 +16,8 @@
 
 namespace fn::runtime::cache {
 
-constexpr int32_t n_ex = 512;
-constexpr int32_t D = 2560;
+constexpr int32_t n_ex = fn::n_expert;
+constexpr int32_t D = fn::n_embd;
 constexpr int32_t max_prompt_rows = 4096; // a half of a prompt chunk
 using clk = std::chrono::steady_clock;
 

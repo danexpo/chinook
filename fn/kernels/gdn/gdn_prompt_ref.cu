@@ -5,6 +5,7 @@
 // Built without fast math.
 
 #include "fn/kernels/gdn/gdn_prompt_test.h"
+#include "fn/kernels/gdn/gdn.h"
 
 #include <cuda_runtime.h>
 
@@ -13,7 +14,7 @@
 
 namespace {
 
-constexpr int32_t NH = 24, HD = 128, NCH = 5120, NV = 3072, NG = 8;
+constexpr int32_t NH = fn::gdn::n_head, HD = fn::gdn::head_dim, NCH = fn::gdn::n_channel, NV = fn::gdn::n_value, NG = fn::gdn::n_group;
 
 __device__ __forceinline__ double wsum(double v) {
 #pragma unroll

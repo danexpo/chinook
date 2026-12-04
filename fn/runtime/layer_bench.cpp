@@ -19,8 +19,8 @@ namespace {
 using fn::runtime_layers::pair_runner;
 using fn::runtime_layers::piece_time;
 
-constexpr int32_t D = 2560;
-constexpr int32_t F = 1280;
+constexpr int32_t D = fn::n_embd;
+constexpr int32_t F = (fn::n_embd / 2);
 constexpr int32_t depth_bench = 4096;
 constexpr int32_t depth_synth = 131072; // LP1: the synthetic history's cells
 constexpr int32_t warmup = 3;

@@ -375,30 +375,30 @@ template <> struct cells_of<true> {
     }
 };
 
-// the 24 partial dots of 4 cells x 6 heads summed over the warp: a reduce-scatter (xor 16, 8, 4), then a butterfly
-// (xor 2, 1); lanes 4 o .. 4 o + 3 end with entries 3 o .. 3 o + 2 (entry = cell 6 + head), o = 4 b4 + 2 b3 + b2
-__device__ __forceinline__ void reduce24(const float (&p)[24], float (&q3)[3], int32_t lane) {
+// the 16 partial dots of 4 cells x 4 heads summed over the warp: a reduce-scatter (xor 16, 8, 4), then a butterfly
+// (xor 2, 1); lanes 4 o .. 4 o + 3 end with entries 2 o .. 2 o + 1 (entry = cell 4 + head), o = 4 b4 + 2 b3 + b2
+__device__ __forceinline__ void reduce16(const float (&p)[16], float (&q2)[2], int32_t lane) {
     const bool b4 = lane & 16, b3 = lane & 8, b2 = lane & 4;
-    float q12[12], q6[6];
+    float q8[8], q4[4];
 #pragma unroll
-    for (int i = 0; i < 12; ++i) {
-        const float send = b4 ? p[i] : p[i + 12];
-        q12[i] = (b4 ? p[i + 12] : p[i]) + __shfl_xor_sync(0xffffffffu, send, 16);
+    for (int i = 0; i < 8; ++i) {
+        const float send = b4 ? p[i] : p[i + 8];
+        q8[i] = (b4 ? p[i + 8] : p[i]) + __shfl_xor_sync(0xffffffffu, send, 16);
     }
 #pragma unroll
-    for (int i = 0; i < 6; ++i) {
-        const float send = b3 ? q12[i] : q12[i + 6];
-        q6[i] = (b3 ? q12[i + 6] : q12[i]) + __shfl_xor_sync(0xffffffffu, send, 8);
+    for (int i = 0; i < 4; ++i) {
+        const float send = b3 ? q8[i] : q8[i + 4];
+        q4[i] = (b3 ? q8[i + 4] : q8[i]) + __shfl_xor_sync(0xffffffffu, send, 8);
     }
 #pragma unroll
-    for (int i = 0; i < 3; ++i) {
-        const float send = b2 ? q6[i] : q6[i + 3];
-        q3[i] = (b2 ? q6[i + 3] : q6[i]) + __shfl_xor_sync(0xffffffffu, send, 4);
+    for (int i = 0; i < 2; ++i) {
+        const float send = b2 ? q4[i] : q4[i + 2];
+        q2[i] = (b2 ? q4[i + 2] : q4[i]) + __shfl_xor_sync(0xffffffffu, send, 4);
     }
 #pragma unroll
-    for (int i = 0; i < 3; ++i) {
-        q3[i] += __shfl_xor_sync(0xffffffffu, q3[i], 2);
-        q3[i] += __shfl_xor_sync(0xffffffffu, q3[i], 1);
+    for (int i = 0; i < 2; ++i) {
+        q2[i] += __shfl_xor_sync(0xffffffffu, q2[i], 2);
+        q2[i] += __shfl_xor_sync(0xffffffffu, q2[i], 1);
     }
 }
 
@@ -494,13 +494,13 @@ template <bool Q8> __device__ void run_unit(const kargs & a, const plan & pl, sm
                 }
             }
         }
-        float q3[3];
-        reduce24(p, q3, lane);
-        const int32_t o = lane / 4, cb = (3 * o) / group, h0 = (3 * o) % group, kg = kb + cb;
+        float q2[2];
+        reduce16(p, q2, lane);
+        const int32_t o = lane / 4, cb = (2 * o) / group, h0 = (2 * o) % group, kg = kb + cb;
         if ((lane & 3) == 0 && kg < n_w) {
 #pragma unroll
-            for (int i = 0; i < 3; ++i) {
-                sm.s[h0 + i][w + n_cg * kg] = q3[i];
+            for (int i = 0; i < 2; ++i) {
+                sm.s[h0 + i][w + n_cg * kg] = q2[i];
             }
         }
     }
@@ -559,8 +559,7 @@ template <bool Q8> __device__ void run_unit(const kargs & a, const plan & pl, sm
                 float v[8];
                 widen(tv, v);
                 const float4 p0 = *reinterpret_cast<const float4 *>(&sm.pt[w + n_cg * k][0]);
-                const float2 p1 = *reinterpret_cast<const float2 *>(&sm.pt[w + n_cg * k][4]);
-                const float pp[group] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y};
+                const float pp[group] = {p0.x, p0.y, p0.z, p0.w};
 #pragma unroll
                 for (int h = 0; h < group; ++h) {
 #pragma unroll

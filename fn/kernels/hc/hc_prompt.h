@@ -41,6 +41,7 @@
 //            loose tolerance for layout, indexing and range errors, on synthetic, range-stress and PB1's saved real
 //            rows; the FP16 copy and a rerun bitwise; acceptance is NC1 section 6 at model level.
 
+#include "fn/kernels/hc/hc.h"
 #include "fn/kernels/tc/ladder.h"
 
 #include <cstddef>
@@ -49,7 +50,7 @@
 namespace fn::hc {
 
 constexpr int32_t hcp_max_rows = 16384; // 4 x PB3's 4,096-row half
-constexpr int32_t hcp_mom      = 1300;  // words a row of mom (hc.h n_mom)
+constexpr int32_t hcp_mom      = n_mom;  // words a row of mom (hc.h n_mom)
 
 enum class hcp_form : int32_t { replicated, split };
 
@@ -96,8 +97,8 @@ struct hct_weights {
     float *    up_s   = nullptr;  // [10240]
 };
 
-constexpr int64_t hct_down_elems = int64_t(4) * 324 * 2560;
-constexpr int64_t hct_up_elems   = int64_t(10240) * 320;
+constexpr int64_t hct_down_elems = int64_t(4) * n_rows_down * (2 * n_own);
+constexpr int64_t hct_up_elems   = int64_t(4 * 2 * n_own) * n_down;
 
 // the bytes of an hct_weights region (carved by hct_carve, 256-byte aligned parts)
 int64_t     hct_weight_bytes();
@@ -144,10 +145,10 @@ bool        hct_mix_fused(const hcp_args &    a,
 // retained tile. The down: 4 streams x 320 low rows, K 2,560 (the four streams one launch); the up: 10,240 columns,
 // K 320. The same loaders, operands and epilogues: a tile's outputs are the retained route's but for the F32 sum's
 // order (another tile's K order is the same, a split count's is its own; the family's FP64 bound holds each)
-constexpr int32_t hcl_down_n = 320;  // a stream's columns
-constexpr int32_t hcl_down_k = 2560;
-constexpr int32_t hcl_up_n   = 10240;
-constexpr int32_t hcl_up_k   = 320;
+constexpr int32_t hcl_down_n = n_down;  // a stream's columns
+constexpr int32_t hcl_down_k = 2 * n_own;
+constexpr int32_t hcl_up_n   = 4 * 2 * n_own;
+constexpr int32_t hcl_up_k   = n_down;
 
 struct hct_route {
     int32_t down_tile = -1, down_splits = 1;  // tile -1: the retained tile (hct_down_kernel's), splits 1

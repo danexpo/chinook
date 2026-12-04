@@ -1,5 +1,6 @@
 #pragma once
 
+
 // ME3: the expert cache's and the host K/V tier's settings, one table for both entry points: fnfl-drive spells a
 // setting --ex-<name> (K/V: --kv-<name>), the server --fnfl-expert-<name> (--fnfl-kv-<name>). Each has a default, a
 // unit and a legal range; parse refuses anything outside it; readback is the startup line and json the per-request
@@ -318,7 +319,7 @@ inline bool parse(int32_t i, const std::string & text, values & v, std::string &
     } else if (n == "refill-overlap") {
         ok = to_int(text, 0, 1, k) && ((v.refill_overlap = int32_t(k)), true);
     } else if (n == "refill-batch-layers") {
-        ok = to_int(text, 1, 48, k) && ((v.refill_batch_layers = int32_t(k)), true);
+        ok = to_int(text, 1, 40, k) && ((v.refill_batch_layers = int32_t(k)), true);
     } else if (n == "ring-mib") {
         ok = to_int(text, 0, 4096, k) && ((v.ring_mib = int32_t(k)), true);
     } else if (n == "group-mib") {

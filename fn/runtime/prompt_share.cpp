@@ -15,7 +15,7 @@ namespace fn::runtime {
 
 namespace {
 
-constexpr int32_t D = 2560;
+constexpr int32_t D = fn::n_embd;
 constexpr int64_t row16 = int64_t(D) * 2; // bytes of an F16 row
 
 cudaEvent_t ev(void * e) {
@@ -267,10 +267,10 @@ int32_t prompt_share::pick(int32_t layer, int32_t rows, const int32_t * ids, con
     // the CPU experts' token rows (ascending: the compact order) and their pairs (by expert, then pair)
     std::vector<int32_t> compact(size_t(rows), -1);
     int32_t n_rows = 0;
-    for (int32_t p = 0; n > 0 && p < rows * 10; ++p) {
+    for (int32_t p = 0; n > 0 && p < rows * fn::n_expert_used; ++p) {
         const int32_t e = ids[p];
         if (e >= 0 && e < cache::n_ex && cpu[e] != 0) {
-            compact[size_t(p / 10)] = 0;
+            compact[size_t(p / fn::n_expert_used)] = 0;
         }
     }
     for (int32_t t = 0; t < rows; ++t) {
@@ -301,7 +301,7 @@ int32_t prompt_share::pick(int32_t layer, int32_t rows, const int32_t * ids, con
     // each CPU expert's pairs in pair order (distinct rows: top-10 of distinct experts), the experts ascending; a job
     // takes at most job_max_rows of them, so an expert of more pairs (only under run-dry's test bound) takes several
     std::vector<int32_t> first(size_t(cache::n_ex), 0), fill(size_t(cache::n_ex), 0);
-    for (int32_t p = 0; p < rows * 10; ++p) {
+    for (int32_t p = 0; p < rows * fn::n_expert_used; ++p) {
         const int32_t e = ids[p];
         if (e >= 0 && e < cache::n_ex && cpu[e] != 0) {
             ++fill[size_t(e)];
@@ -315,7 +315,7 @@ int32_t prompt_share::pick(int32_t layer, int32_t rows, const int32_t * ids, con
         nj += (fill[size_t(e)] + fn::experts::cpu::job_max_rows - 1) / fn::experts::cpu::job_max_rows;
         fill[size_t(e)] = 0;
     }
-    for (int32_t p = 0; p < rows * 10; ++p) {
+    for (int32_t p = 0; p < rows * fn::n_expert_used; ++p) {
         const int32_t e = ids[p];
         if (e >= 0 && e < cache::n_ex && cpu[e] != 0) {
             pairs_h_[first[size_t(e)] + fill[size_t(e)]++] = p;
@@ -338,7 +338,7 @@ int32_t prompt_share::pick(int32_t layer, int32_t rows, const int32_t * ids, con
                 }
             }
             const int32_t k = first[size_t(e)] + q;
-            x.row[x.nt] = compact[size_t(pairs_h_[k] / 10)];
+            x.row[x.nt] = compact[size_t(pairs_h_[k] / fn::n_expert_used)];
             x.out[x.nt] = out32_.data() + int64_t(k) * D;
             if (++x.nt == fn::experts::cpu::job_max_rows || q + 1 == fill[size_t(e)]) {
                 ++j;
@@ -359,7 +359,7 @@ int32_t prompt_share::pick(int32_t layer, int32_t rows, const int32_t * ids, con
     n_.pshare_chunks += chunk_shared_ ? 0 : 1;
     chunk_shared_ = true;
     if (shadow_) { // TEST: the ring stages and the GPU computes the CPU's experts too
-        sh_ids_.assign(ids, ids + int64_t(rows) * 10);
+        sh_ids_.assign(ids, ids + int64_t(rows) * fn::n_expert_used);
         sh_compact_ = compact;
         std::memset(cpu, 0, size_t(cache::n_ex));
     }

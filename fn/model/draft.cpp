@@ -1217,16 +1217,16 @@ bool draft_index_init(model & m, int32_t card, draft_card & d, std::string & err
     const char * X = "draft index (SP2)";
     // ME6: with the host-backed tier the keys' class is their host history
     const char * XK = m.state_class("draft index keys (ME6)") != nullptr ? "draft index keys (ME6)" : X;
-    d.idx_keys = reinterpret_cast<uint16_t *>(class_part(m, XK, "L48 keys", card, err));
-    d.idx_summ = reinterpret_cast<float *>(class_part(m, X, "L48 summaries", card, err));
+    d.idx_keys = reinterpret_cast<uint16_t *>(class_part(m, XK, "L40 keys", card, err));
+    d.idx_summ = reinterpret_cast<float *>(class_part(m, X, "L40 summaries", card, err));
     d.sel_depth = reinterpret_cast<int32_t *>(class_part(m, X, "select depth", card, err));
     draft_index_weights w0;
     if (d.idx_keys == nullptr || d.idx_summ == nullptr || d.sel_depth == nullptr ||
         !resolve_draft_index_weights(m, w0, err)) {
         return false;
     }
-    if (class_part_bytes(m, XK, "L48 keys", card) < int64_t(d.max_cells) * fn::qsa::head_dim * 2 ||
-        class_part_bytes(m, X, "L48 summaries", card) <
+    if (class_part_bytes(m, XK, "L40 keys", card) < int64_t(d.max_cells) * fn::qsa::head_dim * 2 ||
+        class_part_bytes(m, X, "L40 summaries", card) <
             static_cast<int64_t>(fn::qsa::summary_bytes(fn::qsa::blocks_complete(d.max_cells)))) {
         return fail(err, "draft index: keys or summaries smaller than the draft KV's cells");
     }
@@ -1342,8 +1342,8 @@ bool draft_init(model & m, const pass_card & p, draft_card & d, std::string & er
     d.head_w = class_part(m, "draft head copy (DR1)", "draft head rows (Q5_K, packed)", card, err);
     d.head_ids =
         reinterpret_cast<const int32_t *>(class_part(m, "draft head copy (DR1)", "draft head ID map", card, err));
-    d.k_cache = reinterpret_cast<uint16_t *>(class_part(m, "draft KV (F16)", "L48 K", card, err));
-    d.v_cache = reinterpret_cast<uint16_t *>(class_part(m, "draft KV (F16)", "L48 V", card, err));
+    d.k_cache = reinterpret_cast<uint16_t *>(class_part(m, "draft KV (F16)", "L40 K", card, err));
+    d.v_cache = reinterpret_cast<uint16_t *>(class_part(m, "draft KV (F16)", "L40 V", card, err));
     d.carry_prev = reinterpret_cast<float *>(class_part(m, R, "retained carry", card, err));
     d.h_nextn = reinterpret_cast<float *>(class_part(m, R, "draft hidden output", card, err));
     d.in_own = reinterpret_cast<float *>(class_part(m, R, "X-DRAFT-IN own payload", card, err));
@@ -1366,9 +1366,9 @@ bool draft_init(model & m, const pass_card & p, draft_card & d, std::string & er
     if (!draft_index_init(m, card, d, err)) {
         return false;
     }
-    const int64_t kb = class_part_bytes(m, "draft KV (F16)", "L48 K", card);
+    const int64_t kb = class_part_bytes(m, "draft KV (F16)", "L40 K", card);
     d.max_cells = static_cast<int32_t>(kb / (int64_t(HD) * 2));
-    if (d.max_cells < 1 || class_part_bytes(m, "draft KV (F16)", "L48 V", card) != kb) {
+    if (d.max_cells < 1 || class_part_bytes(m, "draft KV (F16)", "L40 V", card) != kb) {
         return fail(err, "draft KV: K and V parts differ or are empty");
     }
     const reserved_class * rc = m.state_class(R);

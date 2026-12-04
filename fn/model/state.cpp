@@ -85,13 +85,13 @@ int64_t pass_commit_bytes() {
 static_assert(round_rows == fn::round::max_rows && round_rows == layer_max_rows, "SP2: one row capacity");
 
 int64_t pass_embed_bytes() {
-    return align256(int64_t(round_rows) * 4 * 1280 * 4) + align256(int64_t(round_rows) * 4 * 4) +
-           align256(int64_t(round_rows) * 1280 * 4);
+    return align256(int64_t(round_rows) * 4 * fn::hc::n_own * 4) + align256(int64_t(round_rows) * 4 * 4) +
+           align256(int64_t(round_rows) * fn::hc::n_own * 4);
 }
 
 int64_t pass_head_bytes() {
-    return align256(int64_t(round_rows) * fn::hc::n_mom * 4) + align256(int64_t(round_rows) * 1280 * 4) +
-           align256(int64_t(round_rows) * 2560 * 4) + align256(int64_t(round_rows) * 2 * 4);
+    return align256(int64_t(round_rows) * fn::hc::n_mom * 4) + align256(int64_t(round_rows) * fn::hc::n_own * 4) +
+           align256(int64_t(round_rows) * fn::n_embd * 4) + align256(int64_t(round_rows) * 2 * 4);
 }
 
 static_assert(gdn_record_step_bytes == int64_t(fn::gdn::rec_step_floats) * 4 &&
@@ -111,7 +111,7 @@ int64_t checkpoint_bytes(const state_params & p) {
     const int64_t gdn = int64_t(gdn_heads_card) * gdn_head_dim * gdn_head_dim * 4 + gdn_record_bytes / 2;
     const int64_t conv = int64_t(gdn_conv_channels_card) * gdn_conv_history * 4;
     const int64_t ple  = p.win.ple() ? int64_t(ple_channels_card) * (p.ple_conv_kernel - 1) * p.ple_ngram * 4 : 0;
-    return int64_t(p.win.gdn_layers()) * (gdn + conv) + ple + (p.win.head ? int64_t(4) * 1280 * 4 : 0);
+    return int64_t(p.win.gdn_layers()) * (gdn + conv) + ple + (p.win.head ? int64_t(4) * fn::hc::n_own * 4 : 0);
 }
 
 int64_t bytes_per_cell(int32_t card, bool kv_q8, const window & w) {
@@ -175,7 +175,7 @@ std::vector<buffer_class> state_classes(const state_params & p) {
         out.push_back({
             "draft KV (F16)",
             "kv-cache-design.md: the draft block's F16 K and V, one head a card",
-            { both("L48 K", cells * kv_head_dim * 2), both("L48 V", cells * kv_head_dim * 2) }
+            { both("L40 K", cells * kv_head_dim * 2), both("L40 V", cells * kv_head_dim * 2) }
         });
     }
 
@@ -224,9 +224,9 @@ std::vector<buffer_class> state_classes(const state_params & p) {
                              "copied to card 1; the step's select depth (I32); on both cards",
                              {}};
     if (!key_tier) {
-        draft_index.parts.push_back(both("L48 keys", cells * fn::qsa::head_dim * 2));
+        draft_index.parts.push_back(both("L40 keys", cells * fn::qsa::head_dim * 2));
     }
-    draft_index.parts.push_back(both("L48 summaries", (int64_t)fn::qsa::summary_bytes(blocks)));
+    draft_index.parts.push_back(both("L40 summaries", (int64_t)fn::qsa::summary_bytes(blocks)));
     draft_index.parts.push_back(
         one("indexer q_proj copy", 1, int64_t(fn::qsa::n_idx_head) * fn::qsa::head_dim * fn::n_embd * 2));
     draft_index.parts.push_back(one("indexer k_proj copy", 1, int64_t(fn::qsa::head_dim) * fn::n_embd * 2));
@@ -239,7 +239,7 @@ std::vector<buffer_class> state_classes(const state_params & p) {
     if (key_tier && p.win.head) {
         out.push_back({"draft index keys (ME6)",
                        "qsa.h: the draft index's raw keys BF16 [cell][128] on both cards (kv_tier.h)",
-                       {both("L48 keys", cells * fn::qsa::head_dim * 2)}});
+                       {both("L40 keys", cells * fn::qsa::head_dim * 2)}});
     }
 
     // DR1 Stage A's re-shard (98.68% of the subset's IDs fall in card 0's vocabulary shard): each card's copy of half
@@ -312,10 +312,10 @@ std::vector<buffer_class> state_classes(const state_params & p) {
          "the hidden carry (FC-HEAD3) [5][4][1280]; the head's moments, mixed, full and greedy pairs; the "
          "logits [5][124160] F32; head::greedy_work_bytes (SP2: five rows)",
          {both("round descriptor and state", pass_round_bytes()), both("commit error list", pass_commit_bytes()),
-          both("PLE upload slot (B <= 5)", int64_t(round_rows) * 2560 * 4),
+          both("PLE upload slot (B <= 5)", int64_t(round_rows) * fn::n_embd * 4),
           both("PLE workspace", (int64_t)fn::ple::workspace_bytes()),
           both("embedding boundary (B <= 5)", pass_embed_bytes()),
-          both("hidden carry (FC-HEAD3, B <= 5)", int64_t(round_rows) * 4 * 1280 * 4),
+          both("hidden carry (FC-HEAD3, B <= 5)", int64_t(round_rows) * 4 * fn::hc::n_own * 4),
           both("head activations (B <= 5)", pass_head_bytes()),
           both("logits (B <= 5)", int64_t(round_rows) * fn::head::n_vocab_card * 4),
           both("greedy work", (int64_t)fn::head::greedy_work_bytes())}});
@@ -328,12 +328,12 @@ std::vector<buffer_class> state_classes(const state_params & p) {
             "payload [5][6408]; eh_proj's input codes [5][4][5120] and scales [5][4][160][2] and output [5][4][1280]; "
             "DA-TC's q16 [5][12][256] F16 and partials; the draft logits [4][32768] F32 and the head product's work "
             "(SP2: five catch-up rows, four steps)",
-            { both("retained carry", int64_t(4) * 1280 * 4), both("draft hidden output", int64_t(4) * 1280 * 4),
+            { both("retained carry", int64_t(4) * fn::hc::n_own * 4), both("draft hidden output", int64_t(4) * fn::hc::n_own * 4),
               both("X-DRAFT-IN own payload", int64_t(fn::draft::max_rows) * fn::xchg::words_draft * 4),
-              both("eh_proj input codes", int64_t(fn::draft::max_rows) * 4 * 5120),
-              both("eh_proj input scales", int64_t(fn::draft::max_rows) * 4 * 160 * 8),
-              both("eh_proj output", int64_t(fn::draft::max_rows) * 4 * 1280 * 4),
-              both("DA-TC q16", int64_t(fn::draft::max_rows) * 12 * 256 * 2),
+              both("eh_proj input codes", int64_t(fn::draft::max_rows) * 4 * fn::draft::in_width),
+              both("eh_proj input scales", int64_t(fn::draft::max_rows) * 4 * fn::draft::in_runs * 8),
+              both("eh_proj output", int64_t(fn::draft::max_rows) * 4 * fn::hc::n_own * 4),
+              both("DA-TC q16", int64_t(fn::draft::max_rows) * fn::draft::n_head * 256 * 2),
               both("DA-TC partials", (int64_t) fn::draft::part_bytes()),
               both("draft logits", int64_t(fn::samp::max_drafts) * fn::head::n_draft_card * 4),
               both("draft head work", std::max<int64_t>(256, (int64_t) fn::head::logits_work_bytes(
@@ -371,7 +371,7 @@ std::vector<buffer_class> state_classes(const state_params & p) {
         }
     }
     out.push_back(ck);
-    const int64_t pf_slot = int64_t(prefill_stage_rows) * 2560 * 4;
+    const int64_t pf_slot = int64_t(prefill_stage_rows) * fn::n_embd * 4;
     out.push_back({"prefill staging (PF1)",
                    "FC-PLE1 at prompt rows: two slots of 8,192 rows x 2,560 F32 (one chunk's PLE input e)",
                    {p.single ? one("PLE staging slot 0", 0, pf_slot) : both("PLE staging slot 0", pf_slot),
@@ -411,7 +411,7 @@ std::vector<buffer_class> lane_classes() {
              {both("lane arena", prompt_arena_bytes(lane_rows, lane_half_rows))}},
             {"other-reader staging (MU1)",
              "FC-PLE1 at prompt rows: one slot of 4,096 rows x 2,560 F32 (the lane's chunk's PLE input e)",
-             {both("lane PLE staging", int64_t(lane_rows) * 2560 * 4)}}};
+             {both("lane PLE staging", int64_t(lane_rows) * fn::n_embd * 4)}}};
 }
 
 int64_t vision_bplane_offset(int32_t rows) {
@@ -442,9 +442,9 @@ std::vector<buffer_class> vision_classes(const vision_params & p) {
         const std::string n    = " (lane " + std::to_string(l) + ")";
         const bool        rw   = on && !p.planes_only;
         d.parts.push_back({
-            "encoder rows" + n, { 0, rw ? int64_t(4096) * 2560 * 4 : 0 }
+            "encoder rows" + n, { 0, rw ? int64_t(4096) * fn::n_embd * 4 : 0 }
         });
-        d.parts.push_back(both("supplied rows" + n, rw ? int64_t(rows) * 1280 * 4 : 0));
+        d.parts.push_back(both("supplied rows" + n, rw ? int64_t(rows) * fn::hc::n_own * 4 : 0));
         d.parts.push_back(both("rope planes" + n, on ? vision_plane_bytes(rows) : 0));
     }
     buffer_class h{ "vision staging (VIS1)",
@@ -475,7 +475,7 @@ buffer_class chunk_class(int32_t chunk_rows) {
         c.parts.push_back(both(tn + "two residual buffers", 2 * b * 4 * fn::n_embd * 4));
         c.parts.push_back(both(tn + "output partial and peer scratch", 2 * b * fn::n_embd * 4));
         c.parts.push_back(both(tn + "shared full input", b * fn::n_embd * 4));
-        c.parts.push_back(both(tn + "GDN projected values (> QSA Q, gate, K, V)", b * (5120 + 3072 + 48) * 4));
+        c.parts.push_back(both(tn + "GDN projected values (> QSA Q, gate, K, V)", b * (gdn_conv_channels_card + gdn_heads_card * gdn_head_dim + 2 * gdn_heads_card) * 4));
         c.parts.push_back(both(tn + "retained hidden for the draft (own half)", b * 4 * (fn::n_embd / 2) * 4));
     }
     c.parts.push_back(both("EP1 workspace (" + std::to_string(b) + " rows)",

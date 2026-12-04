@@ -537,8 +537,8 @@ template <> struct gu_codec<fmt::q8_0> {
     static constexpr int64_t T = int64_t(gu_threads) * block_bytes, aux8_off = int64_t(chunks) * gu_threads * 16,
                              sc8_off = aux8_off, d_off = sc8_off;
     static constexpr bool    split = false, sgn = false, int_rows = true, code_sums = false, b4_two_copies = false;
-    static constexpr int32_t max_b  = 4;        // the draft's FFN runs B <= 4 (catch-up has none)
-    static constexpr int32_t body_b = 0;        // no family body (0): no lanes
+    static constexpr int32_t max_b  = 5;        // Qwen4 target + draft FFN runs B <= 5
+    static constexpr int32_t body_b = 1;        // Q8_0 family body: lone (map 3) and lanes (B = 2-5)
     using row                       = row_dec;  // unused: int_rows
 
     static __device__ __forceinline__ int64_t chunk_off(int32_t q, int32_t rec, int32_t, int32_t, int32_t) {
@@ -671,7 +671,7 @@ template <> struct gu_codec<fmt::q4_k> {
     static constexpr int32_t NA = 2, CC = 1 + NA + chunks;
     static constexpr int64_t T = int64_t(gu_threads) * block_bytes, aux8_off = int64_t(chunks) * gu_threads * 16,
                              sc8_off = aux8_off, sm_off = aux8_off, d_off = sc8_off + gu_threads * 16,
-                             dmin_off = d_off + 10 * 8 * 16;
+                             dmin_off = d_off + (n_sub / 8) * 8 * 16;
     static constexpr bool    split = false, sgn = false, int_rows = false, code_sums = false, b4_two_copies = false;
     static constexpr int32_t max_b  = 5;
     static constexpr int32_t body_b = 1;  // TTTS3 item 3: the family body's smallest B (gate_up_kernel_u)
@@ -741,7 +741,7 @@ template <> struct gu_codec<fmt::q5_k> {
     static constexpr int32_t NA = 2, CC = 1 + NA + chunks;
     static constexpr int64_t T = int64_t(gu_threads) * block_bytes, aux8_off = int64_t(chunks) * gu_threads * 16,
                              sc8_off = aux8_off, sm_off = aux8_off, d_off = sc8_off + gu_threads * 16,
-                             dmin_off = d_off + 10 * 8 * 16;
+                             dmin_off = d_off + (n_sub / 8) * 8 * 16;
     static constexpr bool    split = false, sgn = false, int_rows = false, code_sums = false, b4_two_copies = false;
     static constexpr int32_t max_b  = 5;
     static constexpr int32_t body_b = 1;  // TTTS3 item 3: the family body's smallest B (gate_up_kernel_u)
@@ -863,7 +863,7 @@ __host__ __device__ constexpr int64_t d_off(fmt f) {
 }
 
 __host__ __device__ constexpr int64_t dmin_off(fmt f) {
-    return d_off(f) + 10 * 8 * 16;
+    return d_off(f) + (n_sub / 8) * 8 * 16;
 }
 
 static_assert(kvalues_off + 16 == gu_layout_of(fmt::iq2_xxs).grid_off &&
@@ -886,16 +886,16 @@ static_assert(gu_codec_ok<fmt::iq2_xxs>() && gu_codec_ok<fmt::iq2_xs>() && gu_co
                   gu_codec_ok<fmt::iq3_xxs>() && gu_codec_ok<fmt::iq3_s>() && gu_codec_ok<fmt::q8_0>() &&
                   gu_codec_ok<fmt::q2_0>() && gu_codec_ok<fmt::q4_k>() && gu_codec_ok<fmt::q5_k>(),
               "the codecs' offsets are the layout's");
-static_assert(d_off(fmt::iq2_xxs) + 10 * 8 * 16 == tile_bytes(fmt::iq2_xxs), "IQ2_XXS tile bytes");
-static_assert(d_off(fmt::iq2_xs) + 10 * 8 * 16 == tile_bytes(fmt::iq2_xs), "IQ2_XS tile bytes");
-static_assert(d_off(fmt::iq2_s) + 10 * 8 * 16 == tile_bytes(fmt::iq2_s), "IQ2_S tile bytes");
-static_assert(d_off(fmt::iq3_xxs) + 10 * 8 * 16 == tile_bytes(fmt::iq3_xxs), "IQ3_XXS tile bytes");
-static_assert(d_off(fmt::iq3_s) + 10 * 8 * 16 == tile_bytes(fmt::iq3_s), "IQ3_S tile bytes");
+static_assert(d_off(fmt::iq2_xxs) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::iq2_xxs), "IQ2_XXS tile bytes");
+static_assert(d_off(fmt::iq2_xs) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::iq2_xs), "IQ2_XS tile bytes");
+static_assert(d_off(fmt::iq2_s) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::iq2_s), "IQ2_S tile bytes");
+static_assert(d_off(fmt::iq3_xxs) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::iq3_xxs), "IQ3_XXS tile bytes");
+static_assert(d_off(fmt::iq3_s) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::iq3_s), "IQ3_S tile bytes");
 static_assert(d_off(fmt::q8_0) + gu_threads * 16 == tile_bytes(fmt::q8_0), "Q8_0 tile bytes");
-static_assert(dmin_off(fmt::q4_k) + 10 * 8 * 16 == tile_bytes(fmt::q4_k), "Q4_K tile bytes");
-static_assert(d_off(fmt::q2_0) + (n_sub / 2) * 8 * 16 == tile_bytes(fmt::q2_0) && tile_bytes(fmt::q2_0) == 46080,
-              "Q2_0 tile bytes: 64 rows of 2,560 weights at GGUF's 18 bytes a 64");
-static_assert(dmin_off(fmt::q5_k) + 10 * 8 * 16 == tile_bytes(fmt::q5_k), "Q5_K tile bytes");
+static_assert(dmin_off(fmt::q4_k) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::q4_k), "Q4_K tile bytes");
+static_assert(d_off(fmt::q2_0) + (n_sub / 2) * 8 * 16 == tile_bytes(fmt::q2_0) && tile_bytes(fmt::q2_0) == int64_t(gu_threads) * 72,
+              "Q2_0 tile bytes: 64 rows of D weights at GGUF's 18 bytes a 64");
+static_assert(dmin_off(fmt::q5_k) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::q5_k), "Q5_K tile bytes");
 
 // routed format f's family body's smallest B (its codec's body_b; 0: no family body, so no lanes), for the host's
 // checks: one switch over the codecs

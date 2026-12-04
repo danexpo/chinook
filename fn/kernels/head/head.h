@@ -61,7 +61,7 @@ namespace fn::head {
 constexpr int32_t max_rows = 5; // SP2: the five-row verification pass
 constexpr int32_t n_vocab = 248320;      // output.weight rows
 constexpr int32_t n_vocab_card = 124160; // a card's shard
-constexpr int32_t k_in = 2560;           // the mixed row
+constexpr int32_t k_in = 2048;           // the mixed row
 constexpr int32_t no_token = -1;         // an all-NaN row's token
 constexpr int32_t n_draft_vocab = 65536; // the draft's vocabulary subset (DR1)
 constexpr int32_t n_draft_card = n_draft_vocab / 2;

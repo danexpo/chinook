@@ -62,7 +62,7 @@ bool table::reserve(int32_t layer, int32_t s) {
 
 bool table::start(int32_t i, int32_t key) {
     rec & x = r_[size_t(i)];
-    if (x.st != state::empty || key < 0 || key / 512 != x.layer || in_flight(key)) {
+    if (x.st != state::empty || key < 0 || key / fn::n_expert != x.layer || in_flight(key)) {
         return false;
     }
     x.key = key;

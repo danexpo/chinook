@@ -35,7 +35,7 @@ template <int C> constexpr int32_t glu_codes_c = glu_slots_c<C> * n_ff_card;
 template <int C> constexpr int32_t glu_scales_c = glu_slots_c<C> * n_group * 8;
 
 static_assert(n_used * max_rows == max_slots, "slots are the routed pairs at the largest B");
-static_assert(n_ff_card == 320 && D == 2560 && n_expert == 512, "the shapes this file's layouts are written for");
+static_assert(n_ff_card == 256 && D == 2048 && n_expert == 256, "the shapes this file's layouts are written for");
 
 // ---- gate/up packed layout -------------------------------------------------------------------------------------
 // One tile per (expert, group g): rows r = 0..31 are gate channels 32g + r, rows 32..63 up channels 32g + r - 32, all
@@ -75,7 +75,7 @@ constexpr int32_t kvalues_off = 17408;
 //   Q8_0 (DR1): chunks [j5][c][n] 16 B (c = 0..3: block 2 j5 + c / 2's int8 weights 16 (c & 1) ..), then d as IQ4_NL
 //   Q5_1 (ME1): chunks as IQ4_NL (block j10's qs: byte t = weight t (low) and t + 16 (high)), then [j5][n] of 16 B:
 //               the two blocks' qh words, then FP16 d0, m0, d1, m1
-constexpr int32_t n_item_k = 5;
+constexpr int32_t n_item_k = n_ff_card / 64;
 
 __host__ __device__ constexpr int32_t down_chunks(fmt f) {
     return f == fmt::q2_0 ? 1 : f == fmt::q8_0 ? 4 : 2;
@@ -255,6 +255,7 @@ bool gate_up_lanes_iq3(fmt                        f,
 // lanes launch (B = 2-5); the caller checked the arguments
 bool gate_up_body_q4_k(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 bool gate_up_body_q5_k(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
+bool gate_up_body_q8_0(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 bool gate_up_lanes_q4_k(fmt                        f,
                         fn::dense::fmt             fg,
                         fn::dense::fmt             fu,
@@ -263,6 +264,13 @@ bool gate_up_lanes_q4_k(fmt                        f,
                         const gate_up_lanes_args & a,
                         cudaStream_t               st);
 bool gate_up_lanes_q5_k(fmt                        f,
+                        fn::dense::fmt             fg,
+                        fn::dense::fmt             fu,
+                        int32_t                    lanes,
+                        int32_t                    rows,
+                        const gate_up_lanes_args & a,
+                        cudaStream_t               st);
+bool gate_up_lanes_q8_0(fmt                        f,
                         fn::dense::fmt             fg,
                         fn::dense::fmt             fu,
                         int32_t                    lanes,

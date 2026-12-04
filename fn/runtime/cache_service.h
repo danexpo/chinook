@@ -90,8 +90,8 @@ class window_service final : public svc::work {
     void test_gpu_all(bool on) { gpu_all_.store(on); }
     // TEST (--me9-check): layer's last window's row-0 experts (the host copy of its routing; the service idle)
     void test_routed(int32_t layer, int32_t * ids10) const {
-        for (int32_t i = 0; i < 10; ++i) {
-            ids10[i] = ids_h_[layer * max_b * 10 + i];
+        for (int32_t i = 0; i < fn::n_expert_used; ++i) {
+            ids10[i] = ids_h_[layer * max_b * fn::n_expert_used + i];
         }
     }
     // ME4: the CPU jobs read the residency's native views (on: only when it has them ready) or the reference path's
@@ -140,7 +140,7 @@ class window_service final : public svc::work {
         int64_t lane_bytes = 0; // ME5 rider: its lane and admission copies' bytes, every device
     };
     // a replay's flag waits' globaltimer pairs in mapped host memory, per device [layer][parity][flag][2]
-    static constexpr int32_t wt_n = 48 * 2 * 2 * 2;
+    static constexpr int32_t wt_n = fn::n_layer * 2 * 2 * 2;
     static int32_t wt_flag(int32_t layer, int32_t par, int32_t f) { return ((layer * 2 + par) * 2 + f) * 2; }
     void plan(int32_t layer, int32_t rows);
     bool write_flags(const svc::job & j, int32_t which, std::string & err); // which: 0 gate/up, 1 down, 2 both

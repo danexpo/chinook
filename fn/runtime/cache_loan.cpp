@@ -59,7 +59,7 @@ bool prompt_loan::init(const cache::devices & dv, residency & r, svc::loop & lp,
     o_ = o;
     const auto vp = [](auto ** p) { return reinterpret_cast<void **>(p); };
     const size_t ptab_bytes = size_t(dv.parts) * n_ex * sizeof(void *);
-    if (!own_.halloc(size_t(cache::max_prompt_rows) * 10 * 4, vp(&pids_h_), false, err)) {
+    if (!own_.halloc(size_t(cache::max_prompt_rows) * fn::n_expert_used * 4, vp(&pids_h_), false, err)) {
         return false;
     }
     for (int32_t d = 0; d < dv.nd; ++d) {
@@ -771,7 +771,7 @@ bool prompt_loan::prompt_layer(int32_t layer, int32_t rows, const int32_t * ids,
             }
             const cache::clk::time_point t0 = cache::clk::now();
             if (!dv.set(0, err) ||
-                !cuda_ok(cudaMemcpyAsync(pids_h_, ids, size_t(rows) * 10 * 4, cudaMemcpyDeviceToHost,
+                !cuda_ok(cudaMemcpyAsync(pids_h_, ids, size_t(rows) * fn::n_expert_used * 4, cudaMemcpyDeviceToHost,
                                          static_cast<cudaStream_t>(stream[0])),
                          "prompt ids", err) ||
                 !cuda_ok(cudaEventRecord(static_cast<cudaEvent_t>(ev_route_), static_cast<cudaStream_t>(stream[0])),
@@ -781,7 +781,7 @@ bool prompt_loan::prompt_layer(int32_t layer, int32_t rows, const int32_t * ids,
             }
             n_.prompt_wait_s += cache::since(t0);
             int32_t counts[n_ex] = {};
-            for (int32_t q = 0; q < rows * 10; ++q) {
+            for (int32_t q = 0; q < rows * fn::n_expert_used; ++q) {
                 if (pids_h_[q] >= 0 && pids_h_[q] < n_ex) {
                     ++counts[pids_h_[q]];
                 }
@@ -808,7 +808,7 @@ bool prompt_loan::prompt_layer(int32_t layer, int32_t rows, const int32_t * ids,
         // the chunk's routing (one half), then only its experts
         const cache::clk::time_point t0 = cache::clk::now();
         if (!dv.set(0, err) ||
-            !cuda_ok(cudaMemcpyAsync(pids_h_, ids, size_t(rows) * 10 * 4, cudaMemcpyDeviceToHost,
+            !cuda_ok(cudaMemcpyAsync(pids_h_, ids, size_t(rows) * fn::n_expert_used * 4, cudaMemcpyDeviceToHost,
                                      static_cast<cudaStream_t>(stream[0])),
                      "prompt ids", err) ||
             !cuda_ok(cudaEventRecord(static_cast<cudaEvent_t>(ev_route_), static_cast<cudaStream_t>(stream[0])),
@@ -818,7 +818,7 @@ bool prompt_loan::prompt_layer(int32_t layer, int32_t rows, const int32_t * ids,
         }
         n_.prompt_wait_s += cache::since(t0);
         uint8_t used[n_ex] = {};
-        for (int32_t p = 0; p < rows * 10; ++p) {
+        for (int32_t p = 0; p < rows * fn::n_expert_used; ++p) {
             if (pids_h_[p] >= 0 && pids_h_[p] < n_ex) {
                 used[pids_h_[p]] = 1;
             }
@@ -894,7 +894,7 @@ bool prompt_loan::ring_plan(int32_t layer, int32_t rows, const int32_t * counts,
                 rg.pairs += cpu != nullptr && cpu[e] != 0 ? 0 : counts[e];
             }
         } else {
-            rg.pairs = int64_t(10) * rows; // a bound: the half's pairs
+            rg.pairs = int64_t(fn::n_expert_used) * rows; // a bound: the half's pairs
         }
         L.g.push_back(rg);
     }

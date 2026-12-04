@@ -56,8 +56,8 @@
 
 namespace fn::ple {
 
-constexpr int32_t n_in = 2560;  // e, the 16 gathered rows of 160
-constexpr int32_t n_own = 1280; // features a card owns per stream
+constexpr int32_t n_in = 2048;  // e, the 16 gathered rows of 160
+constexpr int32_t n_own = 1024; // features a card owns per stream
 constexpr int32_t n_stream = 4;
 constexpr int32_t n_channel = n_stream * n_own; // 5,120 card channels
 constexpr int32_t n_tap = 4;                    // ple.conv_kernel

@@ -19,8 +19,8 @@ namespace fn::experts {
 namespace {
 
 // ---- down -------------------------------------------------------------------------------------------------------
-constexpr int32_t max_rows_block = 36; // ceil(2560 / 72)
-constexpr int32_t dn_threads = 544;    // 17 warps: three groups of 5 R <= 180 item threads (XB4)
+constexpr int32_t max_rows_block = (D + n_sm - 1) / n_sm; // ceil(2048 / 72) = 29
+constexpr int32_t dn_threads = 352;    // 11 warps: three groups of 4 R <= 116 item threads
 // TTTS3: each format's walk, threads and depth are its codec's (codec.cuh dn_codec)
 constexpr int32_t dn_threads_strided = 512;
 
@@ -30,14 +30,14 @@ template <int C> struct dn_smem {
     uint8_t raw[glu_codes_c<C> + glu_scales_c<C>]; // the GLU slots as gate_up wrote them, staged once (R3): codes,
                                                    // then {d, s}
     uint8_t act[gs * act_stride];
-    float da[gs][10];
-    int32_t asum[gs][10];
+    float da[gs][n_group];
+    int32_t asum[gs][n_group];
     float part[gs][n_item_k][max_rows_block];
     float wts[meta_c<C>::slots]; // the router weights [B][10], read in the final sum
     float sg[C];                 // the shared expert's weights [B]
     meta_c<C> m;
 };
-static_assert(sizeof(dn_smem<4>) == 68416 && sizeof(dn_smem<5>) <= 96 * 1024, "down's shared memory [C]");
+static_assert(sizeof(dn_smem<4>) <= 96 * 1024 && sizeof(dn_smem<5>) <= 96 * 1024, "down's shared memory [C]");
 
 // 16 int8 codes of a half run, transposed for Q2_0's 2-bit fields: word s holds elements s, s + 4, s + 8, s + 12
 __device__ __forceinline__ uint4 transpose16(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
@@ -427,9 +427,9 @@ __global__ void __launch_bounds__(NT, 1) down_kernel(down_args a) {
     // convert the staged slots (the routed pairs, then the shared rows): thread t < 10 x slots takes run t % 10 of slot
     // t / 10 (codes t x 32 bytes in: slots are 320 codes); a quarter-warp's 16-byte reads are 32 bytes apart, two-way
     // conflicts, once a launch. Q2_0 weights read their codes transposed: the slot's expert's format decides.
-    for (int32_t t = tid; t < (m.n_slots + B) * 10; t += NT) {
-        const int32_t slot = t / 10;
-        const int32_t blk = t - slot * 10;
+    for (int32_t t = tid; t < (m.n_slots + B) * n_group; t += NT) {
+        const int32_t slot = t / n_group;
+        const int32_t blk = t - slot * n_group;
         const uint4 * src = reinterpret_cast<const uint4 *>(s.raw + t * 32);
         const uint4 c0 = src[0], c1 = src[1];
         const uint32_t qw[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
@@ -502,9 +502,9 @@ __device__ __forceinline__ void stage_lane_slots(dn_smem<C> & s,
         }
     }
     __syncthreads();
-    for (int32_t t = tid; t < (m.n_slots + B) * 10; t += NT) {
-        const int32_t  slot = t / 10;
-        const int32_t  blk  = t - slot * 10;
+    for (int32_t t = tid; t < (m.n_slots + B) * n_group; t += NT) {
+        const int32_t  slot = t / n_group;
+        const int32_t  blk  = t - slot * n_group;
         const uint4 *  src  = reinterpret_cast<const uint4 *>(s.raw + t * 32);
         const uint4    c0 = src[0], c1 = src[1];
         const uint32_t qw[8] = { c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w };
@@ -885,7 +885,7 @@ const char * fmt_name(fmt f) {
 void workspace_offsets(size_t (&off)[n_ws + 1]) {
     const size_t b = max_rows;
     const size_t bytes[n_ws] = {b * x_codes,       b * x_scales, size_t(glu_codes), size_t(glu_scales),
-                                b * 10 * 4,        b * 10 * 4,   b * 2560 * 4,      4,
+                                b * n_used * 4,    b * n_used * 4, b * D * 4,       4,
                                 size_t(meta_bytes)};
     off[0] = 0;
     for (int32_t i = 0; i < n_ws; ++i) {
@@ -944,7 +944,7 @@ bool grid_table(const void * const src[6], const size_t src_bytes[6], uint8_t * 
 bool pack_gate_up(fmt f, const uint8_t * gate, const uint8_t * up, size_t row_bytes, uint8_t * dst) {
     const gu_layout L = gu_layout_k(f);
     const int32_t bb = gguf_block_bytes(f);
-    if (L.block_bytes == 0 || gate == nullptr || up == nullptr || dst == nullptr || row_bytes < size_t(10) * bb) {
+    if (L.block_bytes == 0 || gate == nullptr || up == nullptr || dst == nullptr || row_bytes < size_t(n_sub / 8) * bb) {
         return false;
     }
     const int64_t T = tile_bytes(f);
@@ -1254,6 +1254,8 @@ bool gate_up_lanes(fmt                        f,
             return detail::gate_up_lanes_q4_k(f, fg, fu, lanes, rows, a, st);
         case fmt::q5_k:
             return detail::gate_up_lanes_q5_k(f, fg, fu, lanes, rows, a, st);
+        case fmt::q8_0:
+            return detail::gate_up_lanes_q8_0(f, fg, fu, lanes, rows, a, st);
         default:
             return detail::gate_up_lanes_iq2(f, fg, fu, lanes, rows, a, st);
     }

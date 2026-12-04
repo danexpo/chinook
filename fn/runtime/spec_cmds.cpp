@@ -222,7 +222,7 @@ bool snapshot(rt::target & t, md::model & m, state_hash & s) {
             return false;
         }
         s.h[8] = hash_bytes(s.h[8] ^ uint64_t(c), u.data(), u.size() * 2);
-        if (!get(f, d.carry_prev, size_t(4) * 1280)) {
+        if (!get(f, d.carry_prev, size_t(4) * fn::hc::n_own)) {
             return false;
         }
         s.h[9] = hash_bytes(s.h[9] ^ uint64_t(c), f.data(), f.size() * 4);
@@ -2520,8 +2520,8 @@ bool ab_capture(rt::engine & e, ab_rows & x) {
     for (int32_t c = 0; c < 2; ++c) {
         if (!cuda_ok(cudaSetDevice(m.device[c]), "device") ||
             !get(x.logits[c], static_cast<const float *>(t.card(c).logits), rows * VC) ||
-            !get(x.carry[c], static_cast<const float *>(t.card(c).carry), rows * 4 * 1280) ||
-            !get(x.draft_carry[c], static_cast<const float *>(t.draft(c).carry_prev), size_t(4) * 1280)) {
+            !get(x.carry[c], static_cast<const float *>(t.card(c).carry), rows * 4 * fn::hc::n_own) ||
+            !get(x.draft_carry[c], static_cast<const float *>(t.draft(c).carry_prev), size_t(4) * fn::hc::n_own)) {
             return false;
         }
     }

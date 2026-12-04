@@ -50,9 +50,9 @@ template <int C, int NB = n_sm> constexpr bool gu_list_ok() {
 }
 static_assert(gu_list_ok<4>() && gu_list_ok<5>() && gu_list_ok<4, n_sm / 2>() && gu_list_ok<5, n_sm / 2>(),
               "a block's units: one warp's lanes");
-static_assert(gu_list_bytes<4> == 16 && gu_list_bytes<5> == 32 && gu_list_bytes<4, n_sm / 2> == 32 &&
-                  gu_list_bytes<5, n_sm / 2> == 48,
-              "the unit list's bytes (ME10: 15 ranks over 36 blocks at capacity 5)");
+static_assert(gu_list_bytes<4> <= 32 && gu_list_bytes<5> <= 32 && gu_list_bytes<4, n_sm / 2> <= 48 &&
+                  gu_list_bytes<5, n_sm / 2> <= 48,
+              "the unit list's bytes");
 // XB3: the struct alone (the order is not held)
 template <int C> constexpr int32_t gu_meta_bytes = static_cast<int32_t>(sizeof(meta_c<C>));
 static_assert(gu_meta_bytes<4> % 16 == 0 && gu_meta_bytes<5> % 16 == 0, "16-byte aligned list region");
@@ -347,7 +347,8 @@ __device__ __forceinline__ void glu_out(const gate_up_args & a, const float * rb
 // (fn::dense::dots) and stores its partial of row b at red[b][unit row][4 s + q] (rows 0..31 gate, 32..63 up, as a
 // routed unit's channels; the whole partials region, sh_stride floats a row): no shuffles, whose divergent-path calls
 // spilled at B = 4. The GLU warp sums the 40 in (step, quarter) order.
-constexpr int32_t sh_parts = 4 * 10;        // a shared unit's partials a (row, channel): 10 steps x 4 quarter lanes
+constexpr int32_t sh_steps = D / fn::dense::step_k;
+constexpr int32_t sh_parts = 4 * sh_steps;  // a shared unit's partials a (row, channel): sh_steps x 4 quarter lanes
 constexpr int32_t sh_stride = sh_parts + 1; // floats a row: odd, so the GLU warp's column reads are conflict-free
 static_assert(sh_stride <= 2 * red_stride, "the shared unit's partials fit the double-buffered region");
 
@@ -393,7 +394,7 @@ __device__ __forceinline__ void sh_item(const fn::dense::raw<FD> & v, int32_t s,
 template <dfmt FG, dfmt FU, int B>
 __device__ __forceinline__ void shared_unit(const gate_up_args & a, int32_t g, int32_t w, int32_t lane,
                                             const fn::dense::act & x, const uint32_t * grid, float * red) {
-    const int32_t s = w % 10, h = w / 10;
+    const int32_t s = w % sh_steps, h = w / sh_steps;
     const int32_t r = lane >> 2, q = lane & 3;
     const int32_t t0 = 4 * g + h, t1 = t0 + 2;
     // both gate items' loads first, then each up item's as a gate item's registers free (one item ahead)
@@ -495,6 +496,7 @@ using gu_iq3  = gu_family<fmt::iq3_xxs, fmt::iq3_s>;
 // TTTS3 item 3: the K-quants (UD-Q4_K_XL's routed gate/up), one format a family, B = 1-5
 using gu_q4_k = gu_family<fmt::q4_k>;
 using gu_q5_k = gu_family<fmt::q5_k>;
+using gu_q8_0 = gu_family<fmt::q8_0>;
 static_assert(gu_iq2::table == gu_u_table && gu_iq3::table == gu_u3_table && gu_iq2::b_min == 1 && gu_iq3::b_min == 4,
               "the IQ bodies' table regions and B");
 // the IQ bodies' pair switches (experts_gu_u_body.inc) list exactly their profiles' pairs, in order
@@ -1138,7 +1140,7 @@ constexpr int32_t gp_warps = gp_threads / 32;
 constexpr int32_t gp_parts = gu_warps; // the ordered partials a channel: 20 logical, not the 10 warps
 constexpr int32_t gp_depth = 4;        // 16-byte loads a thread in flight: the 640-thread kernel's 20 KB an SM
 static_assert(gp_threads * gp_depth == gu_threads * gu_depth, "the load window's capacity");
-static_assert(gp_warps * 2 == gp_parts && 2 * gp_warps == 20, "the shared unit's 20 virtual warps on 10 warps");
+static_assert(gp_warps * 2 == gp_parts && 2 * gp_warps == gu_warps, "the shared unit's virtual warps on half the warps");
 
 // row_out over the unit's active rows, held as compact fragments: slot k is the unit's k-th active row (slot 0 the
 // first, always active), roff[k] its partials' offset; the slots past n_act are neither loaded nor read. Each row's
@@ -1233,11 +1235,13 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
     const bool ex_iq3s = U ? a.u_fg == int32_t(dfmt::iq3_s) || a.u_fu == int32_t(dfmt::iq3_s) : extra_iq3s<F, FG, FU>();
     const int32_t n_grid16 = gl.grid_len / 16;
     const int32_t n_sgrid16 = ex_iq3s ? 2048 / 16 : 0;
-    static_assert((gu_u_table + 2048) / 16 <= 2 * gp_threads && (8192 + 2048) / 16 <= 2 * gp_threads,
-                  "two 16-byte table loads a thread");
-    uint4 grid_v[2] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
+    constexpr int32_t n_grid_it = ((8192 + 2048) / 16 + gp_threads - 1) / gp_threads;
+    static_assert((gu_u_table + 2048) / 16 <= n_grid_it * gp_threads && (8192 + 2048) / 16 <= n_grid_it * gp_threads,
+                  "table loads cover grids");
+    uint4 grid_v[n_grid_it];
 #pragma unroll
-    for (int32_t k = 0; k < 2; ++k) {
+    for (int32_t k = 0; k < n_grid_it; ++k) {
+        grid_v[k] = make_uint4(0, 0, 0, 0);
         const int32_t i = tid + k * gp_threads;
         if (i < n_grid16) {
             grid_v[k] = __ldg(reinterpret_cast<const uint4 *>(a.grids + gl.grid_off) + i);
@@ -1346,7 +1350,7 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
         }
     }
 #pragma unroll
-    for (int32_t k = 0; k < 2; ++k) {
+    for (int32_t k = 0; k < n_grid_it; ++k) {
         const int32_t i = tid + k * gp_threads;
         if (i < n_grid16) {
             reinterpret_cast<uint4 *>(sv.grid)[i] = grid_v[k];

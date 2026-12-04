@@ -115,7 +115,26 @@ template <bool X, fmt F> __global__ void __launch_bounds__(nt_threads, 1) ep_gat
             const auto step = [&](auto tile, int32_t j) {
                 constexpr int32_t T = decltype(tile)::value; // j & 3
                 constexpr int32_t P = T & 1;                 // the raw slot
-                if constexpr (is_kq(F)) {
+                if constexpr (F == fmt::q8_0) {
+                    if (j + 2 < n_steps) {
+                        x_stage(x_load(j + 2), srow_a + ((T + 2) & 3) * a_tile);
+                    }
+                    const a_rows ar = {arow.even + T * a_tile, arow.odd + T * a_tile};
+                    mma_chunk<NT>(acc, q8_chunk(raw[P], 0), ar, 0);
+                    mma_chunk<NT>(acc, q8_chunk(raw[P], 1), ar, 1);
+                    if (j + 1 < n_steps) {
+                        const int4 o = ld_ofs(ofs + 16 * tid);
+                        raw[P ^ 1] = raw_load<F>(wb, o, j + 1);
+                        if (j + 2 < n_steps) {
+                            raw_prefetch<F>(wb, o, j + 2);
+                        }
+                    }
+                    mma_chunk<NT>(acc, q8_chunk(raw[P], 2), ar, 2);
+                    mma_chunk<NT>(acc, q8_chunk(raw[P], 3), ar, 3);
+                    if constexpr ((T & 1) != 0) {
+                        __syncthreads();
+                    }
+                } else if constexpr (is_kq(F)) {
                     // ME1: the next sub-block is loaded once chunks 0 and 2 have consumed words x, y of this one (both
                     // slots whole spill at 96 registers); chunks in the order 0, 2, 1, 3
                     if (j + 2 < n_steps) {
@@ -672,11 +691,11 @@ size_t ep_workspace_bytes(int32_t rows) {
     if (rows < 1 || rows > ep_max_rows) {
         return 0;
     }
-    const size_t r = rows, pairs = r * 10;
+    const size_t r = rows, pairs = r * n_used;
     const size_t bytes[] = {
-        pairs * 4,    513 * 4,         pairs * 4,     pairs * 4, size_t(ep_max_tasks) * 16, 8 * 4, // ids, the route
-        r * D * 2,    pairs * 320 * 2, pairs * D * 4, pairs * 4,                                   // x, glu, part, wts
-        r * 2560 * 4, r * 2560 * 4,                                                                // out, shared
+        pairs * 4, (n_expert + 1) * 4, pairs * 4, pairs * 4, size_t(ep_max_tasks) * 16, 8 * 4, // ids, the route
+        r * D * 2, pairs * n_ff_card * 2, pairs * D * 4, pairs * 4,                            // x, glu, part, wts
+        r * D * 4, r * D * 4,                                                                  // out, shared
     };
     size_t total = 0;
     for (const size_t n : bytes) {
@@ -690,7 +709,9 @@ int32_t ep_task_rows(fmt gate_up) {
 }
 
 // ME4: each expert's first task by a binary search of ep_group's tasks (sorted by expert); off[n_expert] the count
-__global__ void __launch_bounds__(544)
+constexpr int32_t ep_off_threads = ((n_expert + 32) / 32) * 32;
+
+__global__ void __launch_bounds__(ep_off_threads)
     ep_task_off_kernel(const int32_t * tasks, const int32_t * counters, int32_t * off) {
     const int32_t e = static_cast<int32_t>(threadIdx.x);
     if (e > n_expert) {
@@ -712,7 +733,7 @@ bool ep_task_offsets(const ep_route & r, int32_t * task_off, void * stream) {
     if (!route_ok(r) || !aligned4(task_off) || stream == nullptr) {
         return false;
     }
-    ep_task_off_kernel<<<1, 544, 0, static_cast<cudaStream_t>(stream)>>>(r.tasks, r.counters, task_off);
+    ep_task_off_kernel<<<1, ep_off_threads, 0, static_cast<cudaStream_t>(stream)>>>(r.tasks, r.counters, task_off);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
@@ -757,6 +778,8 @@ bool ep_gate_up(fmt f, int32_t rows, const ep_gate_up_args & a, void * stream) {
             return launch_gate_up<fmt::q4_k>(a, st);
         case fmt::q5_k:
             return launch_gate_up<fmt::q5_k>(a, st);
+        case fmt::q8_0:
+            return launch_gate_up<fmt::q8_0>(a, st);
         default:
             return false;
     }

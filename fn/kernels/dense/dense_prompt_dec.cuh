@@ -17,8 +17,8 @@ namespace fn::dense::pdc {
 
 constexpr int32_t dp2_stage = 128;   // K a stage (two quarters of a 256-weight step)
 constexpr int32_t ex1_stage = 64;    // K a stage of EX1's down layout (one Q2_0 block, two IQ4_NL blocks)
-constexpr int32_t ex1_n     = 2560;  // the shared down's outputs a card
-constexpr int32_t ex1_k     = 320;   // its inputs (the card's channels)
+constexpr int32_t ex1_n     = 2048;  // the shared down's outputs a card
+constexpr int32_t ex1_k     = 256;   // its inputs (the card's channels)
 
 // ---- small helpers -----------------------------------------------------------------------------------------------
 
@@ -139,7 +139,7 @@ __device__ __forceinline__ void ex1_stage_codes(const uint8_t * w,
                                                 const uint4 &   kv,
                                                 quarter_codes & o) {
     if constexpr (F == fmt::iq4_nl) {
-        constexpr int64_t d_plane = int64_t(10) * ex1_n * 16;
+        constexpr int64_t d_plane = int64_t(ex1_k / 32) * ex1_n * 16;
         const uint32_t    dd = __ldg(reinterpret_cast<const uint32_t *>(w + d_plane + (int64_t(s) * ex1_n + n) * 4));
 #pragma unroll
         for (int32_t bb = 0; bb < 2; ++bb) {
@@ -157,7 +157,7 @@ __device__ __forceinline__ void ex1_stage_codes(const uint8_t * w,
     } else if constexpr (F == fmt::q8_0) {
         // pack_down's Q8_0 (DR1): stage s's four 16-weight chunks at ((4 s + c) D + n) 16 in K order, the two blocks'
         // FP16 scales at the d plane's (s D + n) 4; signed codes biased by 128
-        constexpr int64_t d_plane = int64_t(20) * ex1_n * 16;
+        constexpr int64_t d_plane = int64_t(ex1_k / 16) * ex1_n * 16;
         const uint32_t    dd = __ldg(reinterpret_cast<const uint32_t *>(w + d_plane + (int64_t(s) * ex1_n + n) * 4));
 #pragma unroll
         for (int32_t c = 0; c < 4; ++c) {
@@ -174,7 +174,7 @@ __device__ __forceinline__ void ex1_stage_codes(const uint8_t * w,
         }
     } else {
         static_assert(F == fmt::q2_0, "EX1 down: IQ4_NL, Q8_0 or Q2_0");
-        constexpr int64_t d_plane = int64_t(5) * ex1_n * 16;
+        constexpr int64_t d_plane = int64_t(ex1_k / 64) * ex1_n * 16;
         const uint4       qs      = __ldg(reinterpret_cast<const uint4 *>(w + (int64_t(s) * ex1_n + n) * 16));
         const float       d       = __half2float(__ushort_as_half(
             __ldg(reinterpret_cast<const unsigned short *>(w + d_plane + (int64_t(s) * ex1_n + n) * 2))));

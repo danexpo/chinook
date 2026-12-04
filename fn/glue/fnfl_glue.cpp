@@ -3,6 +3,7 @@
 
 #include "fn/borrowed/gguf_meta.h"
 #include "fn/fnfl.h"
+#include "fn/kernels/qsa/qsa.h"
 #include "fn/loader/run_load.h"
 #include "fn/model/kv_pool.h"
 #include "fn/model/model.h"
@@ -110,7 +111,6 @@ static std::string check_shapes(const fnfl_gguf_meta & m) {
         int64_t want;
     };
     const key keys[] = {
-        {"block_count", m.n_layer, fn::n_layer},
         {"embedding_length", m.n_embd, fn::n_embd},
         {"context_length", m.n_ctx_train, fn::n_ctx_train},
         {"attention.head_count", m.n_head, fn::n_head},
@@ -120,6 +120,10 @@ static std::string check_shapes(const fnfl_gguf_meta & m) {
     };
     if (m.arch != fn::arch) {
         return "FNFL serves " + std::string(fn::arch) + " only; this GGUF is '" + m.arch + "'";
+    }
+    if (m.n_layer != fn::n_layer && m.n_layer != fn::n_layer + 1) {
+        return std::string("GGUF key ") + fn::arch + ".block_count is " + std::to_string(m.n_layer) +
+               ", FNFL is built for " + std::to_string(fn::n_layer) + " (or " + std::to_string(fn::n_layer + 1) + " with MTP)";
     }
     for (const auto & k : keys) {
         if (k.got != k.want) {
@@ -356,8 +360,9 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
 
     // one slot: the context, at most the training context. MU1: with more slots no split: the context is the shared
     // KV pool's cells and every slot's logical context, so a lone user has all of it
-    const int32_t n_ctx = params.n_ctx > 0 ? params.n_ctx : meta.n_ctx_train;
-    meta.n_ctx_slot = std::min(n_ctx, meta.n_ctx_train);
+    const int32_t max_slot_ctx = std::min(meta.n_ctx_train, fn::qsa::max_cells);
+    const int32_t n_ctx = params.n_ctx > 0 ? params.n_ctx : max_slot_ctx;
+    meta.n_ctx_slot = std::min(n_ctx, max_slot_ctx);
     meta.n_slots = params.n_parallel;
     if (params.n_parallel > 1 && !cached_cfg && meta.n_ctx_slot % fn::model::kv_page_cells != 0) {
         err = "FNFL with more than one slot (MU1) needs a context (-c) that is a multiple of " +

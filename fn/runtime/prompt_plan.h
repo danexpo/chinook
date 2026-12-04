@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fn/model/shapes.h"
+
 // ME4: the prompt policy's host planning model: no CUDA, no model, no route of a layer before that layer has computed
 // it. One calculation for a prompt part [from, to): its path (known-token windows, or bulk chunks), the chunks and
 // their halves (moved here from prefill.cpp unchanged), the arena layout and the bytes the prompt writes in the lent
@@ -117,9 +119,9 @@ inline bool checkpoint_due(int64_t pos, int64_t prompt_end) {
 
 namespace pplan {
 
-constexpr int32_t n_used = 10;      // routed experts a row
-constexpr int32_t task_pairs = 40;  // the prompt expert kernels' task (ep_task_rows)
-constexpr int32_t pf_row_bytes = 2560 * 4; // a PF1 staging row (F32 PLE input)
+constexpr int32_t n_used = fn::n_expert_used; // routed experts a row
+constexpr int32_t task_pairs = 40;            // the prompt expert kernels' task (ep_task_rows)
+constexpr int32_t pf_row_bytes = fn::n_embd * 4; // a PF1 staging row (F32 PLE input)
 constexpr int64_t align = 256;      // pool and slot alignment (every entry size is a multiple)
 // MX3: a run whose chunks are at most this many rows takes the small ring (ring_for)
 constexpr int32_t small_ring_rows = 512;
@@ -135,7 +137,7 @@ struct options {
     int32_t cover_pm = 875;                  // ME4: stream ahead once a layer routes this per mille of its nonresident
     int32_t lend_pct = 85, min_keep = 128;   // the loan's cap and the slots never lent
     int32_t split_rows = pf_cached_split_rows; // MX3: the one-half bound (ME3's policy: pf_split_rows)
-    int64_t table_bytes = 4 * 512 * 8;         // MX3: a ring entry's table (one device: four parts of 512 pointers)
+    int64_t table_bytes = 4 * fn::n_expert * 8; // MX3: a ring entry's table
     // ME3's policy (the comparison's base): a one-half chunk of at most routed_rows rows stages its routed experts in
     // the parity buffers, any other streams whole layers; the staging need is ME3's fixed point; the last chunk stages
     // layer 0 again after its layer 47 when it streamed
@@ -154,7 +156,7 @@ struct pool {
     std::vector<int32_t> resident;     // per layer: residents anywhere in the pool before the loan
     std::vector<int64_t> dentry;       // per layer: one expert's bytes on this device
     int64_t n_slots = 0;
-    int32_t n_ex = 512;
+    int32_t n_ex = fn::n_expert;
 };
 
 // the arena's bytes for chunks of at most rc rows in halves of at most rh (prompt_arena_bytes); MX6: per logical card

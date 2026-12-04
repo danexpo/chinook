@@ -28,7 +28,7 @@ bool window_service::init(const cache::devices & dv, residency & r, const prompt
     const size_t ext_bytes = size_t(max_u) * D * 4;
     if (!own_.halloc(size_t(fn::n_layer) * max_b * D, vp(&x_codes_h_), false, err) ||
         !own_.halloc(size_t(fn::n_layer) * max_b * (D / 32) * 2 * 4, vp(&x_scales_h_), false, err) ||
-        !own_.halloc(size_t(fn::n_layer) * max_b * 10 * 4, vp(&ids_h_), false, err) ||
+        !own_.halloc(size_t(fn::n_layer) * max_b * fn::n_expert_used * 4, vp(&ids_h_), false, err) ||
         !own_.halloc(ext_bytes, vp(&ds_h_), false, err) ||
         !own_.halloc(size_t(max_b) * fn::experts::cpu::n_q8k * sizeof(fn::experts::cpu::block_q8_k), vp(&act_), false,
                      err) ||
@@ -201,10 +201,10 @@ bool window_service::set_mode(int32_t mode, std::string & err) {
 // of the misses (n_miss x num) >> 8 by the GPU lane and the rest by the CPU. ME5: the lane's are the misses serving the
 // most rows, ties to the later in route order (miss_split.h; the last n_gpu before ME5), in route order on the lane
 void window_service::plan(int32_t layer, int32_t rows) {
-    const int32_t * ids = ids_h_ + layer * max_b * 10;
+    const int32_t * ids = ids_h_ + layer * max_b * fn::n_expert_used;
     n_u_ = fn::experts::cpu::window_meta(ids, rows, e_, mask_, base_, n_slots_);
     bad_ids_ = false;
-    for (int32_t p = 0; p < rows * 10; ++p) {
+    for (int32_t p = 0; p < rows * fn::n_expert_used; ++p) {
         const bool ok = ids[p] >= 0 && ids[p] < n_ex;
         bad_ids_ = bad_ids_ || !ok;
         if (ok && mode_ == 0) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fn/model/shapes.h"
+
 // ME9 (retain useful expert copies): the admission records, CPU only, no device. Up to per_layer reserved slots a
 // target layer; a lane miss the GPU already copies lands in one of them instead of the scratch lane, and becomes
 // resident at the next publication boundary. This unit holds the records, their states and generations, and the two
@@ -21,7 +23,7 @@
 namespace fn::runtime::adm {
 
 constexpr int32_t per_layer = 3;
-constexpr int32_t n_layers = 48;
+constexpr int32_t n_layers = fn::n_layer;
 constexpr int32_t max_recs = n_layers * per_layer; // 144
 
 enum class state : uint8_t { none = 0, empty, copying, landed };

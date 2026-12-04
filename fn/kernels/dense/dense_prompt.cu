@@ -1017,7 +1017,7 @@ bool pd_check(const pd_args & a, int32_t & steps, int32_t & rb8) {
     } else {
         if ((a.f != fmt::iq4_nl && a.f != fmt::q2_0 && a.f != fmt::q8_0) || a.k != ex1_k || a.n != ex1_n ||
             a.x.k_split != a.k) {
-            return reject("EX1's down layout: IQ4_NL or Q2_0, K 320, N 2560");
+            return reject("EX1's down layout: IQ4_NL, Q2_0, or Q8_0, K 256, N 2048");
         }
         steps = a.k / ex1_stage;
         rb8   = 0;

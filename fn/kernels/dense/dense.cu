@@ -401,14 +401,16 @@ __device__ __forceinline__ void route_epilogue(const float * logits, const float
     float2 * cand = reinterpret_cast<float2 *>(e + route_experts);
     // the row's logits to shared memory, and their maximum
     const float4 * src = reinterpret_cast<const float4 *>(logits + w * route_experts);
-    float4 v[4];
+    constexpr int32_t load_it = route_experts / 128;
+    static_assert(load_it * 128 == route_experts, "route_experts is a multiple of 128");
+    float4 v[load_it];
 #pragma unroll
-    for (int32_t j = 0; j < 4; ++j) {
+    for (int32_t j = 0; j < load_it; ++j) {
         v[j] = __ldcg(src + lane + 32 * j);
     }
     float mx = -INFINITY;
 #pragma unroll
-    for (int32_t j = 0; j < 4; ++j) {
+    for (int32_t j = 0; j < load_it; ++j) {
         reinterpret_cast<float4 *>(e)[lane + 32 * j] = v[j];
         mx = fmaxf(mx, fmaxf(fmaxf(v[j].x, v[j].y), fmaxf(v[j].z, v[j].w)));
     }
@@ -2145,19 +2147,20 @@ __global__ void __launch_bounds__(n_threads, 1) joint_fs_kernel(const __grid_con
 // 72 blocks: row group g = block / 8 (groups 0..7 the logits' rows 64 g .. 64 g + 63, group 8 the shared gate's row)
 // and K slice ks = block % 8 (320 of 2,560). The block stages its slice of every activation row as FP16 hi and lo;
 // warp w takes m-tile w % 8 (8 weight rows) and K half w / 8 (160): per step of 32 K, quadpair p holds K 8p .. 8p + 7.
-constexpr int32_t rtc_k = 2560;                                            // the target's hidden size
+constexpr int32_t rtc_k = 2048;                                            // the target's hidden size
 constexpr int32_t rtc_slices = 8;                                          // K slices
-constexpr int32_t rtc_slice = rtc_k / rtc_slices;                          // 320
-constexpr int32_t rtc_half = rtc_slice / 2;                                // a warp's K
-constexpr int32_t rtc_groups = 9;                                          // row groups
+constexpr int32_t rtc_slice = rtc_k / rtc_slices;                          // 256
+constexpr int32_t rtc_half = rtc_slice / 2;                                // a warp's K (128)
+constexpr int32_t rtc_groups = route_experts / 64 + 1;                     // row groups (5)
+constexpr int32_t rtc_blocks = rtc_groups * rtc_slices;                    // 40 blocks
 constexpr int32_t rtc_cols = 24;                                           // activation rows padded to 8s at U = 4
-constexpr int32_t rtc_row_slots = rtc_groups * 64;                         // partial rows: 512 logits, the gate's 64
-constexpr int32_t rtc_part_floats = rtc_slices * rtc_cols * rtc_row_slots; // 110,592
-constexpr int32_t rtc_cnt_words = 16;                                      // 9 used
-constexpr int32_t rtc_hi_bytes = rtc_slice * 2;                            // a staged row's hi halves: 640
+constexpr int32_t rtc_row_slots = rtc_groups * 64;                         // partial rows: 256 logits, the gate's 64
+constexpr int32_t rtc_part_floats = rtc_slices * rtc_cols * rtc_row_slots;
+constexpr int32_t rtc_cnt_words = 16;
+constexpr int32_t rtc_hi_bytes = rtc_slice * 2;                            // a staged row's hi halves: 512
 constexpr int32_t rtc_stage = 2 * rtc_hi_bytes + 32; // a staged row: hi, lo, 32 bytes so a step's reads miss no bank
-static_assert(rtc_groups * rtc_slices == n_sm && route_experts == (rtc_groups - 1) * 64 &&
-                  rtc_half == 5 * 32 && rtc_cols >= lane_rows * max_lanes && fn::xchg::words_hmix % rtc_slice == 0 &&
+static_assert(rtc_blocks <= n_sm && route_experts == (rtc_groups - 1) * 64 &&
+                  rtc_half % 32 == 0 && rtc_cols >= lane_rows * max_lanes && fn::xchg::words_hmix % rtc_slice == 0 &&
                   fn::xchg::hmix_layout::width == rtc_k,
               "the tensor-core router's layout");
 
@@ -2314,7 +2317,7 @@ __global__ void __launch_bounds__(n_threads, 1) router_tc_kernel(const __grid_co
     __syncthreads();
     last = 0;
     if (tid == 0) {
-        last = atomicAdd(L.route_cnt, 1u) == static_cast<uint32_t>(n_sm) - 1 ? 1 : 0;
+        last = atomicAdd(L.route_cnt, 1u) == static_cast<uint32_t>(rtc_blocks) - 1 ? 1 : 0;
         if (last != 0) {
             __threadfence();
             *L.route_cnt = 0u;
@@ -3125,7 +3128,7 @@ template <int U, int LR> bool launch_router_tc(const joint_desc & J, cudaStream_
                                                  static_cast<int>(smem)) != cudaSuccess) {
         return false;
     }
-    router_tc_kernel<U, LR><<<n_sm, n_threads, smem, st>>>(J);
+    router_tc_kernel<U, LR><<<rtc_blocks, n_threads, smem, st>>>(J);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -3289,7 +3292,7 @@ bool product_joint(const product_args & a, const joint_args & j, void * stream) 
             lm.f != static_cast<int32_t>(fmt::bf16) || lm.m != route_experts ||
             gm.f != static_cast<int32_t>(fmt::bf16) || gm.m != 1 || lane_out || j.peer != nullptr ||
             !aligned(a.work, 16)) {
-            return reject("joint: the tensor-core router needs the BF16 logits [2560 -> 512] and gate [2560 -> 1], "
+            return reject("joint: the tensor-core router needs the BF16 logits [2048 -> 256] and gate [2048 -> 1], "
                           "no lane outputs, no peer and a 16-byte aligned region",
                           -1);
         }

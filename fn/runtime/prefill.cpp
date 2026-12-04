@@ -26,7 +26,7 @@ constexpr int64_t rec_set_bytes = model::gdn_record_bytes / 2;
 constexpr int64_t rec_step_bytes = model::gdn_record_step_bytes;
 constexpr int64_t conv_bytes = int64_t(model::gdn_conv_channels_card) * model::gdn_conv_history * 4;
 constexpr int64_t ple_hist_bytes = fn::ple::hist_version_floats * 4;
-constexpr int64_t carry_bytes = int64_t(4) * 1280 * 4;
+constexpr int64_t carry_bytes = int64_t(4) * fn::hc::n_own * 4;
 static_assert(pf_chunk_rows == model::prefill_stage_rows, "a staging slot holds one chunk");
 static_assert(pf_chunk_rows == 2 * pf_half_rows && pf_chunk_rows <= pf_span, "FC-PF3's chunk and halves");
 static_assert(pf_split_rows <= pf_half_rows && pf_cached_split_rows <= pf_half_rows && pf_half_rows % 64 == 0,

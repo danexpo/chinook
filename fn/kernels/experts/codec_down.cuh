@@ -24,7 +24,7 @@ namespace {
 // down_kernel runs it on: strided (71b92a9's thread-strided walk at threads = 512) or the fixed walk at 544, with
 // depth items in flight a thread. transposed: the staged codes are read transposed (Q2_0's 2-bit fields); kvalues: the
 // item reads kvalues_iq4nl.
-constexpr int32_t act_stride = 336;  // bytes per staged slot: 320 + 16, 21 x 16 B (odd), so two slots never share a
+constexpr int32_t act_stride = n_ff_card + 16;  // bytes per staged slot: 256 + 16 = 272 (17 x 16 B, odd)
 
                                      // bank group in one 16-byte read
 
@@ -71,8 +71,8 @@ template <fmt F> struct dn_codec;
 // IQ4_NL (the deployed file's down): block j10's 16 nibble bytes a chunk, two blocks an item, FP16 d of both
 template <> struct dn_codec<fmt::iq4_nl> {
     static constexpr fmt     f      = fmt::iq4_nl;
-    static constexpr int32_t chunks = 2, d_bytes = 4, threads = 544, depth = 2;
-    static constexpr int64_t expert_bytes = 460800;
+    static constexpr int32_t chunks = 2, d_bytes = 4, threads = 352, depth = 2;
+    static constexpr int64_t expert_bytes = int64_t(n_item_k) * (chunks * 16 + d_bytes) * D;
     static constexpr bool    strided = false, transposed = false, kvalues = true;
     static constexpr bool    lanes = true;  // down_kernel_lanes takes it (down_lanes, down_lanes_send)
     using slot_t                   = dn_slot<f>;
@@ -124,8 +124,8 @@ template <> struct dn_codec<fmt::iq4_nl> {
 // loaded word)
 template <> struct dn_codec<fmt::q2_0> {
     static constexpr fmt     f      = fmt::q2_0;
-    static constexpr int32_t chunks = 1, d_bytes = 2, threads = 544, depth = 3;  // 540 x 3 x 18 B = 28 KB an SM
-    static constexpr int64_t expert_bytes = 230400;
+    static constexpr int32_t chunks = 1, d_bytes = 2, threads = 352, depth = 3;
+    static constexpr int64_t expert_bytes = int64_t(n_item_k) * (chunks * 16 + d_bytes) * D;
     static constexpr bool    strided = false, transposed = true, kvalues = false;
     static constexpr bool    lanes = true;  // down_kernel_lanes takes it (down_lanes, down_lanes_send)
     using slot_t                   = dn_slot<f>;
@@ -184,7 +184,7 @@ template <> struct dn_codec<fmt::q2_0> {
 template <> struct dn_codec<fmt::q8_0> {
     static constexpr fmt     f      = fmt::q8_0;
     static constexpr int32_t chunks = 4, d_bytes = 4, threads = 512, depth = 2;  // 512 x 2 x 68 B = 68 KB an SM
-    static constexpr int64_t expert_bytes = 870400;
+    static constexpr int64_t expert_bytes = int64_t(n_item_k) * (chunks * 16 + d_bytes) * D;
     static constexpr bool    strided = true, transposed = false, kvalues = false;
     static constexpr bool    lanes = true;  // down_kernel_lanes takes it (down_lanes, down_lanes_send; TTTS3 item 4)
     using slot_t                   = dn_slot<f>;
@@ -242,8 +242,8 @@ template <> struct dn_codec<fmt::q8_0> {
 // a row: the two blocks' qh words, FP16 d0, m0, d1, m1
 template <> struct dn_codec<fmt::q5_1> {
     static constexpr fmt     f      = fmt::q5_1;
-    static constexpr int32_t chunks = 2, d_bytes = 16, threads = 544, depth = 2;
-    static constexpr int64_t expert_bytes = 614400;
+    static constexpr int32_t chunks = 2, d_bytes = 16, threads = 352, depth = 2;
+    static constexpr int64_t expert_bytes = int64_t(n_item_k) * (chunks * 16 + d_bytes) * D;
     static constexpr bool    strided = false, transposed = false, kvalues = false;
     static constexpr bool    lanes = true;  // down_kernel_lanes takes it (down_lanes, down_lanes_send; TTTS3 item 4)
     using slot_t                   = dn_slot<f>;

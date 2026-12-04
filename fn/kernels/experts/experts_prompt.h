@@ -57,6 +57,7 @@
 // R = 1536). wts F32 [R][10]; out and shared F32 [R][2560].
 
 #include "fn/kernels/experts/experts.h"
+#include "fn/model/shapes.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -64,17 +65,17 @@
 namespace fn::experts {
 
 constexpr int32_t ep_max_rows = 4096; // PB3's half (was 1,536)
-constexpr int32_t ep_max_pairs = ep_max_rows * 10;
+constexpr int32_t ep_max_pairs = ep_max_rows * 8;
 constexpr int32_t ep_pass_rows = 48; // the largest task
 constexpr int32_t ep_min_task_rows = 40;
-constexpr int32_t ep_max_tasks = ep_max_pairs / ep_min_task_rows + 512; // 1,536
+constexpr int32_t ep_max_tasks = ep_max_pairs / ep_min_task_rows + 256;
 
 // the task size ep_group must use for a layer whose gate/up format is f: 40 pairs (48 rows of accumulators spill at 96
 // registers once the K loop is specialized on the task's row tiles, EP1 change 1); 0 for a format ep_gate_up does not
 // take
 int32_t ep_task_rows(fmt gate_up);
 constexpr int32_t ep_col_group = 512;
-constexpr int32_t ep_n_col_groups = 5;
+constexpr int32_t ep_n_col_groups = 4;
 
 // The prompt buffers of one card for R rows, each 256-byte aligned (R1's reservation): ids I32 [R][10]; the route
 // (offsets [513], sorted and pos [R x 10], tasks [ep_max_tasks][4], counters [8]); x F16 [R][2560]; glu F16
@@ -99,7 +100,7 @@ bool ep_task_offsets(const ep_route & r, int32_t * task_off, void * stream);
 // [8, ep_ladder_max_rows]), expert-major, and counters[2 + i] is its count (0 after a bad ID or without the list).
 // The per-task list still covers every expert
 constexpr int32_t ep_ladder_max_rows = 128;
-constexpr int32_t ep_max_ltasks      = ep_max_pairs / 8 + 512;  // 5,632
+constexpr int32_t ep_max_ltasks      = ep_max_pairs / 8 + 256;
 
 struct ep_lists {
     int32_t * tasks[2] = { nullptr, nullptr };
@@ -128,7 +129,7 @@ struct ep_gate_up_args {
     // ME4 (a ring group; read only with wt): with task_off (ep_task_offsets' [513]), only the tasks of experts
     // [e_lo, e_hi): [task_off[e_lo], task_off[e_hi]); grid, the blocks launched (0: ep_max_tasks), at least those tasks
     const int32_t * task_off = nullptr;
-    int32_t e_lo = 0, e_hi = 512, grid = 0;
+    int32_t e_lo = 0, e_hi = fn::n_expert, grid = 0;
 };
 
 struct ep_down_args {
@@ -146,7 +147,7 @@ struct ep_down_args {
     const uint8_t * const * wt = nullptr;
     // ME4: as ep_gate_up_args' (read only with wt)
     const int32_t * task_off = nullptr;
-    int32_t e_lo = 0, e_hi = 512, grid = 0;
+    int32_t e_lo = 0, e_hi = fn::n_expert, grid = 0;
 };
 
 struct ep_sum_args {

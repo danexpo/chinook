@@ -41,9 +41,9 @@ namespace md = fn::model;
 
 constexpr int32_t V = fn::head::n_vocab;       // 248,320
 constexpr int32_t VC = fn::head::n_vocab_card; // 124,160
-constexpr int32_t F = 1280;
-constexpr int32_t D = 2560;
-const int32_t rec_layers[md::pass_max_records] = {11, 23, 35, 47};
+constexpr int32_t F = fn::hc::n_own;
+constexpr int32_t D = fn::n_embd;
+const int32_t rec_layers[md::pass_max_records] = {7, 19, 31, 39};
 
 bool cuda_ok(cudaError_t e, const char * what) {
     if (e != cudaSuccess) {

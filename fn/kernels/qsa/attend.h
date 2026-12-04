@@ -72,11 +72,11 @@
 
 namespace fn::qsa::attn {
 
-constexpr int32_t n_head = 12; // query heads a card
+constexpr int32_t n_head = 8; // query heads a card
 constexpr int32_t head_dim = 256;
 constexpr int32_t q_stride = 512; // qfull: [q | gate] a head
 constexpr int32_t chunk = 86;     // selected cells a unit (C: one constant for every B and depth)
-constexpr int32_t group = 6;      // heads a unit (g)
+constexpr int32_t group = 4;      // heads a unit (g)
 constexpr int32_t max_sel = 4 * 512 + 3;
 constexpr int32_t max_chunks = (max_sel + chunk - 1) / chunk; // 24
 constexpr int32_t max_rows = 5; // SP2: the five-row verification pass

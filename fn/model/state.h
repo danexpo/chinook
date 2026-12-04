@@ -16,22 +16,22 @@
 
 namespace fn::model {
 
-constexpr int32_t n_qsa_layers = 12;   // target layers 3, 7, ..., 47
-constexpr int32_t n_gdn_layers = 36;
-constexpr int32_t n_index_owned = 6;   // target indexers a card owns (QSA ordinal % 2)
-constexpr int32_t kv_head_dim = 256;   // one KV head a card a QSA layer (target and draft)
-constexpr int32_t gdn_heads_card = 24; // value heads a card a GDN layer
-constexpr int32_t gdn_head_dim = 128;  // key and value width: a head's state is 128 x 128 F32
-constexpr int32_t gdn_conv_channels_card = 5120; // Q 1,024 + K 1,024 + V 3,072
+constexpr int32_t n_qsa_layers = fn::n_layer / fn::full_attn_interval; // 10: layers 3, 7, ..., 39
+constexpr int32_t n_gdn_layers = fn::n_layer - n_qsa_layers;           // 30
+constexpr int32_t n_index_owned = n_qsa_layers / 2;                    // 5: target indexers a card owns
+constexpr int32_t kv_head_dim = 256;                                   // one KV head a card a QSA layer
+constexpr int32_t gdn_heads_card = fn::ssm_dt_rank / 2;                // 16 value heads a card a GDN layer
+constexpr int32_t gdn_head_dim = 128;                                  // key and value width: 128 x 128 F32
+constexpr int32_t gdn_conv_channels_card = 4096;                       // Q 1,024 + K 1,024 + V 2,048
 constexpr int32_t gdn_conv_history = 3;          // ssm_d_conv - 1
 // the convolution and PLE histories: the base and one per potentially accepted row (WP2 section 4); SP2: B <= 5, so six
 // (fn::round::n_version). ME11: the GDN matrices keep two banks and two five-step record sets (fn/kernels/gdn/gdn.h)
 constexpr int32_t gdn_versions = fn::round::n_version;
 constexpr int32_t gdn_banks = 2;
-constexpr int64_t gdn_record_step_bytes = 16512; // fn::gdn::rec_step_floats * 4
+constexpr int64_t gdn_record_step_bytes = 12416; // fn::gdn::rec_step_floats * 4 (3,104 * 4)
 constexpr int64_t gdn_record_bytes = int64_t(2) * fn::round::gdn_max_steps * gdn_record_step_bytes;
 constexpr int32_t round_rows = 5; // SP2: the most rows a round carries ([p, d1..d4]; fn::round::max_rows)
-constexpr int32_t ple_channels_card = 5120; // four streams x 1,280 own features
+constexpr int32_t ple_channels_card = 4 * (fn::n_embd / 2); // four streams x 1,024 own features (4,096)
 // PF1: the rows of a device PLE staging slot (one chunk, FC-PF3)
 constexpr int32_t prefill_stage_rows = 8192;
 // BG3: a slot's checkpoints (FC-ST1): every multiple of 8,192 within its context and one prompt-end checkpoint
@@ -179,9 +179,9 @@ struct vision_params {
 // the image-token row (vision_params::token_row), each card: the token (int32) and the embed error word, then
 // fn/kernels/embed embed_rows' outputs for that one row, F32: its own half [1280], the peer's half received [1280],
 // the full row [2560] (the draft's input) and the four streams [4][2560]; each 256-byte aligned
-constexpr int64_t vtr_tok = 0, vtr_err = 16, vtr_own = 256, vtr_recv = vtr_own + 1280 * 4,
-                  vtr_full = vtr_recv + 1280 * 4, vtr_streams = vtr_full + 2560 * 4,
-                  vision_token_row_bytes = vtr_streams + 4 * 2560 * 4;
+constexpr int64_t vtr_tok = 0, vtr_err = 16, vtr_own = 256, vtr_recv = vtr_own + (fn::n_embd / 2) * 4,
+                  vtr_full = vtr_recv + (fn::n_embd / 2) * 4, vtr_streams = vtr_full + fn::n_embd * 4,
+                  vision_token_row_bytes = vtr_streams + 4 * fn::n_embd * 4;
 
 enum vision_part : int32_t { vp_scratch, vp_rows, vp_supply, vp_planes };  // lane L's: vp_rows + 3 L ..
 

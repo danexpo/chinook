@@ -393,10 +393,11 @@ __global__ void __launch_bounds__(256) hct_convert_kernel(const hcp_weights w, c
     if (row < cv_down_rows) {
         // K 2,560: lane's 8 values at 8 lane + 256 t
         const int32_t s = row / J, j = row % J;
-        uint4         v[10];
+        constexpr int32_t cv_t = D / 256;
+        uint4         v[cv_t];
         float         m = 0.0f;
 #pragma unroll
-        for (int32_t t = 0; t < 10; ++t) {
+        for (int32_t t = 0; t < cv_t; ++t) {
             const int32_t i = 8 * lane + 256 * t, h = i / F;
             v[t]            = __ldg(reinterpret_cast<const uint4 *>(w.down[h] + (int64_t(s) * J + j) * F + (i - h * F)));
             const uint32_t x[4] = { v[t].x, v[t].y, v[t].z, v[t].w };
@@ -408,7 +409,7 @@ __global__ void __launch_bounds__(256) hct_convert_kernel(const hcp_weights w, c
         const int32_t e  = range_exp(warp_max(m));
         const float   sc = pow2(e);
 #pragma unroll
-        for (int32_t t = 0; t < 10 && VALUES; ++t) {
+        for (int32_t t = 0; t < cv_t && VALUES; ++t) {
             const uint32_t x[4] = { v[t].x, v[t].y, v[t].z, v[t].w };
             uint4          out;
             out.x = pack2(bf16f(x[0] & 0xffffu) * sc, bf16f(x[0] >> 16) * sc);
@@ -479,10 +480,11 @@ __global__ void __launch_bounds__(256) hct_convert_q8_kernel(const hcp_weights w
     }
     if (row < cv_down_rows) {
         const int32_t s = row / J, j = row % J;
-        float         v[10][8];
+        constexpr int32_t cv_t = D / 256;
+        float         v[cv_t][8];
         float         m = 0.0f;
 #pragma unroll
-        for (int32_t t = 0; t < 10; ++t) {
+        for (int32_t t = 0; t < cv_t; ++t) {
             const int32_t   i = 8 * lane + 256 * t, h = i / F, ii = i - h * F;
             const uint8_t * b = reinterpret_cast<const uint8_t *>(w.down[h]);
             if (j < n_down) {
@@ -506,7 +508,7 @@ __global__ void __launch_bounds__(256) hct_convert_q8_kernel(const hcp_weights w
         const int32_t e  = range_exp(warp_max(m));
         const float   sc = pow2(e);
 #pragma unroll
-        for (int32_t t = 0; t < 10 && VALUES; ++t) {
+        for (int32_t t = 0; t < cv_t && VALUES; ++t) {
             uint4 out;
             out.x = pack2(v[t][0] * sc, v[t][1] * sc);
             out.y = pack2(v[t][2] * sc, v[t][3] * sc);
@@ -741,11 +743,13 @@ __global__ void __launch_bounds__(128) hct_split_kernel(const hcp_args    a,
         return;
     }
     const float iv = comb ? __ldg(cb.inject + int64_t(r) * 4 + s) : 0.0f;
-    float4      y[5];
+    constexpr int32_t split_u = D / 512;
+    static_assert(split_u * 512 == D, "hct_split_kernel covers D");
+    float4      y[split_u];
     double      v = 0.0;
     float       m = 0.0f;
 #pragma unroll
-    for (int32_t u = 0; u < 5; ++u) {
+    for (int32_t u = 0; u < split_u; ++u) {
         const int32_t i = 4 * (tid + 128 * u), h = i / F;
         float4        x;
         if (comb) {
@@ -788,7 +792,7 @@ __global__ void __launch_bounds__(128) hct_split_kernel(const hcp_args    a,
     const int64_t o           = (int64_t(r) * 4 + s) * D;
     float q[n_inject] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-    for (int32_t u = 0; u < 5; ++u) {
+    for (int32_t u = 0; u < split_u; ++u) {
         const int32_t i = 4 * (tid + 128 * u);
         const uint2 h = make_uint2(pack2(y[u].x * f, y[u].y * f), pack2(y[u].z * f, y[u].w * f));
         *reinterpret_cast<uint2 *>(sc.x16 + o + i) = h;

@@ -17,16 +17,15 @@ namespace fn::experts::epd {
 
 constexpr int32_t D = fn::n_embd; // 2560
 constexpr int32_t n_used = fn::n_expert_used;
-constexpr int32_t n_expert = fn::n_expert;
 constexpr int32_t n_group = n_ff_card / 32;       // gate/up tiles of 32 channels a card owns per expert
 constexpr int32_t ks = 32;                        // K a step: one 32-weight sub-block
-constexpr int32_t nt_threads = 640;               // gate/up: one weight column (channel of gate or up) a thread
+constexpr int32_t nt_threads = 2 * n_ff_card;     // gate/up: one weight column (512)
 constexpr int32_t dn_threads = 512;               // down: one output column a thread (a column group)
 constexpr int32_t max_rt = ep_pass_rows / 8;      // row tiles of the largest task
 constexpr int32_t a_tile = ep_pass_rows * ks * 2; // bytes of one FP16 activation tile
 constexpr int32_t n_stage = ep_pass_rows * 4;     // threads staging the activation tile, 8 values each
 
-static_assert(n_used * ep_max_rows == ep_max_pairs && n_ff_card == 320 && D == 2560 && n_expert == 512,
+static_assert(n_used * ep_max_rows == ep_max_pairs && n_ff_card == 256 && D == 2048 && n_expert == 256,
               "the shapes this file's layouts are written for");
 static_assert(2 * n_ff_card == nt_threads && ep_col_group == dn_threads, "a thread a tile column");
 
@@ -55,14 +54,15 @@ __host__ __device__ constexpr int32_t aux8_off(fmt f) {
 __host__ __device__ constexpr int32_t sc8_off(fmt f) {
     return aux8_off(f) + (gu_layout_of(f).aux8 ? nt_threads * 8 : 0);
 }
+constexpr int32_t n_sub = D / ks;
 __host__ __device__ constexpr int32_t d_off(fmt f) {
-    return sc8_off(f) + (gu_layout_of(f).sc8 ? 40 * 64 : 0);
+    return sc8_off(f) + (gu_layout_of(f).sc8 ? (n_sub / 2) * 64 : 0);
 }
-static_assert(d_off(fmt::iq3_xxs) + 10 * 128 == tile_bytes(fmt::iq3_xxs) &&
-                  d_off(fmt::iq3_s) + 10 * 128 == tile_bytes(fmt::iq3_s) &&
-                  d_off(fmt::iq2_xxs) + 10 * 128 == tile_bytes(fmt::iq2_xxs) &&
-                  d_off(fmt::iq2_xs) + 10 * 128 == tile_bytes(fmt::iq2_xs) &&
-                  d_off(fmt::iq2_s) + 10 * 128 == tile_bytes(fmt::iq2_s),
+static_assert(d_off(fmt::iq3_xxs) + (n_sub / 8) * 128 == tile_bytes(fmt::iq3_xxs) &&
+                  d_off(fmt::iq3_s) + (n_sub / 8) * 128 == tile_bytes(fmt::iq3_s) &&
+                  d_off(fmt::iq2_xxs) + (n_sub / 8) * 128 == tile_bytes(fmt::iq2_xxs) &&
+                  d_off(fmt::iq2_xs) + (n_sub / 8) * 128 == tile_bytes(fmt::iq2_xs) &&
+                  d_off(fmt::iq2_s) + (n_sub / 8) * 128 == tile_bytes(fmt::iq2_s),
               "EX1 tile bytes");
 
 // ME1: the K-quants (the Q4 candidate's routed gate/up; experts_dev.cuh): C main chunks [c][rec] (Q4_K 8: chunk m =
@@ -78,10 +78,10 @@ __host__ __device__ constexpr int32_t kq_sm_off(fmt f) {
 __host__ __device__ constexpr int32_t kq_d_off(fmt f) {
     return kq_sm_off(f) + nt_threads * 16;
 }
-constexpr int32_t kq_dmin = 10 * 128; // dmin's plane after d's
+constexpr int32_t kq_dmin = (n_sub / 8) * 128; // dmin's plane after d's
 // the bytes of one (expert, group) tile, every format
 __host__ __device__ constexpr int32_t ep_tile_bytes(fmt f) {
-    return is_kq(f) ? kq_d_off(f) + 2 * kq_dmin : tile_bytes(f);
+    return f == fmt::q8_0 ? nt_threads * 272 : is_kq(f) ? kq_d_off(f) + 2 * kq_dmin : tile_bytes(f);
 }
 static_assert(ep_tile_bytes(fmt::q4_k) == nt_threads * 148 && ep_tile_bytes(fmt::q5_k) == nt_threads * 180,
               "ME1 K-quant tile bytes (experts_dev.cuh)");
@@ -220,7 +220,13 @@ struct gu_col {
 template <fmt F> __device__ __forceinline__ gu_col gu_col_of(int32_t rs, int32_t m) {
     gu_col c = {rs, m, 0, 0, 0};
     const int32_t rec16 = rs * 16; // record rs of sub-block 0
-    if constexpr (is_kq(F)) {
+    if constexpr (F == fmt::q8_0) {
+        // Q8_0: chunks 2m (weights 0..15) and 2m+1 (weights 16..31), d at 16 * nt_threads * 16 + rec16 + 2m
+        c.o_a = (2 * m) * nt_threads * 16 + rec16;
+        c.o_b = (2 * m + 1) * nt_threads * 16 + rec16;
+        c.o_c = 16 * nt_threads * 16 + rec16 + 2 * m;
+        return c;
+    } else if constexpr (is_kq(F)) {
         // ME1: o_a row m's main chunk, o_b its qh word (Q5_K), o_c its scale and min bytes
         const int32_t cm = F == fmt::q5_k ? (m < 4 ? 1 + m : 2 + m) : m;
         c.o_a = cm * nt_threads * 16 + rec16;
@@ -284,7 +290,9 @@ template <fmt F> __device__ __forceinline__ void gu_prefetch(const uint8_t * w, 
 
 // this column's offsets (gu_load) for tile offset to
 template <fmt F> __device__ __forceinline__ int4 gu_offsets(const gu_col & c, int32_t to) {
-    if constexpr (is_kq(F)) {
+    if constexpr (F == fmt::q8_0) {
+        return make_int4(to + c.o_a, to + c.o_b, to + c.o_c, 0);
+    } else if constexpr (is_kq(F)) {
         // ME1: x the main chunk, y the qh word, z d (dmin kq_dmin after it), w the scale and min bytes
         return make_int4(to + c.o_a, to + c.o_b, to + kq_d_off(F) + c.rs * 16 + 2 * c.m, to + c.o_c);
     }
@@ -314,16 +322,44 @@ template <fmt F> __device__ __forceinline__ void kq_prefetch(const uint8_t * w, 
         prefetch_l2(w + (o.y + j * 128));
     }
 }
-template <fmt F> using raw_of = std::conditional_t<is_kq(F), kq_raw, gu_raw>;
+struct q8_raw {
+    uint4 q0, q1;
+    uint32_t d;
+};
+__device__ __forceinline__ q8_raw q8_load(const uint8_t * w, const int4 & o, int32_t j) {
+    q8_raw r;
+    r.q0 = __ldg(reinterpret_cast<const uint4 *>(w + (o.x + j * 128)));
+    r.q1 = __ldg(reinterpret_cast<const uint4 *>(w + (o.y + j * 128)));
+    r.d  = __ldg(reinterpret_cast<const unsigned short *>(w + (o.z + j * 128)));
+    return r;
+}
+__device__ __forceinline__ void q8_prefetch(const uint8_t * w, const int4 & o, int32_t j) {
+    prefetch_l2(w + (o.x + j * 128));
+    prefetch_l2(w + (o.y + j * 128));
+    prefetch_l2(w + (o.z + j * 128));
+}
+__device__ __forceinline__ uint4 q8_chunk(const q8_raw & r, int32_t l) {
+    const uint32_t d2 = (r.d & 0xffffu) | (r.d << 16);
+    const uint32_t v0 = (l == 0 ? r.q0.x : l == 1 ? r.q0.z : l == 2 ? r.q1.x : r.q1.z) ^ 0x80808080u;
+    const uint32_t v1 = (l == 0 ? r.q0.y : l == 1 ? r.q0.w : l == 2 ? r.q1.y : r.q1.w) ^ 0x80808080u;
+    constexpr uint32_t c64 = 0x64646464u, c1152 = 0x64806480u;
+    const auto hw = [&](uint32_t v, uint32_t sel) { return hmul2(hsub2(__byte_perm(v, c64, sel), c1152), d2); };
+    return make_uint4(hw(v0, 0x4140), hw(v0, 0x4342), hw(v1, 0x4140), hw(v1, 0x4342));
+}
+template <fmt F> using raw_of = std::conditional_t<F == fmt::q8_0, q8_raw, std::conditional_t<is_kq(F), kq_raw, gu_raw>>;
 template <fmt F> __device__ __forceinline__ raw_of<F> raw_load(const uint8_t * w, const int4 & o, int32_t j) {
-    if constexpr (is_kq(F)) {
+    if constexpr (F == fmt::q8_0) {
+        return q8_load(w, o, j);
+    } else if constexpr (is_kq(F)) {
         return kq_load<F>(w, o, j);
     } else {
         return gu_load<F>(w, o, j);
     }
 }
 template <fmt F> __device__ __forceinline__ void raw_prefetch(const uint8_t * w, const int4 & o, int32_t j) {
-    if constexpr (is_kq(F)) {
+    if constexpr (F == fmt::q8_0) {
+        q8_prefetch(w, o, j);
+    } else if constexpr (is_kq(F)) {
         kq_prefetch<F>(w, o, j);
     } else {
         gu_prefetch<F>(w, o, j);
@@ -373,7 +409,7 @@ __device__ __forceinline__ gu_scale kq_scale(const kq_raw & r) {
 }
 __host__ __device__ constexpr int32_t task_rows_of(fmt f) {
     return f == fmt::iq3_xxs || f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s || f == fmt::iq3_s ||
-                   is_kq(f)
+                   is_kq(f) || f == fmt::q8_0
                ? 40
                : 0;
 }
@@ -449,7 +485,7 @@ template <fmt F> __device__ __forceinline__ uint4 kq_chunk(const kq_raw & r, con
 // EX1's packed down layout (experts.cu): Q2_0 chunks [j5][n] 16 B then d [j5][n] FP16; IQ4_NL chunks [j10][n] 16 B
 // then d [j5][n][2] FP16 (j5 = 64 inputs, j10 = 32).
 __host__ __device__ constexpr int32_t dn_bytes(fmt f) {
-    return f == fmt::q5_1 ? 10 * D * 24 : f == fmt::q8_0 ? 10 * D * 34 : f == fmt::q2_0 ? 5 * D * 18 : 10 * D * 18;
+    return f == fmt::q5_1 ? n_group * D * 24 : f == fmt::q8_0 ? n_group * D * 34 : f == fmt::q2_0 ? (n_group / 2) * D * 18 : n_group * D * 18;
 }
 
 struct dn_raw {
@@ -479,7 +515,7 @@ __device__ __forceinline__ dn_raw_of<F> dn_load(const uint8_t * w, int32_t eo, i
     dn_raw_of<F> r;
     if constexpr (F == fmt::q5_1) {
         // ME1: the qs as IQ4_NL's, then [j5][n] 16 B: qh0, qh1, d0 | m0 << 16, d1 | m1 << 16
-        const int32_t e = eo + 10 * D * 16 + (j >> 1) * (D * 16) + n16 + 4 * (j & 1);
+        const int32_t e = eo + n_group * D * 16 + (j >> 1) * (D * 16) + n16 + 4 * (j & 1);
         r.q = __ldg(reinterpret_cast<const uint4 *>(w + (eo + n16 + j * (D * 16))));
         r.h = __ldg(reinterpret_cast<const uint32_t *>(w + e));
         r.d = __ldg(reinterpret_cast<const uint32_t *>(w + (e + 8)));
@@ -489,14 +525,14 @@ __device__ __forceinline__ dn_raw_of<F> dn_load(const uint8_t * w, int32_t eo, i
         r.q = __ldg(reinterpret_cast<const uint4 *>(w + o));
         r.q1 = __ldg(reinterpret_cast<const uint4 *>(w + (o + D * 16)));
         r.d = __ldg(reinterpret_cast<const unsigned short *>(
-            w + (eo + 20 * D * 16 + (n16 >> 2) + (j >> 1) * (D * 4) + ((j & 1) << 1))));
+            w + (eo + 2 * n_group * D * 16 + (n16 >> 2) + (j >> 1) * (D * 4) + ((j & 1) << 1))));
     } else if constexpr (F == fmt::iq4_nl) {
-        constexpr int32_t d_plane = 10 * D * 16;
+        constexpr int32_t d_plane = n_group * D * 16;
         r.q = __ldg(reinterpret_cast<const uint4 *>(w + (eo + n16 + j * (D * 16))));
         r.d = __ldg(reinterpret_cast<const unsigned short *>(
             w + (eo + d_plane + (n16 >> 2) + (j >> 1) * (D * 4) + ((j & 1) << 1))));
     } else {
-        constexpr int32_t d_plane = 5 * D * 16;
+        constexpr int32_t d_plane = (n_group / 2) * D * 16;
         const uint2 h = __ldg(reinterpret_cast<const uint2 *>(w + (eo + n16 + (j >> 1) * (D * 16) + ((j & 1) << 3))));
         r.q = make_uint4(h.x, h.y, 0u, 0u);
         r.d = __ldg(reinterpret_cast<const unsigned short *>(w + (eo + d_plane + (n16 >> 3) + (j >> 1) * (D * 2))));

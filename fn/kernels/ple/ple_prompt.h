@@ -23,7 +23,7 @@
 
 namespace fn::ple {
 
-constexpr int32_t prompt_channels = 4 * 2560;  // 10,240
+constexpr int32_t prompt_channels = 4 * 2048;  // 10,240
 constexpr int32_t prompt_max_rows = 4096;
 
 struct prompt_weights {

@@ -4,6 +4,8 @@
 // directly (cache_loan.h calls these). Offsets are bytes in the pool of device 0.
 
 #include <algorithm>
+#include "fn/model/shapes.h"
+
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -23,7 +25,7 @@ struct plan_input {
     int64_t stage_off[2] = {0, 0};                  // the staging buffers' starts (buffer b: the layers l % 2 == b)
     std::vector<int32_t> resident;                  // per layer: its experts resident anywhere in the pool
     std::vector<int64_t> dentry;                    // per layer: one expert's bytes on this device
-    int32_t n_ex = 512;                             // experts a layer
+    int32_t n_ex = fn::n_expert;                    // experts a layer
     bool worst = false;                             // every expert staged (the startup check)
     int64_t n_slots = 0;                            // the pool's slots (the cap's base)
     int32_t lend_pct = 85;                          // the loan's cap, % of n_slots

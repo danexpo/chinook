@@ -243,7 +243,7 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
         }
         if (o.draft.on) {
             void * cs = nullptr;
-            if (!cuda_ok(cudaMalloc(&cs, sizeof(float) * 4 * 1280), "retained carry copy", err)) {
+            if (!cuda_ok(cudaMalloc(&cs, sizeof(float) * 4 * fn::hc::n_own), "retained carry copy", err)) {
                 return false;
             }
             carry_save_[c] = static_cast<float *>(cs);
@@ -2006,7 +2006,7 @@ bool target::save_carry(std::string & err) {
     for (int32_t c = 0; c < 2; ++c) {
         cudaStream_t s = static_cast<cudaStream_t>(st_[c]);
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-            !cuda_ok(cudaMemcpyAsync(carry_save_[c], dc_[c].carry_prev, sizeof(float) * 4 * 1280,
+            !cuda_ok(cudaMemcpyAsync(carry_save_[c], dc_[c].carry_prev, sizeof(float) * 4 * fn::hc::n_own,
                                      cudaMemcpyDeviceToDevice, s),
                      "retained carry copy", err)) {
             return false;
@@ -2020,7 +2020,7 @@ bool target::restore_carry(std::string & err) {
     for (int32_t c = 0; c < 2; ++c) {
         cudaStream_t s = static_cast<cudaStream_t>(st_[c]);
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-            !cuda_ok(cudaMemcpyAsync(dc_[c].carry_prev, carry_save_[c], sizeof(float) * 4 * 1280,
+            !cuda_ok(cudaMemcpyAsync(dc_[c].carry_prev, carry_save_[c], sizeof(float) * 4 * fn::hc::n_own,
                                      cudaMemcpyDeviceToDevice, s),
                      "retained carry restore", err) ||
             !cuda_ok(cudaStreamSynchronize(s), "retained carry restore", err)) {

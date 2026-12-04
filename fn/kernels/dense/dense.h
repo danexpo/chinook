@@ -89,8 +89,8 @@ constexpr int32_t max_rows = 5; // SP2: the five-row verification pass
 constexpr int32_t max_mats = 6;
 constexpr int32_t max_k = 5120;        // the draft's eh_proj (DR1); the target's largest K is 3,072
 constexpr int32_t max_split = 12;      // K parts of a split: the target's most steps, so a sum of parts stays 12 loads
-constexpr int32_t route_experts = 512; // the router's logits a row
-constexpr int32_t route_used = 10;     // experts selected a row
+constexpr int32_t route_experts = 256; // the router's logits a row
+constexpr int32_t route_used = 8;      // experts selected a row
 
 // GGUF bytes of one row of k weights, 0 for a format or k the kernel does not take
 int64_t row_bytes(fmt f, int32_t k);

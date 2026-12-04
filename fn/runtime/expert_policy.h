@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fn/model/shapes.h"
+
 // ME2: the expert cache's host policy, from Strata-V100 3d4ce4e0 (MIT; the notice is in expert_policy.cpp): the
 // profile file and the learned ranking (src/core/expert_cache.cpp read_expert_profile, rank_learned_profile,
 // write_expert_profile; tools/make_profile.py), the frequency-ranked swaps (src/program/generate.cpp adapt, near
@@ -15,7 +17,7 @@
 
 namespace fn::runtime::policy {
 
-constexpr int32_t n_expert = 512;
+constexpr int32_t n_expert = fn::n_expert;
 
 // STRP v1: "STRP", uint32 version 1, n_layers, n_expert, slots, n_ranked, then n_ranked (uint16 layer, uint16 expert)
 // pairs, then the n_layers x n_expert int32 table of each pair's rank (-1 unranked). ranked: keys. read checks the

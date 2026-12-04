@@ -14,7 +14,7 @@ namespace {
 
 constexpr int32_t D  = fn::n_embd;
 constexpr int32_t HD = 256;
-constexpr int32_t nt = 320;  // a block a (row, segment): 8 values a thread
+constexpr int32_t nt = D / 8;  // a block a (row, segment): 8 values a thread
 
 __device__ __forceinline__ uint32_t h2(float a, float b) {
     return static_cast<uint32_t>(__half_as_ushort(__float2half_rn(a))) |
@@ -79,8 +79,8 @@ __global__ void mixed_kernel(int32_t       rows,
     }
     const int64_t r = i / (D / 2);
     const int32_t c = static_cast<int32_t>(i % (D / 2)) * 2;
-    const int32_t h = c / 1280, cc = c % 1280;
-    const float * src = (h == card ? own : peer) + r * 1280 + cc;
+    const int32_t h = c / (D / 2), cc = c % (D / 2);
+    const float * src = (h == card ? own : peer) + r * (D / 2) + cc;
     const float   a = src[0], b = src[1];
     if ((!(fabsf(a) <= 65504.0f) || !(fabsf(b) <= 65504.0f)) && err != nullptr) {
         atomicOr(err, 1u);

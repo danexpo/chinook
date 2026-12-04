@@ -46,6 +46,8 @@
 //
 // Copies use each shard's device and bound compute stream (MEKV), in order with its launches.
 
+#include "fn/model/state.h"
+
 #include <cstdint>
 #include <string>
 
@@ -55,11 +57,11 @@ class model;
 
 class kv_tier {
   public:
-    static constexpr int32_t n_attn = 13;           // the 12 QSA layers (layer / 4), then the draft
+    static constexpr int32_t n_attn = n_qsa_layers + 1; // the 10 QSA layers (layer / 4), then the draft
     static constexpr int32_t draft_attn = n_attn - 1;
     static constexpr int32_t window_cells = 32768;   // the serving window W
-    // ME6: the key arena's windows a card (6 owned target layers, then the draft) and the draft's slot
-    static constexpr int32_t key_slots = 7;
+    // ME6: the key arena's windows a card (5 owned target layers, then the draft) and the draft's slot
+    static constexpr int32_t key_slots = n_index_owned + 1;
     static constexpr int32_t key_draft = key_slots - 1;
     static constexpr int32_t prompt_key_cells = 8192 + 4; // a prompt chunk (prefill_stage_rows) and its first block
 

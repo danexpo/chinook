@@ -17,7 +17,7 @@ namespace fn::runtime_layers {
 
 namespace {
 
-constexpr int32_t F = 1280;
+constexpr int32_t F = (fn::n_embd / 2);
 static_assert(fn::qsa::max_row_words == 517 && fn::xchg::select_row_words == 517, "layer_record's selection body");
 
 bool cuda_ok(cudaError_t e, const char * what, std::string & err) {
@@ -241,7 +241,7 @@ bool pair_runner::fill_synthetic(int32_t depth, uint64_t seed, std::string & err
             bool ok = true;
             if (w.gdn) {
                 // ME11: bank 0 with no records is then the committed matrix (the selector reset to 0 below)
-                ok = put32(st.gdn, size_t(24) * 128 * 128, 0.05f) && put32(st.conv, size_t(5120) * 3, 1.0f);
+                ok = put32(st.gdn, size_t(model::gdn_heads_card) * 128 * 128, 0.05f) && put32(st.conv, size_t(model::gdn_conv_channels_card) * 3, 1.0f);
             } else {
                 if (depth > st.n_cells) {
                     err = "synthetic depth beyond the reserved cells";
@@ -382,11 +382,11 @@ bool pair_runner::step(int32_t rows, int32_t depth, const float * const in0[2], 
                               "out1", err) &&
                       cuda_ok(cudaMemcpyAsync(r->out_attn, ws.out[0], size_t(rows) * F * 4, cudaMemcpyDeviceToHost, s),
                               "out0", err) &&
-                      cuda_ok(cudaMemcpyAsync(r->ids, cc_[rc].ex.ids, size_t(rows) * 10 * 4, cudaMemcpyDeviceToHost, s),
+                      cuda_ok(cudaMemcpyAsync(r->ids, cc_[rc].ex.ids, size_t(rows) * fn::n_expert_used * 4, cudaMemcpyDeviceToHost, s),
                               "ids", err) &&
-                      cuda_ok(cudaMemcpyAsync(r->wts, cc_[rc].ex.wts, size_t(rows) * 10 * 4, cudaMemcpyDeviceToHost, s),
+                      cuda_ok(cudaMemcpyAsync(r->wts, cc_[rc].ex.wts, size_t(rows) * fn::n_expert_used * 4, cudaMemcpyDeviceToHost, s),
                               "wts", err) &&
-                      cuda_ok(cudaMemcpyAsync(r->logits, cc_[rc].ws.logits, size_t(rows) * 512 * 4,
+                      cuda_ok(cudaMemcpyAsync(r->logits, cc_[rc].ws.logits, size_t(rows) * fn::n_expert * 4,
                                               cudaMemcpyDeviceToHost, s),
                               "logits", err) &&
                       cuda_ok(cudaMemcpyAsync(&r->ex_status, cc_[c].ex.status, 4, cudaMemcpyDeviceToHost, s), "status",
@@ -396,15 +396,15 @@ bool pair_runner::step(int32_t rows, int32_t depth, const float * const in0[2], 
             r->sel_err = 0;
             if (ok && w.gdn) {
                 ok =
-                    cuda_ok(cudaMemcpyAsync(r->gdn_conv, ws.conv, size_t(rows) * 5120 * 4, cudaMemcpyDeviceToHost, s),
+                    cuda_ok(cudaMemcpyAsync(r->gdn_conv, ws.conv, size_t(rows) * model::gdn_conv_channels_card * 4, cudaMemcpyDeviceToHost, s),
                             "conv", err) &&
-                    cuda_ok(cudaMemcpyAsync(r->gdn_z, ws.z, size_t(rows) * 3072 * 4, cudaMemcpyDeviceToHost, s), "z",
+                    cuda_ok(cudaMemcpyAsync(r->gdn_z, ws.z, size_t(rows) * model::gdn_heads_card * model::gdn_head_dim * 4, cudaMemcpyDeviceToHost, s), "z",
                             err) &&
-                    cuda_ok(cudaMemcpyAsync(r->gdn_alpha, ws.alpha, size_t(rows) * 24 * 4, cudaMemcpyDeviceToHost, s),
+                    cuda_ok(cudaMemcpyAsync(r->gdn_alpha, ws.alpha, size_t(rows) * model::gdn_heads_card * 4, cudaMemcpyDeviceToHost, s),
                             "alpha", err) &&
-                    cuda_ok(cudaMemcpyAsync(r->gdn_beta, ws.beta, size_t(rows) * 24 * 4, cudaMemcpyDeviceToHost, s),
+                    cuda_ok(cudaMemcpyAsync(r->gdn_beta, ws.beta, size_t(rows) * model::gdn_heads_card * 4, cudaMemcpyDeviceToHost, s),
                             "beta", err) &&
-                    cuda_ok(cudaMemcpyAsync(r->gdn_gated, ws.gated, size_t(rows) * 3072 * 4, cudaMemcpyDeviceToHost, s),
+                    cuda_ok(cudaMemcpyAsync(r->gdn_gated, ws.gated, size_t(rows) * model::gdn_heads_card * model::gdn_head_dim * 4, cudaMemcpyDeviceToHost, s),
                             "gated", err);
             }
             if (ok && !w.gdn) {

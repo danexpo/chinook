@@ -248,10 +248,10 @@ bool joint_rings::reset_all() const {
 
 namespace {
 
-constexpr int32_t n_block = 72; // both senders' and the X-HC readers' grids (hc_down, hc_up)
-constexpr int32_t hc_rows_per_block = 18;
-constexpr int32_t hmix_big_blocks = 56; // hc_up: 56 blocks of 18 features, then 16 of 17
-constexpr int32_t hmix_feat_max = 18;
+constexpr int32_t n_block = 52; // both senders' and the X-HC readers' grids (hc_down, hc_up)
+constexpr int32_t hc_rows_per_block = 20;
+constexpr int32_t hmix_big_blocks = 36; // hc_up: 56 blocks of 18 features, then 16 of 17
+constexpr int32_t hmix_feat_max = 20;
 
 __host__ __device__ __forceinline__ uint32_t test_word(int32_t c, int32_t m, uint32_t k, int32_t w) {
     if (k % 7u == 3u) {
@@ -304,7 +304,7 @@ __global__ void __launch_bounds__(128) send_hc_kernel(int32_t card, uint32_t k, 
     if (warp < B) {
         const int32_t b = warp;
         const int32_t j = g * hc_rows_per_block + (lane < hc_rows_per_block ? lane : 0);
-        const int32_t at = j < 320 ? 4 + 320 * s + j : 1284 + 4 * s + (j - 320);
+        const int32_t at = j < 256 ? 4 + 256 * s + j : 1028 + 4 * s + (j - 256);
         const uint32_t bits = canon_bits(test_word(card, 0, k, b * words_hc + at));
         put_hc_rows(nullptr, peer + b * words_hc, s, g * hc_rows_per_block, hc_rows_per_block, bits);
     }

@@ -18,23 +18,23 @@ constexpr int32_t max_rows = fn::model::layer_max_rows;
 
 // What a step leaves for the checks, per layer and card, copied to pinned host memory in stream order.
 struct layer_record {
-    float x[max_rows * 4 * 1280];      // the FFN sublayer's streams (own half)
-    float inject[max_rows * 4];        // its injection
-    float out_ffn[max_rows * 1280];    // the FFN sublayer's completed own output half (X-F's result)
-    float out_attn[max_rows * 1280];   // the attention sublayer's (X-A's result)
-    float mixed_attn[max_rows * 2560]; // the full mixed inputs of the two sublayers (HC2's ready)
-    float mixed_ffn[max_rows * 2560];
-    int32_t ids[max_rows * 10]; // the experts the card ran (its own router's, XP1's V2)
-    float wts[max_rows * 10];
-    float logits[max_rows * 512];      // the router's scores
-    uint32_t sel_body[max_rows * 517]; // the selection body (QSA layer: the owner's own, the peer's from X-SELECT)
-    int32_t sel_off[max_rows + 1];     // its byte offsets (fn::qsa layout)
-    // the GDN layer's intermediates on this card (debug: compared offline with the reference's debug dumps)
-    float gdn_conv[max_rows * 5120]; // post-SiLU (the reference's conv_output_silu)
-    float gdn_z[max_rows * 3072];
-    float gdn_alpha[max_rows * 24]; // raw
-    float gdn_beta[max_rows * 24];  // raw
-    float gdn_gated[max_rows * 3072];
+    float x[max_rows * 4 * (fn::n_embd / 2)];      // the FFN sublayer's streams (own half)
+    float inject[max_rows * 4];                 // its injection
+    float out_ffn[max_rows * (fn::n_embd / 2)];    // the FFN sublayer's completed own output half (X-F's result)
+    float out_attn[max_rows * (fn::n_embd / 2)];   // the attention sublayer's (X-A's result)
+    float mixed_attn[max_rows * fn::n_embd];    // the full mixed inputs of the two sublayers (HC2's ready)
+    float mixed_ffn[max_rows * fn::n_embd];
+    int32_t ids[max_rows * fn::n_expert_used];  // the experts the card ran (its own router's, XP1's V2)
+    float wts[max_rows * fn::n_expert_used];
+    float logits[max_rows * fn::n_expert];      // the router's scores
+    uint32_t sel_body[max_rows * 517];          // the selection body (QSA layer)
+    int32_t sel_off[max_rows + 1];              // its byte offsets (fn::qsa layout)
+    // the GDN layer's intermediates on this card
+    float gdn_conv[max_rows * model::gdn_conv_channels_card];
+    float gdn_z[max_rows * model::gdn_heads_card * model::gdn_head_dim];
+    float gdn_alpha[max_rows * model::gdn_heads_card];
+    float gdn_beta[max_rows * model::gdn_heads_card];
+    float gdn_gated[max_rows * model::gdn_heads_card * model::gdn_head_dim];
     int32_t sel_words;  // the body's words (0 on a GDN layer)
     uint32_t err;       // the card's exchange error word after the step
     uint32_t attn_err;  // attend's acquire error word (QSA layer)

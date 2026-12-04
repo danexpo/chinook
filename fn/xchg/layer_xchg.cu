@@ -10,6 +10,7 @@
 
 #include "fn/xchg/xchg.cuh"
 #include "fn/xchg/xchg.h"
+#include "fn/model/shapes.h"
 
 #include <cuda_runtime.h>
 
@@ -124,7 +125,10 @@ __global__ void __launch_bounds__(128) recv_add16_kernel(const float * __restric
     *reinterpret_cast<float4 *>(dst + 4) = make_float4(r[4], r[5], r[6], r[7]);
 }
 
-// one warp a row, lane l word l (l < 24)
+constexpr int32_t route_used = fn::n_expert_used;
+static_assert(2 * route_used + 1 <= words_route, "X-ROUTE payload fits IDs, weights, and shared gate");
+
+// one warp a row, lane l word l (l < words_route)
 __global__ void __launch_bounds__(32 * max_rows) send_route_kernel(const int32_t * __restrict__ ids_full,
                                                                    int32_t ids_stride, const float * __restrict__ wts,
                                                                    const float * __restrict__ sg,
@@ -135,19 +139,19 @@ __global__ void __launch_bounds__(32 * max_rows) send_route_kernel(const int32_t
         return;
     }
     uint32_t w = 0u;
-    if (l < 10) {
+    if (l < route_used) {
         const int32_t id = ids_full[b * ids_stride + l];
-        ids_local[b * 10 + l] = id;
+        ids_local[b * route_used + l] = id;
         w = static_cast<uint32_t>(id);
-    } else if (l < 20) {
-        w = canonical(wts[b * 10 + (l - 10)]);
-    } else if (l == 20) {
+    } else if (l < 2 * route_used) {
+        w = canonical(wts[b * route_used + (l - route_used)]);
+    } else if (l == 2 * route_used) {
         w = canonical(sg[b]);
     }
     peer[b * words_route + l] = w;
 }
 
-// one thread a 16-byte word of the B x 24 payload
+// one thread a 16-byte word of the B x words_route payload
 __global__ void __launch_bounds__(32) recv_route_kernel(uint32_t * slot, int32_t * __restrict__ ids,
                                                         float * __restrict__ wts, float * __restrict__ sg,
                                                         uint32_t * err, int32_t n4) {
@@ -164,11 +168,11 @@ __global__ void __launch_bounds__(32) recv_route_kernel(uint32_t * slot, int32_t
 #pragma unroll
     for (int32_t j = 0; j < 4; ++j) {
         const int32_t w = 4 * (u % (words_route / 4)) + j;
-        if (w < 10) {
-            ids[b * 10 + w] = static_cast<int32_t>(x[j]);
-        } else if (w < 20) {
-            wts[b * 10 + (w - 10)] = __uint_as_float(x[j]);
-        } else if (w == 20) {
+        if (w < route_used) {
+            ids[b * route_used + w] = static_cast<int32_t>(x[j]);
+        } else if (w < 2 * route_used) {
+            wts[b * route_used + (w - route_used)] = __uint_as_float(x[j]);
+        } else if (w == 2 * route_used) {
             sg[b] = __uint_as_float(x[j]);
         }
     }
@@ -505,7 +509,7 @@ bool recv_add_joint(int32_t       lanes,
 
 bool send_route(int32_t rows, const int32_t * ids_full, int32_t ids_stride, const float * wts, const float * sg,
                 int32_t * ids_local, float * peer_slot, void * stream) {
-    if (!rows_ok(rows) || ids_full == nullptr || ids_stride < 10 || wts == nullptr || sg == nullptr ||
+    if (!rows_ok(rows) || ids_full == nullptr || ids_stride < route_used || wts == nullptr || sg == nullptr ||
         ids_local == nullptr || !al16(peer_slot) || stream == nullptr) {
         return false;
     }

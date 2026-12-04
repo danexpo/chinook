@@ -43,9 +43,12 @@ constexpr int32_t RC              = prompt_chunk_rows;
 constexpr int32_t RH              = prompt_half_rows;
 constexpr int32_t NE              = fn::n_expert;
 constexpr int32_t NU              = fn::n_expert_used;
-constexpr int32_t QF              = 12 * 2 * 256;                   // q with its gate, a card
-constexpr int32_t GC              = gdn_conv_channels_card;
-constexpr int32_t GV              = gdn_heads_card * gdn_head_dim;  // 3072
+constexpr int32_t QF              = fn::qsa::attn::n_head * 2 * 256;      // q with its gate, a card (4096)
+constexpr int32_t GH              = gdn_heads_card;                 // 16
+constexpr int32_t GC              = gdn_conv_channels_card;         // 4096
+constexpr int32_t GV              = gdn_heads_card * gdn_head_dim;  // 2048
+constexpr int32_t HCD             = fn::hc::n_down;                 // 256
+constexpr int32_t FFS             = fn::experts::n_ff_card;         // 256
 constexpr int64_t hc_down_bytes   = int64_t(4) * fn::hc::n_rows_down * F * 2;
 constexpr int64_t hc_up_bytes     = int64_t(F) * 4 * fn::hc::n_down * 2;
 constexpr int64_t hc_gamma_bytes  = int64_t(4) * F * 4;
@@ -142,22 +145,22 @@ constexpr int64_t dmix_slot(int64_t rh) {
 // the family scratch's size for halves of H rows: the largest family (design note section 5); each family carves it
 // by the half's own rows
 int64_t hc_base_bytes(int64_t H) {
-    return al(H * fn::hc::hcp_mom * 4) + al(H * 320 * 4) + al(H * 4 * 4) + al(fn::hc::hct_scratch_bytes(int32_t(H)));
+    return al(H * fn::hc::hcp_mom * 4) + al(H * HCD * 4) + al(H * 4 * 4) + al(fn::hc::hct_scratch_bytes(int32_t(H)));
 }
 
 int64_t family_bytes(int64_t H) {
-    const int64_t gdn = al(H * (GC + GV) * 2) + al(H * GC * 4) + al(H * GV * 2) + 4 * al(H * 24 * 4) + al(H * GV * 2) +
+    const int64_t gdn = al(H * (GC + GV) * 2) + al(H * GC * 4) + al(H * GV * 2) + 4 * al(H * GH * 4) + al(H * GV * 2) +
                         al(fn::gdn::prompt_wy_bytes(int32_t(H)));
     const int64_t qsa = al(H * QF * 4) + 2 * al(H * 256 * 4) + al(H * 512 * 4) + al(H * 128 * 4) +
                         al(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(fn::qsa::max_cells))) + al(H * GV * 2);
     const int64_t ffn = al(int64_t(H) * NE * 4) + al(int64_t(H) * 8 * 4) + 2 * al(int64_t(H) * 4) +
-                        al(int64_t(H) * NU * 4) * 2 + al(int64_t(513) * 4) + 2 * al(int64_t(H) * NU * 4) +
-                        al(int64_t(fn::experts::ep_max_tasks) * 16) + al(int64_t(8) * 4) + al(int64_t(513) * 4) +
+                        al(int64_t(H) * NU * 4) * 2 + al(int64_t(NE + 1) * 4) + 2 * al(int64_t(H) * NU * 4) +
+                        al(int64_t(fn::experts::ep_max_tasks) * 16) + al(int64_t(8) * 4) + al(int64_t(NE + 1) * 4) +
                         2 * al(int64_t(fn::experts::ep_max_ltasks) * 16) +  // APF2: the grouped task lists
-                        al(int64_t(H) * NU * 320 * 2) + al(H * NU * D * 2) + al(H * D * 4) + 2 * al(H * 320 * 4) +
-                        al(H * 320 * 2);
+                        al(int64_t(H) * NU * FFS * 2) + al(H * NU * D * 2) + al(H * D * 4) + 2 * al(H * FFS * 4) +
+                        al(H * FFS * 2);
     const int64_t ple = al(H * 4 * D * 4) * 2 + al(H * D * 4) + al(H * 8 * 4);
-    const int64_t drf = al(H * D * 2) + al(H * 4 * D * 2) + al(H * 4 * F * 4) + al(H * 320 * 4) + 2 * al(H * 4 * 4) +
+    const int64_t drf = al(H * D * 2) + al(H * 4 * D * 2) + al(H * 4 * F * 4) + al(H * HCD * 4) + 2 * al(H * 4 * 4) +
                         al(H * D * 2) + 2 * al(H * 256 * 4) + al(H * 128 * 4); // SP2: the draft's index key
     const int64_t hc = hc_base_bytes(H);
     return std::max({gdn, qsa, ffn, ple, drf, hc});
@@ -166,19 +169,19 @@ int64_t family_bytes(int64_t H) {
 int64_t family_bytes_single(int64_t rc, int64_t H, int32_t card) {
     const int64_t emb = al(emb_slot(rc));
     const int64_t gdn_c0 =
-        al(H * (GC + GV) * 2) + al(H * GC * 4) + al(H * GV * 2) + 4 * al(H * 24 * 4) + al(H * GV * 2);
+        al(H * (GC + GV) * 2) + al(H * GC * 4) + al(H * GV * 2) + 4 * al(H * GH * 4) + al(H * GV * 2);
     const int64_t gdn_c1 = al(fn::gdn::prompt_wy_bytes(int32_t(H)));
     const int64_t qsa = al(H * QF * 4) + 2 * al(H * 256 * 4) + al(H * 512 * 4) + al(H * 128 * 4) +
                         al(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(fn::qsa::max_cells))) + al(H * GV * 2);
     const int64_t ffn_rt  = al(int64_t(H) * NE * 4) + al(int64_t(H) * 8 * 4) + 2 * al(int64_t(H) * 4) +
-                            al(int64_t(H) * NU * 4) * 2 + al(int64_t(513) * 4) + 2 * al(int64_t(H) * NU * 4) +
-                            al(int64_t(fn::experts::ep_max_tasks) * 16) + al(int64_t(8) * 4) + al(int64_t(513) * 4) +
+                            al(int64_t(H) * NU * 4) * 2 + al(int64_t(NE + 1) * 4) + 2 * al(int64_t(H) * NU * 4) +
+                            al(int64_t(fn::experts::ep_max_tasks) * 16) + al(int64_t(8) * 4) + al(int64_t(NE + 1) * 4) +
                             2 * al(int64_t(fn::experts::ep_max_ltasks) * 16);
-    const int64_t ffn_bdy = al(int64_t(H) * NU * 320 * 2) + al(H * NU * D * 2) + al(H * D * 4);
-    const int64_t ffn_sh = 2 * al(H * 320 * 4) + al(H * 320 * 2);
+    const int64_t ffn_bdy = al(int64_t(H) * NU * FFS * 2) + al(H * NU * D * 2) + al(H * D * 4);
+    const int64_t ffn_sh = 2 * al(H * FFS * 4) + al(H * FFS * 2);
     const int64_t ple_c0 = al(H * 4 * D * 4) + al(H * D * 4) + al(H * 8 * 4);
     const int64_t ple_c1 = al(H * 4 * D * 4);
-    const int64_t drf = al(H * D * 2) + al(H * 4 * D * 2) + al(H * 4 * F * 4) + al(H * 320 * 4) + 2 * al(H * 4 * 4) +
+    const int64_t drf = al(H * D * 2) + al(H * 4 * D * 2) + al(H * 4 * F * 4) + al(H * HCD * 4) + 2 * al(H * 4 * 4) +
                         al(H * D * 2) + 2 * al(H * 256 * 4) + al(H * 128 * 4);
     const int64_t hc_c0 = hc_base_bytes(H) + al(H * D * 4);
     return card == 0 ? std::max({emb, gdn_c0, qsa, ffn_rt + ffn_bdy + ffn_sh, ple_c0, drf, hc_c0})
@@ -194,17 +197,17 @@ int64_t family_bytes_single(int64_t rc, int64_t H, int32_t card) {
 // Places in FP16 elements from the dense part's start, each 256-byte aligned.
 constexpr int64_t conv_gdn = int64_t(GC + GV) * D * 2;
 constexpr int64_t conv_qsa = int64_t(QF + 512) * D * 2;
-constexpr int64_t conv_ffn = int64_t(640) * D * 2;
+constexpr int64_t conv_ffn = int64_t(2 * FFS) * D * 2;
 constexpr int64_t gdn_out_at = al(conv_gdn) / 2;
 constexpr int64_t gdn_ab_at = gdn_out_at + al(int64_t(D) * GV * 2) / 2;
-constexpr int64_t gdn_ab_s_at = gdn_ab_at + al(int64_t(48) * D * 2) / 2;
-constexpr int64_t gdn_end = gdn_ab_s_at + al(int64_t(48) * 4) / 2;
+constexpr int64_t gdn_ab_s_at = gdn_ab_at + al(int64_t(2 * GH) * D * 2) / 2;
+constexpr int64_t gdn_end = gdn_ab_s_at + al(int64_t(2 * GH) * 4) / 2;
 constexpr int64_t qsa_out_at = al(conv_qsa) / 2;
 constexpr int64_t qsa_idx_at = qsa_out_at + al(int64_t(D) * GV * 2) / 2;
 constexpr int64_t qsa_idx_s_at = qsa_idx_at + al(int64_t(640) * D * 2) / 2;
 constexpr int64_t qsa_end = qsa_idx_s_at + al(int64_t(640) * 4) / 2;
 constexpr int64_t ffn_down_at = al(conv_ffn) / 2;
-constexpr int64_t ffn_router_at = ffn_down_at + al(int64_t(D) * 320 * 2) / 2;
+constexpr int64_t ffn_router_at = ffn_down_at + al(int64_t(D) * FFS * 2) / 2;
 constexpr int64_t ffn_router_s_at = ffn_router_at + al(int64_t(NE + 8) * D * 2) / 2;
 constexpr int64_t ffn_end = ffn_router_s_at + al(int64_t(NE + 8) * 4) / 2;
 //   the draft's catch-up (after layer 47 on the same streams): eh_proj [F][2 D], then wk and wv [256][D]; SP2's sparse
@@ -337,7 +340,7 @@ int64_t prompt_arena_bytes(int32_t chunk_rows, int32_t half_rows, bool single, i
 namespace {
 
 // APF1 Part 4: the prepared data's bytes a card (prompt_path::prepare; card_arena's hc_prep_*, ab_s .. dik_s)
-constexpr int64_t prep_layer_bytes = al(int64_t(48) * 4) + al(int64_t(640) * 4) + al(int64_t(NE + 8) * 4);
+constexpr int64_t prep_layer_bytes = al(int64_t(2 * GH) * 4) + al(int64_t(640) * 4) + al(int64_t(NE + 8) * 4);
 
 int64_t prep_bytes() {
     return int64_t(2) * fn::n_layer * fn::hc::hct_scale_bytes() + int64_t(fn::n_layer) * prep_layer_bytes +
@@ -539,7 +542,7 @@ fn::model::lad_key prompt_hc_key(bool up, bool q8) {
 
 fn::model::lad_key prompt_expert_key(bool down, int32_t f) {
     return { down ? fn::model::lad_fam::ex_down : fn::model::lad_fam::ex_gate_up,
-             fn::experts::fmt_name(static_cast<fn::experts::fmt>(f)), down ? 320 : D, down ? D : 640 };
+             fn::experts::fmt_name(static_cast<fn::experts::fmt>(f)), down ? FFS : D, down ? D : 2 * FFS };
 }
 
 int32_t prompt_expert_rows(int32_t rows) {
@@ -1057,7 +1060,7 @@ bool prompt_path::init(model & m, pass_card * const p[2], draft_card * const d[2
             a.hc_prep_ffn[size_t(l)]  = fn::hc::hct_carve_scales(r.take<uint8_t>(fn::hc::hct_scale_bytes()));
         }
         for (int32_t l = 0; l < fn::n_layer; ++l) {
-            a.ab_s.push_back(r.take<float>(int64_t(48) * 4));
+            a.ab_s.push_back(r.take<float>(int64_t(2 * GH) * 4));
             a.idx_s.push_back(r.take<float>(int64_t(640) * 4));
             a.rt_s.push_back(r.take<float>(int64_t(NE + 8) * 4));
         }
@@ -1140,8 +1143,8 @@ bool prompt_path::prepare(std::string & err) {
             }
             const bool gdn = l % fn::full_attn_interval != fn::full_attn_interval - 1;
             float *    rt  = a.rt_s[size_t(l)];
-            if ((gdn && (!fn::dense::pd_bf16_scales(w.alpha, 24, D, a.ab_s[size_t(l)], s) ||
-                         !fn::dense::pd_bf16_scales(w.beta, 24, D, a.ab_s[size_t(l)] + 24, s))) ||
+            if ((gdn && (!fn::dense::pd_bf16_scales(w.alpha, GH, D, a.ab_s[size_t(l)], s) ||
+                         !fn::dense::pd_bf16_scales(w.beta, GH, D, a.ab_s[size_t(l)] + GH, s))) ||
                 (!gdn && c == w.index_owner &&
                  (!fn::dense::pd_bf16_scales(w.idx_q, 512, D, a.idx_s[size_t(l)], s) ||
                   !fn::dense::pd_bf16_scales(w.idx_k, 128, D, a.idx_s[size_t(l)] + 512, s))) ||
@@ -1541,7 +1544,7 @@ bool prompt_path::chunk_begin(const prompt_chunk & c, std::string & err) {
 
 bool prompt_path::chunk_layers(const prompt_chunk & c, int32_t lo, int32_t hi, std::string & err) {
     if (lo < 0 || hi > fn::n_layer || lo > hi) {
-        return fail(err, "prompt: layers " + std::to_string(lo) + " .. " + std::to_string(hi) + " outside 0 .. 48");
+        return fail(err, "prompt: layers " + std::to_string(lo) + " .. " + std::to_string(hi) + " outside 0 .. " + std::to_string(fn::n_layer));
     }
     const int32_t np = prompt_pieces(c);
     // the layers, sublayer-major in pieces (MUP2; the halves when the chunk names none)
@@ -1877,7 +1880,7 @@ std::vector<fn::model::lad_key> prompt_ladder_keys(const pass_card &  p,
         k.push_back(prompt_hc_key(true, w.hc_attn.q8_down != nullptr));
         if (gdn) {
             dense_run_keys({ &w.qkv, &w.z }, D, 0, k);
-            k.push_back(bf(D, 48));
+            k.push_back(bf(D, 2 * GH));
             dense_run_keys({ &w.ssm_out }, GV, 0, k);
         } else {
             dense_run_keys({ &w.wq, &w.wk, &w.wv }, D, 0, k);
@@ -1893,7 +1896,7 @@ std::vector<fn::model::lad_key> prompt_ladder_keys(const pass_card &  p,
         dense_weight sd;
         sd.fmt   = static_cast<int32_t>(dense_of(w.ex_sh_down_fmt));
         sd.n_out = D;
-        dense_run_keys({ &sd }, 320, static_cast<int32_t>(fn::dense::pd_layout::ex1_down), k);
+        dense_run_keys({ &sd }, FFS, static_cast<int32_t>(fn::dense::pd_layout::ex1_down), k);
         if (fn::experts::el_takes_gate_up(static_cast<fn::experts::fmt>(w.ex_gu_fmt))) {
             k.push_back(prompt_expert_key(false, w.ex_gu_fmt));
         }
@@ -2129,7 +2132,7 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 ha.rows       = n;
                 ha.x          = S;
                 ha.mom        = b.take<float>(int64_t(n) * fn::hc::hcp_mom * 4);
-                ha.low        = b.take<float>(int64_t(n) * 320 * 4);
+                ha.low        = b.take<float>(int64_t(n) * HCD * 4);
                 ha.rinv       = b.take<float>(int64_t(n) * 4 * 4);
                 ha.inject     = inj;
                 // PB3: the F32 copy only for the HC dumps (the body reads mixed16; the shared gate is in the router's
@@ -2352,10 +2355,10 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 uint16_t * qz16 = b.take<uint16_t>(int64_t(n) * (GC + GV) * 2);
                 float * conv = b.take<float>(int64_t(n) * GC * 4);
                 uint16_t * o16 = b.take<uint16_t>(int64_t(n) * GV * 2); // PB3: o FP16
-                float * al = b.take<float>(int64_t(n) * 24 * 4);
-                float * be = b.take<float>(int64_t(n) * 24 * 4);
-                float * g = b.take<float>(int64_t(n) * 24 * 4);
-                float * beta = b.take<float>(int64_t(n) * 24 * 4);
+                float * al = b.take<float>(int64_t(n) * GH * 4);
+                float * be = b.take<float>(int64_t(n) * GH * 4);
+                float * g = b.take<float>(int64_t(n) * GH * 4);
+                float * beta = b.take<float>(int64_t(n) * GH * 4);
                 uint16_t * gated16 = b.take<uint16_t>(int64_t(n) * GV * 2);
                 float * wy =
                     m_->single ? reinterpret_cast<float *>(a_[1].scratch) : b.take<float>(fn::gdn::prompt_wy_bytes(n));
@@ -2363,9 +2366,9 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                     return fail(err, "prompt: GDN weight shapes");
                 }
                 const fn::dense::pt_seg in[1] = {{nullptr, GC + GV, GC + GV}};
-                const fn::dense::pt_seg ab[2] = {{al, 24, 24}, {be, 24, 48}};
+                const fn::dense::pt_seg ab[2] = {{al, GH, GH}, {be, GH, 2 * GH}};
                 if (!dprod({ &w.qkv, &w.z }, 0, D, mx, in, 1, qz16, GC + GV, 1u) ||
-                    !bprod(w.alpha, 24, w.beta, 24, 48, gdn_ab_at, gdn_ab_s_at, a.ab_s[size_t(l)], mx, ab, 2)) {
+                    !bprod(w.alpha, GH, w.beta, GH, 2 * GH, gdn_ab_at, gdn_ab_s_at, a.ab_s[size_t(l)], mx, ab, 2)) {
                     return fail(err, "prompt: GDN input");
                 }
                 count(psite::gdn_input);
@@ -2491,23 +2494,23 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 int32_t * ids = b0.take<int32_t>(int64_t(n) * NU * 4);
                 float * wts = b0.take<float>(int64_t(n) * NU * 4);
                 fn::experts::ep_route rt;
-                rt.offsets = b0.take<int32_t>(int64_t(513) * 4);
+                rt.offsets = b0.take<int32_t>(int64_t(NE + 1) * 4);
                 rt.sorted = b0.take<int32_t>(int64_t(n) * NU * 4);
                 rt.pos = b0.take<int32_t>(int64_t(n) * NU * 4);
                 rt.tasks = b0.take<int32_t>(int64_t(fn::experts::ep_max_tasks) * 16);
                 rt.counters = b0.take<int32_t>(int64_t(8) * 4);
-                int32_t * toff = b0.take<int32_t>(int64_t(513) * 4); // ME4: a ring layer's task offsets
+                int32_t * toff = b0.take<int32_t>(int64_t(NE + 1) * 4); // ME4: a ring layer's task offsets
                 fn::experts::ep_lists lists;  // APF2: the grouped task lists (gate/up's tile, down's)
                 int32_t * const       ltasks[2] = { b0.take<int32_t>(int64_t(fn::experts::ep_max_ltasks) * 16),
                                                     b0.take<int32_t>(int64_t(fn::experts::ep_max_ltasks) * 16) };
                 bump b{sc, !m_->single || k == 0 ? b0.off : 0};
-                uint16_t * glu = b.take<uint16_t>(int64_t(n) * NU * 320 * 2);
+                uint16_t * glu = b.take<uint16_t>(int64_t(n) * NU * FFS * 2);
                 uint16_t * part16 = b.take<uint16_t>(int64_t(n) * NU * D * 2); // PB3: the partials FP16
                 float * shared = b.take<float>(int64_t(n) * D * 4);
                 bump bs{m_->single ? a_[0].scratch : sc, m_->single && k == 1 ? b0.off + b.off : b.off};
-                float * sh_g = bs.take<float>(int64_t(n) * 320 * 4);
-                float * sh_u = bs.take<float>(int64_t(n) * 320 * 4);
-                uint16_t * sh_glu = bs.take<uint16_t>(int64_t(n) * 320 * 2);
+                float * sh_g = bs.take<float>(int64_t(n) * FFS * 4);
+                float * sh_u = bs.take<float>(int64_t(n) * FFS * 4);
+                uint16_t * sh_glu = bs.take<uint16_t>(int64_t(n) * FFS * 2);
 
                 // PB3: the shared gate's BF16 row converted after the router's, then 7 zero rows (scales 0), so one
                 // tensor product gives the logits and the gate logit (column 512) from the FP16 mixed row
@@ -2613,12 +2616,12 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                     return fail(err, "prompt: experts gate/up");
                 }
                 // the shared expert: gate and up (DP2's packing), the GLU, its down (EX1's) scaled by sg
-                if (w.sh_gate.n_out != 320 || w.sh_up.n_out != 320) {
+                if (w.sh_gate.n_out != FFS || w.sh_up.n_out != FFS) {
                     return fail(err, "prompt: shared expert shapes");
                 }
-                const fn::dense::pt_seg gu2[2] = {{sh_g, 320, 320}, {sh_u, 320, 640}};
+                const fn::dense::pt_seg gu2[2] = {{sh_g, FFS, FFS}, {sh_u, FFS, 2 * FFS}};
                 if (!dprod({ &w.sh_gate, &w.sh_up }, 0, D, mx, gu2, 2) ||
-                    !fn::dense::pd_glu(n, 320, sh_g, sh_u, 320, sh_glu, 320, s)) {
+                    !fn::dense::pd_glu(n, FFS, sh_g, sh_u, FFS, sh_glu, FFS, s)) {
                     return fail(err, "prompt: shared expert");
                 }
                 {
@@ -2626,12 +2629,12 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                     dense_weight sd;
                     sd.w                          = w.ex_sh_down;
                     sd.fmt                        = static_cast<int32_t>(dense_of(w.ex_sh_down_fmt));
-                    sd.k                          = 320;
+                    sd.k                          = FFS;
                     sd.n_out                      = D;
                     const fn::dense::pt_seg so[1] = {
                         { shared, D, D }
                     };
-                    if (!dprod({ &sd }, ffn_down_at, 320, act1(sh_glu, 320), so, 1, nullptr, D, fn::xchg::err_prange,
+                    if (!dprod({ &sd }, ffn_down_at, FFS, act1(sh_glu, FFS), so, 1, nullptr, D, fn::xchg::err_prange,
                                fn::dense::pd_layout::ex1_down, sg)) {
                         return fail(err, "prompt: shared down");
                     }
@@ -2956,7 +2959,7 @@ bool prompt_path::draft_half(const prompt_chunk & c, int32_t h, int32_t phase, s
         uint16_t *       e16     = b.take<uint16_t>(int64_t(n) * D * 2);
         uint16_t *       h16     = b.take<uint16_t>(int64_t(n) * 4 * D * 2);
         float *          eh      = b.take<float>(int64_t(n) * 4 * F * 4);
-        float *          low     = b.take<float>(int64_t(n) * 320 * 4);
+        float *          low     = b.take<float>(int64_t(n) * HCD * 4);
         float *          rinv    = b.take<float>(int64_t(n) * 4 * 4);
         float *          inj     = b.take<float>(int64_t(n) * 4 * 4);
         uint16_t *       mixed16 = b.take<uint16_t>(int64_t(n) * D * 2);
@@ -3070,7 +3073,7 @@ bool prompt_path::draft_half(const prompt_chunk & c, int32_t h, int32_t phase, s
             ld.g_prod[k]    = gmix;
             if (test_low_[k] != nullptr &&
                 (pos0 + n > test_m_rows_ ||
-                 !cuda_ok(cudaMemcpyAsync(test_low_[k] + pos0 * 320, low, size_t(n) * 320 * 4, cudaMemcpyDeviceToHost,
+                 !cuda_ok(cudaMemcpyAsync(test_low_[k] + pos0 * HCD, low, size_t(n) * HCD * 4, cudaMemcpyDeviceToHost,
                                           s),
                           "test low rows", err))) {
                 return err.empty() ? fail(err, "prompt: test low rows beyond the given rows") : false;
@@ -3364,7 +3367,7 @@ bool prompt_path::dump_hc(const prompt_chunk & c, int32_t layer, int32_t which, 
     const int32_t m  = (n + dump_.row_stride - 1) / dump_.row_stride;
     bump          b{ a.scratch };
     (void) b.take<float>(int64_t(n) * fn::hc::hcp_mom * 4);
-    const float *      low = b.take<float>(int64_t(n) * 320 * 4);
+    const float *      low = b.take<float>(int64_t(n) * HCD * 4);
     std::vector<float> host;
     const auto         grab = [&](const float * src, int64_t width, int64_t ld) {
         host.assign(size_t(m) * width, 0.0f);
@@ -3389,7 +3392,7 @@ bool prompt_path::dump_hc(const prompt_chunk & c, int32_t layer, int32_t which, 
                             ((which & 1) == 0 ? "attn" : "ffn") + "-h" + std::to_string(h);
     if (which < 2) {
         return grab(a.S + int64_t(r0) * 4 * D, int64_t(4) * D, int64_t(4) * D) && put(tag + "-x.f32") &&
-               grab(low, 320, 320) && put(tag + "-low.f32");
+               grab(low, HCD, HCD) && put(tag + "-low.f32");
     }
     return grab(a.mixed, D, D) && put(tag + "-mixed.f32");
 }

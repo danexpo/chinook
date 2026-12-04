@@ -848,9 +848,9 @@ bool expert_cache::test_adm_force(int32_t & n, std::string & err) {
     p_->win.loop().wait_idle();
     test_hold_adapt_ = true;
     p_->win.test_gpu_all(true);
-    std::vector<int32_t> routed(size_t(fn::n_layer) * 10);
+    std::vector<int32_t> routed(size_t(fn::n_layer) * fn::n_expert_used);
     for (int32_t l = 0; l < fn::n_layer; ++l) {
-        p_->win.test_routed(l, routed.data() + size_t(l) * 10);
+        p_->win.test_routed(l, routed.data() + size_t(l) * fn::n_expert_used);
     }
     const bool ok = p_->res.adm_test_evict(p_->dv, routed, test_forced_, err);
     n = int32_t(test_forced_.size());

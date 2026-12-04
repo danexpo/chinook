@@ -35,9 +35,9 @@
 
 namespace fn::experts::cpu {
 
-constexpr int32_t d_model = 2560;
-constexpr int32_t n_ch = 320; // channels of one card's half
-constexpr int32_t n_ff = 640; // an expert's channels
+constexpr int32_t d_model = 2048;
+constexpr int32_t n_ch = 256; // channels of one card's half
+constexpr int32_t n_ff = 512; // an expert's channels
 constexpr int32_t n_tiles = 2 * (n_ch / 32); // gate/up tiles of an expert (both cards)
 constexpr int32_t down_piece = 128;          // output rows a down job
 constexpr int32_t n_pieces = d_model / down_piece;

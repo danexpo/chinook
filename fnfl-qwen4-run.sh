@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Morning launcher for fnfl-qwen4 llama-server (Qwen4-35B-A3B UD-Q8_K_XL + MTP Q8_0 + CPU vision).
+# Ensure both V100 GPUs are free before launching.
+# Default: 4 shared slots, 524,288 pooled q8 KV cells (32 pages of 16,384; up to 262,144/slot),
+# ~24.62 GiB / 32 GiB per V100 (~7.38 GiB/card headroom for prompt CUDA graphs).
+set -euo pipefail
+
+FNFL_DIR="${FNFL_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+MODEL_DIR="${MODEL_DIR:-${FNFL_DIR}/models/qwen4-35b-a3b-q8}"
+BIN="${FNFL_DIR}/build-fnfl-dev/bin/llama-server"
+
+HOST="${FNFL_HOST:-127.0.0.1}"
+PORT="${FNFL_PORT:-8082}"
+SLOTS="${FNFL_PARALLEL:-4}"
+CTX="${FNFL_CTX:-524288}"
+SPEC_D="${FNFL_SPEC_D:-2}"
+WRITER_PAUSE_MS="${FNFL_WRITER_PAUSE_MS:-100}"
+REASONING_BUDGET="${FNFL_REASONING_BUDGET:-16384}"
+TEMP="${FNFL_TEMP:-1.0}"
+TOP_P="${FNFL_TOP_P:-0.95}"
+TOP_K="${FNFL_TOP_K:-20}"
+MIN_P="${FNFL_MIN_P:-0.0}"
+
+export LD_LIBRARY_PATH="${FNFL_DIR}/build-fnfl-dev/bin:/usr/local/cuda-12.9/lib64:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+exec "$BIN" \
+  --host "$HOST" \
+  --port "$PORT" \
+  --alias qwen4-35b-a3b \
+  -m "${MODEL_DIR}/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf" \
+  -md "${MODEL_DIR}/mtp-Qwen4-35B-A3B-Q8_0.gguf" \
+  --fnfl-draft-subset "${FNFL_DIR}/models/draft-vocab-qwen3.8-flash-next.txt" \
+  --mmproj "${MODEL_DIR}/mmproj-BF16.gguf" \
+  --fnfl-vision-host \
+  --fnfl-vision-host-threads 8 \
+  --fnfl-spec-d "$SPEC_D" \
+  --fnfl-draft-attention sparse \
+  --fnfl-ple-table lazy \
+  --fnfl-writer-pause-ms "$WRITER_PAUSE_MS" \
+  --jinja \
+  -np "$SLOTS" \
+  -c "$CTX" \
+  --reasoning-budget "$REASONING_BUDGET" \
+  --temp "$TEMP" \
+  --top-p "$TOP_P" \
+  --top-k "$TOP_K" \
+  --min-p "$MIN_P" \
+  --metrics \
+  --slots \
+  "$@"

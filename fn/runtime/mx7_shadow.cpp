@@ -1,6 +1,7 @@
 // MX7's shadow comparison (mx7_shadow.h)
 
 #include "fn/runtime/mx7_shadow.h"
+#include "fn/model/shapes.h"
 
 #include "fn/quant/decode.h"
 #include "fn/quant/formats.h"
@@ -17,7 +18,7 @@ namespace {
 
 constexpr int32_t D = fn::experts::cpu::d_model;
 constexpr int32_t NFF = fn::experts::cpu::n_ff;
-constexpr int32_t worst_per_layer = 10;
+constexpr int32_t worst_per_layer = fn::n_expert_used;
 constexpr int32_t sample_every = 16;
 
 fn::quant::wfmt wfmt_of(fn::experts::fmt f) {
@@ -100,7 +101,7 @@ bool mx7_shadow_layer(const mx7_shadow_in & in, std::vector<mx7_shadow_pair> & o
         err = "mx7 shadow: no pairs";
         return false;
     }
-    const int64_t np = int64_t(in.rows) * 10;
+    const int64_t np = int64_t(in.rows) * fn::n_expert_used;
     std::vector<int32_t> pos[2] = {std::vector<int32_t>(size_t(np)), std::vector<int32_t>(size_t(np))};
     std::vector<uint16_t> part[2] = {std::vector<uint16_t>(size_t(np) * D), std::vector<uint16_t>(size_t(np) * D)};
     std::vector<float> wts(static_cast<size_t>(np));
@@ -134,8 +135,8 @@ bool mx7_shadow_layer(const mx7_shadow_in & in, std::vector<mx7_shadow_pair> & o
         mx7_shadow_pair r;
         r.layer = in.layer;
         r.expert = in.ids[p];
-        r.row = p / 10;
-        r.slot = p % 10;
+        r.row = p / fn::n_expert_used;
+        r.slot = p % fn::n_expert_used;
         r.job_row = in_expert % fn::experts::cpu::job_max_rows;
         r.gu = in.gu;
         r.dn = in.dn;

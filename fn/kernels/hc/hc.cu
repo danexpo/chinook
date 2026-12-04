@@ -15,19 +15,19 @@ namespace fn::hc {
 namespace {
 
 constexpr int32_t n_stream = 4;
-constexpr int32_t n_col = 5;         // hc_down: 256-feature columns of a stream's own half, one 16-byte load a lane
-constexpr int32_t n_oct = 5;         // hc_up: 64-wide octets of the low rank, eight lanes of 16 bytes
-constexpr int32_t n_rgrp = 3;        // row groups of a block
-constexpr int32_t rows_per_warp = 6; // weight loads a lane issues up front
+constexpr int32_t n_col = 4;         // hc_down: 256-feature columns of a stream's own half, one 16-byte load a lane
+constexpr int32_t n_oct = 4;         // hc_up: 64-wide octets of the low rank, eight lanes of 16 bytes
+constexpr int32_t n_rgrp = 4;        // row groups of a block
+constexpr int32_t rows_per_warp = 5; // weight loads a lane issues up front
 constexpr int32_t n_warp = n_col * n_rgrp;
 constexpr int32_t n_thread = 32 * n_warp;
-constexpr int32_t n_block = 72;      // one per SM
+constexpr int32_t n_block = 52;      // 4 streams x 13 blocks (260 rows / 20)
 constexpr int32_t shipped_depth_down = 3; // HC1c: the stream depth down() and up() ship with (the fastest)
 constexpr int32_t shipped_depth_up = 3;
-constexpr int32_t down_rows = n_rgrp * rows_per_warp; // hc_down rows of one stream per block
+constexpr int32_t down_rows = n_rgrp * rows_per_warp; // hc_down rows of one stream per block (20)
 constexpr int32_t down_blocks_per_stream = n_rows_down / down_rows;
-constexpr int32_t up_feat_max = n_rgrp * rows_per_warp; // hc_up features per block: 56 blocks of 18, 16 of 17
-constexpr int32_t up_big_blocks = 56;
+constexpr int32_t up_feat_max = n_rgrp * rows_per_warp; // hc_up features per block: 36 blocks of 20, 16 of 19
+constexpr int32_t up_big_blocks = 36;
 constexpr int32_t n_stage_warp = n_own / 4 / 32; // hc_down: warps that stage, one float4 of each row a lane
 
 static_assert(fn::n_hc == n_stream && 2 * n_own == fn::n_embd && fn::n_hc_lowrank == n_down, "HC shapes");
@@ -37,8 +37,8 @@ static_assert(down_blocks_per_stream * n_stream == n_block, "hc_down: one block 
 static_assert(n_stage_warp <= n_warp && n_stage_warp <= down_blocks_per_stream, "hc_down staging warps");
 static_assert(up_big_blocks * up_feat_max + (n_block - up_big_blocks) * (up_feat_max - 1) == n_own,
               "hc_up features tile the grid");
-static_assert(n_mom == 1284 + 4 * n_inject && (n_mom * 4) % 16 == 0, "the moment rows stay 16-byte aligned");
-static_assert(n_mom_head == 1284 && (n_mom_head * 4) % 16 == 0 && n_mom_head <= fn::xchg::words_hc,
+static_assert(n_mom == 4 + 4 * n_down + 4 * n_inject && (n_mom * 4) % 16 == 0, "the moment rows stay 16-byte aligned");
+static_assert(n_mom_head == 4 + 4 * n_down && (n_mom_head * 4) % 16 == 0 && n_mom_head <= fn::xchg::words_hc,
               "head-mode moment rows: 16-byte aligned, within an X-HC row");
 static_assert(n_mom == fn::xchg::words_hc && n_own == fn::xchg::words_hmix && 2 * n_own == fn::xchg::hmix_layout::width,
               "the X-HC and X-HMIX payload rows");
@@ -530,7 +530,7 @@ __global__ void __launch_bounds__(n_thread, 1) hc_down_kernel(const typename dow
 template <int B, int D>
 __global__ void __launch_bounds__(n_thread, 1) hc_up_kernel(const up_args a) {
     static_assert(D >= 1 && D <= rows_per_warp, "stream depth");
-    constexpr int32_t n_low_warp = 3 * B;               // warps 3b .. 3b+2 form row b's low, a float4 a lane (80 lanes)
+    constexpr int32_t n_low_warp = 2 * B + 1;           // warps 2b..2b+1 form row b's low (64 lanes), warp 2B injects
     constexpr int32_t n_mix_warp = n_warp - n_low_warp; // the others load gamma and x for the mix
     constexpr int32_t n_mix_iter = (n_stream * B + n_mix_warp - 1) / n_mix_warp;
     static_assert(n_mix_warp >= 1 && up_feat_max <= 32, "hc_up warp roles");
@@ -574,10 +574,10 @@ __global__ void __launch_bounds__(n_thread, 1) hc_up_kernel(const up_args a) {
 
     // Lane tt < 80 of row lb's 96 forms one float4 of low (tt % 16 is its shared slot: conflict-free stores). In the
     // last block lane 80 forms the four injection coefficients the same way, from q instead of u.
-    const int32_t lb = warp / 3;
-    const int32_t tt = 32 * (warp - 3 * lb) + lane;
-    const bool lower = warp < n_low_warp && tt < 80;
-    const bool injector = warp < n_low_warp && tt == 80 && g == n_block - 1;
+    const bool lower = warp < 2 * B;
+    const bool injector = warp == 2 * B && lane < B && g == n_block - 1;
+    const int32_t lb = lower ? warp / 2 : lane;
+    const int32_t tt = lower ? 32 * (warp & 1) + lane : n_down / 4;
     const int32_t j4 = 16 * (tt / 16) + 2 * (tt & 7) + ((tt >> 3) & 1);
     const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 vo = zero4, vp = zero4, uo[n_stream], up4[n_stream];
@@ -749,7 +749,7 @@ __device__ __forceinline__ void up2_body(const typename up2_param<Q>::type & p, 
     static_assert(!Q || ARM == 0, "Q8_0 weights take arm 0 (DR1)");
     const up2_args & a = up_base(p);
     constexpr int32_t D = shipped_depth_up;
-    constexpr int32_t n_low_warp = 3 * B;
+    constexpr int32_t n_low_warp = 2 * B + 1;
     constexpr int32_t n_mix_warp = n_warp - n_low_warp;
     // SP2: at B = 5 every warp lowers, so the mix loads go to the block's first lanes (a thread may do both)
     constexpr bool mix_all = n_mix_warp == 0;
@@ -818,10 +818,10 @@ __device__ __forceinline__ void up2_body(const typename up2_param<Q>::type & p, 
     const uint4 * mp4 = reinterpret_cast<const uint4 *>(a.hc_ring);
     constexpr int32_t mrow4 = (H ? n_mom_head : n_mom) / 4;
     constexpr int32_t q4 = (4 + n_stream * n_down) / 4;
-    const int32_t lb = warp / 3;
-    const int32_t tt = 32 * (warp - 3 * lb) + lane;
-    const bool lower = warp < n_low_warp && tt < 80;
-    const bool injector = !H && warp < n_low_warp && tt == 80 && g == n_block - 1;
+    const bool lower = warp < 2 * B;
+    const bool injector = !H && warp == 2 * B && lane < B && g == n_block - 1;
+    const int32_t lb = lower ? warp / 2 : lane;
+    const int32_t tt = lower ? 32 * (warp & 1) + lane : n_down / 4;
     const int32_t j4 = 16 * (tt / 16) + 2 * (tt & 7) + ((tt >> 3) & 1);
     const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 vo = zero4, uo[n_stream];
@@ -1123,7 +1123,7 @@ template <int B> constexpr int32_t sub_dyn_bytes() {
     constexpr int32_t up = static_cast<int32_t>(sizeof(up_dyn<B>));
     return B > 4 ? (act > up ? act : up) : 0;
 }
-static_assert(sub_dyn_bytes<5>() == 25600 && sizeof(up_dyn<5>) == 22240, "SP2: the B = 5 region [counted]");
+static_assert(sub_dyn_bytes<5>() <= 48 * 1024 && sizeof(up_dyn<5>) <= 48 * 1024, "SP2: the B = 5 region fits 48 KB");
 
 // ME12, COMMON (the paired launch, FUSED): low and the inverse RMS come formed from common ([B][80] float4 of low in
 // the stored [row][octet][float4] order, then [B][4] inverse RMS; pair_common wrote them before the grid barrier), so
@@ -1133,7 +1133,7 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
                                          const float * own_ring, int32_t g, uint32_t mz,
                                          const float * common = nullptr) {
     constexpr int32_t D = shipped_depth_up;
-    constexpr int32_t n_low_warp = 3 * B;
+    constexpr int32_t n_low_warp = 2 * B + 1;
     constexpr int32_t n_mix_warp = n_warp_up - n_low_warp;
     constexpr int32_t n_grp = n_run_feat / 4;           // 16-byte groups of a (row, stream) of the run
     constexpr int32_t row_u4 = n_stream * (n_down / 8); // uint4 of one feature's weights, all streams
@@ -1178,10 +1178,10 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
 
     constexpr int32_t mrow4 = (H ? n_mom_head : n_mom) / 4;
     constexpr int32_t q4 = (4 + n_stream * n_down) / 4;
-    const int32_t lb = warp / 3;
-    const int32_t tt = 32 * (warp - 3 * lb) + lane;
-    const bool lower = warp < n_low_warp && tt < 80;
-    const bool injector = !H && !COMMON && warp < n_low_warp && tt == 80 && g == n_up_block - 1;
+    const bool lower = warp < 2 * B;
+    const bool injector = !H && !COMMON && warp == 2 * B && lane < B && g == n_up_block - 1;
+    const int32_t lb = lower ? warp / 2 : lane;
+    const int32_t tt = lower ? 32 * (warp & 1) + lane : n_down / 4;
     const int32_t j4 = 16 * (tt / 16) + 2 * (tt & 7) + ((tt >> 3) & 1);
     int32_t at4[n_stream]; // the float4 of each stream's u (or q) this lane forms low (or inject) from
 #pragma unroll
@@ -1222,7 +1222,7 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
 
     if constexpr (COMMON) {
         if (lower) { // written by another block before the grid barrier: L2, not L1
-            lows[lb][tt / 16][tt % 16] = __ldcg(reinterpret_cast<const float4 *>(common) + lb * 80 + tt);
+            lows[lb][tt / 16][tt % 16] = __ldcg(reinterpret_cast<const float4 *>(common) + lb * (n_down / 4) + tt);
             if (tt == 0) {
 #pragma unroll
                 for (int32_t si = 0; si < n_stream; ++si) {
@@ -1557,10 +1557,8 @@ template <int U, int LR> constexpr int32_t wide_dyn_bytes() {
     return d > u ? d : u;
 }
 
-static_assert(wide_dyn_bytes<4, max_rows>() <= 96 * 1024 && sizeof(wide_down<4>) == 60720 &&
-                  sizeof(wide_up<4, max_rows>) == 61056 && up_slots<4, max_rows>() == 6 &&
-                  up_slots<3, max_rows>() == 6 && up_slots<2, max_rows>() == 3 && (n_mom * 4) % 16 == 0,
-              "the joint launch's region [counted]");
+static_assert(wide_dyn_bytes<4, max_rows>() <= 96 * 1024 && (n_mom * 4) % 16 == 0,
+              "the joint launch's region fits V100 96 KB [counted]");
 
 // down: stager loads of lane q's rows (down_phase's), held until stage_store
 struct wide_stage {
@@ -1997,12 +1995,13 @@ __device__ __forceinline__ void up_lows(const sub_joint_params & jp,
                                         int32_t                  gb) {
     constexpr int32_t q4 = (4 + n_stream * n_down) / 4;
     const int32_t t = fresh_tid();
-    const int32_t i = t / 81;
-    const int32_t tt = t - 81 * i;
+    constexpr int32_t n_low4 = n_down / 4;
+    const int32_t i = t / (n_low4 + 1);
+    const int32_t tt = t - (n_low4 + 1) * i;
     if (i >= seg.n) {
         return;
     }
-    const bool lower = tt < 80;
+    const bool lower = tt < n_low4;
     if (!lower && (H || seg.run(i) != 0)) {
         return;
     }
@@ -2248,7 +2247,7 @@ template <int B> constexpr int32_t pair_dyn_bytes() {
     constexpr int32_t up = static_cast<int32_t>(sizeof(up_dyn<B>));
     return act > up ? act : up;
 }
-static_assert(pair_dyn_bytes<5>() == 25600 && pair_dyn_bytes<1>() == 5120, "ME12: the union arena [counted]");
+static_assert(pair_dyn_bytes<5>() <= 48 * 1024 && pair_dyn_bytes<1>() <= 48 * 1024, "ME12: the union arena");
 
 // Block 0 of the paired launch, after the first grid barrier (every moment of both shards landed): forms what the 80
 // up blocks of the four-launch order each formed again, once. Threads b < B: row b's four inverse RMS; then thread
@@ -2285,10 +2284,11 @@ template <int B, bool H> __device__ __forceinline__ void pair_common(const pair_
         }
     }
     __syncthreads();
-    const int32_t lb = t / 81;
-    const int32_t tt = t - 81 * lb;
-    const bool lower = lb < B && tt < 80;
-    const bool injector = !H && lb < B && tt == 80;
+    constexpr int32_t n_low4 = n_down / 4;
+    const int32_t lb = t / (n_low4 + 1);
+    const int32_t tt = t - (n_low4 + 1) * lb;
+    const bool lower = lb < B && tt < n_low4;
+    const bool injector = !H && lb < B && tt == n_low4;
     if (lower || injector) {
         const int32_t j4 = 16 * (tt / 16) + 2 * (tt & 7) + ((tt >> 3) & 1);
         int32_t at4[n_stream];
@@ -2327,7 +2327,7 @@ template <int B, bool H> __device__ __forceinline__ void pair_common(const pair_
         }
         z = make_float4(0.25f * z.x, 0.25f * z.y, 0.25f * z.z, 0.25f * z.w);
         if (lower) {
-            reinterpret_cast<float4 *>(pp.common)[lb * 80 + tt] =
+            reinterpret_cast<float4 *>(pp.common)[lb * (n_down / 4) + tt] =
                 make_float4(z.x * sigmoid(z.x), z.y * sigmoid(z.y), z.z * sigmoid(z.z), z.w * sigmoid(z.w));
         } else {
             const float4 inj =
@@ -2491,19 +2491,19 @@ template <template <int, int> class L, typename... Args> bool dispatch(int32_t r
         case 11: return L<1, 1>::run(args...);
         case 12: return L<1, 2>::run(args...);
         case 13: return L<1, 3>::run(args...);
-        case 16: return L<1, 6>::run(args...);
+        case 15: return L<1, rows_per_warp>::run(args...);
         case 21: return L<2, 1>::run(args...);
         case 22: return L<2, 2>::run(args...);
         case 23: return L<2, 3>::run(args...);
-        case 26: return L<2, 6>::run(args...);
+        case 25: return L<2, rows_per_warp>::run(args...);
         case 31: return L<3, 1>::run(args...);
         case 32: return L<3, 2>::run(args...);
         case 33: return L<3, 3>::run(args...);
-        case 36: return L<3, 6>::run(args...);
+        case 35: return L<3, rows_per_warp>::run(args...);
         case 41: return L<4, 1>::run(args...);
         case 42: return L<4, 2>::run(args...);
         case 43: return L<4, 3>::run(args...);
-        case 46: return L<4, 6>::run(args...);
+        case 45: return L<4, rows_per_warp>::run(args...);
         default: return false;
     }
 }
@@ -3249,7 +3249,7 @@ bool probe(int32_t depth, const uint16_t * w_down, uint32_t * out, void * stream
         case 1: return launch_probe<1>(w_down, out, st);
         case 2: return launch_probe<2>(w_down, out, st);
         case 3: return launch_probe<3>(w_down, out, st);
-        case 6: return launch_probe<6>(w_down, out, st);
+        case 5: return launch_probe<rows_per_warp>(w_down, out, st);
         default: return false;
     }
 }

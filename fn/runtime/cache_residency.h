@@ -99,8 +99,8 @@ class residency {
     uint64_t * words(int32_t d) const { return words_[d]; }
     void * swap_stream(int32_t d) const { return swap_[d]; } // the passes' and the refill's copies
     const uint8_t * zero(int32_t d) const { return zero_[d]; }
-    static int64_t w_res(int32_t layer, int32_t e) { return int64_t(layer) * 512 + e; }
-    int64_t w_tab(int32_t part, int32_t e) const { return int64_t(48) * 512 + int64_t(part) * 512 + e; }
+    static int64_t w_res(int32_t layer, int32_t e) { return int64_t(layer) * fn::n_expert + e; }
+    int64_t w_tab(int32_t part, int32_t e) const { return int64_t(fn::n_layer) * fn::n_expert + int64_t(part) * fn::n_expert + e; }
     int64_t w_tab2(int32_t part, int32_t e) const { return w_tab(parts_ + part, e); }
     int64_t w_ext() const { return w_tab(2 * parts_, 0); }
     int64_t w_run() const { return w_ext() + 1; }
@@ -304,7 +304,7 @@ class residency {
     void * ev_pt_[2][2] = {};               // per device (timing): around a pass's copies
     // ME3 (graph executor): a replay's swap waits are kernels: per device, per layer, the pass copies' counts (the
     // host's, the swap stream's landed, the compute stream's needed) and the waits' globaltimer pairs (mapped)
-    uint32_t sw_count_[2][48] = {};
+    uint32_t sw_count_[2][fn::n_layer] = {};
     uint32_t * sw_done_[2] = {nullptr, nullptr};
     uint32_t * sw_need_[2] = {nullptr, nullptr};
     uint64_t * swt_h_ = nullptr; // [2][48][2]

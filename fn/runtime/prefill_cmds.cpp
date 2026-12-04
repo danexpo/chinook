@@ -181,7 +181,7 @@ bool snapshot(rt::target & t, md::model & m, state_hash & s) {
                 return false;
             }
             s.h[8] = hash_bytes(s.h[8] ^ uint64_t(c), u.data(), u.size() * 2);
-            if (!get(f, d.carry_prev, size_t(4) * 1280)) {
+            if (!get(f, d.carry_prev, size_t(4) * fn::hc::n_own)) {
                 return false;
             }
             s.h[9] = hash_bytes(s.h[9] ^ uint64_t(c), f.data(), f.size() * 4);
@@ -191,7 +191,7 @@ bool snapshot(rt::target & t, md::model & m, state_hash & s) {
                 return false;
             }
             s.h[10] = hash_bytes(s.h[10] ^ uint64_t(c), f.data(), f.size() * 4);
-            if (!get(f, p.carry + size_t(s.retained_row) * 4 * 1280, size_t(4) * 1280)) {
+            if (!get(f, p.carry + size_t(s.retained_row) * 4 * fn::hc::n_own, size_t(4) * fn::hc::n_own)) {
                 return false;
             }
             s.h[11] = hash_bytes(s.h[11] ^ uint64_t(c), f.data(), f.size() * 4);
@@ -730,7 +730,7 @@ bool slot_bytes(rt::target & t, md::model & m, uint32_t cur, std::vector<uint8_t
         out.insert(out.end(), b.begin(), b.end());
         return true;
     };
-    constexpr size_t gdn = size_t(24) * 128 * 128 * 4, conv = size_t(5120) * 3 * 4, ple = size_t(5120) * 9 * 4;
+    constexpr size_t gdn = size_t(fn::gdn::state_version_floats) * 4, conv = size_t(fn::gdn::hist_version_floats) * 4, ple = size_t(fn::ple::hist_version_floats) * 4;
     for (int32_t c = 0; c < 2; ++c) {
         md::pass_card & p = t.card(c);
         if (!cuda_ok(cudaSetDevice(m.device[c]), "device")) {
@@ -751,7 +751,7 @@ bool slot_bytes(rt::target & t, md::model & m, uint32_t cur, std::vector<uint8_t
             }
         }
         if (!add(reinterpret_cast<const uint8_t *>(p.ple_hist) + cur * ple, ple) ||
-            (t.draft_on() && !add(t.draft(c).carry_prev, size_t(4) * 1280 * 4))) {
+            (t.draft_on() && !add(t.draft(c).carry_prev, size_t(4) * fn::hc::n_own * 4))) {
             return false;
         }
     }
@@ -770,7 +770,7 @@ bool slot_scribble(rt::target & t, md::model & m, uint32_t cur, uint64_t seed) {
         }
         return cuda_ok(cudaMemcpy(p, h.data(), n, cudaMemcpyHostToDevice), "write state");
     };
-    constexpr size_t gdn = size_t(24) * 128 * 128 * 4, conv = size_t(5120) * 3 * 4, ple = size_t(5120) * 9 * 4;
+    constexpr size_t gdn = size_t(fn::gdn::state_version_floats) * 4, conv = size_t(fn::gdn::hist_version_floats) * 4, ple = size_t(fn::ple::hist_version_floats) * 4;
     for (int32_t c = 0; c < 2; ++c) {
         md::pass_card & p = t.card(c);
         if (!cuda_ok(cudaSetDevice(m.device[c]), "device") || !sync_cards(t, m)) {
@@ -786,7 +786,7 @@ bool slot_scribble(rt::target & t, md::model & m, uint32_t cur, uint64_t seed) {
             }
         }
         if (!put(reinterpret_cast<uint8_t *>(p.ple_hist) + cur * ple, ple) ||
-            (t.draft_on() && !put(t.draft(c).carry_prev, size_t(4) * 1280 * 4))) {
+            (t.draft_on() && !put(t.draft(c).carry_prev, size_t(4) * fn::hc::n_own * 4))) {
             return false;
         }
     }
@@ -932,14 +932,14 @@ bool dump_post_prefill_state(rt::target & t, md::model & m, const state_hash & s
         }
         const int64_t s0 = fn::round::version_slot(l.cur, 0);
         if (s.retained_row >= 0) {
-            ok = ok && get(vf, p.carry + size_t(s.retained_row) * 4 * 1280, size_t(4) * 1280) &&
+            ok = ok && get(vf, p.carry + size_t(s.retained_row) * 4 * fn::hc::n_own, size_t(4) * fn::hc::n_own) &&
                  fwrite(vf.data(), 4, vf.size(), f_carry) == vf.size();
             ok = ok && get(vf, p.logits + size_t(s.retained_row) * VC, size_t(VC)) &&
                  fwrite(vf.data(), 4, vf.size(), f_logits) == vf.size();
         }
         if (t.draft_on()) {
             ok =
-                ok && get(vf, d.carry_prev, size_t(4) * 1280) && fwrite(vf.data(), 4, vf.size(), f_dcarry) == vf.size();
+                ok && get(vf, d.carry_prev, size_t(4) * fn::hc::n_own) && fwrite(vf.data(), 4, vf.size(), f_dcarry) == vf.size();
             ok =
                 ok && get(vu, d.k_cache, size_t(s.draft_n) * 256) && fwrite(vu.data(), 2, vu.size(), f_dk) == vu.size();
             ok =
@@ -947,7 +947,7 @@ bool dump_post_prefill_state(rt::target & t, md::model & m, const state_hash & s
         }
         ok = ok && get(vf, p.ple_hist + s0 * fn::ple::hist_version_floats, size_t(fn::ple::hist_version_floats)) &&
              fwrite(vf.data(), 4, vf.size(), f_ple) == vf.size();
-        for (int32_t layer = 0; layer < 48 && ok; ++layer) {
+        for (int32_t layer = 0; layer < fn::n_layer && ok; ++layer) {
             const md::layer_state & st = p.s[layer];
             if (p.w[layer].gdn) {
                 ok = ok && fn::gdn::ref::read_committed(st.gdn, st.rec, l.gdn, vf) &&
@@ -1727,7 +1727,7 @@ bool read_draft(rt::target & t, md::model & m, draft_arrays & d) {
         if (!cuda_ok(cudaSetDevice(m.device[c]), "device") || d.n < 0 ||
             !get(d.k[c], t.draft(c).k_cache, size_t(d.n) * 256) ||
             !get(d.v[c], t.draft(c).v_cache, size_t(d.n) * 256) ||
-            !get(d.carry[c], t.draft(c).carry_prev, size_t(4) * 1280)) {
+            !get(d.carry[c], t.draft(c).carry_prev, size_t(4) * fn::hc::n_own)) {
             return false;
         }
         if (t.draft_sparse()) {

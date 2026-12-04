@@ -259,30 +259,55 @@
                         if constexpr (C::f == fmt::q8_0) {
                             const int32_t c    = q - 1 - C::NA;
                             // chunk c: half c & 1 of row c / 2's sub-block, against codes 16 (c & 1) .. of each routed
-                            // row
+                            // row. At B <= 3 act/da are held in registers; at B = 4, 5 read from shared memory per row.
                             const int32_t mrow = c >> 1, hh = c & 1;
+                            if constexpr (B <= 3) {
 #pragma unroll
-                            for (int32_t b = 0; b < B; ++b) {
-                                if (((mask >> b) & 1u) == 0) {
-                                    continue;
-                                }
-                                int32_t acc = hh == 0 ? 0 : is8[b];
+                                for (int32_t b = 0; b < B; ++b) {
+                                    if (((mask >> b) & 1u) == 0) {
+                                        continue;
+                                    }
+                                    int32_t acc = hh == 0 ? 0 : is8[b];
 #pragma unroll
-                                for (int32_t i = 0; i < 4; ++i) {
-                                    acc = __dp4a(static_cast<int32_t>(word_of(v, i)),
-                                                 static_cast<int32_t>(act[b][4 * hh + i]), acc);
+                                    for (int32_t i = 0; i < 4; ++i) {
+                                        acc = __dp4a(static_cast<int32_t>(word_of(v, i)),
+                                                     static_cast<int32_t>(act[b][4 * hh + i]), acc);
+                                    }
+                                    is8[b] = acc;
                                 }
-                                is8[b] = acc;
+                                if (hh == 1) {
+                                    row_out_q8<B>(is8, dh8[mrow], da, mask, red_buf, rs + 8 * mrow, w, lane);
+                                }
+                            } else {
+#pragma unroll
+                                for (int32_t b = 0; b < B; ++b) {
+                                    if (((mask >> b) & 1u) == 0) {
+                                        continue;
+                                    }
+                                    const uint4 * xb = reinterpret_cast<const uint4 *>(sv.xs + b * x_codes);
+                                    const uint4   cv = xb[fn::dense::swz(2 * j + hh)];
+                                    int32_t       acc = hh == 0 ? 0 : is8[b];
+                                    acc = __dp4a(static_cast<int32_t>(v.x), static_cast<int32_t>(cv.x), acc);
+                                    acc = __dp4a(static_cast<int32_t>(v.y), static_cast<int32_t>(cv.y), acc);
+                                    acc = __dp4a(static_cast<int32_t>(v.z), static_cast<int32_t>(cv.z), acc);
+                                    acc = __dp4a(static_cast<int32_t>(v.w), static_cast<int32_t>(cv.w), acc);
+                                    is8[b] = acc;
+                                }
+                                if (hh == 1) {
+                                    float da_q8[B];
+#pragma unroll
+                                    for (int32_t b = 0; b < B; ++b) {
+                                        da_q8[b] = sv.xm[b * n_sub + j].x;
+                                    }
+                                    row_out_q8<B>(is8, dh8[mrow], da_q8, mask, red_buf, rs + 8 * mrow, w, lane);
+                                }
                             }
-                            if (hh == 1) {
-                                row_out_q8<B>(is8, dh8[mrow], da, mask, red_buf, rs + 8 * mrow, w, lane);
-                            }
-                            continue;
+                        } else {
+                            // the format's chunks: the codec's (codec.cuh)
+                            row_dec rd;
+                            gu_codec<C::f>::take(q, v, dh8, mn8, ax8, sc8, held, rd,
+                                                 reinterpret_cast<const uint32_t *>(sv.grid), j, rs, out);
                         }
-                        // the format's chunks: the codec's (codec.cuh)
-                        row_dec rd;
-                        gu_codec<C::f>::take(q, v, dh8, mn8, ax8, sc8, held, rd,
-                                             reinterpret_cast<const uint32_t *>(sv.grid), j, rs, out);
                     }
                 };
                 // XB3 K1b: one body. Every record's rows run the unit's first routed row b0 with no row test (row_out1

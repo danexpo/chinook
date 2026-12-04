@@ -39,9 +39,9 @@ namespace {
 using fn::experts::fmt;
 namespace cpu = fn::experts::cpu;
 
-constexpr int32_t D = 2560;
-constexpr int32_t NFF = 640;
-constexpr int32_t NCH = 320;
+constexpr int32_t D = fn::experts::cpu::d_model;
+constexpr int32_t NFF = fn::experts::cpu::n_ff;
+constexpr int32_t NCH = fn::experts::cpu::n_ch;
 constexpr int32_t R = cpu::job_max_rows; // MX7: a job's rows, 1..8 (Strata's MAXT); decode windows take 1..5
 
 // The bound (ME2's numerical contract): each output is a sum of exact integer block products, each scaled by an F32

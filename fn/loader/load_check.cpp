@@ -37,7 +37,7 @@ constexpr int32_t graph_copies = 100; // instances of each capture, to measure a
 // families): a GDN layer 20 (HC 6, GDN products, convolution, recurrence, norm and output 7, router, shared expert and
 // routed experts 5, activation quantization 2), a QSA layer 25 (HC 6, QSA 12, experts 5, quantization 2), a draft step
 // 30 at up to 3 steps, embedding, PLE and the head 8.
-constexpr int32_t round_nodes_estimate = 36 * 20 + 12 * 25 + 3 * 30 + 8;
+constexpr int32_t round_nodes_estimate = model::n_gdn_layers * 20 + model::n_qsa_layers * 25 + 3 * 30 + 8;
 constexpr int32_t round_shapes = 4; // one graph per B in 1..4
 
 double gib(int64_t b) {
@@ -184,7 +184,7 @@ ex_ws carve_ex(uint8_t * p) {
     size_t off[experts::n_ws + 1];
     experts::workspace_offsets(off);
     // reason: carving typed views out of one byte allocation
-    return {{reinterpret_cast<int8_t *>(p + off[0]), reinterpret_cast<float *>(p + off[1]), experts::max_rows, 2560},
+    return {{reinterpret_cast<int8_t *>(p + off[0]), reinterpret_cast<float *>(p + off[1]), experts::max_rows, fn::n_embd},
             {reinterpret_cast<int8_t *>(p + off[2]), reinterpret_cast<float *>(p + off[3]), experts::glu_slots,
              experts::n_ff_card},
             reinterpret_cast<int32_t *>(p + off[4]),

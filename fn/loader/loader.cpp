@@ -3,6 +3,7 @@
 #include "fn/borrowed/gguf_tensors.h"
 #include "fn/kernels/experts/experts.h"
 #include "fn/model/shapes.h"
+#include "fn/quant/formats.h"
 
 #include <cuda_runtime_api.h>
 #include <strings.h>
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -90,12 +92,25 @@ slice_info info_of(const model::model & m, int32_t t, int32_t card) {
 
 // TTTS2: one run of a converted tensor's file bytes (whole values or blocks) to its resident bytes at dst; the bytes
 // written, -1 when a value has no exact resident form (f32_bf16: a low half not zero)
+inline uint16_t f32_to_bf16_rn(float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
 int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t * dst) {
     switch (c) {
         case model::src_conv::none:
             std::memcpy(dst, src, size_t(len));
             return len;
         case model::src_conv::f32_bf16:
+            if (len % 4 != 0) {
+                return -1;
+            }
             for (int64_t i = 0; i < len / 4; ++i) {
                 uint32_t v;
                 std::memcpy(&v, src + 4 * i, 4);
@@ -106,6 +121,58 @@ int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t
                 std::memcpy(dst + 2 * i, &hi, 2);
             }
             return len / 2;
+        case model::src_conv::bf16_q8_0: {
+            if (len % 64 != 0) {
+                return -1;
+            }
+            const int64_t nb = len / 64;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t * sb = src + b * 64;
+                uint8_t * db = dst + b * 34;
+                float vals[32];
+                float amax = 0.0f;
+                for (int32_t i = 0; i < 32; ++i) {
+                    uint16_t b16;
+                    std::memcpy(&b16, sb + 2 * i, 2);
+                    const uint32_t u = uint32_t(b16) << 16;
+                    std::memcpy(&vals[i], &u, 4);
+                    const float av = std::fabs(vals[i]);
+                    if (av > amax) {
+                        amax = av;
+                    }
+                }
+                const float d = amax / 127.0f;
+                const float id = d != 0.0f ? 1.0f / d : 0.0f;
+                const uint16_t d16 = fn::quant::f32_to_f16(d);
+                std::memcpy(db, &d16, 2);
+                for (int32_t i = 0; i < 32; ++i) {
+                    int32_t q = static_cast<int32_t>(std::lroundf(vals[i] * id));
+                    if (q > 127) q = 127;
+                    if (q < -127) q = -127;
+                    db[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(q));
+                }
+            }
+            return nb * 34;
+        }
+        case model::src_conv::q8_bf16: {
+            if (len % 34 != 0) {
+                return -1;
+            }
+            const int64_t nb = len / 34;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t * sb = src + b * 34;
+                uint8_t * db = dst + b * 64;
+                uint16_t d16;
+                std::memcpy(&d16, sb, 2);
+                const float d = fn::quant::f16_to_f32(d16);
+                for (int32_t i = 0; i < 32; ++i) {
+                    const int8_t q = static_cast<int8_t>(sb[2 + i]);
+                    const uint16_t b16 = f32_to_bf16_rn(d * static_cast<float>(q));
+                    std::memcpy(db + 2 * i, &b16, 2);
+                }
+            }
+            return nb * 64;
+        }
     }
     return -1;
 }
@@ -195,7 +262,9 @@ int64_t hc_rows(const model::model & m, const model::region_place & rg) {
 // row j of an HC slice's column range c (one stream's 1,280 features, or an up row's 320) to its resident BF16
 // bytes at dst (n values): a copy, or (f32_bf16) the exact narrowing
 bool hc_row_bf16(const slice_info & s, int64_t j, int32_t c, int64_t n, uint8_t * dst) {
-    const int64_t src_len = s.conv == model::src_conv::f32_bf16 ? n * 4 : n * 2;
+    const int64_t src_len = s.conv == model::src_conv::f32_bf16 ? n * 4
+                          : s.conv == model::src_conv::q8_bf16  ? (n / 32) * 34
+                                                                : n * 2;
     return convert_run(s.conv, s.at(0, j, c), src_len, dst) == n * 2;
 }
 
@@ -332,7 +401,12 @@ bool fill_unit(const model::model & m, int32_t card, const unit & u, uint8_t * h
                     if (q8) {
                         q8_split(src, hc_low / q8_block, h + row * hc_low, h + n_codes + row * (hc_low / q8_block) * 2);
                     } else {
-                        std::memcpy(h + row * hc_low * 2, src, hc_low * 2);
+                        const int64_t src_len = s.conv == model::src_conv::f32_bf16 ? hc_low * 4
+                                              : s.conv == model::src_conv::q8_bf16  ? (hc_low / 32) * 34
+                                                                                    : hc_low * 2;
+                        if (convert_run(s.conv, src, src_len, h + row * hc_low * 2) != hc_low * 2) {
+                            return false;
+                        }
                     }
                 }
             }
@@ -517,7 +591,7 @@ bool plan_regions(model::model & m, std::string & err) {
             }
             if ((rg.lay == layout::ex1_gate || rg.lay == layout::ex1_down) && rg.bytes > 0 &&
                 rg.bytes != fn::n_expert * per_expert(m, rg)) {
-                err = std::string(m.tp(rg.members[0]).name) + ": the EX1 region is not 512 packed experts";
+                err = std::string(m.tp(rg.members[0]).name) + ": the EX1 region is not " + std::to_string(fn::n_expert) + " packed experts";
                 return false;
             }
             if (rg.lay == layout::ex1_gate &&
@@ -628,28 +702,45 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
         (int64_t) g.bytes != tp.ne[0] / g.block_elems * g.block_bytes * tp.ne[1] * tp.ne[2]) {
         return refuse("not the placed shape, or a format FNFL does not place");
     }
-    const bool   f32 = std::strcmp(gf, "F32") == 0, q8 = std::strcmp(gf, "Q8_0") == 0;
-    const bool   placed_bf16 = std::strcmp(tp.format, "BF16") == 0;
+    const bool   f32 = std::strcmp(gf, "F32") == 0, q8 = std::strcmp(gf, "Q8_0") == 0,
+                 bf16 = std::strcmp(gf, "BF16") == 0, iq4nl = std::strcmp(gf, "IQ4_NL") == 0;
+    const bool   placed_bf16 = std::strcmp(tp.format, "BF16") == 0,
+                 placed_q8   = std::strcmp(tp.format, "Q8_0") == 0;
+    const auto ends_with = [&](const char * suf) {
+        const size_t sl = std::strlen(suf);
+        return g.name.size() >= sl && g.name.compare(g.name.size() - sl, sl, suf) == 0;
+    };
     const char * res         = gf;
     int32_t      rblk = g.block_elems, rbb = g.block_bytes;
     switch (tp.lay) {
         case layout::host:
-            return refuse("the host table's format is fixed");
+            if (!q8 && !iq4nl) {
+                return refuse("the host table takes Q8_0 or IQ4_NL");
+            }
+            break;
         case layout::gguf:
             if (f32 && placed_bf16) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::f32_bf16;
-            }  // TTTS3: Q8_0 placed BF16 (UD-Q4_K_XL's PLE key and value, the only ones) stays Q8_0 as stored
+            } else if (bf16 && placed_q8) {
+                res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
+            } else if (q8 && placed_bf16 && (ends_with(".ssm_alpha.weight") || ends_with(".ssm_beta.weight"))) {
+                res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
+            }  // TTTS3: Q8_0 placed BF16 (PLE key and value) stays Q8_0 as stored
             break;
         case layout::hc_down:
         case layout::hc_up:
-            if (!q8 && std::strcmp(gf, "BF16") != 0) {
+            if (q8 && placed_bf16) {
+                res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
+            } else if (!q8 && !bf16) {
                 return refuse("an HC layout holds Q8_0 or BF16");
             }
             break;
         case layout::hc_inject:
             if (f32) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::f32_bf16;
-            } else if (!q8 && std::strcmp(gf, "BF16") != 0) {
+            } else if (q8 && placed_bf16) {
+                res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
+            } else if (!q8 && !bf16) {
                 return refuse("an HC inject is BF16, Q8_0 or F32 (as BF16)");
             }
             break;
@@ -720,7 +811,7 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     m.win          = p.win;
     if (!m.win.valid() || (!m.win.whole() && ((m.single && !p.weights_only) || m.expert_cache || m.kv_host))) {
         err = "TTTS1: a window (layers " + std::to_string(m.win.lo) + " .. " + std::to_string(m.win.hi) +
-              ") is resident TP on two devices only, inside 0 .. 47";
+              ") is resident TP on two devices only, inside 0 .. " + std::to_string(fn::n_layer - 1);
         return false;
     }
     if (m.kv_host && !m.single && !m.expert_cache) {
@@ -731,7 +822,65 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     if (!fnfl_gguf_shard_paths(p.model_path, paths, err)) {
         return false;
     }
-    paths.push_back(p.draft_path);
+    const bool has_separate_draft = !p.draft_path.empty();
+    if (has_separate_draft) {
+        paths.push_back(p.draft_path);
+    }
+
+    const auto expand_merged = [](const std::vector<fnfl_gguf_tensor> & in, std::vector<fnfl_gguf_tensor> & out,
+                                  std::string & err) -> bool {
+        out.clear();
+        out.reserve(in.size() + 128);
+        auto split2 = [&](const fnfl_gguf_tensor & g, const std::string & pfx, const char * na, int64_t ra,
+                          const char * nb, int64_t rb) -> bool {
+            if (g.ne[1] != ra + rb || g.ne[2] != 1 || g.ne[3] != 1 || g.block_elems <= 0 ||
+                g.ne[0] % g.block_elems != 0) {
+                err = "GGUF merged tensor '" + g.name + "' has unexpected shape";
+                return false;
+            }
+            const uint64_t row_bytes = uint64_t(g.ne[0] / g.block_elems) * uint64_t(g.block_bytes);
+            fnfl_gguf_tensor a = g;
+            a.name = pfx + na;
+            a.ne[1] = ra;
+            a.bytes = row_bytes * uint64_t(ra);
+            fnfl_gguf_tensor b = g;
+            b.name = pfx + nb;
+            b.ne[1] = rb;
+            b.offset = g.offset + a.bytes;
+            b.bytes = row_bytes * uint64_t(rb);
+            out.push_back(std::move(a));
+            out.push_back(std::move(b));
+            return true;
+        };
+        for (const fnfl_gguf_tensor & g : in) {
+            const auto dot1 = g.name.find('.');
+            const auto dot2 = dot1 == std::string::npos ? std::string::npos : g.name.find('.', dot1 + 1);
+            if (g.name.rfind("blk.", 0) == 0 && dot2 != std::string::npos) {
+                const std::string pfx = g.name.substr(0, dot2 + 1);
+                const std::string suf = g.name.substr(dot2 + 1);
+                if (suf == "hc_attn_down_inject.weight") {
+                    if (!split2(g, pfx, "hc_attn_down.weight", fn::n_hc_lowrank, "hc_attn_inject.weight", fn::n_hc)) return false;
+                    continue;
+                }
+                if (suf == "hc_ffn_down_inject.weight") {
+                    if (!split2(g, pfx, "hc_ffn_down.weight", fn::n_hc_lowrank, "hc_ffn_inject.weight", fn::n_hc)) return false;
+                    continue;
+                }
+                if (suf == "attn_qkv_gate.weight") {
+                    const int64_t qkv_rows = 2 * int64_t(model::gdn_conv_channels_card);
+                    const int64_t gate_rows = 2 * int64_t(model::gdn_heads_card) * model::gdn_head_dim;
+                    if (!split2(g, pfx, "attn_qkv.weight", qkv_rows, "attn_gate.weight", gate_rows)) return false;
+                    continue;
+                }
+                if (suf == "ssm_beta_alpha.weight") {
+                    if (!split2(g, pfx, "ssm_beta.weight", fn::ssm_dt_rank, "ssm_alpha.weight", fn::ssm_dt_rank)) return false;
+                    continue;
+                }
+            }
+            out.push_back(g);
+        }
+        return true;
+    };
 
     std::unordered_map<std::string, int32_t> index;
     for (int32_t t2 = 0; t2 < model::n_tensors; ++t2) {
@@ -743,9 +892,10 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     m.place.assign(model::tensors, model::tensors + model::n_tensors);
     m.placed_card_bytes[0] = model::weight_card_bytes[0];
     m.placed_card_bytes[1] = model::weight_card_bytes[1];
+    const std::string draft_prefix = "blk." + std::to_string(fn::n_layer) + ".";
     std::string draft_formats;
     for (const std::string & path : paths) {
-        const bool draft_file = &path == &paths.back();
+        const bool draft_file = has_separate_draft && (&path == &paths.back());
         fnfl_gguf_dir dir;
         if (!fnfl_gguf_read_dir(path, dir, err)) {
             return false;
@@ -758,13 +908,23 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
             err = "'" + path + "' is shorter than its tensor directory";
             return false;
         }
-        for (const fnfl_gguf_tensor & g : dir.tensors) {
+        std::vector<fnfl_gguf_tensor> expanded;
+        if (!expand_merged(dir.tensors, expanded, err)) {
+            return false;
+        }
+        for (const fnfl_gguf_tensor & g : expanded) {
+            if (!draft_file && has_separate_draft && g.name.rfind(draft_prefix, 0) == 0) {
+                continue; // separate draft file provides blk.N_LAYER.*
+            }
             const auto it = index.find(g.name);
             if (it == index.end()) {
                 err = "GGUF tensor '" + g.name + "' in '" + path + "' has no placement";
                 return false;
             }
             if (seen[it->second]) {
+                if (draft_file && (g.name == "output.weight" || g.name == "token_embd.weight")) {
+                    continue; // MTP GGUF bundles shared head/embed already loaded from main model
+                }
                 err = "GGUF tensor '" + g.name + "' appears twice";
                 return false;
             }
@@ -773,7 +933,7 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
                     return false;
                 }
                 draft_formats += draft_formats.empty() ? g.type_name : "," + g.type_name;
-            } else if (!draft_file && !resolve_format(m, it->second, g, err)) {  // TTTS2: the file's formats
+            } else if (!resolve_format(m, it->second, g, err)) {  // TTTS2: the file's formats
                 return false;
             }
             const model::tensor_place & tp = m.tp(it->second);
@@ -916,7 +1076,7 @@ bool native_expert_layer(const model::model & m, const expert_layer & l, experts
         }
         // every expert's bytes inside the mapping
         if (!experts::cpu::native_fits(uint64_t(src.offset), uint64_t(src.file->size()), mat[i], fn::n_expert)) {
-            err = pre + names[i] + ": its 512 experts run past the end of " + src.file->path();
+            err = pre + names[i] + ": its " + std::to_string(fn::n_expert) + " experts run past the end of " + src.file->path();
             return false;
         }
         base[i] = src.file->data() + src.offset;

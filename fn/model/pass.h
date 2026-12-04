@@ -54,14 +54,14 @@ struct pass_stage {
     uint8_t *       send[2] = { nullptr, nullptr };
 };
 
-constexpr int64_t stage_row_bytes = int64_t(4 * 1280 + 4 + 1280) * 4;  // 25,616
+constexpr int64_t stage_row_bytes = int64_t(4 * fn::hc::n_own + 4 + fn::hc::n_own) * 4; // 20,496
 
 constexpr int64_t stage_bytes(int32_t rows) {
     return rows * stage_row_bytes;
 }
 
 constexpr int64_t stage_hpost_at(int32_t rows) {
-    return int64_t(rows) * 4 * 1280 * 4;
+    return int64_t(rows) * 4 * fn::hc::n_own * 4;
 }
 
 constexpr int64_t stage_hx_at(int32_t rows) {
