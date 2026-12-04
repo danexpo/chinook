@@ -13,7 +13,7 @@
 ## Performance (2× Tesla V100 32GB PCIe, `UD-Q8_K_XL`)
 
 <p align="center">
-  <img src="media/fnfl-qwen4-improvements.png" alt="fnfl-v100-qwen4 headline improvements: 380.6 t/s code editing, 6,316 t/s prefill, 123 ms evicted TTFT, 1.05M pooled Q8 KV cells, +8.8% adaptive depth, 0 ms per-turn cache overhead" width="100%">
+  <img src="media/fnfl-qwen4-improvements.png" alt="fnfl-v100-qwen4 headline improvements: 380.6 t/s code editing, 6,316 t/s prefill, 123 ms evicted TTFT, 1.05M pooled Q8 KV cells, +8.8% adaptive depth, 0.017 KLD near-BF16 UD-Q8_K_XL quant fidelity (8.84 bpw, 95.5% BF16 top-1)" width="100%">
 </p>
 
 All measurements taken on the same 2× V100 32GB PCIe machine (`-np 4 -c 1048576`, pooled Q8 KV, sparse draft, `SPEC_D=2`, `--fnfl-adaptive-d 1`, `--fnfl-lookup 6`, `--fnfl-pc-evict-only --fnfl-pc-min-tokens 1024 --cache-ram 8192`):
@@ -30,6 +30,8 @@ All measurements taken on the same 2× V100 32GB PCIe machine (`-np 4 -c 1048576
 | **Per-Turn State Cache Tax (`--fnfl-pc-evict-only`)** | — | ~224 ms/turn | **0 ms/turn** *(snapshots only evicted slots ≥1024t)* |
 
 VRAM footprint: **~28.9 / 32 GiB per V100** (~2.2 GiB/card free after CUDA graphs) with **1,048,576 pooled Q8 KV cells** (64 pages = 4× full 262K slots simultaneously) and mlocked 20.27 GiB host-RAM engram/PLE + CPU vision.
+
+Quant fidelity (**`UD-Q8_K_XL`**, 62.28 GB, **8.84 bpw**): **zero sub-8-bit weights** — 100% of tensors are `Q8_0` (91.9%, 235 tensors) or full `BF16`/`F32` (8.0%, 676 tensors), paired with `Q8_0` MTP and full `BF16` vision. Published `UD-Q8_K_XL` vs `BF16` evaluation reports **0.0171 mean KLD** and **95.49% top-1 token agreement** with native BF16.
 
 ---
 
