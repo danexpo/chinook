@@ -502,6 +502,8 @@ struct common_params_fnfl {
     bool                 dflash2_tap_pre   = false; // DFlash2: tap layer input at id (true) vs id+1 block-input (false)
     float                dflash2_tau       = 0.0f;  // DFlash2 per-step confidence gate (>0: prob cutoff; <0: EV scale=-tau; 0: off)
     float                mtp_tau           = 0.0f;  // MTP per-step confidence gate (>0: prob cutoff; <0: EV scale=-tau; 0: off)
+    int32_t              dflash2_retrieve  = 0;     // DFlash2 long-context retrieval top-K 16-token chunks (0=off, 1..32)
+    bool                 hybrid            = false; // keep MTP alongside DFlash2 with per-request bandit routing
     // TTTS1: the split across two boxes at layer K (0: one box), its follower's address and port, X-HELLO's commit
     // and device-code digest
     int32_t                                          split_layer = 0;

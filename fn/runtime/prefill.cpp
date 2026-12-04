@@ -1071,9 +1071,9 @@ void prefiller::df2_bind_chunk(target & t, model::prompt_path & pp, int32_t lane
         return;
     }
     fn::dflash2::engine * df2 = t.dflash2();
-    const int64_t W = df2->cfg().sliding_window;
+    const int64_t cap_win = df2->retrieve_chunks() > 0 ? df2->far_capacity() : df2->cfg().sliding_window;
     const int64_t ch_end = ch_start + ch_rows;
-    const int64_t cap0 = std::max<int64_t>(ch_start, total_to - W);
+    const int64_t cap0 = std::max<int64_t>(ch_start, total_to - cap_win);
     const int64_t cap1 = ch_end;
     if (cap0 >= cap1) {
         pp.set_tap_fn({});
@@ -1081,6 +1081,7 @@ void prefiller::df2_bind_chunk(target & t, model::prompt_path & pp, int32_t lane
     }
     df2_cap0_[l] = cap0;
     df2_cap1_[l] = cap1;
+    df2->prompt_tap_begin(l, static_cast<int32_t>(cap1 - cap0));
     pp.set_tap_fn([df2, l, cap0, cap1](int32_t layer, int64_t pos0, int32_t n_rows, const float * s_f32,
                                        const uint16_t * mixed16, void * stream0, std::string & err) -> bool {
         const int32_t nt = df2->n_taps();
@@ -1116,7 +1117,7 @@ bool prefiller::df2_finish_chunk(target & t, model::prompt_path & pp, int32_t la
     const int64_t cap0 = df2_cap0_[l];
     const int32_t capn = static_cast<int32_t>(df2_cap1_[l] - cap0);
     df2_cap0_[l] = df2_cap1_[l] = 0;
-    return df2->inject_f16(t.slot_index(), cap0, capn, df2->prompt_tap_ptrs(l), t.stream(0), err);
+    return df2->prompt_tap_finish(t.slot_index(), l, cap0, capn, t.stream(0), err);
 }
 
 bool prefiller::chunk_window(target & t, model::prompt_path & pp, model::prompt_chunk & c, std::string & err) {

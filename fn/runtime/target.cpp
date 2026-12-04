@@ -2087,8 +2087,10 @@ bool target::cut(int32_t j, int64_t n_keep, std::string & err) {
             if (!o_.dflash2->truncate_slot(o_.slot, l_.n, st_[0], err)) {
                 return false;
             }
-            draft_n_ = l_.n;
-            return true;
+            if (!o_.draft.on) {
+                draft_n_ = l_.n;
+                return true;
+            }
         }
         // SP1: back to the draft's state before the last step's catch-ups (its pre-step retained carry and length),
         // when that is within the kept prefix; the caller catches up the kept rows from there. Otherwise stale.
@@ -2315,27 +2317,57 @@ bool target::catchup_check(int32_t rows, std::string & err) const {
 
 bool target::draft_catchup(int32_t rows, round_result & r, std::string & err) {
     nvtx_range    nr("target.draft_catchup");
-    if (dflash2_on()) {
+    if (dflash2_on() && !mtp_on()) {
         return dflash2_catchup(rows, r, err);
     }
     const int64_t first = draft_n_;
-    if (!catchup_check(rows, err)) {
-        return false;
+    // Hybrid mode: enqueue DFlash2 inject async on st_[0] first (synced implicitly by MTP draft_round wait),
+    // and split MTP catchup into <= fn::draft::max_rows (5) chunks when DFlash2/lookup accepted 6..8 tokens!
+    if (dflash2_on()) {
+        if (!dflash2_catchup_only(rows, first, err, false)) {
+            return false;
+        }
+    }
+    if (rows <= fn::draft::max_rows) {
+        if (!catchup_check(rows, err)) {
+            return false;
+        }
+        if (carry_save_n_ < 0 && !save_carry(err)) {
+            return false;
+        }
+        if (!draft_round(catchup_kind, rows, first, static_cast<int32_t>(first - batch_start_), r, err)) {
+            std::string e2;
+            if (r.recovered && !restore_carry(e2)) {
+                err += "; " + e2;
+            }
+            return false;
+        }
+        draft_n_ = first + rows;
+        index_written(first, rows);
+        return true;
+    }
+    // Split 6..8 rows into two MTP catchup rounds (4 + (rows-4)); target hidden carry holds all round_rows=8 rows.
+    if (rows > fn::round::max_rows || first < batch_start_ || first + rows > l_.n) {
+        return fail(err, "draft catch-up refused: rows " + std::to_string(rows) + " out of range");
     }
     if (carry_save_n_ < 0 && !save_carry(err)) {
         return false;
     }
-    if (!draft_round(catchup_kind, rows, first, static_cast<int32_t>(first - batch_start_), r, err)) {
-        // SP1: a failed catch-up may have overwritten the retained carry: back to the pre-step copy (a real error
-        // still ends the request, until SV1)
-        std::string e2;
-        if (r.recovered && !restore_carry(e2)) {
-            err += "; " + e2;
+    int32_t done = 0;
+    while (done < rows) {
+        const int32_t chunk = std::min(4, rows - done);
+        const int64_t cur_first = first + done;
+        if (!draft_round(catchup_kind, chunk, cur_first, static_cast<int32_t>(cur_first - batch_start_), r, err)) {
+            std::string e2;
+            if (r.recovered && !restore_carry(e2)) {
+                err += "; " + e2;
+            }
+            return false;
         }
-        return false;
+        draft_n_ = cur_first + chunk;
+        index_written(cur_first, chunk);
+        done += chunk;
     }
-    draft_n_ = first + rows;
-    index_written(first, rows);
     return true;
 }
 
@@ -2385,9 +2417,10 @@ bool target::draft_step_check(int32_t d, std::string & err) const {
     return true;
 }
 
-bool target::draft_step(int32_t d, round_result & r, std::string & err, bool allow_trunc) {
+bool target::draft_step(int32_t d, round_result & r, std::string & err, bool allow_trunc, int32_t prefer_drafter) {
     nvtx_range nr("target.draft_step");
-    if (dflash2_on()) {
+    const bool use_df2 = dflash2_on() && (prefer_drafter == 2 || (prefer_drafter == 0 && !mtp_on()));
+    if (use_df2) {
         return dflash2_step(d, r, err, allow_trunc);
     }
     if (!draft_step_check(d, err) || !draft_round(step_kind, d, draft_n_, 0, r, err)) {
@@ -2471,12 +2504,11 @@ bool target::dflash2_reset(std::string & err) {
     return true;
 }
 
-bool target::dflash2_catchup(int32_t rows, round_result & r, std::string & err) {
-    r = round_result();
+bool target::dflash2_catchup_only(int32_t rows, int64_t pos0, std::string & err, bool sync) {
+    if (!dflash2_on()) return true;
     if (rows < 1 || rows > fn::dflash2::max_rec_rows) {
         return fail(err, "dflash2 catchup: rows out of range: " + std::to_string(rows));
     }
-    const int64_t pos0 = l_.n - rows;
     if (pos0 < 0) {
         return fail(err, "dflash2 catchup: pos0 < 0");
     }
@@ -2488,8 +2520,19 @@ bool target::dflash2_catchup(int32_t rows, round_result & r, std::string & err) 
     } else if (!df2.inject_from_records(o_.slot, pos0, rows, st_[0], st_[1], err)) {
         return false;
     }
-    if (!cuda_ok(cudaSetDevice(m_->device[0]), "setDevice c0", err) ||
-        !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[0])), "dflash2 inject sync", err)) {
+    if (sync) {
+        if (!cuda_ok(cudaSetDevice(m_->device[0]), "setDevice c0", err) ||
+            !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[0])), "dflash2 inject sync", err)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool target::dflash2_catchup(int32_t rows, round_result & r, std::string & err) {
+    r = round_result();
+    const int64_t pos0 = l_.n - rows;
+    if (!dflash2_catchup_only(rows, pos0, err, true)) {
         return false;
     }
     draft_n_ = l_.n;

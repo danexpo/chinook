@@ -128,7 +128,14 @@ FNFL now includes a native CUDA implementation of the **DFlash2** parallel block
 - **Widened `B <= 8` (`d <= 7`) single-slot verify + lookup:** all target kernels (`embed`, `ple`, `gdn`, `qsa`, `dense`, `hc`, `experts`, `head`, `round`, `xchg`) support `B=1..8` (`d=1..7`) with **100% bit-exact greedy parity** across every depth `d=1..7`. `B=6..8` CUDA graphs are captured only when `--fnfl-dflash2` is enabled (zero VRAM/startup cost to MTP, which stays at `B<=5` with `2.065 / 2.129 GiB` free; DFlash2 uses `274 / 276 MiB` graphs and leaves `1.303 / 2.067 GiB` free on 2× V100 32GB). Multi-slot joint verify stays compact at `joint_max_rows=5` (`d<=4`).
 - **CUDA-graphed block forward (`B=8`):** custom 2-row-per-warp FP16 GEMM + Split-K shared-KV GQA attention (`1.88 ms` at full `W=2048` context on Tesla V100) + parallel target `lm_head` + 2-stage GPU top-16 reduction + host-side selector with `top_p`/`min_p` nucleus filtering and lossless target rejection sampling (`q_list` / `q_shard`).
 - **Per-step EV confidence gating (`--fnfl-dflash2-tau ev`, `--fnfl-mtp-tau ev`):** after drafting, chooses the per-step verify depth `d_eff ∈ [1..d]` that maximizes expected throughput `(1 + Σ Π p_i) / W(k)` against exact measured V100 verify costs (`+0.89 / +0.76 / +1.18 / +1.19 / +1.22 / +1.05 ms` for DFlash2 `d=1..7`; `+0.80 / +0.93 / +0.95 ms` for MTP `d=1..4` via a 15 µs in-graph `row_softmax_stats` kernel). Zero lag, 100% bit-exact greedy parity, and multi-slot MTP joint verify auto-caps at `d <= 2` to avoid MoE saturation.
-- **Usage:** `FNFL_DFLASH2=/path/to/Qwen4-35B-A3B-Dflash2 ./fnfl-qwen4-run.sh` (defaults to `FNFL_SPEC_D=7`, `FNFL_DFLASH2_TAU=ev`; MTP default uses `FNFL_SPEC_D=2`, `FNFL_ADAPTIVE_D=1`, `FNFL_MTP_TAU=ev`).
+- **Long-context passage retrieval (`--fnfl-dflash2-retrieve K`, `0..32`, default `32` via `fnfl-qwen4-run.sh`):** archives up to 32K tokens/slot of DFlash2 KV outside the `W=2048` sliding window in symmetric int8 (`~86 MiB/slot`) plus 16-token FP16 mean-key chunk summaries. During `run_block`, 64-block parallel scoring (`k_far_score_chunks`) + register-resident top-`K` (`k_far_topk_chunks`) select the top `K` far chunks (`K=32` -> 512 tokens), sort them chronologically, and pre-gather + delta-RoPE rotate them into `[pos - 2048, pos - recent - 1]` (`k_far_gather_rerope`) so DFlash2 attends to far passages completely in-distribution (`+0.46 ms` draft latency at 32K context, `~0.03 ms` short-context overhead). Pinned host staging handles 8,192-row prefill chunks with zero extra VRAM. On 32K-token real codebase recall (`lookup=0`), `retrieve=32` boosts DFlash2 from **280.6 t/s (`AL 4.08`) → 328.7 t/s (`AL 5.26`, +17.1%)** with 100% bit-exact greedy parity.
+- **Hybrid Dual-Drafter (`--fnfl-hybrid`):** keeps both MTP (`d=1..4` adaptive + `mtp-tau ev`) and DFlash2 (`d=1..7` + `dflash2-tau ev` + `retrieve=32`) active in one server (`0.920 / 2.026 GiB` free VRAM on 2× V100 32GB; `0.799 / 1.914 GiB` free after all 5 joint graph captures):
+  - **Single-slot decode:** per-request online bandit (`hybrid_pick`, 3+3 step warmup, 2-step re-probe every 96 steps) routes each request to whichever drafter delivers higher tok/s (DFlash2 on high-acceptance math/recall, MTP on low-acceptance/sampled prose), with 7-token n-gram lookup (`cap_d=7`) active across both arms and split 6..8-row MTP catchup (`<=4`-row chunks over the 8-row hidden carry).
+  - **Multi-slot concurrent decode (`-np 4`):** uses MTP `joint_->draft` (`dd=2`) + `joint_->verify` + `joint_->catchup` (with fixed `fn::qsa::max_rows` in `summary_update_lanes`) + async DFlash2 KV inject, reaching **334.6 t/s** aggregate (`97–102 t/s`/slot) in Hybrid and **349.3 t/s** (`102–108 t/s`/slot) in pure MTP.
+- **Usage:**
+  - Pure MTP (default): `./fnfl-qwen4-run.sh` (`SPEC_D=2`, `ADAPTIVE_D=1`, `MTP_TAU=ev`, `LOOKUP=6`).
+  - Pure DFlash2 + Retrieval: `FNFL_DFLASH2=/path/to/dflash2 ./fnfl-qwen4-run.sh` (`SPEC_D=7`, `DFLASH2_TAU=ev`, `DFLASH2_RETRIEVE=32`).
+  - Hybrid Dual-Drafter: `FNFL_DFLASH2=/path/to/dflash2 FNFL_HYBRID=1 ./fnfl-qwen4-run.sh` (adds `--fnfl-hybrid --fnfl-mtp-tau ev --fnfl-dflash2-retrieve 32`).
 
 ### Head-to-Head on 2× Tesla V100 32GB PCIe (`UD-Q8_K_XL`, `d <= 7`)
 
@@ -142,4 +149,18 @@ FNFL now includes a native CUDA implementation of the **DFlash2** parallel block
 | **Code Edit (lookup)** | 342.2 t/s | 344.2 t/s | 329.2 t/s | **353.3 t/s** | **+3.2%** over MTP; 7-tok lookup; bit-exact |
 | **4-way Concurrent (4×256t)** | 227.1 t/s | 225.9 t/s | 243.0 t/s | **252.0 t/s** | **+11.0%** over MTP; joint verify clean |
 
-*Takeaway on V100:* Qwen4-35B-A3B activates 8/256 MoE experts per row, so widening verify from `B=5` (`d=4`, `12.2 ms`) to `B=8` (`d=7`, `15.7 ms`) adds `~1.15 ms/row` of HBM2 weight reads on top of DFlash2's `2.7 ms` 5-layer parallel draft. On V100, **DFlash2 (`d=4..5`) beats MTP on high-acceptance math/reasoning and 4-way concurrent thinking batches**, while **MTP (`d=2` adapt, `0.4–0.75 ms` draft, `7.2–8.4 ms` step) remains faster on general single-user code/prose**.*
+### Long-Context Retrieval & Hybrid Dual-Drafter (512t / 32K Context / 4×256t, `lookup=6` unless noted)
+
+| Workload | MTP (`d=2`, adapt+`ev`, fixed joint) | DFlash2 (`d=7`, `ev`, `ret=0`, `lk=0`) | DFlash2 (`d=7`, `ev`, `ret=32`, `lk=0`) | **Hybrid (`MTP + DF2 + ret=32 + ev + lk=6`)** | Parity |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Greedy Math** | 295.6 t/s | — | — | **339.5 t/s** *(**+14.9%** vs MTP)* | Bit-exact |
+| **Greedy Code** | **280.7 t/s** | 258.1 t/s | 256.8 t/s | 268.8 t/s | Bit-exact |
+| **Greedy Think** | **299.7 t/s** | — | — | 285.6 t/s | Bit-exact |
+| **Code Edit (`lookup=6`)** | **316.0 t/s** | — | — | 299.8 t/s | Bit-exact |
+| **T=1.0 Think (3× avg)** | 247.5 t/s | — | — | **251.4 t/s** *(**+1.6%** vs MTP)* | Lossless |
+| **T=1.0 Prose (3× avg)** | **219.8 t/s** | — | — | 214.8 t/s *(**+20.7%** vs DF2-only)* | Lossless |
+| **32K Code Recall Greedy** | 405.1 t/s | 280.6 t/s *(AL 4.08)* | 328.7 t/s *(AL 5.26, **+17.1%**)* | **439.0 t/s** *(**+8.4%** vs MTP, 7-tok lk)* | Bit-exact |
+| **32K Code Recall Think** | **265.4 t/s** | 233.2 t/s | 229.6 t/s | 249.0 t/s | Bit-exact |
+| **4-way Concurrent (4×256t)** | **349.3 t/s** *(102–108/slot)* | — | — | **334.6 t/s** *(97–102/slot, joint MTP)* | Bit-exact |
+
+*Takeaway on V100:* With the `summary_update_lanes` joint-catchup fix (`fn::qsa::max_rows`), both **pure MTP (349.3 t/s 4-way, 2.0 GiB/card free)** and **Hybrid (334.6 t/s 4-way, 339.5 t/s Math, 439.0 t/s 32K Recall, 251.4 t/s T=1.0 Think, 214.8 t/s T=1.0 Prose, 0.80 / 1.91 GiB free)** run cleanly across all 4 slots with 100% bit-exact greedy parity.*

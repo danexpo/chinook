@@ -90,7 +90,8 @@ bool extend_ledger(target & t, const int32_t * tokens, int32_t n, std::string & 
 // one step of at most budget (>= 1) tokens (above); d: the drafts a speculative step proposes (SP2: 1..4);
 // eog: the end-of-generation IDs; think (GLFL16 thinking budget, null: none): the proposals cut by think_cut
 bool step(target & t, int32_t budget, int32_t d, const std::vector<int32_t> & eog, step_info & s, std::string & err,
-          const after_draft_fn * after_draft = nullptr, const fn::think::tracker * think = nullptr);
+          const after_draft_fn * after_draft = nullptr, const fn::think::tracker * think = nullptr,
+          int32_t prefer_drafter = 0);
 // GLFL16 thinking budget. draft_level: the draft caught up to N when a generate round left it behind (a step of the
 // budget's boundary or its forced close; the next draft step drafts from N). think_cut: s.d cut so the verify round
 // emits no position the budget forces (fn::think::tracker::cap; 0: no proposal left). step_rest: the step after
@@ -120,7 +121,8 @@ int32_t lookup_min_props();
 int32_t lookup_propose(const std::vector<int32_t> & tok, int32_t m, int32_t max_n, int32_t * prop);
 // lookup: --fnfl-lookup may replace the draft step (off in the joint rounds, whose lanes share one draft depth)
 bool step_propose(target & t, int32_t budget, int32_t d, std::chrono::steady_clock::time_point t0, step_info & s,
-                  std::string & err, const after_draft_fn * after_draft = nullptr, bool lookup = true, bool allow_trunc = true);
+                  std::string & err, const after_draft_fn * after_draft = nullptr, bool lookup = true, bool allow_trunc = true,
+                  int32_t prefer_drafter = 0);
 bool step_close(target & t, const std::vector<int32_t> & eog, const round_result & rv,
                 std::chrono::steady_clock::time_point t0, step_info & s, std::string & err);
 // step_close's halves (FMS2 build item 2: a joint catch-up's members take theirs in between): step_cut, the step's
@@ -157,6 +159,8 @@ struct engine_config {
     bool        dflash2_tap_pre = false;
     float       dflash2_tau     = 0.0f;
     float       mtp_tau         = 0.0f;
+    int32_t     dflash2_retrieve = 0;
+    bool        hybrid           = false;
     // ME3 (--ex-executor, --fnfl-expert-executor): false, the graph executor (the default, cached or not, one device
     // or two); true, the eager paired enqueue (the explicit diagnostic and ME3's base arm). experts, when set, makes
     // the routed experts' service (fn/runtime/expert_cache.h) after every other allocation of the engine, which then
@@ -548,6 +552,36 @@ class engine {
         request_summary sum;
         std::string sum_line, cache_line;
         adaptive_depth adapt_d; // J12: per-slot adaptive spec_d controller (inert when off)
+        struct hybrid_pick {
+            double  rate[2]  = {0.0, 0.0}; // EMA tok/s: 0 = MTP, 1 = DFlash2
+            int32_t seen[2]  = {0, 0};
+            int32_t steps    = 0;
+            int32_t last_arm = 0; // 0 = MTP, 1 = DFlash2
+            int32_t used[2]  = {0, 0};
+            void reset() { rate[0] = rate[1] = 0.0; seen[0] = seen[1] = 0; steps = 0; last_arm = 0; used[0] = used[1] = 0; }
+            int32_t choose(int64_t ctx_n) {
+                constexpr int32_t kWarm = 3, kEvery = 96, kProbe = 2;
+                int32_t arm = 0;
+                const int32_t first = (ctx_n >= 4096) ? 1 : 0;
+                if (steps < kWarm) arm = first;
+                else if (steps < 2 * kWarm) arm = 1 - first;
+                else {
+                    const int32_t best = (rate[1] > rate[0] * 1.02) ? 1 : 0;
+                    arm = ((steps - 2 * kWarm) % kEvery >= kEvery - kProbe) ? (1 - best) : best;
+                }
+                last_arm = arm;
+                return arm;
+            }
+            void observe(int32_t tokens, double wall_s) {
+                if (wall_s <= 1e-6) return;
+                const double r = double(tokens) / wall_s;
+                const int32_t a = last_arm;
+                rate[a] = (seen[a] == 0) ? r : (0.75 * rate[a] + 0.25 * r);
+                ++seen[a];
+                ++used[a];
+                ++steps;
+            }
+        } hpick;
         pf_run_stats pf_stats;
         std::string phase_line;
         // ME4: the target's submissions at the request's prefill entry and at decode-ready

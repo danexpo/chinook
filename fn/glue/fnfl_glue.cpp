@@ -442,6 +442,8 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     c.dflash2_tap_pre   = params.config.dflash2_tap_pre;
     c.dflash2_tau       = params.config.dflash2_tau;
     c.mtp_tau           = params.config.mtp_tau;
+    c.dflash2_retrieve  = params.config.dflash2_retrieve;
+    c.hybrid            = params.config.hybrid;
     c.small_read_rows = params.config.small_read_rows;  // MUP1
     c.draft.subset = params.config.draft_subset.empty() ? default_subset : params.config.draft_subset;
     c.eog = params.eog_ids;

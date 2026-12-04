@@ -1136,7 +1136,7 @@ bool catchup_index(catchup_joint & j, std::string & err) {
         x.ik = p.c.ws.ik;
         x.depth = &p.desc->n_before;
         x.rope_off                     = &p.desc->pos_off;  // MUP1 piece 5
-        x.rows = fn::draft::max_rows;
+        x.rows = fn::qsa::max_rows; // summary_update_lanes sizes grid by qsa::max_rows; device reads *rows[k] (1..5)
         x.max_cells = d.max_cells;
         rows[k] = &p.desc->rows;
     }

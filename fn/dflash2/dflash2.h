@@ -15,7 +15,12 @@ constexpr int32_t max_taps      = 8;
 constexpr int32_t max_block     = 16;
 constexpr int32_t max_draft_out = 8;
 constexpr int32_t selector_k    = 16;
-constexpr int32_t max_rec_rows  = 8;
+constexpr int32_t max_rec_rows       = 8;
+constexpr int32_t k_far_chunk        = 16;
+constexpr int32_t k_far_capacity     = 32768;
+constexpr int32_t k_far_max_chunks   = k_far_capacity / k_far_chunk;
+constexpr int32_t k_far_max_select   = 32;
+constexpr int32_t k_prompt_tap_rows  = 8192;
 
 struct config {
     int32_t n_layers        = 5;
@@ -35,6 +40,8 @@ struct config {
     float   rms_eps         = 1e-6f;
     float   rope_theta      = 1e7f;
     bool    tap_pre         = false; // false = block-input at target_layer_ids[i]+1 (output of target_layer_ids[i]); true = input of target_layer_ids[i]
+    int32_t retrieve_chunks = 0;     // 0 = disabled; 1..32 = top-K 16-token far chunks retrieved per layer
+    int32_t far_capacity    = k_far_capacity;
     std::vector<int32_t> target_layer_ids; // from config.json: [19, 23, 27, 31, 35]
     std::vector<int32_t> tap_layers;       // prompt input layers: [20, 24, 28, 32, 36] (or [19..35] if tap_pre)
     std::vector<int32_t> record_layers;    // decode records_after layers: tap_layers[i] - 1 ([19..35], or [18..34] if tap_pre)
@@ -52,7 +59,7 @@ public:
     // tiny tap-landing + lm_head scratch buffers also live on `dev1` (Card 1; may equal dev0 in single-card mode).
     // Candidate selector codebooks stay in host RAM (~254 MiB BF16, 0 MiB GPU VRAM).
     bool init(const std::string & model_path, int32_t n_slots, int32_t dev0, bool tap_pre, std::string & err,
-              int32_t dev1 = -1);
+              int32_t dev1 = -1, int32_t retrieve_chunks = 0);
     void destroy();
 
     bool           ready() const;
@@ -61,6 +68,8 @@ public:
     int32_t        n_taps() const;
     int32_t        tap_layer(int32_t idx) const;        // prompt_path layer index (sub=0 S after hct_mix)
     int32_t        tap_record_layer(int32_t idx) const; // decode/verify records_after layer index (tap_layer - 1)
+    int32_t        retrieve_chunks() const;
+    int32_t        far_capacity() const;
 
     // Per-slot, per-card decode/verify record landing buffers for pass_record_layer:
     //   x:      [max_rec_rows=5][4][1024] F32
@@ -77,6 +86,9 @@ public:
     uint16_t * prompt_tap_buf(int32_t tap_idx, int32_t lane = 0) const;
     const uint16_t * const * prompt_tap_ptrs(int32_t lane = 0) const;
 
+    // Begin/finish a prefill chunk tap capture of `cap_rows` rows (uses GPU prompt_taps when <= W, pinned host staging up to 8192 when retrieval enabled).
+    void prompt_tap_begin(int32_t lane, int32_t cap_rows);
+    bool prompt_tap_finish(int32_t slot, int32_t lane, int64_t pos0, int32_t cap_rows, void * stream0, std::string & err);
     // Average [n_rows][4][hidden_size] F32 streams S on Card 0 into prompt_tap_buf(tap_idx, lane) + dst_row * hidden_size (FP16).
     bool prompt_tap_s_f32(int32_t lane, int32_t tap_idx, int32_t dst_row, int32_t n_rows, const float * s_f32,
                           void * stream0, std::string & err);

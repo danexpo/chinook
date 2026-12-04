@@ -396,6 +396,7 @@ class target {
     bool restored(int64_t n, const std::vector<int32_t> & tokens, int32_t gdn_steps, std::string & err);
     bool mtp_on() const { return o_.draft.on; }
     bool dflash2_on() const { return o_.dflash2 != nullptr && o_.dflash2->ready(); }
+    bool hybrid_on() const { return mtp_on() && dflash2_on(); }
     bool draft_on() const { return mtp_on() || dflash2_on(); }
     fn::dflash2::engine * dflash2() const { return o_.dflash2; }
     bool init_dflash2_mask(std::string & err);
@@ -413,7 +414,9 @@ class target {
     // token at N), writing d speculative cells without advancing draft_n(); the proposals are r.argmax[0][0 .. d - 1].
     // Neither touches the target's state or versions; a draft round's error word is cleared and the round fails.
     bool draft_catchup(int32_t rows, round_result & r, std::string & err);
-    bool draft_step(int32_t d, round_result & r, std::string & err, bool allow_trunc = true);
+    // prefer_drafter: 0 = default (DFlash2 if on, else MTP), 1 = force MTP, 2 = force DFlash2
+    bool draft_step(int32_t d, round_result & r, std::string & err, bool allow_trunc = true, int32_t prefer_drafter = 0);
+    bool dflash2_catchup_only(int32_t rows, int64_t pos0, std::string & err, bool sync = true);
     int64_t draft_n() const { return draft_n_; }
     int64_t batch_start() const { return batch_start_; }
     // SP2 (draft attention sparse; temporary at SP2's disposition): the draft rounds' form, between requests (no

@@ -4662,6 +4662,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--fnfl-dflash2-retrieve"}, "K",
+        "FNFL: DFlash2 long-context passage retrieval top-K 16-token chunks from int8 far KV archive (0=off, 1..32)",
+        [](common_params & params, const std::string & value) {
+            const int32_t k = std::stoi(value);
+            if (k < 0 || k > 32) {
+                throw std::invalid_argument("--fnfl-dflash2-retrieve: expected 0..32");
+            }
+            params.fnfl.dflash2_retrieve = k;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-hybrid"},
+        "FNFL: hybrid dual-drafter mode — keep MTP active alongside --fnfl-dflash2 and auto-route per request (bandit) + DFlash2 joint verify + 7-tok lookup",
+        [](common_params & params) { params.fnfl.hybrid = true; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--fnfl-mtp-tau"}, "VAL",
         "FNFL: MTP per-step confidence gate for verify depth 1..d: 0 (off), >0 (prob cutoff, e.g. 0.5), "
         "or ev / negative scale (e.g. ev or -1.0) for V100 EV-optimal throughput truncation",

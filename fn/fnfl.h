@@ -47,6 +47,8 @@ struct fnfl_config {
     bool        dflash2_tap_pre = false;
     float       dflash2_tau     = 0.0f; // >0: stop at prob < tau; <0: EV-optimal with scale=-tau; 0: off
     float       mtp_tau         = 0.0f; // >0: MTP prob cutoff; <0: EV-optimal with scale=-tau; 0: off
+    int32_t     dflash2_retrieve = 0;   // 0: off; 1..32: top-K 16-token far chunks retrieved into DFlash2 attention
+    bool        hybrid           = false; // keep MTP active alongside DFlash2 with per-request bandit routing
     // MUP1 (--fnfl-small-read-rows N, 0 .. 8192; 0 off): beside writers a read of at most N rows runs in one step
     int32_t     small_read_rows = 512;
     // SP2's switch (--fnfl-draft-attention dense|sparse; empty: dense): the draft's attention over its cells; it
