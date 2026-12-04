@@ -493,6 +493,7 @@ struct common_params_fnfl {
     // a matching entry when a later task's prompt extends it, so the engine resumes instead of re-prefilling
     bool                 prompt_cache = false;
     bool                 prompt_cache_evict_only = false; // PC1: snapshot only on slot eviction, skip per-turn release dumps
+    int32_t              prompt_cache_min_tokens = 0;     // PC1: skip dumping prompts shorter than N tokens (0: no floor)
     bool                 adaptive_d        = false; // J12: adaptive spec_d (0|1): --fnfl-adaptive-d
     int32_t              adaptive_window   = 64;    // J12: accept-rate EMA time constant, spec steps
     int32_t              adaptive_cooldown = 64;    // J12: spec steps between policy changes

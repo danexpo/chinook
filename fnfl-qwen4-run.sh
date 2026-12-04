@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Launcher for fnfl-qwen4 llama-server (Qwen4-35B-A3B UD-Q8_K_XL + MTP Q8_0 + CPU vision).
 # Ensure both V100 GPUs are free before launching.
-# Default: 4 shared slots, 524,288 pooled q8 KV cells (32 pages of 16,384; up to 262,144/slot),
-# ~24.62 GiB / 32 GiB per V100 (~6.45 GiB/card free after graphs), direct peer P2P routes,
-# staged prompt HC up, grouped prompt dense, graph-copy-skip, 4-gram lookup drafting,
-# and host-RAM prompt state cache (--fnfl-pc, 8 GiB budget).
+# Default: 4 shared slots, 1,048,576 pooled q8 KV cells (64 pages of 16,384 = 4x full 262,144/slot),
+# ~28.9 GiB / 32 GiB per V100 (~2.2 GiB/card free after graphs), CPU vision, direct peer P2P routes,
+# staged prompt HC up, grouped prompt dense, 6-gram lookup drafting, and evict-only host-RAM state cache.
 set -euo pipefail
 
 FNFL_DIR="${FNFL_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
@@ -14,12 +13,13 @@ BIN="${FNFL_DIR}/build-fnfl-dev/bin/llama-server"
 HOST="${FNFL_HOST:-127.0.0.1}"
 PORT="${FNFL_PORT:-8082}"
 SLOTS="${FNFL_PARALLEL:-4}"
-CTX="${FNFL_CTX:-524288}"
+CTX="${FNFL_CTX:-1048576}"
 SPEC_D="${FNFL_SPEC_D:-2}"
 ADAPTIVE_D="${FNFL_ADAPTIVE_D:-0}"
-LOOKUP="${FNFL_LOOKUP:-4}"
+LOOKUP="${FNFL_LOOKUP:-6}"
 PROMPT_CACHE="${FNFL_PC:-evict}"
 CACHE_RAM="${FNFL_CACHE_RAM:-8192}"
+PC_MIN_TOKENS="${FNFL_PC_MIN_TOKENS:-1024}"
 WRITER_PAUSE_MS="${FNFL_WRITER_PAUSE_MS:-100}"
 REASONING_BUDGET="${FNFL_REASONING_BUDGET:-16384}"
 TEMP="${FNFL_TEMP:-1.0}"
@@ -31,9 +31,9 @@ export LD_LIBRARY_PATH="${FNFL_DIR}/build-fnfl-dev/bin:/usr/local/cuda-12.9/lib6
 
 PC_ARGS=()
 if [ "$PROMPT_CACHE" = "evict" ]; then
-  PC_ARGS=(--fnfl-pc-evict-only --cache-ram "$CACHE_RAM")
+  PC_ARGS=(--fnfl-pc-evict-only --cache-ram "$CACHE_RAM" --fnfl-pc-min-tokens "$PC_MIN_TOKENS")
 elif [ "$PROMPT_CACHE" = "1" ] || [ "$PROMPT_CACHE" = "all" ]; then
-  PC_ARGS=(--fnfl-pc --cache-ram "$CACHE_RAM")
+  PC_ARGS=(--fnfl-pc --cache-ram "$CACHE_RAM" --fnfl-pc-min-tokens "$PC_MIN_TOKENS")
 fi
 
 exec "$BIN" \

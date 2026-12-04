@@ -4,7 +4,7 @@
 
 # fnfl-v100-qwen4
 
-**Qwen4-35B-A3B (`UD-Q8_K_XL` + `MTP Q8_0` + CPU vision) running on 2× Tesla V100 32GB PCIe** via the custom Volta **FNFL** CUDA engine — with 4 pooled Q8 KV slots (524K total / 262K per slot), 4-gram lookup drafting, host-RAM prompt state caching (`--fnfl-pc`), draft telemetry, and adaptive draft depth.
+**Qwen4-35B-A3B (`UD-Q8_K_XL` + `MTP Q8_0` + CPU vision) running on 2× Tesla V100 32GB PCIe** via the custom Volta **FNFL** CUDA engine — with 4 pooled Q8 KV slots (1,048,576 total = 4× full 262K slots simultaneously), 6-gram lookup drafting, host-RAM prompt state caching (`--fnfl-pc`), draft telemetry, and adaptive draft depth.
 
 > **Status:** Tested end-to-end on 2× Tesla V100 32GB PCIe (CUDA 12.9, sm_70) against `Qwen/Qwen4-35B-A3B` `UD-Q8_K_XL` + `mtp-Qwen4-35B-A3B-Q8_0.gguf` + `mmproj-BF16.gguf`.
 
@@ -23,7 +23,7 @@ All measurements taken on the same 2× V100 32GB PCIe machine (`-np 4 -c 524288`
 | **13K Multi-Chunk Prefill** | 1,224 t/s | 6,010 t/s | **6,316 t/s** *(5.2× vs stock, +5.1% vs base)* |
 | **Evicted 12K Conv TTFT (`--fnfl-pc`)** | 1,899 ms | 1,899 ms | **123 ms** *(15.4× faster, 61.7 ms RAM adopt)* |
 
-VRAM footprint: **~24.6 / 32 GiB per V100** (~6.5 GiB/card free after CUDA graphs) with 524,288 pooled Q8 KV cells and host-RAM engram/PLE + CPU vision.
+VRAM footprint: **~28.9 / 32 GiB per V100** (~2.2 GiB/card free after CUDA graphs) with **1,048,576 pooled Q8 KV cells** (64 pages = 4× full 262K slots simultaneously) and mlocked 20.27 GiB host-RAM engram/PLE + CPU vision.
 
 ---
 
@@ -82,10 +82,10 @@ MODEL_DIR=/path/to/qwen4-35b-a3b-q8 ./fnfl-qwen4-run.sh
 
 Useful environment overrides for `fnfl-qwen4-run.sh`:
 - `FNFL_HOST` / `FNFL_PORT` (default `127.0.0.1` / `8082`)
-- `FNFL_PARALLEL` / `FNFL_CTX` (default `4` slots / `524288` pooled Q8 KV cells)
+- `FNFL_PARALLEL` / `FNFL_CTX` (default `4` slots / `1048576` pooled Q8 KV cells = 4× full 262K slots)
 - `FNFL_SPEC_D` (default `2`; best general throughput on 40-layer Qwen4)
-- `FNFL_LOOKUP` (default `4`; 4-gram lookup drafting, `0` to disable)
-- `FNFL_PC` / `FNFL_CACHE_RAM` (default `evict` / `8192` MiB host-RAM prompt state cache; `evict` snapshots only on slot eviction with zero per-turn overhead, `1`/`all` snapshots on every turn release + eviction, `0` disables)
+- `FNFL_LOOKUP` (default `6`; 6-gram lookup drafting, `0` to disable)
+- `FNFL_PC` / `FNFL_CACHE_RAM` / `FNFL_PC_MIN_TOKENS` (default `evict` / `8192` MiB / `1024` tokens; `evict` snapshots only evicted slots ≥1024 tokens with zero per-turn overhead, `1`/`all` snapshots on release + eviction, `0` disables)
 - `FNFL_ADAPTIVE_D` (default `0`; set `1` for dynamic AIMD depth, helpful on high-temp creative workloads)
 - Pass `--fnfl-hmix-route host --fnfl-hc-route host` on boards with slow/disabled PCIe P2P (e.g., X299).
 

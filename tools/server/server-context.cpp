@@ -467,7 +467,7 @@ private:
         }
         const llama_tokens & tokens = slot.prompt.tokens.get_tokens();
         const int32_t        held   = fnfl_slot_held(engine, slot.id);
-        if (held <= 0 || (int32_t) tokens.size() < held) {
+        if (held <= 0 || held < params_base.fnfl.prompt_cache_min_tokens || (int32_t) tokens.size() < held) {
             return;
         }
         std::string       err;

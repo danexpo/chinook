@@ -4641,6 +4641,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--fnfl-pc-min-tokens"}, "N",
+        "FNFL PC1: minimum held prompt length in tokens before --fnfl-pc snapshots a slot into host RAM "
+        "(0..262144; 0: cache all lengths; recommended 1024 so tiny prompts do not burn fixed GDN blob RAM)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 262144) {
+                throw std::invalid_argument("--fnfl-pc-min-tokens is 0 .. 262144");
+            }
+            params.fnfl.prompt_cache_min_tokens = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--fnfl-test-eog"}, "ID",
         "FNFL TEST (SV1): add token ID to the end-of-generation set (repeatable)",
         [](common_params & params, int value) { params.fnfl.test_eog.push_back(value); }
