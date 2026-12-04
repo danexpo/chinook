@@ -1927,7 +1927,7 @@ bool joint_run(const jlanes & ln, int32_t lanes, bool head, int32_t subs, int32_
 void hcj_to_lone(std::vector<uint32_t> & v, bool head, size_t card_words, size_t & bad) {
     using fn::xchg::msg;
     constexpr int32_t region = fn::xchg::hc_own_at;
-    const int32_t stride = head ? 1284 : fn::xchg::words_hc;
+    const int32_t stride = head ? fn::hc::n_mom_head : fn::xchg::words_hc;
     const size_t slot = size_t(fn::xchg::slot_words(msg::hc) + fn::xchg::slot_words(msg::hmix));
     std::vector<uint32_t> lone(static_cast<size_t>(region));
     for (size_t c0 = 0; c0 + card_words <= v.size(); c0 += card_words) {
@@ -1944,8 +1944,8 @@ void hcj_to_lone(std::vector<uint32_t> & v, bool head, size_t card_words, size_t
                         const int32_t rem = (jw - fn::xchg::hcj_v_words) % fn::xchg::hcj_block_words;
                         const int32_t b = rem / fn::xchg::hcj_rows_block, r = rem % fn::xchg::hcj_rows_block;
                         const int32_t s = vb % 4, j = (vb / 4) * fn::xchg::hcj_rows_block + r;
-                        if (!head || j < 320) {
-                            at = b * stride + (j < 320 ? 4 + 320 * s + j : 1284 + 4 * s + (j - 320));
+                        if (!head || j < fn::hc::n_down) {
+                            at = b * stride + (j < fn::hc::n_down ? 4 + fn::hc::n_down * s + j : fn::hc::n_mom_head + 4 * s + (j - fn::hc::n_down));
                         }
                     }
                     if (at >= 0) {
@@ -1967,7 +1967,7 @@ size_t tail_touched(const std::vector<uint32_t> & v, bool head, size_t card_word
     using fn::xchg::msg;
     using hl                   = fn::xchg::hmix_layout;
     constexpr int32_t region   = fn::xchg::hc_own_at;
-    const int32_t     stride   = head ? 1284 : fn::xchg::words_hc;
+    const int32_t     stride   = head ? fn::hc::n_mom_head : fn::xchg::words_hc;
     const size_t      hc_words = size_t(fn::xchg::slot_words(msg::hc)), slot = hc_words + size_t(hl::slot_words);
     size_t            bad = 0;
     const auto        run = [&](size_t at, size_t n, uint32_t want) {

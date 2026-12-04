@@ -291,6 +291,11 @@ int32_t hc_slot(const use_counters & u, int64_t n) {
     const int64_t k = n % u.graph_subs;
     switch (u.rule) {
         case hc_rule::target:
+        case hc_rule::stage:
+            if ((u.graph_subs - 2) % fn::xchg::n_slot == 1) {
+                static constexpr int32_t from_end[3] = { 1, 2, 0 };
+                return from_end[(u.graph_subs - 1 - k) % fn::xchg::n_slot];
+            }
             break;
         case hc_rule::draft_step: {
             static constexpr int32_t from_end[3] = {1, 2, 0};
@@ -298,12 +303,6 @@ int32_t hc_slot(const use_counters & u, int64_t n) {
         }
         case hc_rule::catchup:
             return 2;
-        case hc_rule::stage:
-            if ((u.graph_subs - 2) % fn::xchg::n_slot == 1) {
-                static constexpr int32_t from_end[3] = { 1, 2, 0 };
-                return from_end[(u.graph_subs - 1 - k) % fn::xchg::n_slot];
-            }
-            break;
     }
     return k == u.graph_subs - 1 ? 1 : static_cast<int32_t>(k % fn::xchg::n_slot);
 }
