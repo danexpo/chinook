@@ -41,6 +41,8 @@ struct adaptive_depth {
     // Measured 40-layer Qwen4-35B-A3B UD-Q8_K_XL marginal row costs on 2x V100 PCIe peer_opt:
     // d=1: 7.03 ms, d=2: 8.17 ms (+1.14 ms), d=3: 9.45 ms (+1.28 ms), d=4: 10.75 ms (+1.30 ms).
     static constexpr int64_t k_delta_ms_qwen4[5] = {0, 0, 1140, 1280, 1300};
+    // Measured Qwen4-35B-A3B DFlash2 marginal row costs on 2x V100 (parallel B=8 draft; only verify + lm_head scale):
+    static constexpr int64_t k_delta_ms_dflash2[5] = {0, 0, 1100, 1090, 1100};
     int64_t delta_ms[5] = {0, 0, 1794, 1130, 2460};
     static constexpr int64_t k_full_runway = 950; // per-mille: the chain ran the whole paid runway
 

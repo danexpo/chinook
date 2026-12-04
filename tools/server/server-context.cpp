@@ -739,6 +739,8 @@ private:
         lp.config.adaptive_window   = params_base.fnfl.adaptive_window;
         lp.config.adaptive_cooldown = params_base.fnfl.adaptive_cooldown;
         lp.config.adaptive_margin   = params_base.fnfl.adaptive_margin;
+        lp.config.dflash2_path      = params_base.fnfl.dflash2_path;
+        lp.config.dflash2_tap_pre   = params_base.fnfl.dflash2_tap_pre;
         lp.config.small_read_rows     = params_base.fnfl.small_read_rows;  // MUP1
         lp.config.draft_attention = params_base.fnfl.draft_attention;
         lp.config.hmix_route      = params_base.fnfl.hmix_route;

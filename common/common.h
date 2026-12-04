@@ -498,6 +498,8 @@ struct common_params_fnfl {
     int32_t              adaptive_window   = 64;    // J12: accept-rate EMA time constant, spec steps
     int32_t              adaptive_cooldown = 64;    // J12: spec steps between policy changes
     int32_t              adaptive_margin   = 50;    // J12: EV hysteresis band, per-mille
+    std::string          dflash2_path;              // DFlash2: path to model dir or model.safetensors
+    bool                 dflash2_tap_pre   = false; // DFlash2: tap layer input at id (true) vs id+1 block-input (false)
     // TTTS1: the split across two boxes at layer K (0: one box), its follower's address and port, X-HELLO's commit
     // and device-code digest
     int32_t                                          split_layer = 0;

@@ -430,7 +430,7 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
         };
     }
     c.n_ctx_slot = meta.n_ctx_slot;
-    c.draft.on = true;
+    c.draft.on = params.config.dflash2_path.empty();
     // SP2's switch: dense (DA-TC) unless the server names sparse
     c.draft.attention = params.config.draft_attention.empty() ? "dense" : params.config.draft_attention;
     c.spec_d = params.config.spec_d;
@@ -438,6 +438,8 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     c.adaptive_window   = params.config.adaptive_window;
     c.adaptive_cooldown = params.config.adaptive_cooldown;
     c.adaptive_margin   = params.config.adaptive_margin;
+    c.dflash2_path      = params.config.dflash2_path;
+    c.dflash2_tap_pre   = params.config.dflash2_tap_pre;
     c.small_read_rows = params.config.small_read_rows;  // MUP1
     c.draft.subset = params.config.draft_subset.empty() ? default_subset : params.config.draft_subset;
     c.eog = params.eog_ids;

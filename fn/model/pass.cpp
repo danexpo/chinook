@@ -179,6 +179,9 @@ layer_input layer_in(const pass_card & p, int32_t layer, const pass_options & o)
 }
 
 bool records_after(pass_card & p, int32_t layer, int32_t rows, const pass_options & o, std::string & err) {
+    if (o.records[p.c.card] == nullptr) {
+        return true;
+    }
     for (int32_t i = 0; i < o.n_records; ++i) {
         const pass_record_layer & rec = o.records[p.c.card][i];
         if (rec.layer != layer) {
@@ -202,6 +205,9 @@ bool records_after(pass_card & p, int32_t layer, int32_t rows, const pass_option
 // resets their X-HMIX slot (HC3): set before a recorded layer, cleared after it
 void records_before(pass_card & p, int32_t layer, const pass_options & o) {
     p.c.record_mixed[0] = p.c.record_mixed[1] = nullptr;
+    if (o.records[p.c.card] == nullptr) {
+        return;
+    }
     for (int32_t i = 0; i < o.n_records; ++i) {
         const pass_record_layer & rec = o.records[p.c.card][i];
         if (rec.layer == layer) {
@@ -813,7 +819,7 @@ bool joint_begin(joint_pass & jp, std::string & err) {
     for (int32_t k = 0; k < jp.lanes; ++k) {
         const pass_options & o = *jp.o[k];
         if (!check_options(o, jp.j.rows, err) || o.layer_lo != o0.layer_lo || o.layer_hi != o0.layer_hi ||
-            o.stage.in != o0.stage.in || o.stage.out != o0.stage.out || o.n_records != 0 || !(whole || stage)) {
+            o.stage.in != o0.stage.in || o.stage.out != o0.stage.out || !(whole || stage)) {
             return fail(err, "joint pass: lane " + std::to_string(k) +
                                  ": the whole model or one split stage for every lane, without records only");
         }
@@ -977,10 +983,21 @@ step_status pass_joint_enqueue(joint_pass & jp, use_counters & u, std::string & 
         const layer_state * st[fn::xchg::max_lanes] = {};
         layer_input in[fn::xchg::max_lanes];
         joint_layer_in(jp, l, st, in);
+        for (int32_t k = 0; k < jp.lanes; ++k) {
+            records_before(*jp.lane[k], l, *jp.o[k]);
+        }
         const step_status ss = layer_joint_step(jp.j, jp.lane[0]->w[l], st, in, u, err);
+        for (int32_t k = 0; k < jp.lanes; ++k) {
+            jp.lane[k]->c.record_mixed[0] = jp.lane[k]->c.record_mixed[1] = nullptr;
+        }
         if (ss != step_status::ok) {
             err = "layer " + std::to_string(l) + ": " + err;
             return ss;
+        }
+        for (int32_t k = 0; k < jp.lanes; ++k) {
+            if (!records_after(*jp.lane[k], l, rows, *jp.o[k], err)) {
+                return step_status::failed;
+            }
         }
     }
     if (o0.stage.out) {
@@ -1055,10 +1072,27 @@ step_status pass_joint_pair_enqueue(joint_pass * const jp[2], use_counters u[2],
         const layer_weights * w[2] = {&jp[0]->lane[0]->w[l], &jp[1]->lane[0]->w[l]};
         const layer_state * const * sp[2] = {st[0], st[1]};
         const layer_input * ip[2] = {in[0], in[1]};
+        for (int32_t c = 0; c < 2; ++c) {
+            for (int32_t k = 0; k < lanes; ++k) {
+                records_before(*jp[c]->lane[k], l, *jp[c]->o[k]);
+            }
+        }
         const step_status ss = layer_joint_pair_step(jj, w, sp, ip, u, err);
+        for (int32_t c = 0; c < 2; ++c) {
+            for (int32_t k = 0; k < lanes; ++k) {
+                jp[c]->lane[k]->c.record_mixed[0] = jp[c]->lane[k]->c.record_mixed[1] = nullptr;
+            }
+        }
         if (ss != step_status::ok) {
             err = "layer " + std::to_string(l) + ": " + err;
             return ss;
+        }
+        for (int32_t c = 0; c < 2; ++c) {
+            for (int32_t k = 0; k < lanes; ++k) {
+                if (!records_after(*jp[c]->lane[k], l, rows, *jp[c]->o[k], err)) {
+                    return step_status::failed;
+                }
+            }
         }
     }
     if (o0.stage.out) {

@@ -24,6 +24,7 @@
 #include "fn/model/draft.h"
 #include "fn/model/kv_tier.h"
 #include "fn/model/model.h"
+#include "fn/dflash2/dflash2.h"
 #include "fn/model/pass.h"
 #include "fn/runtime/image_rows.h"
 #include "fn/runtime/ple_host.h"
@@ -78,6 +79,7 @@ struct target_options {
     void * streams[2] = {nullptr, nullptr};
     uint64_t * ple_use = nullptr;
     model::use_counters * eager_uses = nullptr;
+    fn::dflash2::engine * dflash2 = nullptr; // DFlash2: native CUDA drafter (replaces MTP when non-null)
 };
 
 // false with the reason unless the draft settings are buildable (draft_options::attention)
@@ -390,7 +392,12 @@ class target {
     // ME11: gdn_steps, the checkpoint's live GDN records, which the load put into bank 0 and set 0: the selector
     // becomes (0, 0, gdn_steps) on both cards
     bool restored(int64_t n, const std::vector<int32_t> & tokens, int32_t gdn_steps, std::string & err);
-    bool draft_on() const { return o_.draft.on; }
+    bool mtp_on() const { return o_.draft.on; }
+    bool dflash2_on() const { return o_.dflash2 != nullptr && o_.dflash2->ready(); }
+    bool draft_on() const { return mtp_on() || dflash2_on(); }
+    fn::dflash2::engine * dflash2() const { return o_.dflash2; }
+    bool init_dflash2_mask(std::string & err);
+    bool dflash2_reset(std::string & err);
 
     // model-bench: set N (and L, U) to depth with the ledger's tokens, without running rounds (a synthetic history)
     bool set_depth(int64_t depth, std::string & err);
@@ -573,6 +580,10 @@ class target {
     bool released_ = false;   // ME3 (load G ruling): a completion timeout released the cache's GPU waits
     bool after_error(round_result & r, std::string & err); // FC-RD2's restore, the record discarded
     std::unique_ptr<model::kv_tier> tier_; // ME1 (--kv-host)
+    model::pass_record_layer df2_recs_[2][fn::dflash2::max_taps];
+    uint64_t df2_rng_ = 0x5eed1234abcd9876ULL;
+    bool dflash2_step(int32_t d, round_result & r, std::string & err);
+    bool dflash2_catchup(int32_t rows, round_result & r, std::string & err);
 };
 
 } // namespace fn::runtime

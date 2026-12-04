@@ -14,7 +14,9 @@ HOST="${FNFL_HOST:-127.0.0.1}"
 PORT="${FNFL_PORT:-8082}"
 SLOTS="${FNFL_PARALLEL:-4}"
 CTX="${FNFL_CTX:-1048576}"
-SPEC_D="${FNFL_SPEC_D:-2}"
+DFLASH2="${FNFL_DFLASH2:-}"
+DFLASH2_TAP="${FNFL_DFLASH2_TAP:-block-input}"
+SPEC_D="${FNFL_SPEC_D:-$([ -n "$DFLASH2" ] && echo 4 || echo 2)}"
 ADAPTIVE_D="${FNFL_ADAPTIVE_D:-1}"
 LOOKUP="${FNFL_LOOKUP:-6}"
 PROMPT_CACHE="${FNFL_PC:-evict}"
@@ -28,6 +30,11 @@ TOP_K="${FNFL_TOP_K:-20}"
 MIN_P="${FNFL_MIN_P:-0.0}"
 
 export LD_LIBRARY_PATH="${FNFL_DIR}/build-fnfl-dev/bin:/usr/local/cuda-12.9/lib64:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+DFLASH2_ARGS=()
+if [ -n "$DFLASH2" ]; then
+  DFLASH2_ARGS=(--fnfl-dflash2 "$DFLASH2" --fnfl-dflash2-tap "$DFLASH2_TAP")
+fi
 
 PC_ARGS=()
 if [ "$PROMPT_CACHE" = "evict" ]; then
@@ -55,6 +62,7 @@ exec "$BIN" \
   --fnfl-hc-up-staged on \
   --fnfl-dense-grouped on \
   --fnfl-lookup "$LOOKUP" \
+  "${DFLASH2_ARGS[@]}" \
   "${PC_ARGS[@]}" \
   --jinja \
   -np "$SLOTS" \

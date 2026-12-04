@@ -37,7 +37,7 @@ struct pass_record_layer {
     float * mixed_attn = nullptr; // [B][2560], or null
     float * mixed_ffn = nullptr;  // [B][2560], or null
 };
-constexpr int32_t pass_max_records = 4;
+constexpr int32_t pass_max_records = 8;
 
 // TTTS1: a split stage's boundary (fn/runtime/stage.h): one card's layer-boundary triple of a round's R rows, as the
 // layer after it combines it (x = hres + hpost * hx, layer.h layer_input), in pinned host memory laid out [hres R]

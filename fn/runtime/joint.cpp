@@ -727,7 +727,7 @@ bool joint_frame::forced(target * const t[],
 
 bool joint_frame::draft_fits(target * const t[], int32_t n) {
     for (int32_t k = 0; k < n; ++k) {
-        if (t[k] == nullptr || !t[k]->draft_on() || t[k]->draft_pick_sampled() != t[0]->draft_pick_sampled() ||
+        if (t[k] == nullptr || !t[k]->mtp_on() || t[k]->draft_pick_sampled() != t[0]->draft_pick_sampled() ||
             t[k]->draft_sparse() != t[0]->draft_sparse()) {
             return false;
         }
@@ -908,7 +908,7 @@ bool joint_frame::draft(target * const t[], int32_t n, int32_t d, round_result r
 
 bool joint_frame::catchup_fits(target * const t[], int32_t n) {
     for (int32_t k = 0; k < n; ++k) {
-        if (t[k] == nullptr || !t[k]->draft_on() || t[k]->draft_sparse() != t[0]->draft_sparse()) {
+        if (t[k] == nullptr || !t[k]->mtp_on() || t[k]->draft_sparse() != t[0]->draft_sparse()) {
             return false;
         }
     }

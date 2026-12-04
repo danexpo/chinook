@@ -1565,11 +1565,21 @@ bool prompt_path::chunk_piece(const prompt_chunk & c, int32_t l, int32_t sub, in
         return fail(err, "prompt: a unit outside the chunk (layer " + std::to_string(l) + ", sublayer " +
                              std::to_string(sub) + ", piece " + std::to_string(j) + ")");
     }
+    bool ok = false;
     if (route_.graph) {
-        return unit_graph(c, l, sub, j, err);
+        ok = unit_graph(c, l, sub, j, err);
+    } else {
+        note(&route_counts::eager_units);
+        ok = unit_eager(c, l, sub, j, err);
     }
-    note(&route_counts::eager_units);
-    return unit_eager(c, l, sub, j, err);
+    if (ok && sub == 0 && tap_fn_) {
+        const int32_t r0 = prompt_piece_r0(c, j);
+        const int32_t n  = prompt_piece_rows(c, j);
+        if (!tap_fn_(l, c.start + r0, n, a_[0].S + int64_t(r0) * 4 * D, a_[0].mixed16, p_[0]->c.stream, err)) {
+            return false;
+        }
+    }
+    return ok;
 }
 
 // APF2: a unit graph's key: the unit (layer, sublayer, piece), its rows' rung, and for piece 0 (whose conversions

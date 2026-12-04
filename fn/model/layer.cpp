@@ -2447,6 +2447,11 @@ step_status layer_joint_step(joint_lanes & j, const layer_weights & w, const lay
         if (!hc_joint(j, w, in, sub, 3, u, err) || !body_joint(j, w, st, u, sub, sent, err)) {
             return step_status::failed;
         }
+        for (int32_t ln = 0; ln < j.lanes; ++ln) {
+            if (!record_mixed(*j.lane[ln], sub, j.rows, u, err)) {
+                return step_status::failed;
+            }
+        }
         const int32_t slot = exchange_slot(u, sub);
         if (!(sent || exchange_joint(j, sub, slot, true, err)) || !exchange_joint(j, sub, slot, false, err)) {
             return step_status::failed;
@@ -2482,6 +2487,9 @@ step_status layer_joint_pair_step(joint_lanes * const j[2], const layer_weights 
         bool sent[2] = {};
         for (const int32_t k : {first, 1 - first}) {
             ok = ok && body_joint(*j[k], *w[k], st[k], u[k], sub, sent[k], err);
+            for (int32_t ln = 0; ln < j[k]->lanes && ok; ++ln) {
+                ok = record_mixed(*j[k]->lane[ln], sub, j[k]->rows, u[k], err);
+            }
         }
         for (const bool send : {true, false}) {
             for (int32_t k = 0; k < 2 && ok; ++k) {

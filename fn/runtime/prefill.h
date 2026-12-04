@@ -569,6 +569,12 @@ class prefiller {
     model::prompt_path * drain_pp_  = nullptr;
     target *             drain_t_   = nullptr;
     std::atomic<int64_t> drain_launched_{ 0 };
+    // DFlash2: per-lane prompt tail capture range [df2_cap0_, df2_cap1_) for the active chunk
+    int64_t df2_cap0_[2] = { 0, 0 };
+    int64_t df2_cap1_[2] = { 0, 0 };
+    void    df2_bind_chunk(target & t, model::prompt_path & pp, int32_t lane, int64_t ch_start, int32_t ch_rows,
+                           int64_t total_to);
+    bool    df2_finish_chunk(target & t, model::prompt_path & pp, int32_t lane, std::string & err);
   public:
     // P1 (<internal-notes> notes/02): a slot's whole state as one blob for the server's prompt
     // cache (fn/runtime/state_blob.h) - the server's retention layer, see fnfl.h. Idle slot only,

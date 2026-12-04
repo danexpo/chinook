@@ -30,6 +30,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -336,6 +337,10 @@ class prompt_path {
     }
 
     void set_hc_dump(const hc_dump_spec & s) { dump_ = s; }
+    // DFlash2: optional tap callback run on Card 0 after each sub==0 piece finishes (outside unit_graph capture).
+    using prompt_tap_fn = std::function<bool(int32_t layer, int64_t pos0, int32_t n_rows, const float * s_f32_card0,
+                                             const uint16_t * mixed16_card0, void * stream0, std::string & err)>;
+    void set_tap_fn(prompt_tap_fn fn) { tap_fn_ = std::move(fn); }
 
     const std::array<int64_t, n_psites> & site_counts() const { return sites_; }
 
@@ -428,6 +433,7 @@ class prompt_path {
     float *                       test_eh_[2]  = { nullptr, nullptr };
     float *                       test_low_[2] = { nullptr, nullptr };
     hc_dump_spec                  dump_;
+    prompt_tap_fn                 tap_fn_;
     // APF1 Part 4: the ladder
     prompt_route                  route_;
     prompt_route_force            force_;

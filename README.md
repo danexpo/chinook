@@ -119,3 +119,24 @@ This repository is a community fork built directly on the remarkable engineering
 ## Documentation
 
 Detailed upstream engine architecture, kernel design, and server docs remain under [`docs/fnfl/`](docs/fnfl/).
+
+## Native CUDA DFlash2 (`--fnfl-dflash2`)
+
+FNFL now includes a native CUDA implementation of the **DFlash2** parallel block speculative drafter (`fn/dflash2/`), tested against [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`L=5`, `D=2048`, `FFN=6144`, `16Q/2KV` GQA, `W=2048` sliding-window FP16 KV ring, dynamic grouped causal conv `k=2, g=16`, and host-resident BF16 rank-256 top-16 candidate selector):
+
+- **Zero-copy target tapping (`block-input` default):** captures Card 0 `mixed_attn` (`hmix_in` F32 during decode/verify/joint verify; `mixed16` FP16 during single- and multi-slot prefill) at target layers `[20, 24, 28, 32, 36]`, with optional `--fnfl-dflash2-tap output` for `hc_stream_mean` checkpoints.
+- **CUDA-graphed block forward (`B=8`):** custom 2-row-per-warp FP16 GEMM + Split-K shared-KV GQA attention (`1.83 ms` at full `W=2048` context on Tesla V100) + parallel target `lm_head` + 2-stage GPU top-16 reduction + host-side selector with `top_p`/`min_p` nucleus filtering and lossless target rejection sampling (`q_list` / `q_shard`).
+- **Calibrated adaptive depth (`k_delta_ms_dflash2`):** keeps `d=4` pinned on high-acceptance thinking/math streams and steps down cleanly on high-entropy prose.
+- **Usage:** `FNFL_DFLASH2=/path/to/Qwen4-35B-A3B-Dflash2 ./fnfl-qwen4-run.sh` (or pass `--fnfl-dflash2 PATH --fnfl-spec-d 4`).
+
+### Head-to-Head on 2× Tesla V100 32GB PCIe (`UD-Q8_K_XL`, `d <= 4`)
+
+| Workload (512t / 4×256t) | MTP (`d=2`, adapt) | DFlash2 (`d=4`, adapt) | Delta / Notes |
+| --- | ---: | ---: | --- |
+| **T=1.0 Think (`k=20`, `p=0.95`)** | 277.0 t/s (`AL 2.31`) | **338.5 t/s (`AL 4.03`)** | **+22.2%** (77.2% accept across `d=4`) |
+| **Greedy Math + Think** | 307.7 t/s (`AL 2.55`) | **319.9 t/s (`AL 3.71`)** | **+4.0%** (bit-exact greedy match) |
+| **Greedy Code (no-think)** | **291.4 t/s** (`AL 2.38`) | 279.5 t/s (`AL 3.35`) | -4.1% (bit-exact greedy match) |
+| **T=1.0 Prose (`k=20`, `p=0.95`)** | **235.6 t/s** (`AL 1.95`) | 190.3 t/s (`AL 2.17`) | MTP 1-layer draft wins low-AL prose |
+| **4-way Concurrent (4×256t)** | **352.5 t/s** (`AL 2.20`) | 261.6 t/s (`AL 2.86`) | Joint verify active; MTP batches 4 drafts in 1 pass |
+
+*Note: FNFL verify is currently capped at `B <= 5` (`d <= 4`); DFlash2 shines most on single-stream reasoning/thinking (`+22%` today, with further headroom if verify is widened to `B=8` / `d=7`), while MTP remains stronger for high-concurrency multi-slot batches and low-AL prose.*

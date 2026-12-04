@@ -4624,6 +4624,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--fnfl-dflash2"}, "PATH",
+        "FNFL: path to a DFlash2 draft model directory or model.safetensors (replaces MTP speculative drafting)",
+        [](common_params & params, const std::string & value) {
+            params.fnfl.dflash2_path = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-dflash2-tap"}, "MODE",
+        "FNFL: DFlash2 target layer tap convention: block-input (default, output of target_layer_ids) or pre (input of target_layer_ids)",
+        [](common_params & params, const std::string & value) {
+            if (value == "block-input" || value == "block" || value == "mixed") {
+                params.fnfl.dflash2_tap_pre = false;
+            } else if (value == "output" || value == "hc-mean" || value == "pre") {
+                params.fnfl.dflash2_tap_pre = true;
+            } else {
+                throw std::invalid_argument("--fnfl-dflash2-tap: expected block-input or pre, got '" + value + "'");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--fnfl-pc"},
         "FNFL PC1: keep each answered or evicted prompt's engine state blob in RAM (budgeted by --fit \"cache\" /"
         " cache_ram_mib MiB, -1: no limit) and adopt it when a later prompt extends it, resuming instead of"

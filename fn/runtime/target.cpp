@@ -1,5 +1,7 @@
 #include "fn/runtime/target.h"
 
+#include "fn/kernels/act/act.h"
+#include "fn/kernels/dense/dense.h"
 #include "fn/kernels/draft/draft.h"
 #include "fn/kernels/gdn/gdn.h"
 #include "fn/kernels/hc/hc.h"
@@ -175,6 +177,35 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
     u_ = o.eager_uses != nullptr ? o.eager_uses : own_u_;
     own_streams_ = o.streams[0] == nullptr;
     o_.pass.sampling = o_.sample ? &o_.sampling : nullptr; // SM1: the decision's sampler, or V1's greedy
+    if (o_.dflash2 != nullptr && o_.dflash2->ready()) {
+        const int32_t nt = o_.dflash2->n_taps();
+        if (!o_.dflash2->cfg().tap_pre) {
+            // block-input (RadixArk Qwen4-35B-A3B-Dflash2): tap mixed_attn (hmix_in) at layer+1 = [20,24,28,32,36] on Card 0 only
+            for (int32_t i = 0; i < nt; ++i) {
+                df2_recs_[0][i]            = model::pass_record_layer();
+                df2_recs_[0][i].layer      = o_.dflash2->tap_layer(i);
+                df2_recs_[0][i].mixed_attn = o_.dflash2->slot_mixed_tap(o_.slot, i);
+            }
+            for (int32_t i = 0; i < nt; ++i) {
+                df2_recs_[1][i] = model::pass_record_layer();
+            }
+            o_.pass.records[0] = df2_recs_[0];
+            o_.pass.records[1] = df2_recs_[1];
+        } else {
+            // output / hc_stream_mean style
+            for (int32_t c = 0; c < 2; ++c) {
+                for (int32_t i = 0; i < nt; ++i) {
+                    df2_recs_[c][i]        = model::pass_record_layer();
+                    df2_recs_[c][i].layer  = o_.dflash2->tap_record_layer(i);
+                    df2_recs_[c][i].x      = o_.dflash2->slot_rec_x(o_.slot, c, i);
+                    df2_recs_[c][i].inject = o_.dflash2->slot_rec_inject(o_.slot, c, i);
+                    df2_recs_[c][i].out    = o_.dflash2->slot_rec_out(o_.slot, c, i);
+                }
+                o_.pass.records[c] = df2_recs_[c];
+            }
+        }
+        o_.pass.n_records = nt;
+    }
     if (!read_ple_params(o.model_path, ple_, err)) {
         return false;
     }
@@ -856,7 +887,7 @@ bool target::prompt_commit(int32_t rows, int32_t k, std::string & err) {
     l_.retained     = false;
     l_.retained_row = -1;
     slot_versions::settle(l_);
-    if (o_.draft.on) {
+    if (draft_on()) {
         draft_n_ = l_.n;
     }
     batch_start_  = l_.n;
@@ -1027,6 +1058,9 @@ bool target::clear_slot(bool zero_state, std::string & err) {
         u_[c] = model::use_counters();
     }
     draft_n_ = 0;
+    if (dflash2_on() && !o_.dflash2->reset_slot(o_.slot, st_[0], err)) {
+        return false;
+    }
     if (zero_state) {
         index_n_ = 0; // SP2: rewind keeps the draft index with the KV (restored cuts it back)
         if (tier_ != nullptr) {
@@ -2037,6 +2071,13 @@ bool target::cut(int32_t j, int64_t n_keep, std::string & err) {
         return false;
     }
     if (draft_n_ > l_.n) {
+        if (dflash2_on()) {
+            if (!o_.dflash2->truncate_slot(o_.slot, l_.n, st_[0], err)) {
+                return false;
+            }
+            draft_n_ = l_.n;
+            return true;
+        }
         // SP1: back to the draft's state before the last step's catch-ups (its pre-step retained carry and length),
         // when that is within the kept prefix; the caller catches up the kept rows from there. Otherwise stale.
         if (o_.draft.on && carry_save_n_ >= 0 && carry_save_n_ <= l_.n) {
@@ -2262,6 +2303,9 @@ bool target::catchup_check(int32_t rows, std::string & err) const {
 
 bool target::draft_catchup(int32_t rows, round_result & r, std::string & err) {
     nvtx_range    nr("target.draft_catchup");
+    if (dflash2_on()) {
+        return dflash2_catchup(rows, r, err);
+    }
     const int64_t first = draft_n_;
     if (!catchup_check(rows, err)) {
         return false;
@@ -2331,7 +2375,236 @@ bool target::draft_step_check(int32_t d, std::string & err) const {
 
 bool target::draft_step(int32_t d, round_result & r, std::string & err) {
     nvtx_range nr("target.draft_step");
+    if (dflash2_on()) {
+        return dflash2_step(d, r, err);
+    }
     return draft_step_check(d, err) && draft_round(step_kind, d, draft_n_, 0, r, err);
+}
+
+bool target::init_dflash2_mask(std::string & err) {
+    if (!dflash2_on()) return true;
+    if (!p_[0].embd_q8 || !p_[1].embd_q8) {
+        return fail(err, "dflash2: target token_embd must be Q8_0");
+    }
+    fn::dflash2::engine & df2 = *o_.dflash2;
+    if (!df2.gather_full_embd_q8(p_[0].token_embd, p_[1].token_embd, df2.cfg().mask_token_id,
+                                 df2.mask_embd_dev(), st_[0], st_[1], err)) {
+        return false;
+    }
+    if (!cuda_ok(cudaSetDevice(m_->device[0]), "setDevice c0", err) ||
+        !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[0])), "mask embd sync", err)) {
+        return false;
+    }
+    return true;
+}
+
+bool target::dflash2_reset(std::string & err) {
+    if (!dflash2_on()) return true;
+    if (!o_.dflash2->reset_slot(o_.slot, st_[0], err)) {
+        return false;
+    }
+    draft_n_ = l_.n;
+    return true;
+}
+
+bool target::dflash2_catchup(int32_t rows, round_result & r, std::string & err) {
+    r = round_result();
+    if (rows < 1 || rows > fn::dflash2::max_rec_rows) {
+        return fail(err, "dflash2 catchup: rows out of range: " + std::to_string(rows));
+    }
+    const int64_t pos0 = l_.n - rows;
+    if (pos0 < 0) {
+        return fail(err, "dflash2 catchup: pos0 < 0");
+    }
+    fn::dflash2::engine & df2 = *o_.dflash2;
+    if (!df2.cfg().tap_pre) {
+        if (!df2.inject_f32(o_.slot, pos0, rows, df2.slot_mixed_ptrs(o_.slot), st_[0], err)) {
+            return false;
+        }
+    } else if (!df2.inject_from_records(o_.slot, pos0, rows, st_[0], st_[1], err)) {
+        return false;
+    }
+    if (!cuda_ok(cudaSetDevice(m_->device[0]), "setDevice c0", err) ||
+        !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[0])), "dflash2 inject sync", err)) {
+        return false;
+    }
+    draft_n_ = l_.n;
+    r.t_done_s = std::chrono::duration<double>(clock_t_::now().time_since_epoch()).count();
+    return true;
+}
+
+bool target::dflash2_step(int32_t d, round_result & r, std::string & err) {
+    r = round_result();
+    if (d < 1 || d > fn::round::max_rows - 1) {
+        return fail(err, "dflash2 step: d out of range: " + std::to_string(d));
+    }
+    if (l_.u != 1 || l_.pending < 0) {
+        return fail(err, "dflash2 step: no pending anchor token");
+    }
+    if (!p_[0].embd_q8 || !p_[1].embd_q8) {
+        return fail(err, "dflash2 step: target token_embd must be Q8_0");
+    }
+    fn::dflash2::engine & df2 = *o_.dflash2;
+    const int32_t D = df2.cfg().hidden_size;
+    const int32_t R = df2.cfg().selector_rank;
+    const int32_t K = df2.cfg().selector_top_k;
+    cudaStream_t s0 = static_cast<cudaStream_t>(st_[0]);
+    cudaStream_t s1 = static_cast<cudaStream_t>(st_[1]);
+
+    // 1. Gather anchor token embedding [2048] F32 onto Card 0
+    if (!df2.gather_full_embd_q8(p_[0].token_embd, p_[1].token_embd, l_.pending,
+                                 df2.anchor_embd_dev(), s0, s1, err)) {
+        return false;
+    }
+
+    // 2. Run 5-layer b=8 DFlash2 block on Card 0 -> hidden [d][2048] on Card 0 + hp_host [d][256]
+    float * hp_host = df2.hp_pinned_host();
+    if (R > 256 || hp_host == nullptr) {
+        return fail(err, "dflash2 step: selector_rank > 256 or hp_pinned null");
+    }
+    if (!df2.run_block(o_.slot, l_.n, df2.anchor_embd_dev(), df2.mask_embd_dev(),
+                       d, df2.draft_hidden_dev(), hp_host, s0, err)) {
+        return false;
+    }
+
+    // 3. Quantize [d][2048] F32 on Card 0 and copy x_codes/x_scales (~10 KiB) to Card 1
+    if (!cuda_ok(cudaSetDevice(m_->device[0]), "setDevice c0", err)) return false;
+    const fn::act::out_view qv = { df2.lm_x_codes(0), df2.lm_x_scales(0), d, D };
+    if (!fn::act::quantize(df2.draft_hidden_dev(), qv, s0)) {
+        return fail(err, "dflash2: act::quantize failed");
+    }
+    const size_t c_bytes = fn::act::codes_bytes(d, D);
+    const size_t s_bytes = fn::act::scales_bytes(d, D);
+    if (m_->single) {
+        if (!cuda_ok(cudaMemcpyAsync(df2.lm_x_codes(1), df2.lm_x_codes(0), c_bytes, cudaMemcpyDeviceToDevice, s0), "lm codes D2D", err) ||
+            !cuda_ok(cudaMemcpyAsync(df2.lm_x_scales(1), df2.lm_x_scales(0), s_bytes, cudaMemcpyDeviceToDevice, s0), "lm scales D2D", err)) {
+            return false;
+        }
+    } else {
+        if (!cuda_ok(cudaMemcpyPeerAsync(df2.lm_x_codes(1), m_->device[1], df2.lm_x_codes(0), m_->device[0], c_bytes, s0), "lm codes P2P", err) ||
+            !cuda_ok(cudaMemcpyPeerAsync(df2.lm_x_scales(1), m_->device[1], df2.lm_x_scales(0), m_->device[0], s_bytes, s0), "lm scales P2P", err) ||
+            !cuda_ok(cudaEventRecord(static_cast<cudaEvent_t>(df2.sync_event_c0()), s0), "ev_c0 record", err)) {
+            return false;
+        }
+    }
+
+    // 4. Parallel target lm_head + top-16 reduction on Card 0 & Card 1
+    float   h_v[2][fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+    int32_t h_i[2][fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+    for (int32_t c = 0; c < 2; ++c) {
+        cudaStream_t sc = static_cast<cudaStream_t>(st_[c]);
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "setDevice lm", err)) return false;
+        if (c == 1 && !m_->single) {
+            if (!cuda_ok(cudaStreamWaitEvent(sc, static_cast<cudaEvent_t>(df2.sync_event_c0()), 0), "wait ev_c0", err)) {
+                return false;
+            }
+        }
+        fn::dense::product_args pa;
+        pa.k        = D;
+        pa.n_mats   = 1;
+        pa.mats[0].f   = p_[c].out_q8 ? fn::dense::fmt::q8_0 : fn::dense::fmt::q5_k;
+        pa.mats[0].m   = fn::head::n_vocab_card;
+        pa.mats[0].w   = p_[c].out_w;
+        pa.mats[0].out = p_[c].logits;
+        pa.mats[0].e   = fn::dense::epi::f32;
+        pa.x_codes  = df2.lm_x_codes(c);
+        pa.x_scales = df2.lm_x_scales(c);
+        fn::dense::choose_splits(pa);
+        if (!fn::dense::product(d, pa, sc)) {
+            return fail(err, "dflash2: lm_head dense::product failed");
+        }
+        if (!fn::dflash2::engine::top16_reduce(p_[c].logits, d, fn::head::n_vocab_card,
+                                               c * fn::head::n_vocab_card,
+                                               df2.lm_top16_v(c), df2.lm_top16_id(c), sc, err)) {
+            return false;
+        }
+        if (!cuda_ok(cudaMemcpyAsync(h_v[c], df2.lm_top16_v(c), static_cast<size_t>(d) * K * sizeof(float),
+                                     cudaMemcpyDeviceToHost, sc), "top16 v D2H", err) ||
+            !cuda_ok(cudaMemcpyAsync(h_i[c], df2.lm_top16_id(c), static_cast<size_t>(d) * K * sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, sc), "top16 id D2H", err)) {
+            return false;
+        }
+    }
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!cuda_ok(cudaSetDevice(m_->device[c]), "setDevice sync", err) ||
+            !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[c])), "top16 sync", err)) {
+            return false;
+        }
+    }
+
+    // 5. Merge global top-16 and run host-side DFlash2 candidate selector
+    float   merged_v[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+    int32_t merged_i[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+    fn::dflash2::engine::merge_top_k(d, K, h_v[0], h_i[0], h_v[1], h_i[1], merged_v, merged_i);
+
+    int32_t prop[fn::dflash2::max_draft_out] = {};
+    const bool sampled = o_.sample && o_.sampling.temp > 0.0f;
+    if (!sampled) {
+        if (!df2.select_tokens(l_.pending, d, hp_host, merged_v, merged_i, prop)) {
+            return fail(err, "dflash2: select_tokens failed");
+        }
+    } else {
+        int32_t q_ids[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+        float   q_probs[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+        int32_t q_n[fn::dflash2::max_draft_out] = {};
+        if (!df2.select_tokens_sampled(l_.pending, d, hp_host, merged_v, merged_i,
+                                       o_.sampling.temp, o_.sampling.top_p, o_.sampling.min_p,
+                                       df2_rng_, prop, q_ids, q_probs, q_n)) {
+            return fail(err, "dflash2: select_tokens_sampled failed");
+        }
+        // Upload exact top-16 proposal distribution into FNFL's target sampler (q_list for top-k, q_shard for full)
+        const bool is_topk = fn::samp::path_of(o_.sampling) == fn::samp::path::topk;
+        for (int32_t c = 0; c < 2; ++c) {
+            cudaStream_t sc = static_cast<cudaStream_t>(st_[c]);
+            if (!cuda_ok(cudaSetDevice(m_->device[c]), "setDevice q", err)) return false;
+            fn::samp::qlist ql[fn::dflash2::max_draft_out];
+            if (is_topk) {
+                for (int32_t j = 0; j < d; ++j) {
+                    std::memset(&ql[j], 0, sizeof(ql[j]));
+                    ql[j].n = q_n[j];
+                    for (int32_t k = 0; k < q_n[j]; ++k) {
+                        ql[j].id[k] = q_ids[j * K + k];
+                        ql[j].q[k]  = q_probs[j * K + k];
+                    }
+                    if (!cuda_ok(cudaMemcpyAsync(p_[c].samp.q_list + j, &ql[j], sizeof(ql[j]),
+                                                 cudaMemcpyHostToDevice, sc), "dflash2 q_list", err)) {
+                        return false;
+                    }
+                }
+            } else {
+                const int32_t id_lo = c * fn::samp::n_card;
+                const int32_t id_hi = id_lo + fn::samp::n_card;
+                if (!cuda_ok(cudaMemsetAsync(p_[c].samp.q_shard, 0,
+                                             static_cast<size_t>(d) * fn::samp::n_card * sizeof(float), sc),
+                             "dflash2 q_shard zero", err)) {
+                    return false;
+                }
+                for (int32_t j = 0; j < d; ++j) {
+                    float * row_dst = p_[c].samp.q_shard + static_cast<size_t>(j) * fn::samp::n_card;
+                    for (int32_t k = 0; k < q_n[j]; ++k) {
+                        const int32_t gid = q_ids[j * K + k];
+                        if (gid >= id_lo && gid < id_hi) {
+                            const float qv_p = q_probs[j * K + k];
+                            if (!cuda_ok(cudaMemcpyAsync(row_dst + (gid - id_lo), &qv_p, sizeof(float),
+                                                         cudaMemcpyHostToDevice, sc), "dflash2 q_shard entry", err)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!cuda_ok(cudaStreamSynchronize(sc), "dflash2 q sync", err)) {
+                return false;
+            }
+        }
+    }
+
+    for (int32_t j = 0; j < d; ++j) {
+        r.argmax[0][j] = prop[j];
+        r.argmax[1][j] = prop[j];
+    }
+    r.t_done_s = std::chrono::duration<double>(clock_t_::now().time_since_epoch()).count();
+    return true;
 }
 
 bool target::joint_draft_begin(int32_t d, staged_round & sr, std::string & err) {

@@ -152,6 +152,9 @@ struct engine_config {
     int32_t adaptive_window   = 64;
     int32_t adaptive_cooldown = 64;
     int32_t adaptive_margin   = 50;
+    // DFlash2: native CUDA parallel block drafter (replaces MTP when set)
+    std::string dflash2_path;
+    bool        dflash2_tap_pre = false;
     // ME3 (--ex-executor, --fnfl-expert-executor): false, the graph executor (the default, cached or not, one device
     // or two); true, the eager paired enqueue (the explicit diagnostic and ME3's base arm). experts, when set, makes
     // the routed experts' service (fn/runtime/expert_cache.h) after every other allocation of the engine, which then
@@ -601,6 +604,7 @@ class engine {
     std::unique_ptr<model::expert_service> ex_; // ME1 (destroyed after the targets and the prefiller)
     std::vector<slot_rt> s_;
     std::unique_ptr<vision_service>        vs_;  // VIS1 Stage B (engine_config::mmproj); destroyed after the prefiller
+    std::unique_ptr<fn::dflash2::engine> df2_;
     std::unique_ptr<prefiller> pf_;
     engine_config c_;
     std::string err_;

@@ -42,6 +42,9 @@ struct fnfl_config {
     int32_t adaptive_window   = 64;
     int32_t adaptive_cooldown = 64;
     int32_t adaptive_margin   = 50;
+    // DFlash2: native CUDA parallel block speculative drafter (replaces MTP when set)
+    std::string dflash2_path;
+    bool        dflash2_tap_pre = false;
     // MUP1 (--fnfl-small-read-rows N, 0 .. 8192; 0 off): beside writers a read of at most N rows runs in one step
     int32_t     small_read_rows = 512;
     // SP2's switch (--fnfl-draft-attention dense|sparse; empty: dense): the draft's attention over its cells; it

@@ -85,6 +85,16 @@ target_link_options(fnfl-model INTERFACE
     "LINKER:--wrap=cudaEventRecord,--wrap=cudaStreamWaitEvent,--undefined=__wrap_cudaLaunchKernel")
 add_dependencies(fnfl-model fnfl-check-includes)
 
+# DFlash2: native CUDA parallel block speculative drafter (RadixArk/Qwen4-35B-A3B-Dflash2)
+add_library(fnfl-dflash2 STATIC
+    dflash2/dflash2.cu
+    dflash2/dflash2.h)
+fnfl_target_flags(fnfl-dflash2)
+target_compile_options(fnfl-dflash2 PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:-lineinfo;--ftz=false;--prec-div=true;--prec-sqrt=true;--fmad=true>")
+target_link_libraries(fnfl-dflash2 PUBLIC CUDA::cudart CUDA::cublas)
+add_dependencies(fnfl-dflash2 fnfl-check-includes)
+
 # the runtime: request flow per slot; it holds the loaded model (R1)
 add_library(fnfl-runtime STATIC
     runtime/image_rows.cpp
@@ -123,7 +133,7 @@ add_library(fnfl-runtime STATIC
     runtime/state_blob.cpp
     runtime/state_blob.h)
 fnfl_target_flags(fnfl-runtime)
-target_link_libraries(fnfl-runtime PUBLIC fnfl-model fnfl-vision fnfl-borrowed fnfl-quant fnfl-kernels-embed fnfl-link
+target_link_libraries(fnfl-runtime PUBLIC fnfl-model fnfl-dflash2 fnfl-vision fnfl-borrowed fnfl-quant fnfl-kernels-embed fnfl-link
     CUDA::nvtx3)  # TTTS7: the host phases' ranges (header-only NVTX 3)
 
 # borrowed llama.cpp and ggml CPU code, behind plain interfaces: the GGUF reader only. No GPU code
@@ -859,3 +869,9 @@ if (FNFL_SAN_FLAGS)
     target_compile_options(fnfl-vision-host PRIVATE ${FNFL_SAN_FLAGS})
     target_link_options(fnfl-vision-host PRIVATE ${FNFL_SAN_FLAGS})
 endif()
+
+add_executable(fnfl-dflash2-test
+    dflash2/dflash2_test.cpp)
+fnfl_target_flags(fnfl-dflash2-test)
+target_link_libraries(fnfl-dflash2-test PRIVATE fnfl-dflash2 CUDA::cudart)
+add_dependencies(fnfl-dflash2-test fnfl-check-includes)

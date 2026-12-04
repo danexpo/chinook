@@ -305,7 +305,7 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
     // PB1: the bulk path (its arena, the replicas filled card to card, its copy streams and events)
     pp_                       = std::make_unique<model::prompt_path>();
     model::pass_card *  pc[2] = { &t.card(0), &t.card(1) };
-    model::draft_card * dc[2] = { t.draft_on() ? &t.draft(0) : nullptr, t.draft_on() ? &t.draft(1) : nullptr };
+    model::draft_card * dc[2] = { t.mtp_on() ? &t.draft(0) : nullptr, t.mtp_on() ? &t.draft(1) : nullptr };
     const model::expert_service * x = t.card(0).c.ex_service;
     if (x != nullptr && x->helper_cpus() != nullptr) {
         helper_cpus_ = *x->helper_cpus();
@@ -533,7 +533,7 @@ bool prefiller::state_copy_out(target & t, uint8_t * q, int32_t c, std::string &
             return err.empty() ? fail(err, "prefill: not the window's GDN layers") : false;
         }
         off += p.ple_hist != nullptr ? ple_hist_bytes : 0;  // TTTS1: the PLE history is the front's
-        if (t.draft_on() &&
+        if (t.mtp_on() &&
             !cuda_ok(cudaMemcpyAsync(q + off, t.draft(c).carry_prev, size_t(carry_bytes), cudaMemcpyDefault, s),
                      "checkpoint retained carry", err)) {
             return false;
@@ -594,12 +594,15 @@ bool prefiller::load(target & t, int32_t slot, std::string & err) {
             return false;
         }
         off += p.ple_hist != nullptr ? ple_hist_bytes : 0;
-        if ((t.draft_on() &&
+        if ((t.mtp_on() &&
              !cuda_ok(cudaMemcpyAsync(t.draft(c).carry_prev, q + off, size_t(carry_bytes), cudaMemcpyDefault, s),
                       "restore retained carry", err)) ||
             !cuda_ok(cudaStreamSynchronize(s), "restore", err)) {
             return false;
         }
+    }
+    if (t.dflash2_on() && !t.dflash2_reset(err)) {
+        return false;
     }
     return true;
 }
@@ -670,7 +673,7 @@ bool prefiller::run(target & t, pf_run_stats * st, std::string & err, const pref
     {
         // MU1: the prompt path runs this slot's chunks (one slot: the same frame as at init)
         model::pass_card * pc[2] = {&t.card(0), &t.card(1)};
-        model::draft_card * dc[2] = {t.draft_on() ? &t.draft(0) : nullptr, t.draft_on() ? &t.draft(1) : nullptr};
+        model::draft_card * dc[2] = {t.mtp_on() ? &t.draft(0) : nullptr, t.mtp_on() ? &t.draft(1) : nullptr};
         pp_->bind(pc, dc);
         cont_job_[0] = -1; // the run's run_start rebuilds the arena's predecessor and history
         dev_tag_job_[0] = dev_tag_job_[1] = -1;
@@ -974,9 +977,10 @@ bool prefiller::run_bulk(target & t, pf_run_stats & s, const std::vector<pf_chun
         pc.tok     = tok_.data() + ch.start;
         pc.e[0]    = dev_[sl][0];
         pc.e[1]    = dev_[sl][1];
-        pc.draft   = t.draft_on();
+        pc.draft   = t.mtp_on();
         pc.more    = k + 1 < plan.size();
         // MUP1 piece 5: rotary positions are cells plus the slot's offset; VIS1: the image ledger's planes and rows
+        df2_bind_chunk(t, *pp_, 0, ch.start, ch.rows, to);
         if (!chunk_positions(t, 0, pc, false, err) || !t.prompt_begin(err) || !chunk_window(t, *pp_, pc, err)) {
             return false;
         }
@@ -996,7 +1000,7 @@ bool prefiller::run_bulk(target & t, pf_run_stats & s, const std::vector<pf_chun
             }
         }
         s.last_join_s    = since(t0);
-        if (!pp_->check_errors(err) || !t.prompt_commit(ch.rows, model::prompt_last_version(pc), err) ||
+        if (!pp_->check_errors(err) || !df2_finish_chunk(t, *pp_, 0, err) || !t.prompt_commit(ch.rows, model::prompt_last_version(pc), err) ||
             !pp_->publish(pc, err)) {
             return false;
         }
@@ -1057,6 +1061,64 @@ bool prefiller::run_bulk(target & t, pf_run_stats & s, const std::vector<pf_chun
     return true;
 }
 
+void prefiller::df2_bind_chunk(target & t, model::prompt_path & pp, int32_t lane, int64_t ch_start, int32_t ch_rows,
+                               int64_t total_to) {
+    const int32_t l = lane & 1;
+    df2_cap0_[l] = 0;
+    df2_cap1_[l] = 0;
+    if (!t.dflash2_on()) {
+        pp.set_tap_fn({});
+        return;
+    }
+    fn::dflash2::engine * df2 = t.dflash2();
+    const int64_t W = df2->cfg().sliding_window;
+    const int64_t ch_end = ch_start + ch_rows;
+    const int64_t cap0 = std::max<int64_t>(ch_start, total_to - W);
+    const int64_t cap1 = ch_end;
+    if (cap0 >= cap1) {
+        pp.set_tap_fn({});
+        return;
+    }
+    df2_cap0_[l] = cap0;
+    df2_cap1_[l] = cap1;
+    pp.set_tap_fn([df2, l, cap0, cap1](int32_t layer, int64_t pos0, int32_t n_rows, const float * s_f32,
+                                       const uint16_t * mixed16, void * stream0, std::string & err) -> bool {
+        const int32_t nt = df2->n_taps();
+        int32_t ti = -1;
+        for (int32_t i = 0; i < nt; ++i) {
+            if (df2->tap_layer(i) == layer) {
+                ti = i;
+                break;
+            }
+        }
+        if (ti < 0) return true;
+        const int64_t a = std::max<int64_t>(pos0, cap0);
+        const int64_t b = std::min<int64_t>(pos0 + n_rows, cap1);
+        if (a >= b) return true;
+        const int32_t D = df2->cfg().hidden_size;
+        if (!df2->cfg().tap_pre) {
+            return df2->prompt_tap_mixed_f16(l, ti, static_cast<int32_t>(a - cap0), static_cast<int32_t>(b - a),
+                                             mixed16 + static_cast<size_t>(a - pos0) * D, stream0, err);
+        }
+        return df2->prompt_tap_s_f32(l, ti, static_cast<int32_t>(a - cap0), static_cast<int32_t>(b - a),
+                                     s_f32 + static_cast<size_t>(a - pos0) * 4 * D, stream0, err);
+    });
+}
+
+bool prefiller::df2_finish_chunk(target & t, model::prompt_path & pp, int32_t lane, std::string & err) {
+    const int32_t l = lane & 1;
+    pp.set_tap_fn({});
+    if (!t.dflash2_on() || df2_cap0_[l] >= df2_cap1_[l]) {
+        df2_cap0_[l] = df2_cap1_[l] = 0;
+        return true;
+    }
+    fn::dflash2::engine * df2 = t.dflash2();
+    const int64_t cap0 = df2_cap0_[l];
+    const int32_t capn = static_cast<int32_t>(df2_cap1_[l] - cap0);
+    df2_cap0_[l] = df2_cap1_[l] = 0;
+    return df2->inject_f16(t.slot_index(), cap0, capn, df2->prompt_tap_ptrs(l), t.stream(0), err);
+}
+
 bool prefiller::chunk_window(target & t, model::prompt_path & pp, model::prompt_chunk & c, std::string & err) {
     const model::window & w = m_->win;
     if (w.lo == 0 && w.head) {
@@ -1094,7 +1156,7 @@ bool prefiller::init_lane(target & t, std::string & err) {
     lane_host_ = static_cast<float *>(h);
     pp2_ = std::make_unique<model::prompt_path>();
     model::pass_card * pc[2] = {&t.card(0), &t.card(1)};
-    model::draft_card * dc[2] = {t.draft_on() ? &t.draft(0) : nullptr, t.draft_on() ? &t.draft(1) : nullptr};
+    model::draft_card * dc[2] = {t.mtp_on() ? &t.draft(0) : nullptr, t.mtp_on() ? &t.draft(1) : nullptr};
     return pp2_->init(*m_, pc, dc, err, "other-reader arena (MU1)", model::lane_rows, model::lane_half_rows);
 }
 
@@ -1236,7 +1298,7 @@ bool prefiller::job_start(target &      t,
     }
     model::prompt_path & pp = lane == 0 ? *pp_ : *pp2_;
     model::pass_card * pc[2] = {&t.card(0), &t.card(1)};
-    model::draft_card * dc[2] = {t.draft_on() ? &t.draft(0) : nullptr, t.draft_on() ? &t.draft(1) : nullptr};
+    model::draft_card * dc[2] = {t.mtp_on() ? &t.draft(0) : nullptr, t.mtp_on() ? &t.draft(1) : nullptr};
     pp.bind(pc, dc);
     const ple_params & pl = t.ple();
     const float * e[2] = {nullptr, nullptr};
@@ -1368,8 +1430,9 @@ bool prefiller::job_start(target &      t,
     c.tok = j.tok.data() + ch.start;
     c.e[0] = e[0];
     c.e[1] = e[1];
-    c.draft = t.draft_on();
+    c.draft = t.mtp_on();
     // MUP1 piece 5: rotary positions are cells plus the slot's offset; VIS1: the image ledger's planes and rows
+    df2_bind_chunk(t, pp, lane, ch.start, ch.rows, j.to);
     if (!chunk_positions(t, lane, c, true, err)) {
         return false;
     }
@@ -1434,7 +1497,7 @@ bool prefiller::job_finish_chunk(target & t, pf_job & j, bool & done, std::strin
     const pf_chunk & ch = j.plan[j.chunk];
     model::prompt_path & pp = j.lane == 0 ? *pp_ : *pp2_;
     // MUP2: the chunk commits its last piece's version (the halves' 1 or 2)
-    if (!pp.check_errors(err) || !t.prompt_commit(ch.rows, model::prompt_last_version(j.pc), err) ||
+    if (!pp.check_errors(err) || !df2_finish_chunk(t, pp, j.lane, err) || !t.prompt_commit(ch.rows, model::prompt_last_version(j.pc), err) ||
         !pp.publish(j.pc, err)) {
         return false;
     }
@@ -2398,6 +2461,9 @@ bool prefiller::state_adopt(target & t, const uint8_t * blob, int64_t bytes, con
     ck_gdn_steps_[e]  = h.gdn_steps;
     adopted_index_[e] = h.index_n; // applied and cleared by the begin that restores this entry
     book_.record(e, h.n, h.key, owner);
+    if (t.dflash2_on() && !t.dflash2_reset(err)) {
+        return false;
+    }
     n_adopted = h.n; // the depth the engine now holds; engine::state_adopt publishes it to the slot
     return true;
 }

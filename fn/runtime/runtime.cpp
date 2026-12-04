@@ -411,7 +411,7 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     }
     m_ = std::move(m);
     c_ = c;
-    c_.draft.on = true; // speculation is the served path; there is no draft-less mode
+    c_.draft.on = c_.dflash2_path.empty(); // speculation is the served path (MTP or DFlash2)
     const int32_t n = m_->n_slots;
     // MU1: 2..4 slots on resident TP; MXMU1: two on one card with the expert cache and the host-backed KV
     const bool one_card = m_->single && m_->kv_host && c_.experts != nullptr;
@@ -435,7 +435,7 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     o.sampling.top_p = c_.top_p;
     o.sampling.min_p = c_.min_p;
     o.draft = c_.draft;
-    o.draft.on       = c_.stage != 1;  // TTTS1: the draft is the back's
+    o.draft.on       = c_.draft.on && c_.stage != 1;  // TTTS1: the draft is the back's
     o.both_paths = true;
     o.eager = c_.eager;
     o.pass.layer_lo  = m_->win.lo;                         // TTTS1: the box's window
@@ -462,6 +462,18 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         o.ple_use = &ple_use_;
         o.eager_uses = u_;
     }
+    if (!c_.dflash2_path.empty()) {
+        df2_ = std::make_unique<fn::dflash2::engine>();
+        if (!df2_->init(c_.dflash2_path, n, m_->device[0], c_.dflash2_tap_pre, err, m_->device[1])) {
+            return false;
+        }
+        o.dflash2 = df2_.get();
+        fprintf(stderr, "FNFL: DFlash2 loaded from %s (L=%d, D=%d, B=%d, W=%d, tap=%s, layers=[%d..%d])\n",
+                c_.dflash2_path.c_str(), df2_->cfg().n_layers, df2_->cfg().hidden_size,
+                df2_->cfg().block_size, df2_->cfg().sliding_window,
+                c_.dflash2_tap_pre ? "pre" : "block-input",
+                df2_->tap_layer(0), df2_->tap_layer(df2_->n_taps() - 1));
+    }
     s_.clear();
     s_.resize(size_t(n));
     for (int32_t i = 0; i < n; ++i) {
@@ -485,9 +497,13 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         }
         adaptive_cascade unused_c;
         fnfl_arm_adaptive(s_[size_t(i)].adapt_d, unused_c, c_.adaptive_d, c_.adaptive_window,
-                          c_.adaptive_cooldown, c_.adaptive_margin, false, adaptive_depth::k_delta_ms_qwen4);
+                          c_.adaptive_cooldown, c_.adaptive_margin, false,
+                          df2_ != nullptr ? adaptive_depth::k_delta_ms_dflash2 : adaptive_depth::k_delta_ms_qwen4);
     }
     target * const t0 = s_[0].t.get();
+    if (df2_ != nullptr && !t0->init_dflash2_mask(err)) {
+        return false;
+    }
     // ME2b: the expert cache before the prefiller: on one card it lends PB1's arena and PF1's staging to its pool (the
     // classes' buffers become views into it), so the prompt path carves the views. ME3: the graph executor's graphs
     // are captured through the service once its buffers exist, before its pool. MXMU1: every slot's cards take the one
@@ -543,7 +559,7 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
                         c_.test_image_rows ? vs_->init_synthetic(*m_, c_.test_image_rows, err) :
                                              vs_->init_planes(*m_, err);
         // one box drafts over the rows it supplies: the image token's row for the draft there (the front drafts none)
-        if (!vi || !vs_->token_row(*t0, embeds && t0->draft_on(), err)) {
+        if (!vi || !vs_->token_row(*t0, embeds && t0->mtp_on(), err)) {
             return false;
         }
         if (vs_->lanes() < (m_->pool != nullptr && n > 1 && !lent ? 2 : 1)) {
@@ -582,7 +598,7 @@ std::string engine::settings() const {
              "fnfl_set_sampling); decision variants captured: 2 (the second: %d graphs, %.3f s, %.1f / %.1f MiB on "
              "cards 0 / 1); test-fail-step %d (SV1 test switch, 0 off); step log %s (SV1 test switch); executor %s "
              "(ME3; graphs %.1f / %.1f MiB on cards 0 / 1); adaptive depth %s (J12: window %d, cooldown %d, margin %d per-mille)",
-             n_slots(), c_.n_ctx_slot, c_.draft.attention.c_str(), c_.spec_d, c_.draft.subset.c_str(), eog.c_str(),
+             n_slots(), c_.n_ctx_slot, (df2_ != nullptr ? "dflash2" : c_.draft.attention.c_str()), c_.spec_d, (df2_ != nullptr ? c_.dflash2_path.c_str() : c_.draft.subset.c_str()), eog.c_str(),
              s_.empty() ? 0.0 : double(s_[0].req.sampling.temp), s_.empty() ? 0 : s_[0].req.sampling.top_k,
              s_.empty() ? 0.0 : double(s_[0].req.sampling.top_p), s_.empty() ? 0.0 : double(s_[0].req.sampling.min_p),
              t ? t->variant_captures() : 0, t ? t->variant_capture_s() : 0.0,
