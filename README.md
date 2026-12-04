@@ -86,7 +86,7 @@ Useful environment overrides for `fnfl-qwen4-run.sh`:
 - `FNFL_SPEC_D` (default `2`; best general throughput on 40-layer Qwen4)
 - `FNFL_LOOKUP` (default `6`; 6-gram lookup drafting, `0` to disable)
 - `FNFL_PC` / `FNFL_CACHE_RAM` / `FNFL_PC_MIN_TOKENS` (default `evict` / `8192` MiB / `1024` tokens; `evict` snapshots only evicted slots ≥1024 tokens with zero per-turn overhead, `1`/`all` snapshots on release + eviction, `0` disables)
-- `FNFL_ADAPTIVE_D` (default `0`; set `1` for dynamic AIMD depth, helpful on high-temp creative workloads)
+- `FNFL_ADAPTIVE_D` (default `1`; Qwen4-calibrated AIMD depth — holds `d=2` on code/math with 0% regression, drops to `d=1` on high-temp prose for +8.8% speedup, resets cleanly per new conversation; set `0` for fixed `--fnfl-spec-d`)
 - Pass `--fnfl-hmix-route host --fnfl-hc-route host` on boards with slow/disabled PCIe P2P (e.g., X299).
 
 ---

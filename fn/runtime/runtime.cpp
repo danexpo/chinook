@@ -485,7 +485,7 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         }
         adaptive_cascade unused_c;
         fnfl_arm_adaptive(s_[size_t(i)].adapt_d, unused_c, c_.adaptive_d, c_.adaptive_window,
-                          c_.adaptive_cooldown, c_.adaptive_margin, false);
+                          c_.adaptive_cooldown, c_.adaptive_margin, false, adaptive_depth::k_delta_ms_qwen4);
     }
     target * const t0 = s_[0].t.get();
     // ME2b: the expert cache before the prefiller: on one card it lends PB1's arena and PF1's staging to its pool (the
@@ -1033,6 +1033,9 @@ run_status engine::prefill(int32_t                           slot,
         all.insert(all.end(), tokens, tokens + n_tokens);
         x.pf_stats = pf_run_stats();
         ok         = pf_->begin(t, all, n_reuse, from, err_);
+        if (ok && from == 0) {
+            x.adapt_d.reset_memory(); // fresh conversation starts clean at spec_d
+        }
         if (ok && vis) {
             t.set_pos_offset(nl.offset_at(from));
         }
@@ -1196,7 +1199,7 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
         x.adapt_d.cooldown != c_.adaptive_cooldown || x.adapt_d.margin != c_.adaptive_margin) {
         adaptive_cascade unused_c;
         fnfl_arm_adaptive(x.adapt_d, unused_c, c_.adaptive_d, c_.adaptive_window,
-                          c_.adaptive_cooldown, c_.adaptive_margin, false);
+                          c_.adaptive_cooldown, c_.adaptive_margin, false, adaptive_depth::k_delta_ms_qwen4);
     }
     const int32_t spec_d = x.adapt_d.depth_or(c_.spec_d);
     step_info s;
@@ -1930,6 +1933,9 @@ int32_t engine::read_begin(int32_t                           slot,
         std::vector<int32_t> all(held_tok.begin(), held_tok.begin() + n_reuse);
         all.insert(all.end(), tokens, tokens + n_tokens);
         ok = pf_->begin(t, all, n_reuse, from, err_);
+        if (ok && from == 0) {
+            x.adapt_d.reset_memory(); // fresh conversation starts clean at spec_d
+        }
         if (ok && vis) {
             t.set_pos_offset(nl.offset_at(from));
         }

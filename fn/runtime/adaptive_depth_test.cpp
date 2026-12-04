@@ -275,6 +275,48 @@ int main() {
                "rebind off: depth and gate pass the config values verbatim again");
     }
 
+    // ---- 8. Qwen4-35B-A3B calibrated row costs (k_delta_ms_qwen4: {0, 0, 1140, 1280, 1300}) ----
+    {
+        // 8a. Qwen4 greedy code (wall 8.2 ms, reach[2] ~ 0.58): holds d=2 (no false drop to d=1)
+        adaptive_depth d;
+        adaptive_cascade unused_c;
+        fnfl_arm_adaptive(d, unused_c, true, 64, 64, 50, false, adaptive_depth::k_delta_ms_qwen4);
+        const profile q4_code{"q4_code", {850, 680, 480, 320}, 8.2};
+        rng r(101);
+        for (int i = 0; i < 400; ++i) {
+            const int32_t de = d.depth_or(2);
+            d.observe(2, de, chain_accept(q4_code, de, r), q4_code.wall_ms);
+        }
+        expect(d.depth_or(2) == 2 && d.changes == 0, "qwen4 code: holds d2 with zero flapping");
+    }
+    {
+        // 8b. Qwen4 ultra-predictable math/boilerplate (full d2 runway, strong row 3): widens d2 -> d3
+        adaptive_depth d;
+        adaptive_cascade unused_c;
+        fnfl_arm_adaptive(d, unused_c, true, 32, 64, 50, false, adaptive_depth::k_delta_ms_qwen4);
+        const profile q4_math{"q4_math", {1000, 1000, 820, 350}, 9.45};
+        rng r(202);
+        for (int i = 0; i < 300; ++i) {
+            const int32_t de = d.depth_or(2);
+            const double w = de == 2 ? 8.17 : 9.45;
+            d.observe(2, de, chain_accept(q4_math, de, r), w);
+        }
+        expect(d.depth_or(2) == 3 && d.changes == 1, "qwen4 high-accept: widens d2 -> d3 and settles");
+    }
+    {
+        // 8c. Qwen4 high-temp creative prose (reach[2] ~ 0.21 < cost(2) ~ 0.31): drops d2 -> d1
+        adaptive_depth d;
+        adaptive_cascade unused_c;
+        fnfl_arm_adaptive(d, unused_c, true, 32, 32, 50, false, adaptive_depth::k_delta_ms_qwen4);
+        const profile q4_prose{"q4_prose", {520, 400, 280, 180}, 8.2};
+        rng r(303);
+        for (int i = 0; i < 300; ++i) {
+            const int32_t de = d.depth_or(2);
+            d.observe(2, de, chain_accept(q4_prose, de, r), q4_prose.wall_ms);
+        }
+        expect(d.depth_or(2) == 1 && d.changes == 1, "qwen4 low-accept prose: drops d2 -> d1 and settles");
+    }
+
     printf("fnfl-adaptive-test: %d pass, %d fail\n", n_pass, n_fail);
     return n_fail == 0 ? 0 : 1;
 }

@@ -37,7 +37,11 @@ struct adaptive_depth {
     // milli-ms row prices (depth j-1 -> j), w201 (STATUS §6/§10): k_delta_ms[j] is the wall cost of
     // paying for row j. Row 2's exact marginal was never measured; C = 1794 mean row price is the
     // documented stand-in. Row 1 is the baseline draft round every speculative step pays: 0.
-    static constexpr int64_t k_delta_ms[5] = {0, 0, 1794, 1130, 2460};
+    static constexpr int64_t k_delta_ms[5]       = {0, 0, 1794, 1130, 2460};
+    // Measured 40-layer Qwen4-35B-A3B UD-Q8_K_XL marginal row costs on 2x V100 PCIe peer_opt:
+    // d=1: 7.03 ms, d=2: 8.17 ms (+1.14 ms), d=3: 9.45 ms (+1.28 ms), d=4: 10.75 ms (+1.30 ms).
+    static constexpr int64_t k_delta_ms_qwen4[5] = {0, 0, 1140, 1280, 1300};
+    int64_t delta_ms[5] = {0, 0, 1794, 1130, 2460};
     static constexpr int64_t k_full_runway = 950; // per-mille: the chain ran the whole paid runway
 
     // the config from engine_config (--fnfl-adaptive-*)
@@ -56,6 +60,18 @@ struct adaptive_depth {
     int64_t  changes    = 0;  // policy changes this controller made
     int64_t  d_used[5]  = {}; // spec steps seen per depth in use, 1..4 (the request line's histogram)
 
+    // clear lagging EMAs/depth on a brand-new conversation (keeps config knobs + delta_ms intact)
+    void reset_memory() {
+        depth       = 0;
+        ema_acc     = -1;
+        ema_wall_ms = -1;
+        for (int32_t j = 1; j <= 4; ++j) {
+            reach[j] = -1;
+        }
+        cool_left = 0;
+        seen      = 0;
+    }
+
     // the depth the next spec step runs with; off or unstarted: the config's, exactly
     int32_t depth_or(int32_t config_d) const {
         return on && depth > 0 ? std::min(std::max(depth, 1), 4) : config_d;
@@ -64,7 +80,7 @@ struct adaptive_depth {
     // the wall cost of row j in per-mille tokens a step, priced from the slot's own measured economics
     int64_t row_cost(int32_t j) const {
         const int64_t wall = ema_wall_ms > 999 ? ema_wall_ms : 1000;
-        return k_delta_ms[j] * (1000 + (ema_acc > 0 ? ema_acc : 0)) / wall;
+        return delta_ms[j] * (1000 + (ema_acc > 0 ? ema_acc : 0)) / wall;
     }
 
     // observe one closed speculative step: the d rows it proposed, the a it accepted, its wall ms.
@@ -199,11 +215,17 @@ struct adaptive_cascade {
 // EMAs, reach, cooldown) is deliberately left alone: a rebind on a config change keeps the controllers'
 // lagging memory, matching the per-request rule at the telemetry line in runtime.cpp.
 inline void fnfl_arm_adaptive(adaptive_depth & d, adaptive_cascade & c, bool adaptive_d, int32_t window,
-                              int32_t cooldown, int32_t margin, bool cascade_adaptive) {
+                              int32_t cooldown, int32_t margin, bool cascade_adaptive,
+                              const int64_t * row_delta_ms = nullptr) {
     d.on       = adaptive_d;
     d.window   = window;
     d.cooldown = cooldown;
     d.margin   = margin;
+    if (row_delta_ms != nullptr) {
+        for (int32_t j = 0; j < 5; ++j) {
+            d.delta_ms[j] = row_delta_ms[j];
+        }
+    }
     c.on       = cascade_adaptive;
     c.window   = window;
     c.cooldown = cooldown;
