@@ -12,16 +12,22 @@
 
 ## Performance (2× Tesla V100 32GB PCIe, `UD-Q8_K_XL`)
 
-All measurements taken on the same 2× V100 32GB PCIe machine (`-np 4 -c 524288`, Q8 KV, sparse draft, `SPEC_D=2`, `--fnfl-lookup 4`, `--fnfl-pc --cache-ram 8192`):
+<p align="center">
+  <img src="media/fnfl-qwen4-improvements.png" alt="fnfl-v100-qwen4 headline improvements: 380.6 t/s code editing, 6,316 t/s prefill, 123 ms evicted TTFT, 1.05M pooled Q8 KV cells, +8.8% adaptive depth, 0 ms per-turn cache overhead" width="100%">
+</p>
 
-| Workload | Stock `llama.cpp` Q8 | Base FNFL Qwen4 Port | **`fnfl-v100-qwen4`** |
+All measurements taken on the same 2× V100 32GB PCIe machine (`-np 4 -c 1048576`, pooled Q8 KV, sparse draft, `SPEC_D=2`, `--fnfl-adaptive-d 1`, `--fnfl-lookup 6`, `--fnfl-pc-evict-only --fnfl-pc-min-tokens 1024 --cache-ram 8192`):
+
+| Workload | Stock `llama.cpp` Q8 | Base / Fixed FNFL Qwen4 | **`fnfl-v100-qwen4`** |
 |---|---:|---:|---:|
-| **Code Edit / Refactor (`--fnfl-lookup 4`)** | 68.3 t/s | ~280 t/s | **380.6 t/s** *(5.6× vs stock, 0.000 ms draft)* |
-| **Math + Thinking (1-slot)** | ~86 t/s | 323 t/s | **323 t/s** |
-| **Greedy Code Decode (1-slot)** | 68.3 t/s | 284.0 t/s | **285.6 t/s** *(4.2× vs stock)* |
-| **4-Way Concurrent Decode (`-np 4`)** | 105 t/s agg | 338.7 t/s agg | **338.1 t/s agg** *(~90–101 t/s/slot)* |
+| **Code Edit / Refactor (`--fnfl-lookup`)** | 68.3 t/s | ~280 t/s | **380.6 t/s** *(5.6× vs stock, 0.000 ms draft)* |
+| **Math + Thinking (1-slot)** | ~86 t/s | 318.3 t/s | **318–323 t/s** *(holds `d=2`, 0% loss)* |
+| **Greedy Code Decode (1-slot)** | 68.3 t/s | 286.0 t/s | **286.8 t/s** *(4.2× vs stock, holds `d=2`)* |
+| **High-Temp Prose `T=1.3` (`--fnfl-adaptive-d 1`)** | — | 189.5 t/s *(fixed `d=2`)* | **206.2 t/s** *(**+8.8%**, drops `d=2 → d=1`)* |
+| **4-Way Concurrent Decode (`-np 4`)** | 105 t/s agg | 292.5–338.7 t/s agg | **306.7–406 t/s agg** *(**+4.9%** mixed via adaptive `d`)* |
 | **13K Multi-Chunk Prefill** | 1,224 t/s | 6,010 t/s | **6,316 t/s** *(5.2× vs stock, +5.1% vs base)* |
 | **Evicted 12K Conv TTFT (`--fnfl-pc`)** | 1,899 ms | 1,899 ms | **123 ms** *(15.4× faster, 61.7 ms RAM adopt)* |
+| **Per-Turn State Cache Tax (`--fnfl-pc-evict-only`)** | — | ~224 ms/turn | **0 ms/turn** *(snapshots only evicted slots ≥1024t)* |
 
 VRAM footprint: **~28.9 / 32 GiB per V100** (~2.2 GiB/card free after CUDA graphs) with **1,048,576 pooled Q8 KV cells** (64 pages = 4× full 262K slots simultaneously) and mlocked 20.27 GiB host-RAM engram/PLE + CPU vision.
 
