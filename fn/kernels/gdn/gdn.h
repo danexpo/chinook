@@ -44,8 +44,8 @@ constexpr int32_t v_first = 2048;
 constexpr int32_t n_value = 2048; // value channels a card (z, the output)
 constexpr int32_t n_tap = 4;      // ssm_d_conv
 constexpr int32_t n_hist = 3;     // history taps
-constexpr int32_t n_version = 6;  // 1 + max_rows
-constexpr int32_t max_rows = 5; // SP2
+constexpr int32_t n_version = 9;  // 1 + max_rows
+constexpr int32_t max_rows = 8; // DF2
 constexpr int32_t n_split = 6; // blocks a head
 constexpr int64_t state_version_floats = int64_t(n_head) * head_dim * head_dim; // one bank
 constexpr int64_t hist_version_floats = int64_t(n_channel) * n_hist;
@@ -61,7 +61,7 @@ constexpr int64_t banks_bytes = int64_t(n_bank) * state_version_floats * 4;
 constexpr int64_t records_bytes = int64_t(n_rec_set) * rec_set_floats * 4;
 static_assert(rec_step_floats * 4 == 12416 && rec_delta % 4 == 0 && rec_step_floats % 4 == 0,
               "a step is 12,416 bytes, its pieces 16-byte aligned");
-static_assert(banks_bytes == 2097152 && records_bytes == 124160 && records_bytes % 256 == 0,
+static_assert(banks_bytes == 2097152 && records_bytes == 198656 && records_bytes % 256 == 0,
               "two banks and two five-step sets: 2,221,312 bytes a layer and card");
 
 static_assert(q_first + n_group * head_dim == k_first && k_first + n_group * head_dim == v_first, "Q, K, V tile");

@@ -206,7 +206,7 @@ bool joint_frame::lanes(target * const                                   t[],
     jp.j.dense_steps = steps_.data();  // TTTS6 item 2
     // FMS13: the 16-bit exchange exists at five rows only; at R < 5 it is refused (named once a row count) and the
     // round runs the default F32 exchange
-    const bool five  = rows == model::layer_max_rows;
+    const bool five  = rows == model::joint_lane_rows;
     if (x16_ && !five && c == 0 && !refused_noted_[rows]) {
         refused_noted_[rows] = true;
         fprintf(stderr, "FNFL joint: R = %d: joint_x16 refused (five-row form only); the round runs the default path\n",
@@ -415,7 +415,7 @@ bool joint_frame::verify(target * const t[], int32_t n, const int32_t d[], const
     // FMS13: any d in 1 .. 4, the same for every member (step_joint admits a lane only at the round's full d); the
     // round's lanes are R = d + 1 rows
     for (int32_t k = 0; k < n; ++k) {
-        if (d[k] < 1 || d[k] > model::layer_max_rows - 1 || d[k] != d[0]) {
+        if (d[k] < 1 || d[k] > model::joint_lane_rows - 1 || d[k] != d[0]) {
             return fail(err, "joint round: a member's d is outside 1 .. 4 or differs from member 0's");
         }
     }
@@ -499,7 +499,7 @@ bool joint_frame::front_verify(target * const        t[],
         return fail(err, "joint front round: no frame, or members outside 2 .. 4");
     }
     for (int32_t k = 0; k < n; ++k) {
-        if (!t[k]->stage_front() || d[k] < 1 || d[k] > model::layer_max_rows - 1 || d[k] != d[0]) {
+        if (!t[k]->stage_front() || d[k] < 1 || d[k] > model::joint_lane_rows - 1 || d[k] != d[0]) {
             return fail(err,
                         "joint front round: a member is not a front stage, or its d is outside 1 .. 4 or "
                         "differs from member 0's");
@@ -575,7 +575,7 @@ bool joint_frame::front_forced(target * const      t[],
     nvtx_phase ph("joint.front_forced.stage");
     staged          = false;
     capture_failed_ = false;
-    if (!ready() || n < 2 || n > fn::xchg::max_lanes || rows < 2 || rows > model::layer_max_rows) {
+    if (!ready() || n < 2 || n > fn::xchg::max_lanes || rows < 2 || rows > model::joint_lane_rows) {
         return fail(err, "joint front forced: no frame, members outside 2 .. 4 or rows outside 2 .. 5");
     }
     for (int32_t k = 0; k < n; ++k) {
@@ -673,7 +673,7 @@ bool joint_frame::forced(target * const t[],
                          std::string &  err) {
     nvtx_phase ph("joint.forced.stage");
     capture_failed_ = false;
-    if (!ready() || n < 2 || n > fn::xchg::max_lanes || rows < 2 || rows > model::layer_max_rows) {
+    if (!ready() || n < 2 || n > fn::xchg::max_lanes || rows < 2 || rows > model::joint_lane_rows) {
         return fail(err, "joint forced: no frame, members outside 2 .. 4 or rows outside 2 .. 5");
     }
     graph_pair * g = nullptr;

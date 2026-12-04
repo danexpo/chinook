@@ -398,8 +398,17 @@ bool update(int32_t rows, const step_args & a, void * stream) {
         case 4:
             FN_PLE_UPDATE(4);
             break;
-        default:
+        case 5:
             FN_PLE_UPDATE(5); // SP2
+            break;
+        case 6:
+            FN_PLE_UPDATE(6);
+            break;
+        case 7:
+            FN_PLE_UPDATE(7);
+            break;
+        default:
+            FN_PLE_UPDATE(8);
             break;
     }
 #undef FN_PLE_UPDATE

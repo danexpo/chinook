@@ -79,7 +79,7 @@ constexpr int32_t chunk = 86;     // selected cells a unit (C: one constant for 
 constexpr int32_t group = 4;      // heads a unit (g)
 constexpr int32_t max_sel = 4 * 512 + 3;
 constexpr int32_t max_chunks = (max_sel + chunk - 1) / chunk; // 24
-constexpr int32_t max_rows = 5; // SP2: the five-row verification pass
+constexpr int32_t max_rows = 8; // SP2: the five-row verification pass
 constexpr int32_t out_width = n_head * head_dim; // 3,072
 
 // Scratch reused across layers and rounds; carve() lays it out in one allocation of workspace_bytes(), which the

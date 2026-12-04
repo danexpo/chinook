@@ -37,13 +37,17 @@ struct adaptive_depth {
     // milli-ms row prices (depth j-1 -> j), w201 (STATUS §6/§10): k_delta_ms[j] is the wall cost of
     // paying for row j. Row 2's exact marginal was never measured; C = 1794 mean row price is the
     // documented stand-in. Row 1 is the baseline draft round every speculative step pays: 0.
-    static constexpr int64_t k_delta_ms[5]       = {0, 0, 1794, 1130, 2460};
+    static constexpr int32_t k_max_d = 7;
+    static constexpr int64_t k_delta_ms[8]       = {0, 0, 1794, 1130, 2460, 2460, 2460, 2460};
     // Measured 40-layer Qwen4-35B-A3B UD-Q8_K_XL marginal row costs on 2x V100 PCIe peer_opt:
     // d=1: 7.03 ms, d=2: 8.17 ms (+1.14 ms), d=3: 9.45 ms (+1.28 ms), d=4: 10.75 ms (+1.30 ms).
-    static constexpr int64_t k_delta_ms_qwen4[5] = {0, 0, 1140, 1280, 1300};
-    // Measured Qwen4-35B-A3B DFlash2 marginal row costs on 2x V100 (parallel B=8 draft; only verify + lm_head scale):
-    static constexpr int64_t k_delta_ms_dflash2[5] = {0, 0, 1100, 1090, 1100};
-    int64_t delta_ms[5] = {0, 0, 1794, 1130, 2460};
+    static constexpr int64_t k_delta_ms_qwen4[8] = {0, 0, 1140, 1280, 1300, 1300, 1300, 1300};
+    // Measured Qwen4-35B-A3B UD-Q8_K_XL DFlash2 marginal row costs on 2x V100 PCIe (parallel B=8 draft):
+    // d=1: 9.39 ms, d=2: 10.27 ms (+0.89), d=3: 11.03 ms (+0.76), d=4: 12.21 ms (+1.18),
+    // d=5: 13.40 ms (+1.19), d=6: 14.62 ms (+1.22), d=7: 15.67 ms (+1.05).
+    static constexpr int64_t k_delta_ms_dflash2[8] = {0, 0, 890, 760, 1180, 1190, 1220, 1050};
+    int64_t delta_ms[8] = {0, 0, 1794, 1130, 2460, 2460, 2460, 2460};
+    int32_t max_d = 4; // MTP <= 4; DFlash2 <= 7
     static constexpr int64_t k_full_runway = 950; // per-mille: the chain ran the whole paid runway
 
     // the config from engine_config (--fnfl-adaptive-*)
@@ -55,19 +59,19 @@ struct adaptive_depth {
     int32_t  depth      = 0;  // the depth for the next step (0: no observation yet: the config's)
     int64_t  ema_acc    = -1; // per-mille accepted drafts a spec step (-1: no sample: the first seeds it)
     int64_t  ema_wall_ms = -1; // the spec step's wall, per-mille ms (the same seed rule)
-    int64_t  reach[5]   = {0, -1, -1, -1, -1}; // per-mille EMA of (accepted >= j), j 1..4 (-1: never measured)
+    int64_t  reach[8]   = {0, -1, -1, -1, -1, -1, -1, -1}; // per-mille EMA of (accepted >= j), j 1..7 (-1: never measured)
     int32_t  cool_left  = 0;  // observed spec steps until the next allowed change
     int32_t  seen       = 0;  // observations so far (the warmup: no change before one time constant - the
                               // first sample seeds the EMA, so an early change would chase one step's luck)
     int64_t  changes    = 0;  // policy changes this controller made
-    int64_t  d_used[5]  = {}; // spec steps seen per depth in use, 1..4 (the request line's histogram)
+    int64_t  d_used[8]  = {}; // spec steps seen per depth in use, 1..7 (the request line's histogram)
 
     // clear lagging EMAs/depth on a brand-new conversation (keeps config knobs + delta_ms intact)
     void reset_memory() {
         depth       = 0;
         ema_acc     = -1;
         ema_wall_ms = -1;
-        for (int32_t j = 1; j <= 4; ++j) {
+        for (int32_t j = 1; j <= k_max_d; ++j) {
             reach[j] = -1;
         }
         cool_left = 0;
@@ -76,7 +80,7 @@ struct adaptive_depth {
 
     // the depth the next spec step runs with; off or unstarted: the config's, exactly
     int32_t depth_or(int32_t config_d) const {
-        return on && depth > 0 ? std::min(std::max(depth, 1), 4) : config_d;
+        return on && depth > 0 ? std::min(std::max(depth, 1), max_d) : config_d;
     }
 
     // the wall cost of row j in per-mille tokens a step, priced from the slot's own measured economics
@@ -94,10 +98,11 @@ struct adaptive_depth {
             return 0;
         }
         (void)config_d; // kept in the signature: the value the engine ran the first step with (telemetry shape)
-        const int32_t dj = std::min(std::max(d, 1), 4);
+        const int32_t cap = std::min(std::max(max_d, 1), k_max_d);
+        const int32_t dj = std::min(std::max(d, 1), cap);
         ++d_used[dj];
         ++seen;
-        const int64_t x_acc = int64_t(std::min(std::max(a, 0), 4)) * 1000;
+        const int64_t x_acc = int64_t(std::min(std::max(a, 0), cap)) * 1000;
         ema_acc     = ema_acc < 0 ? x_acc : ema_acc + (x_acc - ema_acc) / window;
         const int64_t x_wall = wall_ms < 1.0 ? 1000 : int64_t(wall_ms * 1000.0);
         ema_wall_ms = ema_wall_ms < 0 ? x_wall : ema_wall_ms + (x_wall - ema_wall_ms) / window;
@@ -120,7 +125,7 @@ struct adaptive_depth {
         // down first (protect the wall): the last paid row no longer earns its cost
         if (nd > 1 && reach[nd] + margin < row_cost(nd)) {
             --nd;
-        } else if (nd < 4 && reach[nd] >= k_full_runway &&  // the whole runway ran every recent step
+        } else if (nd < cap && reach[nd] >= k_full_runway &&  // the whole runway ran every recent step
                    reach[nd] > row_cost(nd + 1) + margin &&  // and the next row could earn its cost
                    (reach[nd + 1] < 0 || reach[nd + 1] > row_cost(nd + 1) + margin)) {  // probe once, remember
             ++nd;
@@ -218,13 +223,15 @@ struct adaptive_cascade {
 // lagging memory, matching the per-request rule at the telemetry line in runtime.cpp.
 inline void fnfl_arm_adaptive(adaptive_depth & d, adaptive_cascade & c, bool adaptive_d, int32_t window,
                               int32_t cooldown, int32_t margin, bool cascade_adaptive,
-                              const int64_t * row_delta_ms = nullptr) {
+                              const int64_t * row_delta_ms = nullptr,
+                              int32_t max_d_in = 4) {
     d.on       = adaptive_d;
     d.window   = window;
     d.cooldown = cooldown;
     d.margin   = margin;
+    d.max_d    = std::min(std::max(max_d_in, 1), adaptive_depth::k_max_d);
     if (row_delta_ms != nullptr) {
-        for (int32_t j = 0; j < 5; ++j) {
+        for (int32_t j = 0; j <= adaptive_depth::k_max_d; ++j) {
             d.delta_ms[j] = row_delta_ms[j];
         }
     }

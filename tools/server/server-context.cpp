@@ -120,7 +120,7 @@ struct server_slot {
     std::vector<uint64_t> n_accepted_per_pos;
 
     // J12 (adaptive depth): per-request depth histogram + transitions for MTP steps (zero when off)
-    uint64_t adaptive_d_hist[5] = {0, 0, 0, 0, 0};
+    uint64_t adaptive_d_hist[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     uint64_t adaptive_changes   = 0;
     int32_t  adaptive_prev_d    = 0;
 
@@ -2194,7 +2194,7 @@ private:
                 slot.n_accepted_per_pos[j] += r.a > j ? 1 : 0;
             }
             // J12 (adaptive depth): count MTP steps only (exclude --fnfl-lookup steps whose d is fixed at 4)
-            if (params_base.fnfl.adaptive_d && !r.lookup && r.d >= 1 && r.d <= 4) {
+            if (params_base.fnfl.adaptive_d && !r.lookup && r.d >= 1 && r.d <= 7) {
                 slot.adaptive_d_hist[(size_t) r.d]++;
                 if (slot.adaptive_prev_d != 0 && r.d != slot.adaptive_prev_d) {
                     slot.adaptive_changes++;
@@ -3218,7 +3218,7 @@ private:
                 metrics.n_accepted_per_pos[i] += slot.n_accepted_per_pos[i];
             }
         }
-        for (int i = 1; i <= 4; ++i) {
+        for (int i = 1; i <= 7; ++i) {
             metrics.fnfl_adaptive_d_hist[i] += slot.adaptive_d_hist[i];
         }
         metrics.fnfl_adaptive_changes += slot.adaptive_changes;

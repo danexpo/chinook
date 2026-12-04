@@ -125,18 +125,21 @@ Detailed upstream engine architecture, kernel design, and server docs remain und
 FNFL now includes a native CUDA implementation of the **DFlash2** parallel block speculative drafter (`fn/dflash2/`), tested against [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`L=5`, `D=2048`, `FFN=6144`, `16Q/2KV` GQA, `W=2048` sliding-window FP16 KV ring, dynamic grouped causal conv `k=2, g=16`, and host-resident BF16 rank-256 top-16 candidate selector):
 
 - **Zero-copy target tapping (`block-input` default):** captures Card 0 `mixed_attn` (`hmix_in` F32 during decode/verify/joint verify; `mixed16` FP16 during single- and multi-slot prefill) at target layers `[20, 24, 28, 32, 36]`, with optional `--fnfl-dflash2-tap output` for `hc_stream_mean` checkpoints.
-- **CUDA-graphed block forward (`B=8`):** custom 2-row-per-warp FP16 GEMM + Split-K shared-KV GQA attention (`1.83 ms` at full `W=2048` context on Tesla V100) + parallel target `lm_head` + 2-stage GPU top-16 reduction + host-side selector with `top_p`/`min_p` nucleus filtering and lossless target rejection sampling (`q_list` / `q_shard`).
-- **Calibrated adaptive depth (`k_delta_ms_dflash2`):** keeps `d=4` pinned on high-acceptance thinking/math streams and steps down cleanly on high-entropy prose.
-- **Usage:** `FNFL_DFLASH2=/path/to/Qwen4-35B-A3B-Dflash2 ./fnfl-qwen4-run.sh` (or pass `--fnfl-dflash2 PATH --fnfl-spec-d 4`).
+- **Widened `B <= 8` (`d <= 7`) single-slot verify + lookup:** all target kernels (`embed`, `ple`, `gdn`, `qsa`, `dense`, `hc`, `experts`, `head`, `round`, `xchg`) support `B=1..8` (`d=1..7`) with **100% bit-exact greedy parity** across every depth `d=1..7`. `B=6..8` CUDA graphs are captured only when `--fnfl-dflash2` is enabled (zero VRAM/startup cost to MTP, which stays at `B<=5` with `2.065 / 2.129 GiB` free; DFlash2 uses `274 / 276 MiB` graphs and leaves `1.303 / 2.067 GiB` free on 2× V100 32GB). Multi-slot joint verify stays compact at `joint_max_rows=5` (`d<=4`).
+- **CUDA-graphed block forward (`B=8`):** custom 2-row-per-warp FP16 GEMM + Split-K shared-KV GQA attention (`1.88 ms` at full `W=2048` context on Tesla V100) + parallel target `lm_head` + 2-stage GPU top-16 reduction + host-side selector with `top_p`/`min_p` nucleus filtering and lossless target rejection sampling (`q_list` / `q_shard`).
+- **Calibrated adaptive depth (`k_delta_ms_dflash2[1..7]`):** measured V100 step wall medians `d=1..7`: `9.39 → 10.27 → 11.03 → 12.21 → 13.40 → 14.62 → 15.67 ms` (`+0.89 / +0.76 / +1.18 / +1.19 / +1.22 / +1.05 ms` per added row).
+- **Usage:** `FNFL_DFLASH2=/path/to/Qwen4-35B-A3B-Dflash2 ./fnfl-qwen4-run.sh` (defaults to `FNFL_SPEC_D=4`, `FNFL_ADAPTIVE_D=1`; pass `FNFL_SPEC_D=5..7` or `--fnfl-spec-d 5..7` for deeper speculation).
 
-### Head-to-Head on 2× Tesla V100 32GB PCIe (`UD-Q8_K_XL`, `d <= 4`)
+### Head-to-Head on 2× Tesla V100 32GB PCIe (`UD-Q8_K_XL`, `d <= 7`)
 
-| Workload (512t / 4×256t) | MTP (`d=2`, adapt) | DFlash2 (`d=4`, adapt) | Delta / Notes |
-| --- | ---: | ---: | --- |
-| **T=1.0 Think (`k=20`, `p=0.95`)** | 277.0 t/s (`AL 2.31`) | **338.5 t/s (`AL 4.03`)** | **+22.2%** (77.2% accept across `d=4`) |
-| **Greedy Math + Think** | 307.7 t/s (`AL 2.55`) | **319.9 t/s (`AL 3.71`)** | **+4.0%** (bit-exact greedy match) |
-| **Greedy Code (no-think)** | **291.4 t/s** (`AL 2.38`) | 279.5 t/s (`AL 3.35`) | -4.1% (bit-exact greedy match) |
-| **T=1.0 Prose (`k=20`, `p=0.95`)** | **235.6 t/s** (`AL 1.95`) | 190.3 t/s (`AL 2.17`) | MTP 1-layer draft wins low-AL prose |
-| **4-way Concurrent (4×256t)** | **352.5 t/s** (`AL 2.20`) | 261.6 t/s (`AL 2.86`) | Joint verify active; MTP batches 4 drafts in 1 pass |
+| Workload (256t / 4×256t) | MTP (`d=2`, adapt) | DFlash2 (`d=4`, adapt) | DFlash2 (`d=5`, fixed) | DFlash2 (`d=7`, fixed) | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Greedy Math + Think** | 284.7 t/s | 289.8 t/s | **294.1 t/s** (`AL 3.86`) | 258.8 t/s | **+3.3%** at `d=5`; 100% bit-exact SHA |
+| **Greedy Code (no-think)** | **254.9 t/s** | 226.8 t/s | 216.1 t/s | 193.9 t/s | 100% bit-exact SHA across `d=1..7` |
+| **Greedy Code + Think** | **263.0 t/s** | 210.7 t/s | 193.0 t/s | 169.2 t/s | 100% bit-exact SHA across `d=1..7` |
+| **T=1.0 Think (`k=20`, `p=0.95`)** | **261.3 t/s** | 202.6 t/s | 180.7 t/s | 169.5 t/s | MTP `0.75 ms` draft beats `2.7 ms` draft |
+| **T=1.0 Prose (`k=20`, `p=0.95`)** | **205.8 t/s** | 152.2 t/s | 130.4 t/s | 122.2 t/s | Adaptive steps down on low-AL prose |
+| **Code Edit (lookup)** | **342.6 t/s** (`4.57` tok/lkp) | 329.5 t/s | 311.7 t/s | 334.1 t/s (`7.58` tok/lkp) | 100% bit-exact SHA; 7-tok lookup active |
+| **4-way Concurrent (4×256t)** | 227.2 t/s | 233.7 t/s | 237.4 t/s | **244.4 t/s** (`d=7` adapt) | **+7.6%**; joint verify (`d<=4`) active |
 
-*Note: FNFL verify is currently capped at `B <= 5` (`d <= 4`); DFlash2 shines most on single-stream reasoning/thinking (`+22%` today, with further headroom if verify is widened to `B=8` / `d=7`), while MTP remains stronger for high-concurrency multi-slot batches and low-AL prose.*
+*Takeaway on V100:* Qwen4-35B-A3B activates 8/256 MoE experts per row, so widening verify from `B=5` (`d=4`, `12.2 ms`) to `B=8` (`d=7`, `15.7 ms`) adds `~1.15 ms/row` of HBM2 weight reads on top of DFlash2's `2.7 ms` 5-layer parallel draft. On V100, **DFlash2 (`d=4..5`) beats MTP on high-acceptance math/reasoning and 4-way concurrent thinking batches**, while **MTP (`d=2` adapt, `0.4–0.75 ms` draft, `7.2–8.4 ms` step) remains faster on general single-user code/prose**.*

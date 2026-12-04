@@ -769,8 +769,8 @@ bool pass_lane_init(const pass_card & slot, const fn::xchg::joint_rings & jr, in
     int32_t * ids = nullptr;
     float * wts = nullptr;
     joint_route_carve(route, ids, wts);
-    out.c.ex.ids = ids + int64_t(u) * layer_max_rows * fn::n_expert_used;
-    out.c.ex.wts = wts + int64_t(u) * layer_max_rows * fn::n_expert_used;
+    out.c.ex.ids = ids + int64_t(u) * joint_lane_rows * fn::n_expert_used;
+    out.c.ex.wts = wts + int64_t(u) * joint_lane_rows * fn::n_expert_used;
     joint_lane_ex(route, u, out.c.ex); // FMU2 (build item 1): the lane's GLU slots and meta (the status word shared)
     joint_lane_kernel_ws(kernel_ws, u, out.c); // FMS2 (build item 3): the lane's QSA, attend and GDN workspaces
     out.c.record_mixed[0] = out.c.record_mixed[1] = nullptr;
@@ -807,7 +807,7 @@ namespace {
 
 // the joint pass's checks (lanes 2..4, each lane's options the whole model without records), j's lanes at the passes'
 bool joint_begin(joint_pass & jp, std::string & err) {
-    if (jp.lanes < 2 || jp.lanes > fn::xchg::max_lanes || jp.j.rows < 2 || jp.j.rows > layer_max_rows) {
+    if (jp.lanes < 2 || jp.lanes > fn::xchg::max_lanes || jp.j.rows < 2 || jp.j.rows > joint_lane_rows) {
         return fail(err, "joint pass: lanes outside 2 .. 4 or rows (R = d + 1) outside 2 .. 5");
     }
     jp.j.lanes = jp.lanes;

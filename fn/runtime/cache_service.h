@@ -131,7 +131,7 @@ class window_service final : public svc::work {
 
   private:
     static constexpr int32_t max_u = fn::experts::max_slots;
-    static_assert(max_u <= 50, "ME5: miss_split's bound (split::max_misses) and the arrays below");
+    static_assert(max_u <= 64, "ME5: miss_split's bound (split::max_misses) and the arrays below");
     static constexpr int32_t max_b = fn::experts::max_rows;
     struct win_rec {
         bool live = false, lane = false, cpu = false;
@@ -185,17 +185,17 @@ class window_service final : public svc::work {
     std::vector<uint32_t> wpar_; // per layer: windows posted (the decode thread's)
     // the window's plan (the service's)
     int32_t n_u_ = 0, n_slots_ = 0;
-    int32_t e_[50] = {}, mask_[50] = {}, base_[50] = {};
-    int8_t how_[50] = {};    // 0 resident (hit), 1 lane, 2 CPU, 3 (ME9) a reserved slot: admitted
-    int32_t adm_rec_[50] = {}; // ME9: how 3's admission record
+    int32_t e_[max_u] = {}, mask_[max_u] = {}, base_[max_u] = {};
+    int8_t how_[max_u] = {};    // 0 resident (hit), 1 lane, 2 CPU, 3 (ME9) a reserved slot: admitted
+    int32_t adm_rec_[max_u] = {}; // ME9: how 3's admission record
     int32_t n_adm_ = 0;        // ME9: this window's admitted misses (GPU-served, copied into reserved slots)
     std::atomic<bool> admit_{false};
     std::atomic<bool> gpu_all_{false}; // TEST: test_gpu_all
-    int64_t where_[50] = {}; // pool or lane byte offset (a device's)
+    int64_t where_[max_u] = {}; // pool or lane byte offset (a device's)
     bool bad_ids_ = false;   // an ID outside [0, 512): the resolve wrote no flag
     bool native_ = false;    // ME4: set_native
     int32_t n_lane_ = 0, n_cpu_ = 0;
-    fn::experts::cpu::job jobs_[50];
+    fn::experts::cpu::job jobs_[max_u];
     std::atomic<int32_t> withhold_{0}, withheld_{-1}; // TEST (the stall check): test_withhold
     // the miss share (the round boundary's, the service idle) and the pool's readings since init (the service's)
     policy::pcie_auto auto_;

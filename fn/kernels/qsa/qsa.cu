@@ -1186,6 +1186,15 @@ bool select(int32_t rows, const select_args & a, void * stream) {
         case 5:
             ok = launch_score_b<5>(g, sk, st); // SP2
             break;
+        case 6:
+            ok = launch_score_b<6>(g, sk, st);
+            break;
+        case 7:
+            ok = launch_score_b<7>(g, sk, st);
+            break;
+        case 8:
+            ok = launch_score_b<8>(g, sk, st);
+            break;
         default:
             break;
     }
@@ -1265,7 +1274,7 @@ score_grid grid_lanes(int32_t rows, int32_t depth, int32_t lanes, int32_t test_d
 }
 
 bool select_lanes(int32_t lanes, int32_t rows, const select_args * a, void * stream, int32_t test_depth) {
-    if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > max_rows || stream == nullptr ||
+    if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > fn::xchg::joint_max_rows || stream == nullptr ||
         (test_depth != 0 && test_depth != 4 && test_depth != 8 && test_depth != 16)) {
         return false;
     }
@@ -1312,7 +1321,7 @@ bool select_lanes(int32_t lanes, int32_t rows, const select_args * a, void * str
             ok = launch_score_lanes_b<4>(g, lanes, sk, st);
             break;
         default:
-            ok = launch_score_lanes_b<max_rows>(g, lanes, sk, st);
+            ok = launch_score_lanes_b<fn::xchg::joint_max_rows>(g, lanes, sk, st);
             break;
     }
     if (!ok) {

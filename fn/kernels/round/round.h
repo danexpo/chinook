@@ -49,7 +49,7 @@
 
 namespace fn::round {
 
-constexpr int32_t max_rows = 5; // SP2: [p, d1..d4]
+constexpr int32_t max_rows = 8; // DF2: [p, d1..d7]
 constexpr int32_t ring = 4;      // descriptor slots in mapped host memory
 constexpr int32_t max_err = 8;   // error words commit checks
 constexpr uint64_t start_timeout_ns = 2000000000ull;
@@ -95,7 +95,7 @@ struct desc {
                               // hidden carry's row hsrc + i - 1, or the retained carry when that is -1 (draft.h)
     int32_t pos_off;          // MUP1 piece 5: the slot's rotary position offset (pos holds cell + pos_off; the QSA
                               // indexer's summaries and queries read it here); text: 0
-    int32_t pad[3];
+    int32_t pad[2];
 };
 static_assert(sizeof(desc) % 16 == 0, "descriptor slots stay 16-byte aligned");
 constexpr int32_t desc_words = static_cast<int32_t>(sizeof(desc) / 4);

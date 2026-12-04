@@ -25,7 +25,7 @@ constexpr int32_t n_warps = n_threads / 32;
 constexpr int32_t n_grid_warps = n_sm * n_warps;
 constexpr int32_t tile_bf = 4;    // rows of a BF16 or F32 tile (32 lanes a row)
 constexpr int32_t part_slot = 32; // floats a unit's partial sums take: [8 rows][4 B]
-constexpr int32_t part4_slot = 8; // SP2: a unit's row-4 partial sums: [8 rows]
+constexpr int32_t part4_slot = part_slot; // DF2: a unit's rows 4..7 partial sums: [8 rows][4]
 constexpr int32_t iq3s_grid_bytes = 2048;
 constexpr float route_floor = 6.103515625e-5f; // the weights' sum is clamped below at F16's smallest normal (ggml)
 
@@ -155,18 +155,18 @@ __device__ __noinline__ void glu_finish(const float * gp, const float * up, int3
 
 // SP2: glu_finish at B = 5, a function of its own so the B <= 4 copies keep their code: rows 0..3 as glu_finish, then
 // row 4 from the row-4 regions gp4 and up4 ([8 rows] a unit, the same part order)
-__device__ __noinline__ void glu_finish5(const float * gp, const float * up, const float * gp4, const float * up4,
-                                         int32_t split, int32_t m, int32_t group, int32_t lane, int8_t * codes,
-                                         float * scales, float * f32) {
+template <int B>
+__device__ __noinline__ void glu_finish_wide(const float * gp, const float * up, const float * gp4, const float * up4,
+                                             int32_t split, int32_t m, int32_t group, int32_t lane, int8_t * codes,
+                                             float * scales, float * f32) {
     const int32_t t = 4 * group + (lane >> 3), slot = (lane & 7) * 4;
 #pragma unroll 1
-    for (int32_t b = 0; b < 5; ++b) {
-        const bool r4 = b == 4;
-        const float * gb = r4 ? gp4 + t * split * part4_slot + (lane & 7) : gp + t * split * part_slot + slot + b;
-        const float * ub = r4 ? up4 + t * split * part4_slot + (lane & 7) : up + t * split * part_slot + slot + b;
-        const int32_t stride = r4 ? part4_slot : part_slot;
-        const float g = sum_parts(gb, split, stride);
-        const float u = sum_parts(ub, split, stride);
+    for (int32_t b = 0; b < B; ++b) {
+        const bool hi = b >= 4;
+        const float * gb = hi ? gp4 + t * split * part4_slot + slot + (b - 4) : gp + t * split * part_slot + slot + b;
+        const float * ub = hi ? up4 + t * split * part4_slot + slot + (b - 4) : up + t * split * part_slot + slot + b;
+        const float g = sum_parts(gb, split, part_slot);
+        const float u = sum_parts(ub, split, part_slot);
         const float y = g / (1.0f + expf(-g)) * u;
         fn::act::put_run_warp(y, lane, codes + b * m + 32 * group, scales + 2 * (b * (m / 32) + group));
         if (f32 != nullptr) {
@@ -207,6 +207,13 @@ __device__ __noinline__ void conv_finish5(const float * conv_w, float * hist, co
     const float xs[5] = {x0, x1, x2, x3, x4};
     conv_column_finish<5>(conv_w, hist, cur_word, out, c, xs);
 }
+template <int B>
+__device__ __noinline__ void conv_finish_wide(const float * conv_w, float * hist, const uint32_t * cur_word, float * out,
+                                              int32_t c, float x0, float x1, float x2, float x3, float x4, float x5,
+                                              float x6, float x7) {
+    const float xs[8] = {x0, x1, x2, x3, x4, x5, x6, x7};
+    conv_column_finish<B>(conv_w, hist, cur_word, out, c, xs);
+}
 
 // Ends a unit: (r, q) holds row r's sum for activation row q (valid lanes only). Unsplit plain products write it. Else
 // it goes to the unit's partial slot, then the arrival counter of its group: the last unit of a group sums the parts
@@ -220,17 +227,23 @@ __device__ __forceinline__ void finish(const launch_desc & L, const mat_desc & m
                                        int32_t rows_tile, int32_t r, int32_t q, float v, float v4, int32_t lane) {
     const int32_t row = rows_tile * tile + r;
     const bool valid = r < rows_tile && q < B && row < md.m;
-    const bool valid4 = B == 5 && r < rows_tile && q == 0 && row < md.m;
+    const bool valid4 = B > 4 && r < rows_tile && (4 + q) < B && row < md.m;
     if (md.e == static_cast<int32_t>(epi::conv_silu)) { // unsplit (describe): lane 4 r + b holds row r's x_b
         const int32_t l0 = lane & ~3;
         const float x0 = __shfl_sync(0xffffffffu, v, l0);
         const float x1 = __shfl_sync(0xffffffffu, v, l0 + 1);
         const float x2 = __shfl_sync(0xffffffffu, v, l0 + 2);
         const float x3 = __shfl_sync(0xffffffffu, v, l0 + 3);
-        if (q == 0 && r < rows_tile && row < md.m) {
-            if constexpr (B == 5) {
-                conv_finish5(L.conv_w, L.conv_hist, L.conv_cur, md.out, row, x0, x1, x2, x3, v4);
-            } else {
+        if constexpr (B > 4) {
+            const float x4 = __shfl_sync(0xffffffffu, v4, l0);
+            const float x5 = __shfl_sync(0xffffffffu, v4, l0 + 1);
+            const float x6 = __shfl_sync(0xffffffffu, v4, l0 + 2);
+            const float x7 = __shfl_sync(0xffffffffu, v4, l0 + 3);
+            if (q == 0 && r < rows_tile && row < md.m) {
+                conv_finish_wide<B>(L.conv_w, L.conv_hist, L.conv_cur, md.out, row, x0, x1, x2, x3, x4, x5, x6, x7);
+            }
+        } else {
+            if (q == 0 && r < rows_tile && row < md.m) {
                 conv_finish<B>(L.conv_w, L.conv_hist, L.conv_cur, md.out, row, x0, x1, x2, x3);
             }
         }
@@ -241,7 +254,7 @@ __device__ __forceinline__ void finish(const launch_desc & L, const mat_desc & m
             md.out[q * md.m + row] = scaled(md, q, v);
         }
         if (valid4) {
-            md.out[4 * md.m + row] = scaled(md, 4, v4);
+            md.out[(4 + q) * md.m + row] = scaled(md, 4 + q, v4);
         }
         return;
     }
@@ -250,7 +263,7 @@ __device__ __forceinline__ void finish(const launch_desc & L, const mat_desc & m
         part[(tile * md.split + kp) * part_slot + r * 4 + q] = v;
     }
     if (valid4) {
-        L.part4[md.part_off / 4 + (tile * md.split + kp) * part4_slot + r] = v4;
+        L.part4[md.part_off + (tile * md.split + kp) * part4_slot + r * 4 + q] = v4;
     }
     __threadfence();
     __syncwarp();
@@ -273,20 +286,19 @@ __device__ __forceinline__ void finish(const launch_desc & L, const mat_desc & m
             const float s = sum_parts(part + tile * md.split * part_slot + lane, md.split, part_slot);
             md.out[bb * md.m + row2] = scaled(md, bb, s);
         }
-        if constexpr (B == 5) { // row 4: lane rr' = lane < 8 sums its row's parts
-            const int32_t row4 = rows_tile * tile + lane;
-            if (lane < rows_tile && row4 < md.m) {
-                const float s4 = sum_parts(L.part4 + md.part_off / 4 + tile * md.split * part4_slot + lane,
+        if constexpr (B > 4) { // rows 4..B-1: same (rr, bb) layout in L.part4
+            if (rr < rows_tile && (4 + bb) < B && row2 < md.m) {
+                const float s4 = sum_parts(L.part4 + md.part_off + tile * md.split * part4_slot + lane,
                                            md.split, part4_slot);
-                md.out[4 * md.m + row4] = scaled(md, 4, s4);
+                md.out[(4 + bb) * md.m + row2] = scaled(md, 4 + bb, s4);
             }
         }
     } else {
         const mat_desc & gm = md.e == static_cast<int32_t>(epi::glu_gate) ? md : L.mats[md.pair];
         const mat_desc & um = md.e == static_cast<int32_t>(epi::glu_up) ? md : L.mats[md.pair];
-        if constexpr (B == 5) {
-            glu_finish5(L.part + gm.part_off, L.part + um.part_off, L.part4 + gm.part_off / 4,
-                        L.part4 + um.part_off / 4, md.split, md.m, group, lane, L.glu_codes, L.glu_scales, L.glu_f32);
+        if constexpr (B > 4) {
+            glu_finish_wide<B>(L.part + gm.part_off, L.part + um.part_off, L.part4 + gm.part_off,
+                               L.part4 + um.part_off, md.split, md.m, group, lane, L.glu_codes, L.glu_scales, L.glu_f32);
         } else {
             glu_finish<B>(L.part + gm.part_off, L.part + um.part_off, md.split, md.m, group, lane, L.glu_codes,
                           L.glu_scales, L.glu_f32);
@@ -580,15 +592,17 @@ __device__ __forceinline__ void run_q(const launch_desc & L, const mat_desc & md
             dots<F, B>(o, s0 + n_full, q, x, acc);
         }
     }
-    float sum = 0.0f;
+    float sum = 0.0f, sum4 = 0.0f;
 #pragma unroll
     for (int32_t b = 0; b < B; ++b) {
         acc[b] += __shfl_xor_sync(0xffffffffu, acc[b], 1);
         acc[b] += __shfl_xor_sync(0xffffffffu, acc[b], 2);
         sum = q == b ? acc[b] : sum;
+        if constexpr (B > 4) {
+            sum4 = q == (b - 4) ? acc[b] : sum4;
+        }
     }
-    // SP2: row 4's sum is on every lane of the group after the same two shuffles
-    finish<B>(L, md, tile, kp, tile_q, r, q, sum, B == 5 ? acc[B - 1] : 0.0f, lane);
+    finish<B>(L, md, tile, kp, tile_q, r, q, sum, sum4, lane);
 }
 
 // BF16 or F32 weights against F32 activations: a tile of 4 rows, one 16-byte load a row per lane per sub-step. BF16:
@@ -685,8 +699,10 @@ __device__ __forceinline__ void run_wide(const launch_desc & L, const mat_desc &
                 a += __shfl_xor_sync(0xffffffffu, a, off);
             }
             v = (rl == r && ql == b) ? a : v;
-            if (B == 5 && b == 4) {
-                v4 = rl == r ? a : v4;
+            if constexpr (B > 4) {
+                if (b >= 4) {
+                    v4 = (rl == r && ql == (b - 4)) ? a : v4;
+                }
             }
         }
     }
@@ -803,8 +819,10 @@ __device__ __forceinline__ void run_q8f(const launch_desc & L, const mat_desc & 
                 a += __shfl_xor_sync(0xffffffffu, a, off);
             }
             v = (rl == r && ql == b) ? a : v;
-            if (B == 5 && b == 4) {
-                v4 = rl == r ? a : v4;
+            if constexpr (B > 4) {
+                if (b >= 4) {
+                    v4 = (rl == r && ql == (b - 4)) ? a : v4;
+                }
             }
         }
     }
@@ -2392,13 +2410,13 @@ bool reject(const char * why, int32_t i) {
 bool describe(int32_t rows, const product_args & a, launch_desc & L) {
     memset(&L, 0, sizeof(L));
     if (rows < 1 || rows > max_rows) {
-        return reject("rows outside 1..5", -1);
+        return reject("rows outside 1..max_rows", -1);
     }
     if (a.n_mats < 1 || a.n_mats > max_mats || a.k <= 0 || a.k > max_k) {
         return reject("matrix count or K", -1);
     }
-    if (rows == 5 && a.k > max_k_b5) {
-        return reject("K above 3,072 at B = 5 (shared memory)", -1);
+    if (rows >= 5 && a.k > max_k_b5) {
+        return reject("K above 3,072 at B >= 5 (shared memory)", -1);
     }
     int32_t units = 0, n_conv = 0;
     bool any_q = false;
@@ -2552,7 +2570,7 @@ bool describe(int32_t rows, const product_args & a, launch_desc & L) {
 
 static_assert(size_t(4) * max_k * 3 / 2 + iq3s_grid_bytes + size_t(4) * route_row_bytes <= 48 * 1024 &&
                   size_t(max_rows) * max_k_b5 * 3 / 2 + iq3s_grid_bytes + size_t(max_rows) * route_row_bytes <=
-                      48 * 1024,
+                      96 * 1024,
               "the product's dynamic shared memory");
 
 // TTTS6 item 2: each block's step hull over the launch's quantized matrices (the layout's tile size tile_q): unit u
@@ -2628,15 +2646,23 @@ template <int B> bool launch(launch_desc & L, fset fs, const stage_steps * M, cu
     for (int32_t i = 0; i < L.n_mats; ++i) {
         w32 = w32 || static_cast<fmt>(L.mats[i].f) == fmt::f32;
     }
+    const auto opt_smem = [&](const void * fn) -> bool {
+        return smem <= 48 * 1024 ||
+               cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) == cudaSuccess;
+    };
     if (static_cast<fmt>(L.mats[0].f) == fmt_q8_0f) {  // TTTS3: describe holds such a launch to Q8_0F matrices
         product_q8f_kernel<B><<<n_sm, n_threads, 0, st>>>(L);
     } else if (fs == fset::q8) {                       // TTTS6
+        if (!opt_smem(reinterpret_cast<const void *>(product_fs_kernel<B, fset::q8>))) return false;
         product_fs_kernel<B, fset::q8><<<n_sm, n_threads, smem, st>>>(L, *M);
     } else if (fs == fset::q8_bf16) {
+        if (!opt_smem(reinterpret_cast<const void *>(product_fs_kernel<B, fset::q8_bf16>))) return false;
         product_fs_kernel<B, fset::q8_bf16><<<n_sm, n_threads, smem, st>>>(L, *M);
     } else if (w32) {
+        if (!opt_smem(reinterpret_cast<const void *>(product_kernel<B, true>))) return false;
         product_kernel<B, true><<<n_sm, n_threads, smem, st>>>(L);
     } else {
+        if (!opt_smem(reinterpret_cast<const void *>(product_kernel<B, false>))) return false;
         product_kernel<B, false><<<n_sm, n_threads, smem, st>>>(L);
     }
     return cudaGetLastError() == cudaSuccess;
@@ -3009,8 +3035,14 @@ bool product(int32_t rows, const product_args & a, void * stream) {
             return launch<3>(L, fs, a.steps, st);
         case 4:
             return launch<4>(L, fs, a.steps, st);
-        default:
+        case 5:
             return launch<5>(L, fs, a.steps, st);
+        case 6:
+            return launch<6>(L, fs, a.steps, st);
+        case 7:
+            return launch<7>(L, fs, a.steps, st);
+        default:
+            return launch<8>(L, fs, a.steps, st);
     }
 }
 

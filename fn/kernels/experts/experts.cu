@@ -37,7 +37,7 @@ template <int C> struct dn_smem {
     float sg[C];                 // the shared expert's weights [B]
     meta_c<C> m;
 };
-static_assert(sizeof(dn_smem<4>) <= 96 * 1024 && sizeof(dn_smem<5>) <= 96 * 1024, "down's shared memory [C]");
+static_assert(sizeof(dn_smem<4>) <= 96 * 1024 && sizeof(dn_smem<8>) <= 96 * 1024, "down's shared memory [C]");
 
 // 16 int8 codes of a half run, transposed for Q2_0's 2-bit fields: word s holds elements s, s + 4, s + 8, s + 12
 __device__ __forceinline__ uint4 transpose16(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
@@ -777,6 +777,12 @@ template <fmt F, fmt FS> bool down_rows(int32_t rows, const down_args & a, cudaS
             return launch_down<F, FS, 4>(a, st);
         case 5: // SP2: the target's verification rows; ME1: Q8_0 too (the Q4 candidate's down in five layers)
             return launch_down<F, FS, 5>(a, st);
+        case 6:
+            return launch_down<F, FS, 6>(a, st);
+        case 7:
+            return launch_down<F, FS, 7>(a, st);
+        case 8:
+            return launch_down<F, FS, 8>(a, st);
         default:
             return false;
     }
@@ -1205,7 +1211,7 @@ bool gate_up_lanes_supported(fmt                        f,
     // (FMS13; the IQ3 body is B = 4 and 5, its lone launch at B <= 3 the per-triple kernel), with a profiled triple
     const int32_t body_b = gu_body_b(f);
     const bool iq2 = f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s;  // SP4 H2: the IQ2 body also under map 2
-    if (body_b == 0 || lanes < 2 || lanes > max_lanes || rows < std::max(body_b, 2) || rows > max_rows ||
+    if (body_b == 0 || lanes < 2 || lanes > max_lanes || rows < std::max(body_b, 2) || rows > fn::xchg::joint_max_rows ||
         !compiled_gu(f, fg, fu)) {
         return false;
     }
@@ -1309,8 +1315,17 @@ bool write_meta(int32_t rows, const int32_t * ids, const class_table & cw, uint8
         case 4:
             meta_kernel<4><<<1, 32, 0, st>>>(ids, meta, cw);
             break;
-        default:
+        case 5:
             meta_kernel<5><<<1, 32, 0, st>>>(ids, meta, cw);
+            break;
+        case 6:
+            meta_kernel<6><<<1, 32, 0, st>>>(ids, meta, cw);
+            break;
+        case 7:
+            meta_kernel<7><<<1, 32, 0, st>>>(ids, meta, cw);
+            break;
+        default:
+            meta_kernel<8><<<1, 32, 0, st>>>(ids, meta, cw);
             break;
     }
     return cudaPeekAtLastError() == cudaSuccess;
@@ -1339,16 +1354,15 @@ class_table class_weights(fmt f, fn::dense::fmt fg, fn::dense::fmt fu) {
 }
 
 void unit_order(const uint32_t * mask, int32_t n_u, const class_table & cw, uint16_t * order, int32_t rows) {
-    const int32_t cap = cap_of(rows), nc = cap + 1; // SP2: the capacity's classes, the shared class last
-    const float w5 = class_w5(cw);
+    const int32_t cap = cap_of(rows), nc = cap + 1; // SP2/DF2: the capacity's classes, the shared class last
     const auto weight = [&](int32_t a) { // class_w (experts_meta.cuh)
-        return cap == 5 && a == cap ? cw.w[4] : cap == 5 && a == 4 ? w5 : cw.w[a];
+        return a == cap ? cw.w[4] : a < 4 ? cw.w[a] : cw.w[3] + float(a - 3) * (cw.w[3] - cw.w[2]);
     };
     const auto before = [&](int32_t a, int32_t b) { // class_before (experts_meta.cuh)
         const int32_t ta = a == nc - 1 ? 0 : a + 1, tb = b == nc - 1 ? 0 : b + 1;
         return weight(a) > weight(b) || (weight(a) == weight(b) && ta > tb);
     };
-    int32_t cls[6] = {0, 1, 2, 3, 4, 5};
+    int32_t cls[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
     std::stable_sort(cls, cls + nc, before);
     int32_t r = 0;
     for (int32_t ci = 0; ci < nc; ++ci) {
@@ -1426,7 +1440,7 @@ template <fmt F, fmt FS> bool down_lanes_of(int32_t lanes, int32_t rows, const d
         case 4:
             return down_lanes_b<F, FS, 4>(lanes, a, st);
         case 5:
-            return down_lanes_b<F, FS, max_rows>(lanes, a, st);
+            return down_lanes_b<F, FS, 5>(lanes, a, st);
         default:
             return false;
     }
@@ -1448,7 +1462,7 @@ bool resident_down(fmt f, fmt fs) {
 } // namespace
 
 bool down_lanes_supported(fmt f, fmt fs, int32_t lanes, int32_t rows, const down_lanes_args & a) {
-    if (lanes < 2 || lanes > max_lanes || rows < 2 || rows > max_rows || !resident_down(f, fs)) {
+    if (lanes < 2 || lanes > max_lanes || rows < 2 || rows > fn::xchg::joint_max_rows || !resident_down(f, fs)) {
         return false;
     }
     for (int32_t k = 0; k < lanes; ++k) {
@@ -1486,7 +1500,7 @@ bool down_lanes_send(fmt                     f,
     down_lanes_kargs k = {};
     // lane i's rows: joint rows 5 i .. 5 i + rows - 1 (the five-row lane stride whatever rows), F32 words_half words
     // a row, or 16-bit x16_row_halves halves
-    const int32_t lane_words = max_rows * (x16_err != nullptr ? fn::xchg::x16_row_halves / 2 : fn::xchg::words_half);
+    const int32_t lane_words = fn::xchg::joint_max_rows * (x16_err != nullptr ? fn::xchg::x16_row_halves / 2 : fn::xchg::words_half);
     for (int32_t i = 0; i < max_lanes; ++i) {
         k.s[i] = {a.s[i], peer != nullptr && i < lanes ? peer + i * lane_words : nullptr};
     }

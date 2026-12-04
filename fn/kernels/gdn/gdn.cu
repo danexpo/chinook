@@ -234,8 +234,10 @@ template <int32_t B> __device__ __forceinline__ void core_body(const core_args &
 
     // 3. ME11: the group's normalized k into the round's record set (split 0 of the group's first head, h = g)
     float * rec_out = a.rec + (1 - fn::round::gdn_set(gs)) * rec_set_floats;
-    if (h < n_group && s == 0 && tid < B * head_dim) {
-        rec_out[(tid / head_dim) * rec_step_floats + rec_k + h * head_dim + tid % head_dim] = s_f[o_k + tid];
+    if (h < n_group && s == 0) {
+        for (int32_t i = tid; i < B * head_dim; i += threads) {
+            rec_out[(i / head_dim) * rec_step_floats + rec_k + h * head_dim + i % head_dim] = s_f[o_k + i];
+        }
     }
     // the committed matrix: the selector's k records replayed onto the bank's row, the recurrence's own operations
     const int32_t j_row = row0 + (has_row ? warp : n_rows - 1);
@@ -394,6 +396,12 @@ const void * core_of(int32_t rows) {
             return reinterpret_cast<const void *>(&core_kernel<4>);
         case 5:
             return reinterpret_cast<const void *>(&core_kernel<5>);
+        case 6:
+            return reinterpret_cast<const void *>(&core_kernel<6>);
+        case 7:
+            return reinterpret_cast<const void *>(&core_kernel<7>);
+        case 8:
+            return reinterpret_cast<const void *>(&core_kernel<8>);
         default:
             return nullptr;
     }
@@ -436,8 +444,17 @@ bool core(const core_args & a, void * stream) {
         case 4:
             core_kernel<4><<<n_block, threads, 0, st>>>(a);
             break;
-        default:
+        case 5:
             core_kernel<5><<<n_block, threads, 0, st>>>(a);
+            break;
+        case 6:
+            core_kernel<6><<<n_block, threads, 0, st>>>(a);
+            break;
+        case 7:
+            core_kernel<7><<<n_block, threads, 0, st>>>(a);
+            break;
+        default:
+            core_kernel<8><<<n_block, threads, 0, st>>>(a);
             break;
     }
     return cudaPeekAtLastError() == cudaSuccess;
@@ -450,7 +467,7 @@ bool core_lanes(int32_t lanes, const core_args * a, void * stream) {
     core_lanes_kargs p = {};
     const int32_t    rows = a[0].rows;
     for (int32_t u = 0; u < lanes; ++u) {
-        if (!core_ok(a[u]) || a[u].rows != rows || rows < 2) {  // FMS13: every lane at the round's R = d + 1
+        if (!core_ok(a[u]) || a[u].rows != rows || rows < 2 || rows > fn::xchg::joint_max_rows) {  // FMS13: every lane at the round's R = d + 1
             return false;
         }
         p.a[u] = a[u];
@@ -468,7 +485,7 @@ bool core_lanes(int32_t lanes, const core_args * a, void * stream) {
             core_lanes_kernel<4><<<grid, threads, 0, st>>>(p);
             break;
         default:
-            core_lanes_kernel<max_rows><<<grid, threads, 0, st>>>(p);
+            core_lanes_kernel<fn::xchg::joint_max_rows><<<grid, threads, 0, st>>>(p);
             break;
     }
     return cudaPeekAtLastError() == cudaSuccess;
@@ -494,8 +511,17 @@ bool conv_silu(const conv_args & a, void * stream) {
         case 4:
             conv_kernel<4><<<n_channel / 256, 256, 0, st>>>(a);
             break;
-        default:
+        case 5:
             conv_kernel<5><<<n_channel / 256, 256, 0, st>>>(a);
+            break;
+        case 6:
+            conv_kernel<6><<<n_channel / 256, 256, 0, st>>>(a);
+            break;
+        case 7:
+            conv_kernel<7><<<n_channel / 256, 256, 0, st>>>(a);
+            break;
+        default:
+            conv_kernel<8><<<n_channel / 256, 256, 0, st>>>(a);
             break;
     }
     return cudaPeekAtLastError() == cudaSuccess;
@@ -519,7 +545,7 @@ bool resources(int32_t rows, core_resources & out) {
 }
 
 bool lanes_resources(int32_t lanes, core_resources & out) {
-    const void * kf = reinterpret_cast<const void *>(&core_lanes_kernel<max_rows>);
+    const void * kf = reinterpret_cast<const void *>(&core_lanes_kernel<fn::xchg::joint_max_rows>);
     cudaFuncAttributes fa = {};
     int32_t per_sm = 0;
     if (lanes < 2 || lanes > fn::xchg::max_lanes || cudaFuncGetAttributes(&fa, kf) != cudaSuccess ||

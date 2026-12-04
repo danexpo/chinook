@@ -853,11 +853,12 @@ __device__ __forceinline__ void up2_body(const typename up2_param<Q>::type & p, 
     constexpr int32_t D = shipped_depth_up;
     constexpr int32_t n_low_warp = 2 * B + 1;
     constexpr int32_t n_mix_warp = n_warp - n_low_warp;
-    // SP2: at B = 5 every warp lowers, so the mix loads go to the block's first lanes (a thread may do both)
-    constexpr bool mix_all = n_mix_warp == 0;
+    // SP2/DF2: when mix warps cannot cover all mix loads (or B == 8 where all 16 warps lower), mix loads go to the block's first lanes
+    constexpr int32_t n_grp = 6; // 16-byte groups that cover any 17 or 18 consecutive features of a row
+    constexpr bool inj_shared = 2 * B >= n_warp;
+    constexpr bool mix_all = n_mix_warp <= 0 || n_stream * B * n_grp > 32 * n_mix_warp;
     constexpr int32_t n_mix_lane = mix_all ? n_thread : 32 * n_mix_warp;
     constexpr int32_t mix_warp0 = mix_all ? 0 : n_low_warp; // the first mix warp
-    constexpr int32_t n_grp = 6; // 16-byte groups that cover any 17 or 18 consecutive features of a row
     constexpr int32_t row_u4 = n_stream * n_down / 8;           // 160 uint4: one feature's weights, all streams
     constexpr int32_t n_stage = up_feat_max * row_u4 / n_thread; // ARM 1: uint4 loads a lane (18 features)
     static_assert(n_stage * n_thread == up_feat_max * row_u4 && n_stage >= D, "the staged slice tiles the block");
@@ -921,7 +922,7 @@ __device__ __forceinline__ void up2_body(const typename up2_param<Q>::type & p, 
     constexpr int32_t mrow4 = (H ? n_mom_head : n_mom) / 4;
     constexpr int32_t q4 = (4 + n_stream * n_down) / 4;
     const bool lower = warp < 2 * B;
-    const bool injector = !H && warp == 2 * B && lane < B && g == n_block - 1;
+    const bool injector = !inj_shared && !H && warp == 2 * B && lane < B && g == n_block - 1;
     const int32_t lb = lower ? warp / 2 : lane;
     const int32_t tt = lower ? 32 * (warp & 1) + lane : n_down / 4;
     const int32_t j4 = 16 * (tt / 16) + 2 * (tt & 7) + ((tt >> 3) & 1);
@@ -1015,6 +1016,42 @@ __device__ __forceinline__ void up2_body(const typename up2_param<Q>::type & p, 
         } else {
             reinterpret_cast<float4 *>(a.inject)[lb] =
                 make_float4(2.0f * sigmoid(z.x), 2.0f * sigmoid(z.y), 2.0f * sigmoid(z.z), 2.0f * sigmoid(z.w));
+        }
+    }
+    if constexpr (inj_shared && !H) {
+        if (warp == 0 && lane < B && g == n_block - 1) {
+            const int32_t ib = lane;
+            const float4 ivo = mo4[ib * mrow4];
+            float4 iuo[n_stream];
+            const uint4 * ipp[1 + n_stream] = {mp4 + ib * mrow4, mp4 + ib * mrow4 + q4, mp4 + ib * mrow4 + q4 + 1,
+                                               mp4 + ib * mrow4 + q4 + 2, mp4 + ib * mrow4 + q4 + 3};
+#pragma unroll
+            for (int32_t si = 0; si < n_stream; ++si) {
+                iuo[si] = mo4[ib * mrow4 + q4 + si];
+            }
+            uint4 ipv[1 + n_stream];
+            fn::xchg::poll<1 + n_stream>(ipp, ipv, a.err, fn::xchg::err_poll_hc);
+            const bool first = a.card == 0;
+            const float4 ivp = as_f4(ipv[0]);
+            const float4 iv0 = first ? ivo : ivp, iv1 = first ? ivp : ivo;
+            float iri[n_stream];
+            iri[0] = 1.0f / sqrtf((iv0.x + iv1.x) / float(fn::n_embd) + fn::rms_eps);
+            iri[1] = 1.0f / sqrtf((iv0.y + iv1.y) / float(fn::n_embd) + fn::rms_eps);
+            iri[2] = 1.0f / sqrtf((iv0.z + iv1.z) / float(fn::n_embd) + fn::rms_eps);
+            iri[3] = 1.0f / sqrtf((iv0.w + iv1.w) / float(fn::n_embd) + fn::rms_eps);
+            float4 iz = zero4;
+#pragma unroll
+            for (int32_t si = 0; si < n_stream; ++si) {
+                const float4 iup4 = as_f4(ipv[1 + si]);
+                const float4 iu0 = first ? iuo[si] : iup4, iu1 = first ? iup4 : iuo[si];
+                iz.x = fmaf(iu0.x + iu1.x, iri[si], iz.x);
+                iz.y = fmaf(iu0.y + iu1.y, iri[si], iz.y);
+                iz.z = fmaf(iu0.z + iu1.z, iri[si], iz.z);
+                iz.w = fmaf(iu0.w + iu1.w, iri[si], iz.w);
+            }
+            iz = make_float4(0.25f * iz.x, 0.25f * iz.y, 0.25f * iz.z, 0.25f * iz.w);
+            reinterpret_cast<float4 *>(a.inject)[ib] =
+                make_float4(2.0f * sigmoid(iz.x), 2.0f * sigmoid(iz.y), 2.0f * sigmoid(iz.z), 2.0f * sigmoid(iz.w));
         }
     }
     if (mixer) {
@@ -1225,7 +1262,7 @@ template <int B> constexpr int32_t sub_dyn_bytes() {
     constexpr int32_t up = static_cast<int32_t>(sizeof(up_dyn<B>));
     return B > 4 ? (act > up ? act : up) : 0;
 }
-static_assert(sub_dyn_bytes<5>() <= 48 * 1024 && sizeof(up_dyn<5>) <= 48 * 1024, "SP2: the B = 5 region fits 48 KB");
+static_assert(sub_dyn_bytes<max_rows>() <= 48 * 1024 && sizeof(up_dyn<max_rows>) <= 48 * 1024, "DF2: the B = 8 region fits 48 KB");
 
 // ME12, COMMON (the paired launch, FUSED): low and the inverse RMS come formed from common ([B][80] float4 of low in
 // the stored [row][octet][float4] order, then [B][4] inverse RMS; pair_common wrote them before the grid barrier), so
@@ -1239,7 +1276,11 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
     constexpr int32_t n_mix_warp = n_warp_up - n_low_warp;
     constexpr int32_t n_grp = n_run_feat / 4;           // 16-byte groups of a (row, stream) of the run
     constexpr int32_t row_u4 = n_stream * (n_down / 8); // uint4 of one feature's weights, all streams
-    static_assert(n_stream * B * n_grp <= 32 * n_mix_warp, "one 16-byte mix load a mix lane");
+    constexpr bool inj_shared = 2 * B >= n_warp_up;
+    constexpr bool mix_all = n_mix_warp <= 0 || n_stream * B * n_grp > 32 * n_mix_warp;
+    constexpr int32_t n_mix_lane = mix_all ? n_thread_up : 32 * n_mix_warp;
+    constexpr int32_t mix_warp0 = mix_all ? 0 : n_low_warp;
+    static_assert(n_stream * B * n_grp <= n_mix_lane, "one 16-byte mix load a mix lane");
     static_assert(up_rows >= D, "the stream depth fits a warp's rows");
 
     // SP2: the fused launch at B = 5 takes these from the dynamic region, over the down phase's act (down_phase)
@@ -1282,7 +1323,7 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
     constexpr int32_t mrow4 = (H ? n_mom_head : n_mom) / 4;
     constexpr int32_t q4 = (4 + n_stream * n_down) / 4;
     const bool lower = warp < 2 * B;
-    const bool injector = !H && !COMMON && warp == 2 * B && lane < B && g == n_up_block - 1;
+    const bool injector = !inj_shared && !H && !COMMON && warp == 2 * B && lane < B && g == n_up_block - 1;
     const int32_t lb = lower ? warp / 2 : lane;
     const int32_t tt = lower ? 32 * (warp & 1) + lane : n_down / 4;
     const int32_t j4 = 16 * (tt / 16) + 2 * (tt & 7) + ((tt >> 3) & 1);
@@ -1305,10 +1346,10 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
         }
     }
     // mix lane ml loads 16-byte group gq of pair mp (row mp / 4, stream mp % 4): x (or, fused, x's inputs) and gamma
-    const int32_t ml = 32 * (warp - n_low_warp) + lane;
+    const int32_t ml = 32 * (warp - mix_warp0) + lane;
     const int32_t mpair = ml / n_grp;
     const int32_t gq = ml % n_grp;
-    const bool mixer = warp >= n_low_warp && mpair < n_stream * B;
+    const bool mixer = warp >= mix_warp0 && mpair < n_stream * B;
     float4 xm4 = zero4, gm4 = zero4, hv4 = zero4;
     float hp = 0.0f;
     if (mixer) {
@@ -1442,6 +1483,91 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
         } else {
             reinterpret_cast<float4 *>(a.inject)[lb] =
                 make_float4(2.0f * sigmoid(z.x), 2.0f * sigmoid(z.y), 2.0f * sigmoid(z.z), 2.0f * sigmoid(z.w));
+        }
+    }
+    if constexpr (inj_shared && !H && !COMMON) {
+        if (warp == 0 && lane < B && g == n_up_block - 1) {
+            const int32_t ib = lane;
+            const uint4 * mp4 = reinterpret_cast<const uint4 *>(a.hc_ring);
+            float4 ivo = zero4, iuo[n_stream];
+            uint4 ipv[1 + n_stream];
+            if constexpr (FUSED) {
+                const uint4 * op4 = reinterpret_cast<const uint4 *>(own_ring);
+                uint4 iv[2 * (1 + n_stream)];
+                if (a.hc_packed != 0) {
+                    const int32_t j0 = n_down;
+                    const uint4 * ip4[2] = {mp4 + ib, op4 + ib};
+                    const uint2 * mq2 = reinterpret_cast<const uint2 *>(a.hc_ring);
+                    const uint2 * oq2 = reinterpret_cast<const uint2 *>(own_ring);
+                    const uint2 * ip2[4 * n_stream];
+#pragma unroll
+                    for (int32_t si = 0; si < n_stream; ++si) {
+                        const int32_t w0 = fn::xchg::hcp_at(si, j0, ib) / 2, w1 = fn::xchg::hcp_at(si, j0 + 2, ib) / 2;
+                        ip2[2 * si] = mq2 + w0;
+                        ip2[2 * si + 1] = mq2 + w1;
+                        ip2[2 * n_stream + 2 * si] = oq2 + w0;
+                        ip2[2 * n_stream + 2 * si + 1] = oq2 + w1;
+                    }
+                    uint4 iv4[2];
+                    uint2 iv2[4 * n_stream];
+                    fn::xchg::poll_mixed<2, 4 * n_stream>(ip4, iv4, ip2, iv2, a.err, fn::xchg::err_poll_hc);
+                    iv[0] = iv4[0];
+                    iv[1 + n_stream] = iv4[1];
+#pragma unroll
+                    for (int32_t si = 0; si < n_stream; ++si) {
+                        iv[1 + si] = make_uint4(iv2[2 * si].x, iv2[2 * si].y, iv2[2 * si + 1].x, iv2[2 * si + 1].y);
+                        iv[2 + n_stream + si] = make_uint4(iv2[2 * n_stream + 2 * si].x, iv2[2 * n_stream + 2 * si].y,
+                                                           iv2[2 * n_stream + 2 * si + 1].x, iv2[2 * n_stream + 2 * si + 1].y);
+                    }
+                } else {
+                    const uint4 * ipp[2 * (1 + n_stream)] = {
+                        mp4 + ib * mrow4, mp4 + ib * mrow4 + q4, mp4 + ib * mrow4 + q4 + 1,
+                        mp4 + ib * mrow4 + q4 + 2, mp4 + ib * mrow4 + q4 + 3,
+                        op4 + ib * mrow4, op4 + ib * mrow4 + q4, op4 + ib * mrow4 + q4 + 1,
+                        op4 + ib * mrow4 + q4 + 2, op4 + ib * mrow4 + q4 + 3};
+                    fn::xchg::poll<2 * (1 + n_stream)>(ipp, iv, a.err, fn::xchg::err_poll_hc);
+                }
+#pragma unroll
+                for (int32_t i = 0; i < 1 + n_stream; ++i) {
+                    ipv[i] = iv[i];
+                }
+                ivo = as_f4(iv[1 + n_stream]);
+#pragma unroll
+                for (int32_t si = 0; si < n_stream; ++si) {
+                    iuo[si] = as_f4(iv[2 + n_stream + si]);
+                }
+            } else {
+                const float4 * mo4 = reinterpret_cast<const float4 *>(a.mom_own);
+                ivo = mo4[ib * mrow4];
+#pragma unroll
+                for (int32_t si = 0; si < n_stream; ++si) {
+                    iuo[si] = mo4[ib * mrow4 + q4 + si];
+                }
+                const uint4 * ipp[1 + n_stream] = {mp4 + ib * mrow4, mp4 + ib * mrow4 + q4, mp4 + ib * mrow4 + q4 + 1,
+                                                   mp4 + ib * mrow4 + q4 + 2, mp4 + ib * mrow4 + q4 + 3};
+                fn::xchg::poll<1 + n_stream>(ipp, ipv, a.err, fn::xchg::err_poll_hc);
+            }
+            const bool first = a.card == 0;
+            const float4 ivp = as_f4(ipv[0]);
+            const float4 iv0 = first ? ivo : ivp, iv1 = first ? ivp : ivo;
+            float iri[n_stream];
+            iri[0] = 1.0f / sqrtf((iv0.x + iv1.x) / float(fn::n_embd) + fn::rms_eps);
+            iri[1] = 1.0f / sqrtf((iv0.y + iv1.y) / float(fn::n_embd) + fn::rms_eps);
+            iri[2] = 1.0f / sqrtf((iv0.z + iv1.z) / float(fn::n_embd) + fn::rms_eps);
+            iri[3] = 1.0f / sqrtf((iv0.w + iv1.w) / float(fn::n_embd) + fn::rms_eps);
+            float4 iz = zero4;
+#pragma unroll
+            for (int32_t si = 0; si < n_stream; ++si) {
+                const float4 iup4 = as_f4(ipv[1 + si]);
+                const float4 iu0 = first ? iuo[si] : iup4, iu1 = first ? iup4 : iuo[si];
+                iz.x = fmaf(iu0.x + iu1.x, iri[si], iz.x);
+                iz.y = fmaf(iu0.y + iu1.y, iri[si], iz.y);
+                iz.z = fmaf(iu0.z + iu1.z, iri[si], iz.z);
+                iz.w = fmaf(iu0.w + iu1.w, iri[si], iz.w);
+            }
+            iz = make_float4(0.25f * iz.x, 0.25f * iz.y, 0.25f * iz.z, 0.25f * iz.w);
+            reinterpret_cast<float4 *>(a.inject)[ib] =
+                make_float4(2.0f * sigmoid(iz.x), 2.0f * sigmoid(iz.y), 2.0f * sigmoid(iz.z), 2.0f * sigmoid(iz.w));
         }
     }
     if (mixer) {
@@ -1712,9 +1838,9 @@ constexpr int32_t stage_half = n_warp_up / wide_pass; // FMS2 item 5: a pass's l
 static_assert(stage_half == n_stage_warp && down_rows == fn::xchg::hcj_rows_block && n_block == fn::xchg::hcj_blocks,
               "a half of the block stages a lane (one float4 of each row a lane); the joint X-HC layout's blocks");
 template <int U> struct wide_down {
-    float4 act[wide_pass * max_rows][n_col][64];
-    float red[U][max_rows][n_col][20]; // [lane][row][column][the block's 20 row slots]: down_phase's redx a lane
-    float ssp[U][max_rows][n_stage_warp];
+    float4 act[wide_pass * fn::xchg::joint_max_rows][n_col][64];
+    float red[U][fn::xchg::joint_max_rows][n_col][20]; // [lane][row][column][the block's 20 row slots]: down_phase's redx a lane
+    float ssp[U][fn::xchg::joint_max_rows][n_stage_warp];
     uint32_t img[wide_pass][fn::xchg::hcj_block_words]; // FMS2 item 5b: a pass's lanes' moment runs, as sent
 };
 
@@ -1746,13 +1872,13 @@ template <int U, int LR> constexpr int32_t wide_dyn_bytes() {
     return d > u ? d : u;
 }
 
-static_assert(wide_dyn_bytes<4, max_rows>() <= 96 * 1024 && (n_mom * 4) % 16 == 0,
+static_assert(wide_dyn_bytes<4, fn::xchg::joint_max_rows>() <= 96 * 1024 && (n_mom * 4) % 16 == 0,
               "the joint launch's region fits V100 96 KB [counted]");
 
 // down: stager loads of lane q's rows (down_phase's), held until stage_store
 struct wide_stage {
-    float4 hr[max_rows], hv[max_rows];
-    float hp[max_rows];
+    float4 hr[fn::xchg::joint_max_rows], hv[fn::xchg::joint_max_rows];
+    float hp[fn::xchg::joint_max_rows];
 };
 
 template <int LR>
@@ -2463,7 +2589,7 @@ template <int B> constexpr int32_t pair_dyn_bytes() {
     constexpr int32_t up = static_cast<int32_t>(sizeof(up_dyn<B>));
     return act > up ? act : up;
 }
-static_assert(pair_dyn_bytes<5>() <= 48 * 1024 && pair_dyn_bytes<1>() <= 48 * 1024, "ME12: the union arena");
+static_assert(pair_dyn_bytes<max_rows>() <= 48 * 1024 && pair_dyn_bytes<1>() <= 48 * 1024, "ME12: the union arena");
 
 // Block 0 of the paired launch, after the first grid barrier (every moment of both shards landed): forms what the 80
 // up blocks of the four-launch order each formed again, once. Threads b < B: row b's four inverse RMS; then thread
@@ -2501,8 +2627,9 @@ template <int B, bool H> __device__ __forceinline__ void pair_common(const pair_
     }
     __syncthreads();
     constexpr int32_t n_low4 = n_down / 4;
-    const int32_t lb = t / (n_low4 + 1);
-    const int32_t tt = t - (n_low4 + 1) * lb;
+    for (int32_t ti = t; ti < B * (n_low4 + 1); ti += n_thread_up) {
+    const int32_t lb = ti / (n_low4 + 1);
+    const int32_t tt = ti - (n_low4 + 1) * lb;
     const bool lower = lb < B && tt < n_low4;
     const bool injector = !H && lb < B && tt == n_low4;
     if (lower || injector) {
@@ -2551,6 +2678,7 @@ template <int B, bool H> __device__ __forceinline__ void pair_common(const pair_
             reinterpret_cast<float4 *>(pp.p[0].u.inject)[lb] = inj;
             reinterpret_cast<float4 *>(pp.p[1].u.inject)[lb] = inj;
         }
+    }
     }
 }
 
@@ -2855,6 +2983,12 @@ template <bool H> bool launch_pair_rows(int32_t rows, const pair_params & p, cud
             return launch_pair<4, H>(p, st);
         case 5:
             return launch_pair<5, H>(p, st);
+        case 6:
+            return launch_pair<6, H>(p, st);
+        case 7:
+            return launch_pair<7, H>(p, st);
+        case 8:
+            return launch_pair<8, H>(p, st);
         default:
             return false;
     }
@@ -2962,6 +3096,12 @@ bool prepare2() {
                    cudaSuccess;
     ok = ok && cudaFuncSetAttribute(hc_up2_kernel<5, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, up2_smem) ==
                    cudaSuccess;
+    ok = ok && cudaFuncSetAttribute(hc_up2_kernel<6, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, up2_smem) ==
+                   cudaSuccess;
+    ok = ok && cudaFuncSetAttribute(hc_up2_kernel<7, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, up2_smem) ==
+                   cudaSuccess;
+    ok = ok && cudaFuncSetAttribute(hc_up2_kernel<8, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, up2_smem) ==
+                   cudaSuccess;
     return ok;
 }
 
@@ -2976,6 +3116,9 @@ bool down2(int32_t rows, const down2_args & a, void * stream) {
         case 3: return launch_down2<3, false>(a, st);
         case 4: return launch_down2<4, false>(a, st);
         case 5: return launch_down2<5, false>(a, st); // SP2
+        case 6: return launch_down2<6, false>(a, st);
+        case 7: return launch_down2<7, false>(a, st);
+        case 8: return launch_down2<8, false>(a, st);
         default: return false;
     }
 }
@@ -2991,6 +3134,9 @@ bool up2(up_arm arm, int32_t rows, const up2_args & a, void * stream) {
         case 3: return launch_up2<3>(arm, a, st);
         case 4: return launch_up2<4>(arm, a, st);
         case 5: return launch_up2<5>(arm, a, st); // SP2
+        case 6: return launch_up2<6>(arm, a, st);
+        case 7: return launch_up2<7>(arm, a, st);
+        case 8: return launch_up2<8>(arm, a, st);
         default: return false;
     }
 }
@@ -3006,6 +3152,9 @@ bool head_down2(int32_t rows, const down2_args & a, void * stream) {
         case 3: return launch_down2<3, true>(a, st);
         case 4: return launch_down2<4, true>(a, st);
         case 5: return launch_down2<5, true>(a, st); // SP2
+        case 6: return launch_down2<6, true>(a, st);
+        case 7: return launch_down2<7, true>(a, st);
+        case 8: return launch_down2<8, true>(a, st);
         default: return false;
     }
 }
@@ -3021,6 +3170,9 @@ bool head_up2(int32_t rows, const up2_args & a, void * stream) {
         case 3: return launch_head_up2<3>(a, st);
         case 4: return launch_head_up2<4>(a, st);
         case 5: return launch_head_up2<5>(a, st); // SP2
+        case 6: return launch_head_up2<6>(a, st);
+        case 7: return launch_head_up2<7>(a, st);
+        case 8: return launch_head_up2<8>(a, st);
         default: return false;
     }
 }
@@ -3036,6 +3188,9 @@ bool down2_q8(int32_t rows, const down2_q8_args & a, void * stream) {
         case 3: return launch_down2_q8<3, false>(a, st);
         case 4: return launch_down2_q8<4, false>(a, st);
         case 5: return launch_down2_q8<5, false>(a, st); // SP2
+        case 6: return launch_down2_q8<6, false>(a, st);
+        case 7: return launch_down2_q8<7, false>(a, st);
+        case 8: return launch_down2_q8<8, false>(a, st);
         default: return false;
     }
 }
@@ -3056,6 +3211,12 @@ bool down2_q8_mix(int32_t rows, const down2_q8_args & a, void * stream) {
             return launch_down2_mix<4>(a, st);
         case 5:
             return launch_down2_mix<5>(a, st);
+        case 6:
+            return launch_down2_mix<6>(a, st);
+        case 7:
+            return launch_down2_mix<7>(a, st);
+        case 8:
+            return launch_down2_mix<8>(a, st);
         default:
             return false;
     }
@@ -3072,6 +3233,9 @@ bool up2_q8(int32_t rows, const up2_q8_args & a, void * stream) {
         case 3: return launch_up2_q8<3, false>(a, st);
         case 4: return launch_up2_q8<4, false>(a, st);
         case 5: return launch_up2_q8<5, false>(a, st); // SP2
+        case 6: return launch_up2_q8<6, false>(a, st);
+        case 7: return launch_up2_q8<7, false>(a, st);
+        case 8: return launch_up2_q8<8, false>(a, st);
         default: return false;
     }
 }
@@ -3118,7 +3282,7 @@ template <int B> struct up2_lanes_k {
 };
 
 bool lanes_rows_ok(int32_t lanes, int32_t rows, const void * a, const void * stream) {
-    return a != nullptr && lanes >= 2 && lanes <= fn::xchg::max_lanes && rows >= 2 && rows <= max_rows &&
+    return a != nullptr && lanes >= 2 && lanes <= fn::xchg::max_lanes && rows >= 2 && rows <= fn::xchg::joint_max_rows &&
            stream != nullptr;
 }
 
@@ -3172,7 +3336,7 @@ bool up2_q8_lanes(int32_t lanes, int32_t rows, const up2_q8_args * a, void * str
 }
 
 bool head_down2_q8_lanes(int32_t lanes, int32_t rows, const down2_q8_args * a, void * stream) {
-    if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > max_rows || stream == nullptr) {
+    if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > fn::xchg::joint_max_rows || stream == nullptr) {
         return false;
     }
     down2_q8_lanes_args p = {};
@@ -3202,7 +3366,7 @@ bool head_down2_q8_lanes(int32_t lanes, int32_t rows, const down2_q8_args * a, v
 }
 
 bool head_up2_q8_lanes(int32_t lanes, int32_t rows, const up2_q8_args * a, void * stream) {
-    if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > max_rows || stream == nullptr) {
+    if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > fn::xchg::joint_max_rows || stream == nullptr) {
         return false;
     }
     up2_q8_lanes_args p = {};
@@ -3247,6 +3411,9 @@ bool head_down2_q8(int32_t rows, const down2_q8_args & a, void * stream) {
         case 3: return launch_down2_q8<3, true>(a, st);
         case 4: return launch_down2_q8<4, true>(a, st);
         case 5: return launch_down2_q8<5, true>(a, st); // SP2
+        case 6: return launch_down2_q8<6, true>(a, st);
+        case 7: return launch_down2_q8<7, true>(a, st);
+        case 8: return launch_down2_q8<8, true>(a, st);
         default: return false;
     }
 }
@@ -3262,6 +3429,9 @@ bool head_up2_q8(int32_t rows, const up2_q8_args & a, void * stream) {
         case 3: return launch_up2_q8<3, true>(a, st);
         case 4: return launch_up2_q8<4, true>(a, st);
         case 5: return launch_up2_q8<5, true>(a, st); // SP2
+        case 6: return launch_up2_q8<6, true>(a, st);
+        case 7: return launch_up2_q8<7, true>(a, st);
+        case 8: return launch_up2_q8<8, true>(a, st);
         default: return false;
     }
 }
@@ -3324,6 +3494,12 @@ bool sub(int32_t rows, int32_t mode, const sub_args & a, void * stream) {
             return launch_sub<4, false>(p, mode, st);
         case 5:
             return launch_sub<5, false>(p, mode, st); // SP2
+        case 6:
+            return launch_sub<6, false>(p, mode, st);
+        case 7:
+            return launch_sub<7, false>(p, mode, st);
+        case 8:
+            return launch_sub<8, false>(p, mode, st);
         default:
             return false;
     }
@@ -3347,6 +3523,12 @@ bool head_sub(int32_t rows, int32_t mode, const sub_args & a, void * stream) {
             return launch_sub<4, true>(p, mode, st);
         case 5:
             return launch_sub<5, true>(p, mode, st); // SP2
+        case 6:
+            return launch_sub<6, true>(p, mode, st);
+        case 7:
+            return launch_sub<7, true>(p, mode, st);
+        case 8:
+            return launch_sub<8, true>(p, mode, st);
         default:
             return false;
     }
@@ -3355,7 +3537,7 @@ bool head_sub(int32_t rows, int32_t mode, const sub_args & a, void * stream) {
 // FMU2: every lane valid as sub's (head_sub's) at rows (FMS13: 2 .. max_rows), one card, distinct X-HC and X-HMIX
 // slots (each lane its own ring), and no lane's reset a slot another lane writes
 bool sub_joint_ok(int32_t lanes, int32_t rows, int32_t mode, const sub_args * a, const void * stream, bool head) {
-    if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > max_rows) {
+    if (a == nullptr || lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > fn::xchg::joint_max_rows) {
         return false;
     }
     for (int32_t k = 0; k < lanes; ++k) {
@@ -3426,7 +3608,7 @@ bool launch_sub_joint_u(int32_t rows, int32_t mode, const sub_args * a, cudaStre
         case 4:
             return launch_sub_joint_ur<U, 4, H, Q>(mode, a, stream);
         case 5:
-            return launch_sub_joint_ur<U, max_rows, H, Q>(mode, a, stream);
+            return launch_sub_joint_ur<U, fn::xchg::joint_max_rows, H, Q>(mode, a, stream);
         default:
             return false;
     }

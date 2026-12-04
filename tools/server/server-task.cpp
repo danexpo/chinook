@@ -1672,11 +1672,14 @@ std::string server_task_result_metrics::to_metrics() {
     }
 
     // J12 (adaptive depth): telemetry emitted once adaptive depth actually ran
-    if (metrics.fnfl_adaptive_d_hist[1] + metrics.fnfl_adaptive_d_hist[2] + metrics.fnfl_adaptive_d_hist[3] +
-        metrics.fnfl_adaptive_d_hist[4] > 0) {
+    uint64_t adapt_d_tot = 0;
+    for (int d = 1; d <= 7; d++) {
+        adapt_d_tot += metrics.fnfl_adaptive_d_hist[d];
+    }
+    if (adapt_d_tot > 0) {
         prometheus << "# HELP llamacpp:fnfl_adaptive_d_hist FNFL speculative steps run per spec_d actually used\n"
                    << "# TYPE llamacpp:fnfl_adaptive_d_hist counter\n";
-        for (int d = 1; d <= 4; d++) {
+        for (int d = 1; d <= 7; d++) {
             prometheus << "llamacpp:fnfl_adaptive_d_hist{d=\"" << d << "\"} "
                        << metrics.fnfl_adaptive_d_hist[d] << "\n";
         }

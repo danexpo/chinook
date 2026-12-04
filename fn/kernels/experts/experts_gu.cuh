@@ -1589,6 +1589,21 @@ template <fmt F, dfmt FG, dfmt FU> bool gate_up_rows(int32_t rows, const gate_up
                 return launch_gate_up<F, FG, FU, 5>(a, st);
             }
             return false;
+        case 6:
+            if constexpr (F != fmt::q8_0 && F != fmt::q2_0 && gu_smem_bytes<F, FG, FU, 6>() <= 96 * 1024) {
+                return launch_gate_up<F, FG, FU, 6>(a, st);
+            }
+            return false;
+        case 7:
+            if constexpr (F != fmt::q8_0 && F != fmt::q2_0 && gu_smem_bytes<F, FG, FU, 7>() <= 96 * 1024) {
+                return launch_gate_up<F, FG, FU, 7>(a, st);
+            }
+            return false;
+        case 8:
+            if constexpr (F != fmt::q8_0 && F != fmt::q2_0 && gu_smem_bytes<F, FG, FU, 8>() <= 96 * 1024) {
+                return launch_gate_up<F, FG, FU, 8>(a, st);
+            }
+            return false;
         default:
             return false;
     }
@@ -1725,6 +1740,21 @@ bool gate_up_body(fmt f, dfmt fg, dfmt fu, int32_t rows, const gate_up_args & a,
             return launch_gate_up_u<4, FAM>(u, st);
         case 5:
             return launch_gate_up_u<5, FAM>(u, st);
+        case 6:
+            if constexpr (gu_u_smem_bytes<6, FAM>() <= 96 * 1024) {
+                return launch_gate_up_u<6, FAM>(u, st);
+            }
+            return false;
+        case 7:
+            if constexpr (gu_u_smem_bytes<7, FAM>() <= 96 * 1024) {
+                return launch_gate_up_u<7, FAM>(u, st);
+            }
+            return false;
+        case 8:
+            if constexpr (gu_u_smem_bytes<8, FAM>() <= 96 * 1024) {
+                return launch_gate_up_u<8, FAM>(u, st);
+            }
+            return false;
         default:
             return false;
     }

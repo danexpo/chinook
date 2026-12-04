@@ -213,7 +213,7 @@ struct fnfl_model_meta {
 // one step's result: the 1-5 accepted tokens (SP2), and whether the slot's generation ended (an end-of-generation
 // token)
 struct fnfl_step_result {
-    int32_t tokens[5] = {};
+    int32_t tokens[8] = {};
     int32_t n_tokens = 0;
     bool end = false;
     // J11-M (draft telemetry): step's draft proposals and accepted count (speculative steps; 0 otherwise).
@@ -224,10 +224,10 @@ struct fnfl_step_result {
     // GLFL16 thinking budget: the reasoning tokens tokens[i] added to the request's count (think_add[i]; 0 when the
     // request named no reasoning sequences) and whether the budget forced it (bit i of think_forced: a token of the
     // message, of the forced close's lead, of the closing sequence or of the forced close's tail)
-    int32_t think_add[5] = {};
+    int32_t think_add[8] = {};
     uint32_t think_forced = 0;
     // IFR1 R3: the reasoning tokens tokens[i] added past the budget to finish a UTF-8 character (not counted in it)
-    int32_t think_extra[5] = {};
+    int32_t think_extra[8] = {};
 };
 
 // IFR1 R3: a token's entry in fnfl_sampling::think_utf8 from its bytes (as the shell renders it); 0 for whole UTF-8

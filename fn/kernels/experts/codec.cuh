@@ -537,7 +537,7 @@ template <> struct gu_codec<fmt::q8_0> {
     static constexpr int64_t T = int64_t(gu_threads) * block_bytes, aux8_off = int64_t(chunks) * gu_threads * 16,
                              sc8_off = aux8_off, d_off = sc8_off;
     static constexpr bool    split = false, sgn = false, int_rows = true, code_sums = false, b4_two_copies = false;
-    static constexpr int32_t max_b  = 5;        // Qwen4 target + draft FFN runs B <= 5
+    static constexpr int32_t max_b  = 8;        // Qwen4 target FFN runs B <= 8
     static constexpr int32_t body_b = 1;        // Q8_0 family body: lone (map 3) and lanes (B = 2-5)
     using row                       = row_dec;  // unused: int_rows
 

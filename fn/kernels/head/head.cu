@@ -21,7 +21,7 @@ constexpr int32_t n_block = 72;   // one per SM
 constexpr int32_t n_thread = 448; // 14 warps: at n = 124,160 a block's 432 float4s of a row are one load a lane
 constexpr int32_t n_warp = n_thread / 32;
 constexpr int32_t work_counter_at = max_rows * 8; // bytes: max_rows U64 bests, then the arrival counter
-constexpr size_t work_size = 64;
+constexpr size_t work_size = 128;
 
 static_assert(n_block * n_thread >= n_vocab_card / 4, "the model's shard: one float4 a lane a row");
 static_assert(2 * n_vocab_card == n_vocab && n_vocab_card % 8 == 0, "the vocabulary splits in two 8-row tiled halves");
@@ -352,6 +352,12 @@ bool greedy_reduce(int32_t rows, const reduce_args & a, void * stream) {
             return launch_reduce<4>(a, st);
         case 5:
             return launch_reduce<5>(a, st); // SP2
+        case 6:
+            return launch_reduce<6>(a, st);
+        case 7:
+            return launch_reduce<7>(a, st);
+        case 8:
+            return launch_reduce<8>(a, st);
         default:
             return false;
     }

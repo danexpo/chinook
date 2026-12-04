@@ -67,7 +67,7 @@ constexpr int32_t n_inject = 4;   // injection rows
 constexpr int32_t n_rows_down = n_down + n_inject;
 constexpr int32_t n_mom = 4 + 4 * n_down + 4 * n_inject; // 1,300 F32 a row
 constexpr int32_t n_mom_head = 4 + 4 * n_down;           // head mode: 1,284 F32 a row (no injection)
-constexpr int32_t max_rows = 5;     // SP2: the five-row verification pass
+constexpr int32_t max_rows = 8;     // DF2: up to 8-row verification pass
 constexpr int32_t hc1_max_rows = 4; // HC1's down, up and variants
 
 constexpr int64_t w_down_elems = int64_t(4) * n_rows_down * n_own; // 1,658,880 BF16

@@ -199,36 +199,37 @@ __device__ __forceinline__ uint32_t poll_masked(const uint4 * const (&p)[N], uin
 // not null) this card's own copy. Every lane of the warp calls it with the same at and n.
 __device__ __forceinline__ void put_words(uint32_t * local, uint32_t * peer, int32_t at, int32_t n,
                                           const uint32_t * img) {
-    const int32_t q = threadIdx.x % 32;
     const int32_t off = at & 3;
-    const int32_t lo = max(4 * q, off) - 4 * q; // the run's words in group q: lo .. hi-1
-    const int32_t hi = min(4 * q + 4, off + n) - 4 * q;
-    if (lo >= hi) {
-        return;
-    }
-    const int32_t g0 = at - off + 4 * q; // the group's first word
-    const int32_t i0 = 4 * q - off;      // img index of the group's first word
-    if (lo == 0 && hi == 4) {
-        const uint4 w = make_uint4(img[i0], img[i0 + 1], img[i0 + 2], img[i0 + 3]);
-        *reinterpret_cast<uint4 *>(peer + g0) = w; // 16-byte aligned: g0 % 4 == 0 and the payload is aligned
-        if (local != nullptr) {
-            *reinterpret_cast<uint4 *>(local + g0) = w;
+    for (int32_t q = threadIdx.x % 32; 4 * q < off + n; q += 32) {
+        const int32_t lo = max(4 * q, off) - 4 * q; // the run's words in group q: lo .. hi-1
+        const int32_t hi = min(4 * q + 4, off + n) - 4 * q;
+        if (lo >= hi) {
+            continue;
         }
-    } else if (hi - lo == 2 && (lo & 1) == 0) {
-        // 8-byte aligned (g0 + lo is even): one plain (weak) 8-byte store, as the uint4 one; a C++ uint2 store
-        // was split into two words
-        const uint32_t w0 = img[i0 + lo];
-        const uint32_t w1 = img[i0 + lo + 1];
-        asm volatile("st.global.v2.u32 [%0], {%1, %2};" ::"l"(peer + g0 + lo), "r"(w0), "r"(w1) : "memory");
-        if (local != nullptr) {
-            asm volatile("st.global.v2.u32 [%0], {%1, %2};" ::"l"(local + g0 + lo), "r"(w0), "r"(w1) : "memory");
-        }
-    } else { // a lone word or three: rolled, as the joint X-HC runs are even and never reach it
-#pragma unroll 1
-        for (int32_t i = lo; i < hi; ++i) {
-            peer[g0 + i] = img[i0 + i];
+        const int32_t g0 = at - off + 4 * q; // the group's first word
+        const int32_t i0 = 4 * q - off;      // img index of the group's first word
+        if (lo == 0 && hi == 4) {
+            const uint4 w = make_uint4(img[i0], img[i0 + 1], img[i0 + 2], img[i0 + 3]);
+            *reinterpret_cast<uint4 *>(peer + g0) = w; // 16-byte aligned: g0 % 4 == 0 and the payload is aligned
             if (local != nullptr) {
-                local[g0 + i] = img[i0 + i];
+                *reinterpret_cast<uint4 *>(local + g0) = w;
+            }
+        } else if (hi - lo == 2 && (lo & 1) == 0) {
+            // 8-byte aligned (g0 + lo is even): one plain (weak) 8-byte store, as the uint4 one; a C++ uint2 store
+            // was split into two words
+            const uint32_t w0 = img[i0 + lo];
+            const uint32_t w1 = img[i0 + lo + 1];
+            asm volatile("st.global.v2.u32 [%0], {%1, %2};" ::"l"(peer + g0 + lo), "r"(w0), "r"(w1) : "memory");
+            if (local != nullptr) {
+                asm volatile("st.global.v2.u32 [%0], {%1, %2};" ::"l"(local + g0 + lo), "r"(w0), "r"(w1) : "memory");
+            }
+        } else { // a lone word or three: rolled, as the joint X-HC runs are even and never reach it
+#pragma unroll 1
+            for (int32_t i = lo; i < hi; ++i) {
+                peer[g0 + i] = img[i0 + i];
+                if (local != nullptr) {
+                    local[g0 + i] = img[i0 + i];
+                }
             }
         }
     }

@@ -132,7 +132,8 @@ enum class msg : int32_t {
 };
 constexpr int32_t n_msg = 14;
 constexpr int32_t n_slot = 3; // slots of every message but the sampler's (theirs: slots_of)
-constexpr int32_t max_rows = 5; // SP2: the five-row verification pass
+constexpr int32_t max_rows = 8; // DF2: up to 8-row verification pass (1 anchor + 7 proposals)
+constexpr int32_t joint_max_rows = 5; // FMU2/FMS13: per-lane row stride/cap in joint multi-slot rounds
 constexpr int32_t words_hc = 1044;   // F32 words a row
 // HC4: an X-HC slot holds the peer's moments (max_rows rows, from word 0) and then this card's own (max_rows rows from
 // hc_own_at), which HC's fused sublayer launch (fn::hc::sub) writes and polls in the same grid
@@ -165,7 +166,7 @@ constexpr int32_t words_greedy = 2;  // T-GREEDY: (value, ID) a row, rows packed
 constexpr int32_t words_draft = 5128; // X-DRAFT-IN: 6,400 F32 values and 5 sums of squares a row, padded with 3 zeros
 // SM1: T-GREEDY's decision hash: four words after the rows (SP2: words 12 .. 15, after five rows of two words), the
 // slot 16 words
-constexpr int32_t greedy_hash_at = 12;
+constexpr int32_t greedy_hash_at = 16;
 // SM1: the sampler's messages (fn/kernels/samp: samp.cu states each layout). A header of 4 words (the decision
 // record: round and hash, 31 bits each) leads samp_a and samp_c.
 constexpr int32_t samp_hdr_words = 4;
@@ -177,7 +178,7 @@ constexpr int32_t samp_x_words = 4;
 // X-SELECT: QA1b's selected-block body (fn::qsa's layout) of up to max_rows rows. A row's body is at most 517 words
 // (fn::qsa::max_row_words: 2 counts, 512 block IDs, 3 tail cells); the message adds 8 header words.
 constexpr int32_t select_row_words = 517;
-constexpr int32_t select_header_words = 8;
+constexpr int32_t select_header_words = 12;
 constexpr int32_t select_words(int32_t body_words) {
     return select_header_words + (body_words + 3) / 4 * 4;
 }
@@ -200,7 +201,7 @@ struct hmix_layout {
     static constexpr int32_t slot_words = f32_words + code_words + scale_words;
     static constexpr int32_t half_payload_bytes = words_hmix * 4 + words_hmix + words_hmix / 32 * 8; // 6,720 a row
 };
-static_assert(hmix_layout::slot_words == 13440 && hmix_layout::code_at % 4 == 0 && hmix_layout::scale_at % 4 == 0,
+static_assert(hmix_layout::slot_words == max_rows * 2688 && hmix_layout::code_at % 4 == 0 && hmix_layout::scale_at % 4 == 0,
               "X-HMIX's regions stay 16-byte aligned");
 
 // Poll errors use the low 16 bits, with 8 and 9 reserved for PX1's prototype in its separate word; kernel data errors
@@ -299,7 +300,7 @@ constexpr int32_t slot_words(msg m) {
     return m == msg::select   ? select_words(max_rows * select_row_words)
            : m == msg::hc     ? 2 * hc_own_at
            : m == msg::hmix   ? hmix_layout::slot_words
-           : m == msg::greedy ? 16
+           : m == msg::greedy ? 20
            : m == msg::samp_a ? samp_hdr_words + max_rows * samp_a_row_words
            : m == msg::samp_b ? max_rows * samp_b_row_words
            : m == msg::samp_c ? samp_hdr_words + max_rows * samp_c_row_words
@@ -319,7 +320,7 @@ static_assert(words_hc % 4 == 0 && words_hmix % 4 == 0 && words_half % 4 == 0 &&
                   words_ple % 4 == 0 && slot_words(msg::select) % 4 == 0 && slot_words(msg::greedy) % 4 == 0 &&
                   words_greedy == 2 && slot_words(msg::samp_a) % 4 == 0 && slot_words(msg::samp_b) % 4 == 0 &&
                   slot_words(msg::samp_c) % 4 == 0 && slot_words(msg::samp_d) % 4 == 0 &&
-                  slot_words(msg::samp_x) % 4 == 0 && greedy_hash_at + 4 <= 16 && 2 * max_rows <= greedy_hash_at &&
+                  slot_words(msg::samp_x) % 4 == 0 && greedy_hash_at + 4 <= slot_words(msg::greedy) && 2 * max_rows <= greedy_hash_at &&
                   words_draft % 4 == 0,
               "rows and slots stay 16-byte aligned (T-GREEDY: 8-byte rows in a 16-byte aligned slot)");
 
@@ -400,7 +401,7 @@ bool land_hmix(int32_t rows, int32_t peer_half, float * host, float * slot, uint
 // protocol and slot rule unchanged). Error words: one a lane ring (its pieces') and the joint word (X-A, X-F); a joint
 // round's commit on every lane checks its lane's word and the joint word, so a joint error fails every lane's round.
 constexpr int32_t max_lanes = 4;
-constexpr int32_t joint_rows = max_lanes * max_rows;
+constexpr int32_t joint_rows = max_lanes * joint_max_rows;
 
 class joint_rings {
   public:

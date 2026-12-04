@@ -58,7 +58,7 @@
 
 namespace fn::head {
 
-constexpr int32_t max_rows = 5; // SP2: the five-row verification pass
+constexpr int32_t max_rows = 8; // DF2: the five-row verification pass
 constexpr int32_t n_vocab = 248320;      // output.weight rows
 constexpr int32_t n_vocab_card = 124160; // a card's shard
 constexpr int32_t k_in = 2048;           // the mixed row

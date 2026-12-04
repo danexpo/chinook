@@ -51,8 +51,8 @@ enum class run_status : int32_t {
     no_context, // MU1: the KV pool cannot hold the slot's next cells (every other slot active)
 };
 
-constexpr int32_t max_step_tokens = 5; // SP2: the sampled token and up to four accepted drafts
-constexpr int32_t max_spec_d = 4;      // SP2: the most drafts a speculative step proposes (fn::model::draft_max_steps)
+constexpr int32_t max_step_tokens = 8; // DF2: the sampled token and up to seven accepted drafts
+constexpr int32_t max_spec_d = 7;      // DF2: the most drafts a speculative step proposes (MTP <= 4, DFlash2 <= 7)
 constexpr int32_t spec_d_default = 2;  // SP2: the serving default
 
 // one step as the host saw it
@@ -61,8 +61,8 @@ struct step_info {
     int64_t n_before = 0;
     int32_t d = 0, a = 0; // the verify round's drafts and accepted drafts (before an end-of-generation cut)
     int32_t n_out = 0;    // the tokens returned (after the cut)
-    int32_t prop[max_spec_d] = {-1, -1, -1, -1};
-    int32_t out[max_step_tokens] = {-1, -1, -1, -1, -1};
+    int32_t prop[max_spec_d] = {-1, -1, -1, -1, -1, -1, -1};
+    int32_t out[max_step_tokens] = {-1, -1, -1, -1, -1, -1, -1, -1};
     bool end = false;  // out[n_out - 1] is an end-of-generation token
     bool cut = false;  // the verify round's tokens were cut back to an end-of-generation token
     int32_t waits = 0; // host waits: rounds, and the cut's synchronous write

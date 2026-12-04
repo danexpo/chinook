@@ -34,7 +34,7 @@ constexpr int32_t ple_input = ple_heads * ple_head_dim;              // 2,048 = 
 constexpr int32_t ple_conv_kernel = 4;
 constexpr int32_t ple_layer = 1;
 constexpr int32_t ple_eos = 248044; // FC-K: ple.eos_token_id (not the tokenizer's 248,046)
-constexpr int32_t ple_max_rows = 5; // SP2: fn::ple::max_rows
+constexpr int32_t ple_max_rows = 8; // DF2: fn::ple::max_rows
 
 struct ple_params {
     int32_t eos = -1;

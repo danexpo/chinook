@@ -91,13 +91,13 @@ namespace fn::experts {
 enum class fmt : int32_t { iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, q2_0, iq4_nl, q8_0, q4_k, q5_k, q5_1 };
 
 constexpr int32_t n_ff_card = 256; // channels a card owns per expert
-constexpr int32_t max_rows = 5;     // SP2: the five-row verification pass
-constexpr int32_t max_slots = 40;   // routed (expert, row) pairs at B = 5 (8 x 5)
-constexpr int32_t glu_slots = max_slots + max_rows; // and the shared expert's rows (45)
-// SP2: the routing layout (the meta struct, the unit order, the down kernel's staging) a launch of B rows uses: its
-// capacity, 4 for B <= 4 (the layout and code those launches had before SP2) and 5 for B = 5
+constexpr int32_t max_rows = 8;     // DF2: up to 8-row verification pass
+constexpr int32_t max_slots = 64;   // routed (expert, row) pairs at B = 8 (8 x 8)
+constexpr int32_t glu_slots = max_slots + max_rows; // and the shared expert's rows (72)
+// SP2/DF2: the routing layout (the meta struct, the unit order, the down kernel's staging) a launch of B rows uses: its
+// capacity, 4 for B <= 4 (the layout and code those launches had before SP2) and B for B = 5..8
 FN_EXPERTS_HD constexpr int32_t cap_of(int32_t rows) {
-    return rows <= 4 ? 4 : 5;
+    return rows <= 4 ? 4 : rows;
 }
 
 // The decode buffers of one card at max_rows, each 256-byte aligned (R1's reservation), in this order: x codes
@@ -107,7 +107,7 @@ constexpr int32_t n_ws = 9;
 // XB2: the launch's routing meta (experts_meta.cuh): the distinct experts, their rows and slots, then the units'
 // order. XB3: gate_up builds it in every block (as 71b92a9's build_meta), block 0 writes the struct here and each block
 // its own ranks of the order; down reads the struct at entry instead of building it
-constexpr int32_t meta_bytes = 1312; // SP2: the capacity-5 region (656 + 2*328 = 1,312 bytes, 16-aligned)
+constexpr int32_t meta_bytes = 2080; // DF2: the capacity-8 region (1040 + 2*520 = 2,080 bytes, 16-aligned)
 // the region's I32 words as a host reads them: n_u, n_slots, bad (0 or 1), e[S] (u < n_u), mask[S] (rows of u, bit
 // b; 0 from n_u on), slot_base[S] (u < n_u), u_of[S] (entry p = 8 b + k < 8 B), S = 8 cap_of(B) slots; other words
 // are unspecified. meta_w_*: capacity 4 (B <= 4); meta_view_of gives either capacity's.
@@ -119,7 +119,7 @@ constexpr int32_t unit_groups = n_ff_card / 32;           // gate/up units of an
 constexpr int32_t order_shared = 32 * unit_groups;        // 256
 constexpr int32_t max_units = order_shared + unit_groups; // 264
 FN_EXPERTS_HD constexpr int32_t meta_order_of(int32_t cap) {
-    return cap <= 4 ? 528 : 656;
+    return 16 + 128 * (cap <= 4 ? 4 : cap);
 }
 FN_EXPERTS_HD constexpr int32_t order_shared_of(int32_t cap) {
     return 8 * cap * unit_groups; // 256, 320
@@ -128,7 +128,7 @@ FN_EXPERTS_HD constexpr int32_t max_units_of(int32_t cap) {
     return order_shared_of(cap) + unit_groups; // 264, 328
 }
 static_assert(meta_order_of(4) + 2 * max_units_of(4) <= meta_bytes &&
-                  meta_order_of(5) + 2 * max_units_of(5) <= meta_bytes,
+                  meta_order_of(8) + 2 * max_units_of(8) <= meta_bytes,
               "the order fits the region");
 // SP2: the region's words at a launch of B rows (host form of experts_meta.cuh's meta_c<cap_of(B)>)
 struct meta_view {

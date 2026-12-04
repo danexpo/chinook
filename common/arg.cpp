@@ -4418,8 +4418,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--fnfl-spec-d"}, "N",
         "FNFL: the MTP drafts a speculative step proposes, 1..4 (default: 2)",
         [](common_params & params, int value) {
-            if (value < 1 || value > 4) {
-                throw std::invalid_argument("--fnfl-spec-d is 1..4");
+            if (value < 1 || value > 7) {
+                throw std::invalid_argument("--fnfl-spec-d is 1..7");
             }
             params.fnfl.spec_d = value;
         }

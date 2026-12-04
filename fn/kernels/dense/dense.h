@@ -85,7 +85,7 @@ enum class fmt : int32_t { q4_k, q5_k, q6_k, iq4_xs, iq3_s, q8_0, iq4_nl, q2_0, 
 constexpr fmt fmt_q8_0f = static_cast<fmt>(int32_t(fmt::f32) + 1);  // TTTS3: Q8_0 rows as stored (dense.cu)
 enum class epi : int32_t { f32, glu_gate, glu_up, conv_silu };
 
-constexpr int32_t max_rows = 5; // SP2: the five-row verification pass
+constexpr int32_t max_rows = 8; // DF2: up to 8-row verification pass
 constexpr int32_t max_mats = 6;
 constexpr int32_t max_k = 5120;        // the draft's eh_proj (DR1); the target's largest K is 3,072
 constexpr int32_t max_split = 12;      // K parts of a split: the target's most steps, so a sum of parts stays 12 loads
@@ -228,7 +228,7 @@ bool product_gated(int32_t rows, const product_args & a, const int32_t * gate, i
 // off every output of lane u is bitwise product(R, ...) on lane u's rows. Inside the kernel the U R rows are packed
 // (row b = R u + i), and the forms are keyed on U R: the integer step at up to 10 rows, FP16 (dense_f16) at 12 or more,
 // BF16's shared wide form at up to 15 and its per-lane form above.
-constexpr int32_t lane_rows = max_rows;
+constexpr int32_t lane_rows = 5; // FMU2/FMS13: per-lane row stride/cap in joint multi-slot rounds
 constexpr int32_t max_lanes = 4;
 constexpr int32_t max_joint_rows = lane_rows * max_lanes;
 constexpr int32_t max_lane_mats = 2; // matrices with lane outputs (joint_args::out)

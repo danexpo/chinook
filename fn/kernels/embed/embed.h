@@ -36,7 +36,7 @@ constexpr int32_t n_stream = 4;      // HC streams
 constexpr int32_t n_super = 4;       // IQ3_S superblocks of a card's row
 constexpr int32_t super_bytes = 110; // block_iq3_s
 constexpr int32_t row_bytes = n_super * super_bytes;
-constexpr int32_t max_rows = 5; // SP2
+constexpr int32_t max_rows = 8; // DF2
 constexpr uint32_t err_token = fn::xchg::err_token; // an ID outside [0, V) reached the kernel
 
 struct args {

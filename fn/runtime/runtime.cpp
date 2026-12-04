@@ -113,7 +113,7 @@ bool step(target & t, int32_t budget, int32_t d_max, const std::vector<int32_t> 
         return fail(err, "step: no token budget left");
     }
     if (d_max < 1 || d_max > max_spec_d) {
-        return fail(err, "step: d " + std::to_string(d_max) + " outside 1 .. 4 (SP2)");
+        return fail(err, "step: d " + std::to_string(d_max) + " outside 1 .. " + std::to_string(max_spec_d));
     }
     round_result r;
     if (t.slot().u == 0) {
@@ -225,13 +225,14 @@ int32_t lookup_propose(const std::vector<int32_t> & tok, int32_t m, int32_t max_
 bool step_propose(target & t, int32_t budget, int32_t d_max, std::chrono::steady_clock::time_point t0, step_info & s,
                   std::string & err, const after_draft_fn * after_draft, bool lookup) {
     round_result r;
-    const int32_t d = std::min(d_max, budget - 1);
+    const int32_t cap_d = t.dflash2_on() ? max_spec_d : model::draft_max_steps;
+    const int32_t d = std::min(std::min(d_max, cap_d), budget - 1);
     const int32_t m = lookup ? lookup_min_match() : 0;
     const fn::samp::options & so = t.sampling();
     const bool greedy = !(so.temp > 0.0f);
     if (m > 0 && after_draft == nullptr && (greedy || (so.top_k >= 1 && so.top_k <= fn::samp::max_k))) {
         int32_t prop[max_spec_d];
-        const int32_t n = lookup_propose(t.slot().tok, m, std::min(max_spec_d, budget - 1), prop);
+        const int32_t n = lookup_propose(t.slot().tok, m, std::min(cap_d, budget - 1), prop);
         if (n >= std::min(lookup_min_props(), budget - 1)) {
             for (int32_t j = 0; j < n && !greedy; ++j) {
                 if (!write_point_q(t, j, prop[j], err)) {
@@ -498,7 +499,8 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         adaptive_cascade unused_c;
         fnfl_arm_adaptive(s_[size_t(i)].adapt_d, unused_c, c_.adaptive_d, c_.adaptive_window,
                           c_.adaptive_cooldown, c_.adaptive_margin, false,
-                          df2_ != nullptr ? adaptive_depth::k_delta_ms_dflash2 : adaptive_depth::k_delta_ms_qwen4);
+                          df2_ != nullptr ? adaptive_depth::k_delta_ms_dflash2 : adaptive_depth::k_delta_ms_qwen4,
+                          df2_ != nullptr ? max_spec_d : model::draft_max_steps);
     }
     target * const t0 = s_[0].t.get();
     if (df2_ != nullptr && !t0->init_dflash2_mask(err)) {
@@ -716,16 +718,18 @@ void engine::finish(slot_rt & x, const char * ended) {
         if (adapt_spec > 0) {
             fprintf(stderr,
                     "FNFL adaptive: policy window %d, cooldown %d, margin %d per-mille; d used, speculative "
-                    "steps 1:%lld 2:%lld 3:%lld 4:%lld; policy changes: spec_d %lld\n",
+                    "steps 1:%lld 2:%lld 3:%lld 4:%lld 5:%lld 6:%lld 7:%lld; policy changes: spec_d %lld\n",
                     c_.adaptive_window, c_.adaptive_cooldown, c_.adaptive_margin,
                     static_cast<long long>(x.adapt_d.d_used[1]), static_cast<long long>(x.adapt_d.d_used[2]),
                     static_cast<long long>(x.adapt_d.d_used[3]), static_cast<long long>(x.adapt_d.d_used[4]),
+                    static_cast<long long>(x.adapt_d.d_used[5]), static_cast<long long>(x.adapt_d.d_used[6]),
+                    static_cast<long long>(x.adapt_d.d_used[7]),
                     static_cast<long long>(x.adapt_d.changes));
             fflush(stderr);
         }
     }
     x.adapt_d.changes = 0;
-    for (int32_t j = 1; j <= 4; ++j) {
+    for (int32_t j = 1; j <= max_spec_d; ++j) {
         x.adapt_d.d_used[j] = 0;
     }
     request_summary s;
@@ -1092,8 +1096,9 @@ run_status engine::set_draft(int32_t d, bool sparse) {
     for (slot_rt & x : s_) {
         finish(x, "the draft setting");
     }
-    if (d < 1 || d > max_spec_d) {
-        return failed(run_status::bad_request, "set_draft: d " + std::to_string(d) + " outside 1 .. 4");
+    const int32_t cap_d = df2_ != nullptr ? max_spec_d : model::draft_max_steps;
+    if (d < 1 || d > cap_d) {
+        return failed(run_status::bad_request, "set_draft: d " + std::to_string(d) + " outside 1 .. " + std::to_string(cap_d));
     }
     for (slot_rt & x : s_) {
         // TTTS1: a split's front holds no draft (its form is the back's); it keeps the d alone
@@ -1396,7 +1401,7 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
         step_info s[fn::xchg::max_lanes];
         std::vector<int32_t> go;
         target * dt[fn::xchg::max_lanes] = {};
-        int32_t dd = max_spec_d; // J12: shared joint depth = shallowest member's policy depth (off: c_.spec_d)
+        int32_t dd = model::joint_lane_rows - 1; // J12: shared joint depth capped to joint_lane_rows - 1 (4)
         for (size_t i = 0; i < mem.size(); ++i) {
             slot_rt & xm = s_[size_t(slots[mem[i]])];
             dt[i] = xm.t.get();

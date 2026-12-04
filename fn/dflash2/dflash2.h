@@ -15,7 +15,7 @@ constexpr int32_t max_taps      = 8;
 constexpr int32_t max_block     = 16;
 constexpr int32_t max_draft_out = 8;
 constexpr int32_t selector_k    = 16;
-constexpr int32_t max_rec_rows  = 5;
+constexpr int32_t max_rec_rows  = 8;
 
 struct config {
     int32_t n_layers        = 5;

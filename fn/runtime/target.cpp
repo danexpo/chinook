@@ -683,7 +683,8 @@ bool target::set_expert_map(int32_t map, std::string & err) {
             continue; // not captured
         }
         o_.sampling = var_opts_[v];
-        for (int32_t b = 4; b <= max_b && ok; ++b) {
+        const int32_t cap_b = dflash2_on() ? max_b : fn::xchg::joint_max_rows;
+        for (int32_t b = 4; b <= cap_b && ok; ++b) {
             for (int32_t c = 0; c < 2 && ok; ++c) {
                 ok = cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) &&
                      cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[c])), "sync", err);
@@ -704,7 +705,8 @@ bool target::set_expert_map(int32_t map, std::string & err) {
 }
 
 bool target::capture_variant(int32_t v, std::string & err) {
-    for (int32_t b = 1; b <= max_b; ++b) {
+    const int32_t cap_b = dflash2_on() ? max_b : fn::xchg::joint_max_rows;
+    for (int32_t b = 1; b <= cap_b; ++b) {
         for (int32_t c = 0; c < 2; ++c) {
             if (!capture_target(v, b, c, err)) {
                 return false;

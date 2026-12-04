@@ -903,7 +903,7 @@ bool hc_sublayer_lanes(card_ctx * const     c[],
                        int32_t              part,
                        uint32_t *           runs,
                        std::string &        err) {
-    if (lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > layer_max_rows || h.q8_down == nullptr) {
+    if (lanes < 2 || lanes > fn::xchg::max_lanes || rows < 2 || rows > joint_lane_rows || h.q8_down == nullptr) {
         return fail(err, "hc lanes: 2 .. 4 lanes of a Q8_0 sublayer at 2 .. 5 rows");
     }
     const int64_t n = u.sub;
@@ -1355,15 +1355,15 @@ namespace {
 
 // FMU2: a lane's selection body and offsets in a joint layer_ws: its layer_max_rows rows' words and layer_max_rows + 1
 // offsets, each rounded up to 16 bytes, the alignment qsa::select and the attention require of each lane's view
-constexpr int64_t lane_sel_body_words = (int64_t(layer_max_rows) * fn::qsa::max_row_words + 3) / 4 * 4;
-constexpr int64_t lane_sel_off_words = (layer_max_rows + 1 + 3) / 4 * 4;
+constexpr int64_t lane_sel_body_words = (int64_t(joint_lane_rows) * fn::qsa::max_row_words + 3) / 4 * 4;
+constexpr int64_t lane_sel_off_words = (joint_lane_rows + 1 + 3) / 4 * 4;
 
 // the workspace's buffers in layer_ws's order, each 256-byte aligned (FMU2: at rows rows; above layer_max_rows, the
 // selection body and offsets keep lane_sel_body_words and lane_sel_off_words for each five rows, so every lane view
 // has its own)
 template <typename Fn> void ws_items(layer_ws & w, int32_t rows, Fn && f) {
     const int64_t B = rows;
-    const int64_t lanes = (B + layer_max_rows - 1) / layer_max_rows;
+    const int64_t lanes = B <= layer_max_rows ? 1 : (B + joint_lane_rows - 1) / joint_lane_rows;
     for (int32_t s = 0; s < 2; ++s) {
         f(reinterpret_cast<void **>(&w.x[s]), B * 4 * F * 4);
         f(reinterpret_cast<void **>(&w.mom[s]), B * fn::hc::n_mom * 4);
@@ -1608,7 +1608,7 @@ layer_ws carve_layer_ws(void * base, int32_t rows) {
 }
 
 layer_ws lane_ws(const layer_ws & joint, int32_t u) {
-    const int64_t b = int64_t(u) * layer_max_rows; // the lane's first row
+    const int64_t b = int64_t(u) * joint_lane_rows; // the lane's first row
     layer_ws w = joint;
     for (int32_t s = 0; s < 2; ++s) {
         w.x[s] += b * 4 * F;
@@ -1897,7 +1897,7 @@ size_t joint_work_offset(dense_site site) {
 
 // the x16 exchange's rows: every lane's five (joint_x16 runs at R = 5 only: joint.cpp refuses it at R < 5)
 int32_t joint_rows_of(const joint_lanes & j) {
-    return j.lanes * layer_max_rows;
+    return j.lanes * joint_lane_rows;
 }
 
 // a body's first joint launch acquires every lane's X-HMIX slot of sublayer u.sub (lane 0's, then lane_floats apart);
@@ -2184,7 +2184,7 @@ bool ffn_joint(joint_lanes & j, const layer_weights & w, const use_counters & u,
         expert_args(*j.lane[k], w, R, u, ga.s[k], da.s[k]);
     }
     const bool gu_lanes = lanes && fn::experts::gate_up_lanes_supported(f, fg, fu, j.lanes, R, ga);
-    if (lanes && (gu_lanes || R < layer_max_rows) && fn::experts::down_lanes_supported(fd, fs, j.lanes, R, da)) {
+    if (lanes && (gu_lanes || R < joint_lane_rows) && fn::experts::down_lanes_supported(fd, fs, j.lanes, R, da)) {
         if (gu_lanes) {
             if (!fn::experts::gate_up_lanes(f, fg, fu, j.lanes, R, ga, c0.stream)) {
                 return fail(err, "experts gate_up_lanes");
@@ -2335,7 +2335,7 @@ namespace {
 // the joint step's checks: lanes 2..4 on one card and stream, resident banks, every lane's step (check_step)
 bool joint_check(const joint_lanes & j, const layer_weights & w, const layer_state * const st[], std::string & err) {
     if (j.lanes < 2 || j.lanes > fn::xchg::max_lanes || j.jr == nullptr || j.dense_work == nullptr || j.rows < 2 ||
-        j.rows > layer_max_rows || (j.x16 && j.rows != layer_max_rows)) {
+        j.rows > joint_lane_rows || (j.x16 && j.rows != joint_lane_rows)) {
         return fail(err,
                     "joint step: lanes outside 2 .. 4, rows outside 2 .. 5 (x16 at 5 only), or no joint "
                     "rings or work");

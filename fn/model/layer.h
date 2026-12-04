@@ -38,7 +38,8 @@
 
 namespace fn::model {
 
-constexpr int32_t layer_max_rows = 5; // SP2: [p, d1..d4]
+constexpr int32_t layer_max_rows = 8; // DF2: [p, d1..d7]
+constexpr int32_t joint_lane_rows = fn::xchg::joint_max_rows; // FMU2/FMS13: per-lane stride/cap in joint rounds (5)
 
 // A step's outcome: not_built when a piece it needs has no FNFL kernel yet (err names the pieces)
 enum class step_status : int32_t {
@@ -634,7 +635,7 @@ step_status layer_card_step(card_ctx & c, const layer_weights & w, const layer_s
 // (one card's whole round on its stream), or eagerly in layer_pair_step's order (layer_joint_pair_step).
 struct joint_lanes {
     int32_t lanes = 0;
-    int32_t    rows = layer_max_rows;  // FMS13: R = d + 1, every lane's rows (2 .. 5); buffers keep the five-row stride
+    int32_t    rows = joint_lane_rows; // FMS13: R = d + 1, every lane's rows (2 .. 5); buffers keep the five-row stride
     card_ctx * lane[fn::xchg::max_lanes] = {};
     const fn::xchg::joint_rings * jr = nullptr;
     void * dense_work = nullptr; // joint_dense_work_bytes(), zeroed once, this card's

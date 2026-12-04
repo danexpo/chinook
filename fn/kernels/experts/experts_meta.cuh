@@ -46,8 +46,8 @@ template <int C> constexpr bool meta_view_ok() {
            offsetof(meta_c<C>, u_of) == v.u_of * 4 && sizeof(meta_c<C>) == size_t(v.order) &&
            meta_c<C>::slots == v.slots;
 }
-static_assert(meta_words_c<5> * 16 <= meta_bytes && meta_bytes % 16 == 0, "the meta region holds the struct");
-static_assert(meta_view_ok<4>() && meta_view_ok<5>(), "experts.h's host view of the region");
+static_assert(meta_words_c<8> * 16 <= meta_bytes && meta_bytes % 16 == 0, "the meta region holds the struct");
+static_assert(meta_view_ok<4>() && meta_view_ok<5>() && meta_view_ok<6>() && meta_view_ok<7>() && meta_view_ok<8>(), "experts.h's host view of the region");
 
 // Warp 0 builds the meta of 10 B IDs (B <= 5, so at most 50 entries, two a lane); id(i) reads ID i. First-appearance
 // order: entry p is the first of its ID when no entry q < p has it; u is the rank among firsts. __match_any_sync finds
@@ -142,7 +142,7 @@ static_assert(sizeof(meta) == meta_order, "the order follows the struct (experts
 // so capacity 4 has experts.h's five (shared at 4) and capacity 5 six; a class's weight is cw.w[a] for a < 4, the
 // shared class's cw.w[4], the 5-row class's class_w5 (experts.h)
 template <int C> __device__ __forceinline__ float class_w(const class_table & cw, int32_t a) {
-    return C == 5 && a == C ? cw.w[4] : C == 5 && a == 4 ? 2.0f * cw.w[3] - cw.w[2] : cw.w[a]; // class_w5
+    return a == C ? cw.w[4] : a < 4 ? cw.w[a] : cw.w[3] + float(a - 3) * (cw.w[3] - cw.w[2]);
 }
 
 // XB2 (d): class a (0..C-1: a routed unit of a + 1 active rows, C: shared) ranks before class b: the heavier first,

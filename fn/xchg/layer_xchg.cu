@@ -21,7 +21,7 @@ namespace {
 
 constexpr int32_t half_words = words_half;    // 1280
 constexpr int32_t row_words = 2 * half_words; // a partial row, 2560
-constexpr int32_t select_recv_threads = (select_words(max_rows * select_row_words) / 4 + 31) / 32 * 32; // 672
+constexpr int32_t select_recv_threads = 512; // DF2: strided poll over up to select_words(max_rows * select_row_words) / 4
 // the header's 8 words hold offsets[0 .. rows]; word 7 is offsets[rows] (the receiver's size) for rows <= 7
 static_assert(max_rows + 1 <= select_header_words, "X-SELECT's header holds the offsets");
 
@@ -249,14 +249,15 @@ __global__ void __launch_bounds__(128) send_select_lanes_kernel(const __grid_con
 // FMS2 (build item 3, W3): the kernel's body (recv_select_kernel's, and a lane's of recv_select_lanes_kernel)
 __device__ __forceinline__ void recv_select_body(int32_t rows, uint32_t * slot, int32_t * __restrict__ offsets,
                                                  uint32_t * __restrict__ body, uint32_t * err) {
+    constexpr int32_t hdr_u4 = select_header_words / 4;
+    constexpr int32_t hdr_last = hdr_u4 - 1;
     __shared__ int32_t s_body_words;
-    const int32_t u = threadIdx.x;
     uint4 v[1];
-    if (u == 1) {
-        const uint4 * p[1] = {reinterpret_cast<const uint4 *>(slot) + 1};
+    if (threadIdx.x == static_cast<unsigned>(hdr_last)) {
+        const uint4 * p[1] = {reinterpret_cast<const uint4 *>(slot) + hdr_last};
         poll<1>(p, v, err, err_poll_select);
-        reset4(reinterpret_cast<uint4 *>(slot) + 1);
-        const int32_t total = static_cast<int32_t>(v[0].w); // offsets[min(7, rows)] = offsets[rows]
+        reset4(reinterpret_cast<uint4 *>(slot) + hdr_last);
+        const int32_t total = static_cast<int32_t>(v[0].w); // offsets[min(4*hdr_last+3, rows)] = offsets[rows]
         const bool ok = total % 4 == 0 && total >= 8 * rows && total <= 4 * rows * select_row_words;
         if (!ok) {
             atomicOr(err, err_select_body);
@@ -265,35 +266,41 @@ __device__ __forceinline__ void recv_select_body(int32_t rows, uint32_t * slot, 
         const uint32_t x[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
 #pragma unroll
         for (int32_t j = 0; j < 4; ++j) {
-            if (ok && 4 + j <= rows) {
-                offsets[4 + j] = static_cast<int32_t>(x[j]);
+            if (ok && 4 * hdr_last + j <= rows) {
+                offsets[4 * hdr_last + j] = static_cast<int32_t>(x[j]);
             }
         }
     }
     __syncthreads();
     const int32_t body_words = s_body_words;
-    if (body_words < 0 || u == 1 || u >= message_words(body_words) / 4) {
+    if (body_words < 0) {
         return;
     }
-    const uint4 * p[1] = {reinterpret_cast<const uint4 *>(slot) + u};
-    poll<1>(p, v, err, err_poll_select);
-    reset4(reinterpret_cast<uint4 *>(slot) + u);
-    const uint32_t x[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
-    const int32_t k = 4 * (u - select_header_words / 4);
-    if (u < select_header_words / 4) {
-#pragma unroll
-        for (int32_t j = 0; j < 4; ++j) {
-            if (4 * u + j <= rows) {
-                offsets[4 * u + j] = static_cast<int32_t>(x[j]);
-            }
+    const int32_t n_u4 = message_words(body_words) / 4;
+    for (int32_t u = static_cast<int32_t>(threadIdx.x); u < n_u4; u += static_cast<int32_t>(blockDim.x)) {
+        if (u == hdr_last) {
+            continue;
         }
-    } else if (k + 4 <= body_words) {
-        *reinterpret_cast<uint4 *>(body + k) = v[0];
-    } else {
+        const uint4 * p[1] = {reinterpret_cast<const uint4 *>(slot) + u};
+        poll<1>(p, v, err, err_poll_select);
+        reset4(reinterpret_cast<uint4 *>(slot) + u);
+        const uint32_t x[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
+        const int32_t k = 4 * (u - hdr_u4);
+        if (u < hdr_u4) {
 #pragma unroll
-        for (int32_t j = 0; j < 4; ++j) {
-            if (k + j < body_words) {
-                body[k + j] = x[j];
+            for (int32_t j = 0; j < 4; ++j) {
+                if (4 * u + j <= rows) {
+                    offsets[4 * u + j] = static_cast<int32_t>(x[j]);
+                }
+            }
+        } else if (k + 4 <= body_words) {
+            *reinterpret_cast<uint4 *>(body + k) = v[0];
+        } else {
+#pragma unroll
+            for (int32_t j = 0; j < 4; ++j) {
+                if (k + j < body_words) {
+                    body[k + j] = x[j];
+                }
             }
         }
     }
@@ -316,7 +323,7 @@ recv_select_lanes_kernel(const __grid_constant__ select_recv_kargs p) {
 // i, memory row max_rows k + i of the partial, the slot and out (every joint buffer keeps its five-row lane stride),
 // so rows LR .. 4 of each lane are neither sent, polled nor written. LR = max_rows takes the kernels above.
 template <int LR> __device__ __forceinline__ int32_t lane_row(int32_t b) {
-    return max_rows * (b / LR) + b % LR;
+    return joint_max_rows * (b / LR) + b % LR;
 }
 
 template <int LR>
@@ -368,7 +375,7 @@ bool rows_ok(int32_t rows) {
 }
 
 bool lanes_ok(int32_t lanes, int32_t lane_rows) {
-    return lanes >= 1 && lanes <= max_lanes && lane_rows >= 1 && lane_rows <= max_rows;
+    return lanes >= 1 && lanes <= max_lanes && lane_rows >= 1 && lane_rows <= joint_max_rows;
 }
 
 bool launched() {
@@ -441,8 +448,8 @@ bool send_half_joint(int32_t       lanes,
     if (!lanes_ok(lanes, lane_rows)) {
         return false;
     }
-    if (lane_rows == max_rows) {  // contiguous rows: today's kernel
-        return send_half_rows(lanes * max_rows, peer_card, partial, peer_slot, stream);
+    if (lane_rows == joint_max_rows) {  // contiguous rows: today's kernel
+        return send_half_rows(lanes * joint_max_rows, peer_card, partial, peer_slot, stream);
     }
     if (peer_card < 0 || peer_card > 1 || !al16(partial) || !al16(peer_slot) || stream == nullptr) {
         return false;
@@ -480,8 +487,8 @@ bool recv_add_joint(int32_t       lanes,
     if (!lanes_ok(lanes, lane_rows)) {
         return false;
     }
-    if (lane_rows == max_rows) {
-        return recv_add_rows(lanes * max_rows, card, partial, slot, out, err, code, stream);
+    if (lane_rows == joint_max_rows) {
+        return recv_add_rows(lanes * joint_max_rows, card, partial, slot, out, err, code, stream);
     }
     if (card < 0 || card > 1 || !al16(partial) || !al16(slot) || !al16(out) || err == nullptr || stream == nullptr) {
         return false;
@@ -543,7 +550,8 @@ bool recv_select(int32_t rows, float * slot, int32_t * offsets, uint32_t * body,
         return false;
     }
     const int32_t n4 = select_words(rows * select_row_words) / 4; // the longest message of B rows
-    recv_select_kernel<<<1, (n4 + 31) / 32 * 32, 0, static_cast<cudaStream_t>(stream)>>>(
+    const int32_t nt = (n4 + 31) / 32 * 32;
+    recv_select_kernel<<<1, nt < select_recv_threads ? nt : select_recv_threads, 0, static_cast<cudaStream_t>(stream)>>>(
         rows, reinterpret_cast<uint32_t *>(slot), offsets, body, err); // words handled as bits
     return launched();
 }
@@ -587,7 +595,8 @@ bool recv_select_lanes(int32_t lanes, int32_t rows, float * const * slot, int32_
         p.err[k] = err[k];
     }
     const int32_t n4 = select_words(rows * select_row_words) / 4; // the longest message of B rows
-    recv_select_lanes_kernel<<<lanes, (n4 + 31) / 32 * 32, 0, static_cast<cudaStream_t>(stream)>>>(p);
+    const int32_t nt = (n4 + 31) / 32 * 32;
+    recv_select_lanes_kernel<<<lanes, nt < select_recv_threads ? nt : select_recv_threads, 0, static_cast<cudaStream_t>(stream)>>>(p);
     return launched();
 }
 

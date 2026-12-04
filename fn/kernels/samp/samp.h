@@ -121,8 +121,8 @@
 
 namespace fn::samp {
 
-constexpr int32_t max_rows = 5;   // SP2: [p, d1..d4]
-constexpr int32_t max_drafts = 4; // SP2
+constexpr int32_t max_rows = 8;   // DF2: [p, d1..d7]
+constexpr int32_t max_drafts = 7; // DF2
 constexpr int32_t max_k = 256;
 constexpr int32_t n_vocab = 248320;
 constexpr int32_t n_card = 124160;  // a card's target shard
@@ -204,6 +204,7 @@ struct record {
     uint32_t checked; // the peer's record was compared with this one (by the next decision or the closing check)
     uint32_t applied; // its tokens joined the penalty tables (apply)
     int32_t a;        // verify: accepted proposals
+    int32_t pad;      // DF2: keep 16-byte alignment at max_rows = 8
 };
 static_assert(sizeof(record) % 16 == 0 && offsetof(record, words) == 0, "the record's words stay 16-byte aligned");
 

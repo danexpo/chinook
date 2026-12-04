@@ -10,7 +10,7 @@
 namespace fn::round {
 namespace {
 
-static_assert(desc_words <= 64, "begin copies the descriptor with two words a lane");
+static_assert(desc_words <= 96, "begin copies the descriptor with up to three words a lane");
 
 __device__ __forceinline__ uint64_t globaltimer() {
     uint64_t t = 0;

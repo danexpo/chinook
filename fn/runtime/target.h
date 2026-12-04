@@ -90,8 +90,8 @@ struct round_result {
     uint64_t round = 0;
     int32_t kind = 0, rows = 0, n_before = 0;
     int32_t n_out = 0;
-    int32_t out[fn::round::max_rows] = {-1, -1, -1, -1, -1}; // SP2: five rows
-    int32_t argmax[2][fn::round::max_rows] = {{-1, -1, -1, -1, -1}, {-1, -1, -1, -1, -1}}; // each card's (they agree)
+    int32_t out[fn::round::max_rows] = {-1, -1, -1, -1, -1, -1, -1, -1}; // DF2: up to eight rows
+    int32_t argmax[2][fn::round::max_rows] = {{-1, -1, -1, -1, -1, -1, -1, -1}, {-1, -1, -1, -1, -1, -1, -1, -1}}; // each card's (they agree)
     uint32_t err[2][fn::round::max_err] = {};
     uint64_t t_begin[2] = {}, t_start[2] = {}, t_end[2] = {};
     uint64_t t_logits[2] = {}; // SM1: after the logits (0 without a sampler)

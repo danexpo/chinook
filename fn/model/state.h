@@ -30,7 +30,7 @@ constexpr int32_t gdn_versions = fn::round::n_version;
 constexpr int32_t gdn_banks = 2;
 constexpr int64_t gdn_record_step_bytes = 12416; // fn::gdn::rec_step_floats * 4 (3,104 * 4)
 constexpr int64_t gdn_record_bytes = int64_t(2) * fn::round::gdn_max_steps * gdn_record_step_bytes;
-constexpr int32_t round_rows = 5; // SP2: the most rows a round carries ([p, d1..d4]; fn::round::max_rows)
+constexpr int32_t round_rows = 8; // DF2: the most rows a round carries ([p, d1..d7]; fn::round::max_rows)
 constexpr int32_t ple_channels_card = 4 * (fn::n_embd / 2); // four streams x 1,024 own features (4,096)
 // PF1: the rows of a device PLE staging slot (one chunk, FC-PF3)
 constexpr int32_t prefill_stage_rows = 8192;
