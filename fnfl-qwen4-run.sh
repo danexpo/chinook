@@ -18,7 +18,7 @@ CTX="${FNFL_CTX:-524288}"
 SPEC_D="${FNFL_SPEC_D:-2}"
 ADAPTIVE_D="${FNFL_ADAPTIVE_D:-0}"
 LOOKUP="${FNFL_LOOKUP:-4}"
-PROMPT_CACHE="${FNFL_PC:-1}"
+PROMPT_CACHE="${FNFL_PC:-evict}"
 CACHE_RAM="${FNFL_CACHE_RAM:-8192}"
 WRITER_PAUSE_MS="${FNFL_WRITER_PAUSE_MS:-100}"
 REASONING_BUDGET="${FNFL_REASONING_BUDGET:-16384}"
@@ -30,7 +30,9 @@ MIN_P="${FNFL_MIN_P:-0.0}"
 export LD_LIBRARY_PATH="${FNFL_DIR}/build-fnfl-dev/bin:/usr/local/cuda-12.9/lib64:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 PC_ARGS=()
-if [ "$PROMPT_CACHE" = "1" ]; then
+if [ "$PROMPT_CACHE" = "evict" ]; then
+  PC_ARGS=(--fnfl-pc-evict-only --cache-ram "$CACHE_RAM")
+elif [ "$PROMPT_CACHE" = "1" ] || [ "$PROMPT_CACHE" = "all" ]; then
   PC_ARGS=(--fnfl-pc --cache-ram "$CACHE_RAM")
 fi
 

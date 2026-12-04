@@ -4631,6 +4631,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params) { params.fnfl.prompt_cache = true; }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--fnfl-pc-evict-only"},
+        "FNFL PC1: enable --fnfl-pc but snapshot a slot's state blob only when a diverging prompt evicts it, "
+        "skipping per-turn release dumps (eliminates per-turn dump latency on resident multi-turn sessions while "
+        "keeping full RAM restore on eviction; default off)",
+        [](common_params & params) {
+            params.fnfl.prompt_cache = true;
+            params.fnfl.prompt_cache_evict_only = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--fnfl-test-eog"}, "ID",
         "FNFL TEST (SV1): add token ID to the end-of-generation set (repeatable)",
         [](common_params & params, int value) { params.fnfl.test_eog.push_back(value); }

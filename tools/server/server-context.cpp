@@ -462,6 +462,9 @@ private:
         if (!params_base.fnfl.prompt_cache || engine == nullptr) {
             return;
         }
+        if (params_base.fnfl.prompt_cache_evict_only && why != nullptr && std::strcmp(why, "release") == 0) {
+            return;
+        }
         const llama_tokens & tokens = slot.prompt.tokens.get_tokens();
         const int32_t        held   = fnfl_slot_held(engine, slot.id);
         if (held <= 0 || (int32_t) tokens.size() < held) {
@@ -813,7 +816,10 @@ private:
             };
 
             // PC1: the release path snapshots the answered prompt's state before anything resets it
-            slot.cache_pc_dump = [this](const server_slot & s, const char * why) { fnfl_pc_dump(s, why); };
+            // (omitted under --fnfl-pc-evict-only, where only diverging-prompt evictions snapshot the slot)
+            if (!params_base.fnfl.prompt_cache_evict_only) {
+                slot.cache_pc_dump = [this](const server_slot & s, const char * why) { fnfl_pc_dump(s, why); };
+            }
 
             slot.reset();
         }

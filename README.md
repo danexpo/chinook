@@ -85,7 +85,7 @@ Useful environment overrides for `fnfl-qwen4-run.sh`:
 - `FNFL_PARALLEL` / `FNFL_CTX` (default `4` slots / `524288` pooled Q8 KV cells)
 - `FNFL_SPEC_D` (default `2`; best general throughput on 40-layer Qwen4)
 - `FNFL_LOOKUP` (default `4`; 4-gram lookup drafting, `0` to disable)
-- `FNFL_PC` / `FNFL_CACHE_RAM` (default `1` / `8192` MiB host-RAM prompt state cache)
+- `FNFL_PC` / `FNFL_CACHE_RAM` (default `evict` / `8192` MiB host-RAM prompt state cache; `evict` snapshots only on slot eviction with zero per-turn overhead, `1`/`all` snapshots on every turn release + eviction, `0` disables)
 - `FNFL_ADAPTIVE_D` (default `0`; set `1` for dynamic AIMD depth, helpful on high-temp creative workloads)
 - Pass `--fnfl-hmix-route host --fnfl-hc-route host` on boards with slow/disabled PCIe P2P (e.g., X299).
 
