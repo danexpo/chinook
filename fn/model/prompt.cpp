@@ -1689,6 +1689,10 @@ bool prompt_path::unit_graph(const prompt_chunk & c, int32_t l, int32_t sub, int
             ge = nullptr;
         }
     }
+    if (x == nullptr && ugraphs_full_) {
+        note(&route_counts::eager_units);
+        return unit_eager(c, l, sub, j, err);
+    }
     if (x == nullptr) {
         cap_rec_[0].clear();
         cap_rec_[1].clear();
@@ -1719,9 +1723,27 @@ bool prompt_path::unit_graph(const prompt_chunk & c, int32_t l, int32_t sub, int
         }
         ne->graph    = g;
         size_t nodes = 0;
-        if (!cuda_ok(cudaGraphGetNodes(g, nullptr, &nodes), "graph nodes", err) ||
-            !cuda_ok(cudaGraphInstantiate(&ne->exec, g, 0), "graph instantiate", err)) {
-            return false;
+        const cudaError_t ge_nodes = cudaGraphGetNodes(g, nullptr, &nodes);
+        const cudaError_t ge_inst  = ge_nodes == cudaSuccess ? cudaGraphInstantiate(&ne->exec, g, 0) : ge_nodes;
+        if (ge_inst != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (ge_inst == cudaErrorMemoryAllocation) {
+                if (!ugraphs_full_) {
+                    fprintf(stderr,
+                            "prompt: layer %d sublayer %d piece %d: graph instantiate out of memory "
+                            "(%zu graphs cached); uncached prompt units will run eagerly\n",
+                            l, sub, j, ugraphs_.size());
+                }
+                ugraphs_full_ = true;
+            } else {
+                fprintf(stderr,
+                        "prompt: layer %d sublayer %d piece %d: graph instantiate failed (%s); the unit runs eagerly\n",
+                        l, sub, j, cudaGetErrorString(ge_inst));
+            }
+            ne.reset();
+            restore();
+            note(&route_counts::eager_units);
+            return unit_eager(c, l, sub, j, err);
         }
         graph_nodes_ += static_cast<int64_t>(nodes);
         note(&route_counts::graph_captures);

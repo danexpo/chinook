@@ -438,6 +438,7 @@ class prompt_path {
     // APF2: the unit graphs, captured once a key (unit_key) and replayed by parameter update (graph_rec.h)
     struct unit_graph_entry;
     std::unordered_map<uint64_t, std::shared_ptr<unit_graph_entry>> ugraphs_;
+    bool ugraphs_full_ = false; // set on cudaGraphInstantiate OOM: cached graphs still replay, uncached units run eagerly
     uint64_t                      unit_key(const prompt_chunk & c, int32_t l, int32_t sub, int32_t j) const;
     int64_t                       graph_nodes_ = 0;
     int32_t *                     skew_host_   = nullptr;  // pinned [RC][10] (test_skew_experts)
