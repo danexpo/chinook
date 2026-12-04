@@ -1689,6 +1689,23 @@ bool prompt_path::unit_graph(const prompt_chunk & c, int32_t l, int32_t sub, int
             ge = nullptr;
         }
     }
+    if (x == nullptr && !ugraphs_full_) {
+        // Reserve 128 MiB/GPU so ugraphs_ never starves joint_frame decode graphs or CUDA driver scratch.
+        constexpr size_t ugraph_vram_floor = size_t(128) << 20;
+        for (int32_t card = 0; card < 2; ++card) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaSetDevice(m_->device[card]) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                free_b < ugraph_vram_floor) {
+                fprintf(stderr,
+                        "prompt: VRAM floor reached on card %d (%.1f MiB free < 128.0 MiB, %zu graphs cached); "
+                        "uncached prompt units will run eagerly\n",
+                        card, double(free_b) / 1048576.0, ugraphs_.size());
+                ugraphs_full_ = true;
+                break;
+            }
+        }
+        (void) cudaSetDevice(m_->device[0]);
+    }
     if (x == nullptr && ugraphs_full_) {
         note(&route_counts::eager_units);
         return unit_eager(c, l, sub, j, err);

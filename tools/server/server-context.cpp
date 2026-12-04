@@ -111,7 +111,8 @@ struct server_slot {
     // PRD1 item 9 (the split): the front's read ended, its back halves are out; out of the reader order, polled
     bool    tu_finishing      = false;
     // Deferred admission while active slots temporarily hold too many KV pool pages
-    bool    tu_kv_wait        = false;
+    bool    tu_kv_wait           = false;
+    int32_t tu_kv_wait_min_avail = 0;
 
     server_slot_stats stats;
 
@@ -143,8 +144,9 @@ struct server_slot {
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
 
-        n_predict_max = -1;
-        tu_kv_wait    = false;
+        n_predict_max        = -1;
+        tu_kv_wait           = false;
+        tu_kv_wait_min_avail = 0;
     }
 
     // returns -1 if the generation is limitless
@@ -1137,7 +1139,8 @@ private:
         slot.tu_last_read_seq  = 0;
         slot.tu_cancel         = false;
         slot.tu_finishing      = false;
-        slot.tu_kv_wait        = false;
+        slot.tu_kv_wait           = false;
+        slot.tu_kv_wait_min_avail = 0;
 
         SLT_INF(slot, "%s", "processing task\n");
         return true;
@@ -2175,7 +2178,7 @@ private:
         // runtime.cpp: step_cells = max_step_tokens (5) + 64 = 69
         constexpr int64_t step_cells = 69;
         const int64_t need_cells = slot.task ? static_cast<int64_t>(slot.task->n_tokens()) + step_cells : 0;
-        return tu_kv_can_admit(v, slot.id, need_cells);
+        return tu_kv_can_admit(v, slot.id, need_cells, slot.tu_kv_wait_min_avail);
     }
 
     // a started slot's read begun as a job (start_prompt's first half): the request's sampling, the reused prefix
@@ -2215,7 +2218,8 @@ private:
         if (slot.tu_kv_wait) {
             SLT_INF(slot, "KV pool ready: admitting waiting slot (%d pages needed, %d available)\n",
                     kv.need_pages, kv.avail_pages);
-            slot.tu_kv_wait = false;
+            slot.tu_kv_wait           = false;
+            slot.tu_kv_wait_min_avail = 0;
         }
         slot.stats.update_prompt_start();
         {
@@ -2274,10 +2278,11 @@ private:
         if (r == 1) {
             const tu_kv_check kv_after = tu_kv_check_slot(slot);
             if (kv_after.active_others > 0 && kv_after.decision != tu_kv_decision::too_big) {
+                slot.tu_kv_wait_min_avail = kv_after.avail_pages + 1;
                 if (!slot.tu_kv_wait) {
                     slot.tu_kv_wait = true;
-                    SLT_INF(slot, "KV pool busy on read_begin (%s); waiting for %d active slot(s)\n",
-                            fnfl_last_error(engine).c_str(), kv_after.active_others);
+                    SLT_INF(slot, "KV pool busy on read_begin (%s); waiting for >= %d available pages (%d active slot(s))\n",
+                            fnfl_last_error(engine).c_str(), slot.tu_kv_wait_min_avail, kv_after.active_others);
                 }
                 return tu_admit_res::deferred;
             }

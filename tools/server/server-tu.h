@@ -178,7 +178,8 @@ struct tu_kv_check {
     int32_t        active_others = 0;
 };
 
-inline tu_kv_check tu_kv_can_admit(const tu_kv_pool_view & p, int32_t slot_id, int64_t need_cells) {
+inline tu_kv_check tu_kv_can_admit(const tu_kv_pool_view & p, int32_t slot_id, int64_t need_cells,
+                                   int32_t min_avail_override = 0) {
     tu_kv_check out;
     if (p.total_pages <= 0 || p.page_cells <= 0 || slot_id < 0 || slot_id >= p.n_slots || p.n_slots > 8) {
         return out;
@@ -205,8 +206,11 @@ inline tu_kv_check tu_kv_can_admit(const tu_kv_pool_view & p, int32_t slot_id, i
     }
     out.avail_pages       = avail;
     out.active_others     = active;
-    const int32_t reserve = (active > 0 && out.need_pages < p.total_pages) ? 1 : 0;
-    if (active > 0 && out.extra_pages + reserve > avail) {
+    // Reserve 1 spare page per other active slot so concurrent writers crossing a 16K page boundary do not fail
+    // mid-decode; drops to 0 when active == 0 (guaranteed deadlock-free).
+    const int32_t reserve  = (active > 0 && out.need_pages < p.total_pages) ? active : 0;
+    const int32_t required = std::max<int32_t>(out.extra_pages + reserve, min_avail_override);
+    if (active > 0 && required > avail) {
         out.decision = tu_kv_decision::wait;
         return out;
     }

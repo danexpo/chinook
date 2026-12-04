@@ -590,7 +590,34 @@ int main() {
             ok = false; got += " case6";
         }
 
-        put("KV pool admission gate (transient wait, headroom, no deadlock, too_big)", ok, got);
+        // Case 7: 2 active writers reserve 2 spare pages (slot 0 9p, slot 2 5p -> 11p free; slot 3 needs 10p -> 10+2 > 11 -> wait)
+        p.free_pages = 11;
+        p.mapped[0] = 9; p.busy[0] = true;
+        p.mapped[1] = 0; p.busy[1] = false;
+        p.mapped[2] = 5; p.busy[2] = true;
+        p.mapped[3] = 0; p.busy[3] = false;
+        auto c7 = tu_kv_can_admit(p, 3, 10 * 16384 - 100);
+        if (c7.decision != tu_kv_decision::wait) {
+            ok = false; got += " case7";
+        }
+        // 9p fits with 2p headroom (9+2 <= 11 -> admit)
+        auto c7b = tu_kv_can_admit(p, 3, 9 * 16384 - 100);
+        if (c7b.decision != tu_kv_decision::admit) {
+            ok = false; got += " case7b";
+        }
+
+        // Case 8: min_avail_override (vision r==1 fallback) holds wait until avail rises, never deadlocks when active==0
+        auto c8a = tu_kv_can_admit(p, 3, 4 * 16384 - 100, 12);
+        if (c8a.decision != tu_kv_decision::wait) {
+            ok = false; got += " case8a";
+        }
+        p.busy[0] = false; p.busy[2] = false;
+        auto c8b = tu_kv_can_admit(p, 3, 4 * 16384 - 100, 12);
+        if (c8b.decision != tu_kv_decision::admit) {
+            ok = false; got += " case8b";
+        }
+
+        put("KV pool admission gate (transient wait, per-writer headroom, vision wait, no deadlock, too_big)", ok, got);
     }
 
     std::printf("fnfl-splice-test: %s\n", n_fail == 0 ? "all PASS" : "FAIL");
