@@ -63,7 +63,7 @@ class kv_tier {
     // ME6: the key arena's windows a card (5 owned target layers, then the draft) and the draft's slot
     static constexpr int32_t key_slots = n_index_owned + 1;
     static constexpr int32_t key_draft = key_slots - 1;
-    static constexpr int32_t prompt_key_cells = 8192 + 4; // a prompt chunk (prefill_stage_rows) and its first block
+    static constexpr int32_t prompt_key_cells = prefill_stage_rows + 4; // a prompt chunk (prefill_stage_rows) and its first block
 
     // the arenas' cells a card: every window and the gather area, and the whole slot for a prompt's staging
     static int64_t arena_cells(int32_t window, int64_t n_cells);

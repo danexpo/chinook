@@ -3,6 +3,20 @@
 # build otherwise.
 
 option(FNFL_HIP "FNFL: build for AMD ROCm HIP instead of NVIDIA CUDA" OFF)
+set(FNFL_MODEL "qwen4" CACHE STRING "FNFL target model: qwen4 (default), flash_next (512-expert IQ3_XXS), flash_next_coder (256-expert IQ1_M)")
+if (FNFL_MODEL STREQUAL "qwen4")
+    set(FNFL_MODEL_DEFS FNFL_MODEL_QWEN4=1)
+    set(FNFL_PLACEMENT_SRC model/placement.cpp)
+elseif (FNFL_MODEL STREQUAL "flash_next")
+    set(FNFL_MODEL_DEFS FNFL_MODEL_FLASH_NEXT=1 FNFL_MODEL_FN=1)
+    set(FNFL_PLACEMENT_SRC model/placement_flash_next.cpp)
+elseif (FNFL_MODEL STREQUAL "flash_next_coder")
+    set(FNFL_MODEL_DEFS FNFL_MODEL_FLASH_NEXT_CODER=1 FNFL_MODEL_FN=1)
+    set(FNFL_PLACEMENT_SRC model/placement_flash_next_coder.cpp)
+else()
+    message(FATAL_ERROR "FNFL_MODEL must be qwen4, flash_next, or flash_next_coder, got: ${FNFL_MODEL}")
+endif()
+message(STATUS "FNFL model: ${FNFL_MODEL} (${FNFL_PLACEMENT_SRC})")
 
 add_library(fnfl-gpu-rt INTERFACE)
 add_library(fnfl-gpu-blas INTERFACE)
@@ -42,6 +56,7 @@ set(FNFL_WARNINGS -Wall -Wextra)
 function(fnfl_target_flags target)
     target_compile_features(${target} PRIVATE cxx_std_17)
     target_include_directories(${target} PUBLIC ${PROJECT_SOURCE_DIR})
+    target_compile_definitions(${target} PUBLIC ${FNFL_MODEL_DEFS})
     if (FNFL_HIP)
         get_target_property(_srcs ${target} SOURCES)
         if (_srcs)
@@ -118,7 +133,7 @@ add_library(fnfl-model STATIC
     model/model.h
     model/pass.cpp
     model/pass.h
-    model/placement.cpp
+    ${FNFL_PLACEMENT_SRC}
     model/placement.h
     model/prompt.cpp
     model/prompt.h
@@ -249,6 +264,7 @@ add_executable(fnfl-adaptive-test EXCLUDE_FROM_ALL
     runtime/adaptive_depth.h
 )
 target_include_directories(fnfl-adaptive-test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_definitions(fnfl-adaptive-test PRIVATE ${FNFL_MODEL_DEFS})
 
 add_executable(fnfl-safety EXCLUDE_FROM_ALL
     tools/fnfl_safety.cpp

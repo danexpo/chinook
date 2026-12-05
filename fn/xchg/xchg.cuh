@@ -404,7 +404,7 @@ __device__ __forceinline__ void put_run(uint32_t * local, uint32_t * peer, int32
 // lane i holding row j0 + i, for one payload row (local_row and peer_row point at its word 0). Warp-collective.
 __device__ __forceinline__ void put_hc_rows(uint32_t * local_row, uint32_t * peer_row, int32_t s, int32_t j0, int32_t n,
                                             uint32_t bits) {
-    constexpr int32_t n_u = 256, u0 = 4, q0 = 4 + 4 * n_u; // the payload layout (xchg.h)
+    constexpr int32_t n_u = fn::n_hc_lowrank, u0 = 4, q0 = 4 + 4 * n_u; // the payload layout (xchg.h)
     const int32_t n_lo = j0 >= n_u ? 0 : min(n, n_u - j0);  // rows in the u part
     if (n_lo > 0) {
         put_run(local_row, peer_row, u0 + n_u * s + j0, n_lo, 0, bits);

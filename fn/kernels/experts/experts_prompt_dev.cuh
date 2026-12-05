@@ -25,7 +25,8 @@ constexpr int32_t max_rt = ep_pass_rows / 8;      // row tiles of the largest ta
 constexpr int32_t a_tile = ep_pass_rows * ks * 2; // bytes of one FP16 activation tile
 constexpr int32_t n_stage = ep_pass_rows * 4;     // threads staging the activation tile, 8 values each
 
-static_assert(n_used * ep_max_rows == ep_max_pairs && n_ff_card == 256 && D == 2048 && n_expert == 256,
+static_assert(n_used * ep_max_rows == ep_max_pairs && n_ff_card == fn::n_ff_expert / 2 && D == fn::n_embd &&
+                  n_expert == fn::n_expert,
               "the shapes this file's layouts are written for");
 static_assert(2 * n_ff_card == nt_threads && ep_col_group == dn_threads, "a thread a tile column");
 
@@ -98,12 +99,22 @@ struct grid_spec {
     int32_t entries, eb, rep, src_off;
 };
 __host__ __device__ constexpr grid_spec grid_of(fmt f) {
+#ifdef FNFL_HIP
+    // RDNA2 64 KB LDS (vs V100 96 KB): reduce bank-private grid replication so every IQ2/IQ3 table fits <= 64 KB
+    return f == fmt::iq2_xxs   ? grid_spec{256, 8, 16, grid_off_iq2xxs}
+           : f == fmt::iq2_xs  ? grid_spec{512, 8,  8, grid_off_iq2xs}
+           : f == fmt::iq2_s   ? grid_spec{1024, 8, 4, grid_off_iq2s}
+           : f == fmt::iq3_xxs ? grid_spec{256, 4, 32, grid_off_iq3xxs}
+           : f == fmt::iq3_s   ? grid_spec{512, 4, 16, grid_off_iq3s}
+                               : grid_spec{0, 0, 0, 0};
+#else
     return f == fmt::iq2_xxs   ? grid_spec{256, 8, 16, grid_off_iq2xxs}
            : f == fmt::iq2_xs  ? grid_spec{512, 8, 16, grid_off_iq2xs}
            : f == fmt::iq2_s   ? grid_spec{1024, 8, 8, grid_off_iq2s}
            : f == fmt::iq3_xxs ? grid_spec{256, 4, 32, grid_off_iq3xxs}
            : f == fmt::iq3_s   ? grid_spec{512, 4, 32, grid_off_iq3s}
                                : grid_spec{0, 0, 0, 0};
+#endif
 }
 __host__ __device__ constexpr int32_t table_bytes(fmt f) {
     return grid_of(f).entries * grid_of(f).eb * grid_of(f).rep;
@@ -112,7 +123,13 @@ constexpr int32_t gu_tiles = 4; // gate/up's activation ring (PB3): tile j & 3 f
 __host__ __device__ constexpr int32_t gu_smem(fmt f) {
     return gu_tiles * a_tile + 16 * nt_threads + table_bytes(f);
 }
+#ifdef FNFL_HIP
+static_assert(gu_smem(fmt::iq2_s) <= 64 * 1024 && gu_smem(fmt::iq3_s) <= 64 * 1024 &&
+                  gu_smem(fmt::iq2_xs) <= 64 * 1024,
+              "tables fit beside the tiles in RDNA2 64 KB LDS");
+#else
 static_assert(gu_smem(fmt::iq2_s) <= 96 * 1024 && gu_smem(fmt::iq3_s) <= 96 * 1024, "tables fit beside the tiles");
+#endif
 
 // ---- small helpers -----------------------------------------------------------------------------------------------
 __device__ __forceinline__ uint32_t hmul2(uint32_t a, uint32_t b) {
@@ -465,23 +482,25 @@ __device__ __forceinline__ uint4 gu_chunk(const gu_raw & r, const gu_scale & p, 
             i0 = byte_of(qw, 2 * (l & 1)) | (((qh >> (2 * l)) & 1u) << 8);
             i1 = byte_of(qw, 2 * (l & 1) + 1) | (((qh >> (2 * l + 1)) & 1u) << 8);
         }
-        const uint32_t g0 = *reinterpret_cast<const uint32_t *>(tb + ((i0 << 7) | lo));
-        const uint32_t g1 = *reinterpret_cast<const uint32_t *>(tb + ((i1 << 7) | lo));
+        constexpr uint32_t stride = static_cast<uint32_t>(grid_of(F).rep * grid_of(F).eb);
+        const uint32_t g0 = *reinterpret_cast<const uint32_t *>(tb + ((i0 * stride) | lo));
+        const uint32_t g1 = *reinterpret_cast<const uint32_t *>(tb + ((i1 * stride) | lo));
         return make_uint4(sign_xor(hw(g0, 0x4140, p.s, p.c), s8, 0), sign_xor(hw(g0, 0x4342, p.s, p.c), s8, 1),
                           sign_xor(hw(g1, 0x4140, p.s, p.c), s8, 2), sign_xor(hw(g1, 0x4342, p.s, p.c), s8, 3));
     } else {
+        constexpr uint32_t stride = static_cast<uint32_t>(grid_of(F).rep * grid_of(F).eb);
         uint32_t s8, idx;
         if constexpr (F == fmt::iq2_xxs) {
             s8 = sign8_of7((r.q.y >> (7 * l)) & 0x7fu);
-            idx = byte_of(r.q.x, l) << 7;
+            idx = byte_of(r.q.x, l) * stride;
         } else if constexpr (F == fmt::iq2_xs) {
             const uint32_t code = ((l < 2 ? r.q.x : r.q.y) >> (16 * (l & 1))) & 0xffffu;
             s8 = sign8_of7(code >> 9);
-            idx = (code & 511u) << 7;
+            idx = (code & 511u) * stride;
         } else {
             const uint32_t qh = r.b & 0xffu;
             s8 = (r.q.y >> (8 * l)) & 0xffu;
-            idx = (byte_of(r.q.x, l) | ((qh << (8 - 2 * l)) & 0x300u)) << 6;
+            idx = (byte_of(r.q.x, l) | ((qh << (8 - 2 * l)) & 0x300u)) * stride;
         }
         const uint32_t s2 = p.s, c2 = p.c;
         const uint2 g = *reinterpret_cast<const uint2 *>(tb + (idx | lo));

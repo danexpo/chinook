@@ -46,13 +46,19 @@ template <int C> constexpr bool meta_view_ok() {
            offsetof(meta_c<C>, u_of) == v.u_of * 4 && sizeof(meta_c<C>) == size_t(v.order) &&
            meta_c<C>::slots == v.slots;
 }
+#ifdef FNFL_MODEL_FN
+static_assert(meta_words_c<5> * 16 <= meta_bytes && meta_bytes % 16 == 0, "the meta region holds the struct");
+static_assert(meta_view_ok<4>() && meta_view_ok<5>(), "experts.h's host view of the region");
+#else
 static_assert(meta_words_c<8> * 16 <= meta_bytes && meta_bytes % 16 == 0, "the meta region holds the struct");
 static_assert(meta_view_ok<4>() && meta_view_ok<5>() && meta_view_ok<6>() && meta_view_ok<7>() && meta_view_ok<8>(), "experts.h's host view of the region");
+#endif
 
-// Warp 0 builds the meta of 10 B IDs (B <= 5, so at most 50 entries, two a lane); id(i) reads ID i. First-appearance
+// Warp 0 builds the meta of n_expert_used * B IDs (at most 64 entries, two a lane); id(i) reads ID i. First-appearance
 // order: entry p is the first of its ID when no entry q < p has it; u is the rank among firsts. __match_any_sync finds
 // equal IDs. m is in shared memory (its masks are built by atomicOr).
-template <int B, typename ID> __device__ __forceinline__ void build_meta_of(const ID & id, meta_of<B> & m) {
+template <int B, typename ID> __device__ __forceinline__ void build_meta_of(const ID & id, meta_of<B> & m,
+                                                                            int32_t n_ex_lim = fn::n_expert) {
     constexpr int32_t max_slots = meta_of<B>::slots; // the capacity's (SP2), so B <= 4 keep their code
     constexpr int32_t n = fn::n_expert_used * B;
     const uint32_t full = 0xffffffffu;
@@ -60,8 +66,8 @@ template <int B, typename ID> __device__ __forceinline__ void build_meta_of(cons
     const uint32_t lt = (1u << lane) - 1u;
     const int32_t v0 = lane < n ? id(lane) : -1 - lane;
     const int32_t v1 = lane + 32 < n ? id(lane + 32) : -33 - lane;
-    const bool bad0 = lane < n && (v0 < 0 || v0 >= fn::n_expert);
-    const bool bad1 = lane + 32 < n && (v1 < 0 || v1 >= fn::n_expert);
+    const bool bad0 = lane < n && (v0 < 0 || v0 >= n_ex_lim);
+    const bool bad1 = lane + 32 < n && (v1 < 0 || v1 >= n_ex_lim);
     const uint32_t bad = __ballot_sync(full, bad0 || bad1);
     const uint32_t mm0 = __match_any_sync(full, v0);
     const uint32_t mm1 = __match_any_sync(full, v1);

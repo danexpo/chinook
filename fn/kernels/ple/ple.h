@@ -51,13 +51,15 @@
 // hx = 0); h_out may equal hres (in place: each value is read and written by the same thread). Every pointer 16-byte
 // aligned; the X-PLE-STATS slots from fn::xchg::rings (msg::ple).
 
+#include "fn/model/shapes.h"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace fn::ple {
 
-constexpr int32_t n_in = 2048;  // e, the 16 gathered rows of 160
-constexpr int32_t n_own = 1024; // features a card owns per stream
+constexpr int32_t n_in = fn::n_embd;      // e, the 16 gathered rows of n_embd/16
+constexpr int32_t n_own = fn::n_embd / 2; // features a card owns per stream
 constexpr int32_t n_stream = 4;
 constexpr int32_t n_channel = n_stream * n_own; // 5,120 card channels
 constexpr int32_t n_tap = 4;                    // ple.conv_kernel

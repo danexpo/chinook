@@ -12,9 +12,9 @@
 namespace fn::ple {
 namespace {
 
-constexpr int32_t D          = 2048;
+constexpr int32_t D          = fn::n_embd;
 constexpr int32_t CH         = prompt_channels;
-constexpr float   n_d        = 2048.0f;
+constexpr float   n_d        = static_cast<float>(fn::n_embd);
 constexpr float   eps        = 1e-6f;
 constexpr int32_t st_threads = 256;
 

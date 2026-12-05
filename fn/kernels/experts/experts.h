@@ -73,6 +73,7 @@
 
 #include "fn/kernels/act/act.h"
 #include "fn/kernels/dense/dense.h"
+#include "fn/model/shapes.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -90,45 +91,44 @@ namespace fn::experts {
 // q8_0: gate/up and down. ME1: q4_k, q5_k (gate/up) and q5_1 (down); Qwen4 UD-Q4_K_XL adds q5_k and q6_k down
 enum class fmt : int32_t { iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, q2_0, iq4_nl, q8_0, q4_k, q5_k, q5_1, q6_k };
 
-constexpr int32_t n_ff_card = 256; // channels a card owns per expert
+constexpr int32_t n_ff_card = fn::n_ff_expert / 2; // channels a card owns per expert (320 FN, 256 Qwen4)
+#ifdef FNFL_MODEL_FN
+constexpr int32_t max_rows = 5;     // SP2: up to 5-row verification pass (1 anchor + 4 MTP drafts)
+#else
 constexpr int32_t max_rows = 8;     // DF2: up to 8-row verification pass
-constexpr int32_t max_slots = 64;   // routed (expert, row) pairs at B = 8 (8 x 8)
-constexpr int32_t glu_slots = max_slots + max_rows; // and the shared expert's rows (72)
+#endif
+constexpr int32_t max_slots = fn::n_expert_used * max_rows; // routed (expert, row) pairs at max_rows
+constexpr int32_t glu_slots = max_slots + max_rows;         // and the shared expert's rows
 // SP2/DF2: the routing layout (the meta struct, the unit order, the down kernel's staging) a launch of B rows uses: its
-// capacity, 4 for B <= 4 (the layout and code those launches had before SP2) and B for B = 5..8
+// capacity, 4 for B <= 4 (the layout and code those launches had before SP2) and B for B > 4
 FN_EXPERTS_HD constexpr int32_t cap_of(int32_t rows) {
     return rows <= 4 ? 4 : rows;
 }
 
 // The decode buffers of one card at max_rows, each 256-byte aligned (R1's reservation), in this order: x codes
-// [5][2560] and scales [5][80], glu codes [55][320] and scales [55][10], ids I32 and wts F32 [5][10], out F32
-// [5][2560], status U32 [1], the routing meta (meta_bytes, XB2). glu_f32 is test only.
+// [B][D] and scales [B][D/32], glu codes [glu_slots][n_ff_card] and scales [glu_slots][n_group], ids I32 and wts F32
+// [B][n_expert_used], out F32 [B][D], status U32 [1], the routing meta (meta_bytes, XB2). glu_f32 is test only.
 constexpr int32_t n_ws = 9;
-// XB2: the launch's routing meta (experts_meta.cuh): the distinct experts, their rows and slots, then the units'
-// order. XB3: gate_up builds it in every block (as 71b92a9's build_meta), block 0 writes the struct here and each block
-// its own ranks of the order; down reads the struct at entry instead of building it
-constexpr int32_t meta_bytes = 2080; // DF2: the capacity-8 region (1040 + 2*520 = 2,080 bytes, 16-aligned)
-// the region's I32 words as a host reads them: n_u, n_slots, bad (0 or 1), e[S] (u < n_u), mask[S] (rows of u, bit
-// b; 0 from n_u on), slot_base[S] (u < n_u), u_of[S] (entry p = 8 b + k < 8 B), S = 8 cap_of(B) slots; other words
-// are unspecified. meta_w_*: capacity 4 (B <= 4); meta_view_of gives either capacity's.
-constexpr int32_t meta_w_n_u = 0, meta_w_n_slots = 1, meta_w_bad = 2, meta_w_e = 3, meta_w_mask = 35,
-                  meta_w_slot_base = 67, meta_w_u_of = 99;
-// XB2 (d): gate_up's unit order, U16 entries from byte meta_order on.
-constexpr int32_t meta_order = 528;
-constexpr int32_t unit_groups = n_ff_card / 32;           // gate/up units of an expert on a card (8)
-constexpr int32_t order_shared = 32 * unit_groups;        // 256
-constexpr int32_t max_units = order_shared + unit_groups; // 264
+constexpr int32_t unit_groups = n_ff_card / 32; // gate/up units of an expert on a card (10 FN, 8 Qwen4)
 FN_EXPERTS_HD constexpr int32_t meta_order_of(int32_t cap) {
-    return 16 + 128 * (cap <= 4 ? 4 : cap);
+    const int32_t c = cap <= 4 ? 4 : cap;
+    return ((3 + 4 * fn::n_expert_used * c) * 4 + 15) & ~15;
 }
 FN_EXPERTS_HD constexpr int32_t order_shared_of(int32_t cap) {
-    return 8 * cap * unit_groups; // 256, 320
+    return fn::n_expert_used * cap * unit_groups;
 }
 FN_EXPERTS_HD constexpr int32_t max_units_of(int32_t cap) {
-    return order_shared_of(cap) + unit_groups; // 264, 328
+    return order_shared_of(cap) + unit_groups;
 }
+constexpr int32_t meta_bytes = (meta_order_of(max_rows) + 2 * max_units_of(max_rows) + 15) & ~15;
+constexpr int32_t meta_w_n_u = 0, meta_w_n_slots = 1, meta_w_bad = 2, meta_w_e = 3,
+                  meta_w_mask = 3 + 4 * fn::n_expert_used, meta_w_slot_base = 3 + 8 * fn::n_expert_used,
+                  meta_w_u_of = 3 + 12 * fn::n_expert_used;
+constexpr int32_t meta_order = meta_order_of(4);
+constexpr int32_t order_shared = order_shared_of(4);
+constexpr int32_t max_units = max_units_of(4);
 static_assert(meta_order_of(4) + 2 * max_units_of(4) <= meta_bytes &&
-                  meta_order_of(8) + 2 * max_units_of(8) <= meta_bytes,
+                  meta_order_of(max_rows) + 2 * max_units_of(max_rows) <= meta_bytes,
               "the order fits the region");
 // SP2: the region's words at a launch of B rows (host form of experts_meta.cuh's meta_c<cap_of(B)>)
 struct meta_view {
@@ -137,7 +137,7 @@ struct meta_view {
     int32_t slots;                                       // S
 };
 FN_EXPERTS_HD constexpr meta_view meta_view_of(int32_t rows) {
-    const int32_t s = 8 * cap_of(rows);
+    const int32_t s = fn::n_expert_used * cap_of(rows);
     return {0, 1, 2, 3, 3 + s, 3 + 2 * s, 3 + 3 * s, meta_order_of(cap_of(rows)), s};
 }
 static_assert(meta_view_of(4).mask == meta_w_mask && meta_view_of(4).slot_base == meta_w_slot_base &&
@@ -228,6 +228,8 @@ struct gate_up_args {
     // ME1: non-null, the launch does nothing when *run_if is 0 (read by every block at entry, written before the launch
     // in stream order)
     const uint32_t * run_if = nullptr;
+    // Expert ID upper bound (defaults to fn::n_expert; draft layer sets fn::n_expert_draft when pruned target differs)
+    int32_t n_ex_lim = fn::n_expert;
 };
 
 struct down_args {
@@ -339,8 +341,13 @@ bool down_lanes(fmt f, fmt fs, int32_t lanes, int32_t rows, const down_lanes_arg
 bool write_meta(int32_t rows, const int32_t * ids, const class_table & cw, uint8_t * meta, void * stream);
 
 // The deployed instantiations (experts_inst.h), in that list's order; i out of range returns false
+#ifdef FNFL_MODEL_FLASH_NEXT_CODER
+constexpr int32_t n_gate_up_inst = 34;
+constexpr int32_t n_down_inst = 6;
+#else
 constexpr int32_t n_gate_up_inst = 31;
 constexpr int32_t n_down_inst = 5;
+#endif
 bool gate_up_inst(int32_t i, fmt & f, fn::dense::fmt & fg, fn::dense::fmt & fu, int32_t & first_layer);
 bool down_inst(int32_t i, fmt & f, fmt & fs, int32_t & first_layer);
 // ME1: the Q4 candidate's instantiations (experts_inst.h FN_EXPERTS_Q4_*), not deployed: the tests' list

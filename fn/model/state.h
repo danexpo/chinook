@@ -6,6 +6,7 @@
 //
 // Capacity is in cells per slot (one slot: one user on two cards). R1's case: 196,608 + 2,048 output tokens + 64.
 
+#include "fn/kernels/gdn/gdn.h"
 #include "fn/kernels/ple/ple.h"
 #include "fn/kernels/round/version.h"
 #include "fn/model/shapes.h"
@@ -20,20 +21,24 @@ constexpr int32_t n_qsa_layers = fn::n_layer / fn::full_attn_interval; // 10: la
 constexpr int32_t n_gdn_layers = fn::n_layer - n_qsa_layers;           // 30
 constexpr int32_t n_index_owned = n_qsa_layers / 2;                    // 5: target indexers a card owns
 constexpr int32_t kv_head_dim = 256;                                   // one KV head a card a QSA layer
-constexpr int32_t gdn_heads_card = fn::ssm_dt_rank / 2;                // 16 value heads a card a GDN layer
+constexpr int32_t gdn_heads_card = fn::ssm_dt_rank / 2;                // 24 FN, 16 Qwen4
 constexpr int32_t gdn_head_dim = 128;                                  // key and value width: 128 x 128 F32
-constexpr int32_t gdn_conv_channels_card = 4096;                       // Q 1,024 + K 1,024 + V 2,048
+constexpr int32_t gdn_conv_channels_card = fn::gdn::n_channel;         // 5120 FN, 4096 Qwen4
 constexpr int32_t gdn_conv_history = 3;          // ssm_d_conv - 1
 // the convolution and PLE histories: the base and one per potentially accepted row (WP2 section 4); SP2: B <= 5, so six
 // (fn::round::n_version). ME11: the GDN matrices keep two banks and two five-step record sets (fn/kernels/gdn/gdn.h)
 constexpr int32_t gdn_versions = fn::round::n_version;
 constexpr int32_t gdn_banks = 2;
-constexpr int64_t gdn_record_step_bytes = 12416; // fn::gdn::rec_step_floats * 4 (3,104 * 4)
+constexpr int64_t gdn_record_step_bytes = int64_t(fn::gdn::rec_step_floats) * 4;
 constexpr int64_t gdn_record_bytes = int64_t(2) * fn::round::gdn_max_steps * gdn_record_step_bytes;
 constexpr int32_t round_rows = 8; // DF2: the most rows a round carries ([p, d1..d7]; fn::round::max_rows)
 constexpr int32_t ple_channels_card = 4 * (fn::n_embd / 2); // four streams x 1,024 own features (4,096)
 // PF1: the rows of a device PLE staging slot (one chunk, FC-PF3)
+#if defined(FNFL_HIP) && defined(FNFL_MODEL_FLASH_NEXT_CODER)
+constexpr int32_t prefill_stage_rows = 2048;
+#else
 constexpr int32_t prefill_stage_rows = 8192;
+#endif
 // BG3: a slot's checkpoints (FC-ST1): every multiple of 8,192 within its context and one prompt-end checkpoint
 inline int32_t prefill_checkpoints_per_slot(int32_t n_cells) {
     return (n_cells > 0 ? n_cells / 8192 : 0) + 1;

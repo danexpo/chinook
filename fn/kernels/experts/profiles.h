@@ -30,7 +30,7 @@ struct dn_inst {
     int32_t layer;
 };
 
-constexpr int32_t profile_max_gu = 32;  // the IQ3_XXS file's 30 triples, with room
+constexpr int32_t profile_max_gu = 40;  // the IQ3_XXS + Coder triples, with room
 constexpr int32_t profile_max_dn = 8;
 
 struct gu_list {
@@ -90,6 +90,10 @@ inline constexpr expert_profile expert_profiles[] = {
     { "UD-Q4_K_XL", profile_src::gu_of(profile_src::q4_gu,       -1), profile_src::dn_of(profile_src::q4_dn,       -1) },
     { "Q8_0 draft", profile_src::gu_of(profile_src::deployed_gu, 1),  profile_src::dn_of(profile_src::deployed_dn, 1)  },
     { "Q2_0 draft", profile_src::gu_of(profile_src::q2d_gu,      -1), profile_src::dn_of(profile_src::q2d_dn,      -1) },
+#ifdef FNFL_MODEL_FLASH_NEXT_CODER
+    // Flash-Next Coder L47 converts IQ4_XS routed gate/up to Q8_0 while keeping IQ4_NL routed down + Q8_0 shared down.
+    { "FN-Coder",   profile_src::gu_of(profile_src::deployed_gu, -1), profile_src::dn_of(profile_src::deployed_dn, -1) },
+#endif
 };
 inline constexpr int32_t n_expert_profiles = int32_t(sizeof(expert_profiles) / sizeof(expert_profiles[0]));
 static_assert(expert_profiles[0].gu.n + expert_profiles[2].gu.n == n_gate_up_inst &&

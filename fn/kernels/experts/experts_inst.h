@@ -7,6 +7,18 @@
 // DR1: the MTP draft layer 48 adds the Q8_0 entries (all Q8_0, ticket DR1 Stage A); HX7 captured no layer 48, so the
 // bench routes layer 47's traffic in its place.
 // X(routed, shared gate, shared up, first layer): fn::experts::fmt and fn::dense::fmt member names.
+#ifdef FNFL_MODEL_FLASH_NEXT_CODER
+#define FN_EXPERTS_CODER_GATE_UP_EXTRA(X)                                                                              \
+    X(iq2_s, q8_0, q8_0, 3)        /* Flash-Next Coder IQ2_S layers (shared expert converted to Q8_0) */               \
+    X(iq3_xxs, q8_0, q8_0, 0)      /* Flash-Next Coder IQ3_XXS layers */                                               \
+    X(iq3_s, q8_0, q8_0, 1)        /* Flash-Next Coder IQ3_S layers */
+#define FN_EXPERTS_CODER_DOWN_EXTRA(X)                                                                                 \
+    X(iq4_nl, q8_0, 0)             /* Flash-Next Coder IQ4_NL routed + Q8_0 shared down */
+#else
+#define FN_EXPERTS_CODER_GATE_UP_EXTRA(X)
+#define FN_EXPERTS_CODER_DOWN_EXTRA(X)
+#endif
+
 #define FN_EXPERTS_GATE_UP_INSTANCES(X)                                                                                \
     X(iq2_xxs, iq4_xs, iq3_s, 1)   /* layers 1,27,31 */                                                                \
     X(iq2_xxs, q4_k, q4_k, 3)      /* layers 3,11 */                                                                   \
@@ -38,6 +50,7 @@
     X(iq3_s, iq4_xs, iq4_xs, 23)   /* layers 23 */                                                                     \
     X(iq3_s, iq4_xs, q4_k, 30)     /* layers 30,33 */                                                                  \
     X(iq3_s, q4_k, iq4_xs, 34)     /* layers 34 */                                                                     \
+    FN_EXPERTS_CODER_GATE_UP_EXTRA(X)                                                                                  \
     X(q8_0, q8_0, q8_0, 48)        /* layer 48 (the MTP draft, DR1) */
 
 // X(routed down, shared down, first layer): fn::experts::fmt member names
@@ -46,6 +59,7 @@
     X(q2_0, iq4_nl, 1)   /* layers 1,5,7,8,9,10,11,15,16,17,18,21,22,23,24,25,26,27,33,36,40,41,45 */                  \
     X(q2_0, q2_0, 3)     /* layers 3,6,12,13,14,19,20 */                                                               \
     X(iq4_nl, q2_0, 4)   /* layers 4 */                                                                                \
+    FN_EXPERTS_CODER_DOWN_EXTRA(X)                                                                                     \
     X(q8_0, q8_0, 48)    /* layer 48 (the MTP draft, DR1) */
 
 // ME1: the Unsloth UD-Q4_K_XL candidate's routed pairs (tickets/ME1/unsloth-q4-header-inventory.json, revision

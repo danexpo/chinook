@@ -28,20 +28,21 @@
 // set 1 - r; the frame's commit moves cur and the selector (SR1: a selection, no copy).
 
 #include "fn/kernels/act/act.h"
+#include "fn/model/shapes.h"
 
 #include <cstddef>
 #include <cstdint>
 
 namespace fn::gdn {
 
-constexpr int32_t n_head = 16;      // value heads a card
-constexpr int32_t n_group = 8;      // Q/K groups a card
-constexpr int32_t head_dim = 128;   // key and value width
-constexpr int32_t n_channel = 4096; // convolution channels a card: Q 1,024, K 1,024, V 2,048
-constexpr int32_t q_first = 0;      // channel offsets
+constexpr int32_t n_head = fn::ssm_dt_rank / 2; // value heads a card (24 FN, 16 Qwen4)
+constexpr int32_t n_group = 8;                  // Q/K groups a card
+constexpr int32_t head_dim = 128;               // key and value width
+constexpr int32_t n_value = n_head * head_dim;  // value channels a card (z, the output)
+constexpr int32_t n_channel = 2 * n_group * head_dim + n_value; // convolution channels a card: Q, K, V
+constexpr int32_t q_first = 0;                  // channel offsets
 constexpr int32_t k_first = 1024;
 constexpr int32_t v_first = 2048;
-constexpr int32_t n_value = 2048; // value channels a card (z, the output)
 constexpr int32_t n_tap = 4;      // ssm_d_conv
 constexpr int32_t n_hist = 3;     // history taps
 constexpr int32_t n_version = 9;  // 1 + max_rows
@@ -59,10 +60,10 @@ constexpr int32_t rec_step_floats = rec_delta + n_head * head_dim;
 constexpr int64_t rec_set_floats = int64_t(max_rows) * rec_step_floats;
 constexpr int64_t banks_bytes = int64_t(n_bank) * state_version_floats * 4;
 constexpr int64_t records_bytes = int64_t(n_rec_set) * rec_set_floats * 4;
-static_assert(rec_step_floats * 4 == 12416 && rec_delta % 4 == 0 && rec_step_floats % 4 == 0,
-              "a step is 12,416 bytes, its pieces 16-byte aligned");
-static_assert(banks_bytes == 2097152 && records_bytes == 198656 && records_bytes % 256 == 0,
-              "two banks and two five-step sets: 2,221,312 bytes a layer and card");
+static_assert(rec_delta % 4 == 0 && rec_step_floats % 4 == 0,
+              "a step's pieces are 16-byte aligned");
+static_assert(records_bytes % 256 == 0,
+              "record sets are 256-byte aligned");
 
 static_assert(q_first + n_group * head_dim == k_first && k_first + n_group * head_dim == v_first, "Q, K, V tile");
 static_assert(v_first + n_value == n_channel && n_value == n_head * head_dim, "V is the value heads");

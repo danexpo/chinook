@@ -182,6 +182,61 @@ __global__ void __launch_bounds__(n_threads) embed_iq4_nl_kernel(const uint8_t *
     }
 }
 
+__global__ void __launch_bounds__(n_threads) embed_iq4_xs_kernel(const uint8_t * __restrict__ table,
+                                                                 const int32_t * __restrict__ tok,
+                                                                 float * __restrict__ hres,
+                                                                 float * __restrict__ hpost,
+                                                                 float * __restrict__ hx,
+                                                                 uint32_t * err) {
+    const int32_t b  = blockIdx.x;
+    const int32_t t  = threadIdx.x;
+    const int32_t id = __ldg(tok + b);
+    if (id < 0 || id >= n_vocab) {
+        if (t == 0) {
+            atomicOr(err, err_token);
+        }
+        return;
+    }
+    const int32_t   s   = t / (n_super * n_quarter);
+    const int32_t   sb  = (t % (n_super * n_quarter)) / n_quarter;
+    const int32_t   q   = t % n_quarter;
+    const uint8_t * blk = table + int64_t(id) * iq4_xs_row_bytes + sb * 136;
+    const float     d   = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk))));
+    const uint32_t  sh  = ld16(blk + 2);
+    float *         out = hres + (int64_t(b) * n_stream + s) * n_own + sb * 256 + 64 * q;
+#pragma unroll
+    for (int32_t h = 0; h < 2; ++h) {
+        const int32_t  r  = 2 * q + h;
+        const uint32_t sl = __ldg(blk + 4 + (r >> 1));
+        const int32_t  ls = static_cast<int32_t>(((sl >> (4 * (r & 1))) & 0xfu) | (((sh >> (2 * r)) & 3u) << 4));
+        const float    dl = d * static_cast<float>(ls - 32);
+        const uint8_t * qs = blk + 8 + 16 * r;
+#pragma unroll
+        for (int32_t k = 0; k < 4; ++k) {
+            const uint32_t x = ld32u(qs + 4 * k);
+            float4 lo, hi;
+            lo.x = dl * iq4_nl_val(x);
+            lo.y = dl * iq4_nl_val(x >> 8);
+            lo.z = dl * iq4_nl_val(x >> 16);
+            lo.w = dl * iq4_nl_val(x >> 24);
+            hi.x = dl * iq4_nl_val(x >> 4);
+            hi.y = dl * iq4_nl_val(x >> 12);
+            hi.z = dl * iq4_nl_val(x >> 20);
+            hi.w = dl * iq4_nl_val(x >> 28);
+            reinterpret_cast<float4 *>(out)[8 * h + k]     = lo;
+            reinterpret_cast<float4 *>(out)[8 * h + 4 + k] = hi;
+        }
+    }
+    const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int32_t k = 0; k < n_own / 4 / n_threads; ++k) {
+        reinterpret_cast<float4 *>(hx + int64_t(b) * n_own)[t + k * n_threads] = z;
+    }
+    if (t == 0) {
+        reinterpret_cast<float4 *>(hpost)[b] = z;
+    }
+}
+
 } // namespace
 
 bool check_tokens(const int32_t * tok, int32_t rows) {
@@ -199,10 +254,15 @@ bool check_tokens(const int32_t * tok, int32_t rows) {
 }
 
 bool embed(int32_t rows, const args & a, void * stream) {
-    if (rows < 1 || rows > max_rows || a.table == nullptr || (!a.q8 && !a.iq4_nl && !al16(a.grids)) || a.tok == nullptr ||
+    if (rows < 1 || rows > max_rows || a.table == nullptr || (!a.q8 && !a.iq4_nl && !a.iq4_xs && !al16(a.grids)) || a.tok == nullptr ||
         !al16(a.hres) || !al16(a.hpost) || !al16(a.hx) || a.err == nullptr || stream == nullptr) {
         fprintf(stderr, "embed: rejected (rows %d, or a null or misaligned pointer)\n", rows);
         return false;
+    }
+    if (a.iq4_xs) {
+        embed_iq4_xs_kernel<<<rows, n_threads, 0, static_cast<cudaStream_t>(stream)>>>(a.table, a.tok, a.hres, a.hpost,
+                                                                                       a.hx, a.err);
+        return cudaPeekAtLastError() == cudaSuccess;
     }
     if (a.iq4_nl) {
         embed_iq4_nl_kernel<<<rows, n_threads, 0, static_cast<cudaStream_t>(stream)>>>(a.table, a.tok, a.hres, a.hpost,

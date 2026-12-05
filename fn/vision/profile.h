@@ -6,6 +6,8 @@
 // refuses anything none of them holds, naming the first mismatch; nothing downstream branches on a format. One
 // profile today: the Qwen3-VL merger in BF16, which serves both text files (VIS1's projector decision).
 
+#include "fn/model/shapes.h"
+
 #include <cstdint>
 
 namespace fn::vision {
@@ -18,7 +20,7 @@ constexpr int32_t ffn        = 4304;
 constexpr int32_t ffn_pad    = 4320;          // pd_tc's K % 32: zero rows of up and zero columns of down (exact)
 constexpr int32_t blocks     = 27;
 constexpr int32_t merged     = 4 * width;     // 4608: a token's 2 x 2 patches
-constexpr int32_t out_width  = 2048;          // the text model's width
+constexpr int32_t out_width  = fn::n_embd;    // the text model's width
 constexpr int32_t qkv_width  = 3 * width;
 constexpr int32_t pos_side   = 48;            // the learned 48 x 48 position table
 constexpr int32_t rope_pairs = head_dim / 4;  // 18: pairs 0-17 on the row, 18-35 on the column

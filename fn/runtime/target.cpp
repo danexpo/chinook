@@ -701,7 +701,11 @@ bool target::set_expert_map(int32_t map, std::string & err) {
             continue; // not captured
         }
         o_.sampling = var_opts_[v];
+#if defined(FNFL_HIP) && defined(FNFL_MODEL_FN)
+        const int32_t cap_b = 3;
+#else
         const int32_t cap_b = dflash2_on() ? max_b : fn::xchg::joint_max_rows;
+#endif
         for (int32_t b = 4; b <= cap_b && ok; ++b) {
             for (int32_t c = 0; c < 2 && ok; ++c) {
                 ok = cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) &&
@@ -723,7 +727,12 @@ bool target::set_expert_map(int32_t map, std::string & err) {
 }
 
 bool target::capture_variant(int32_t v, std::string & err) {
+#if defined(FNFL_HIP) && defined(FNFL_MODEL_FN)
+    // RDNA2 (64 KiB LDS) verified on B = 1..3 (spec_d 1..2) for Flash-Next routed experts.
+    const int32_t cap_b = 3;
+#else
     const int32_t cap_b = dflash2_on() ? max_b : fn::xchg::joint_max_rows;
+#endif
     for (int32_t b = 1; b <= cap_b; ++b) {
         for (int32_t c = 0; c < 2; ++c) {
             if (!capture_target(v, b, c, err)) {

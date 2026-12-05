@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fn/model/shapes.h"
+
 // fn/xchg: the card-to-card protocol (STANDARDS: every cross-card hand-off goes through here). HX1's A3 sentinel
 // protocol: each card owns receive rings in its own memory, prefilled with a sentinel word the payload never contains;
 // the peer writes the payload with plain 16-byte stores (8- and 4-byte stores only at the unaligned ends of a run) and
@@ -134,7 +136,7 @@ constexpr int32_t n_msg = 14;
 constexpr int32_t n_slot = 3; // slots of every message but the sampler's (theirs: slots_of)
 constexpr int32_t max_rows = 8; // DF2: up to 8-row verification pass (1 anchor + 7 proposals)
 constexpr int32_t joint_max_rows = 5; // FMU2/FMS13: per-lane row stride/cap in joint multi-slot rounds
-constexpr int32_t words_hc = 1044;   // F32 words a row
+constexpr int32_t words_hc = 4 + 4 * fn::n_hc_lowrank + 4 * fn::n_hc;   // F32 words a row (1300 FN, 1044 Qwen4)
 // HC4: an X-HC slot holds the peer's moments (max_rows rows, from word 0) and then this card's own (max_rows rows from
 // hc_own_at), which HC's fused sublayer launch (fn::hc::sub) writes and polls in the same grid
 constexpr int32_t hc_own_at = max_rows * words_hc;
@@ -150,20 +152,20 @@ constexpr int32_t hc_own_at = max_rows * words_hc;
 #else
 #define FN_XCHG_HD
 #endif
-constexpr int32_t hcj_rows_block = 20;                         // a down block's moment rows of one stream
-constexpr int32_t hcj_block_words = max_rows * hcj_rows_block; // 90
-constexpr int32_t hcj_v_words = 4 * max_rows;                  // 20
-constexpr int32_t hcj_blocks = 52;
+constexpr int32_t hcj_rows_block = fn::n_hc_lowrank == 320 ? 18 : 20;   // a down block's moment rows of one stream
+constexpr int32_t hcj_block_words = max_rows * hcj_rows_block;
+constexpr int32_t hcj_v_words = 4 * max_rows;
+constexpr int32_t hcj_blocks = fn::n_hc_lowrank == 320 ? 72 : 52;
 FN_XCHG_HD constexpr int32_t hcj_run_at(int32_t vb, int32_t b) {
     return hcj_v_words + hcj_block_words * vb + hcj_rows_block * b;
 }
 static_assert(hcj_run_at(hcj_blocks, 0) == hc_own_at && hcj_v_words % 4 == 0, "the joint X-HC layout fills the region");
-constexpr int32_t words_hmix = 1024; // a card's half of the mixed row: F32 words, and codes a row of it
-constexpr int32_t words_half = 1024; // X-A, X-F: F32 words a row (the destination half)
-constexpr int32_t words_route = 20;  // X-ROUTE: 21 words a row (10 IDs, 10 weights, the shared gate), padded to 24
+constexpr int32_t words_hmix = fn::n_embd / 2; // a card's half of the mixed row: F32 words, and codes a row of it
+constexpr int32_t words_half = fn::n_embd / 2; // X-A, X-F: F32 words a row (the destination half)
+constexpr int32_t words_route = ((2 * fn::n_expert_used + 1 + 3) / 4) * 4;  // X-ROUTE: IDs, weights, shared gate, 4-aligned
 constexpr int32_t words_ple = 16;    // X-PLE-STATS: 13 F32 statistics a row, padded with 3 zero words
 constexpr int32_t words_greedy = 2;  // T-GREEDY: (value, ID) a row, rows packed (8 bytes a row)
-constexpr int32_t words_draft = 5128; // X-DRAFT-IN: 6,400 F32 values and 5 sums of squares a row, padded with 3 zeros
+constexpr int32_t words_draft = 5 * (fn::n_embd / 2) + 8; // X-DRAFT-IN: 5*half F32 values and 5 sums of squares, padded
 // SM1: T-GREEDY's decision hash: four words after the rows (SP2: words 12 .. 15, after five rows of two words), the
 // slot 16 words
 constexpr int32_t greedy_hash_at = 16;
@@ -201,7 +203,8 @@ struct hmix_layout {
     static constexpr int32_t slot_words = f32_words + code_words + scale_words;
     static constexpr int32_t half_payload_bytes = words_hmix * 4 + words_hmix + words_hmix / 32 * 8; // 6,720 a row
 };
-static_assert(hmix_layout::slot_words == max_rows * 2688 && hmix_layout::code_at % 4 == 0 && hmix_layout::scale_at % 4 == 0,
+static_assert(hmix_layout::slot_words == max_rows * (hmix_layout::width + hmix_layout::width / 4 + hmix_layout::runs * 2) &&
+                  hmix_layout::code_at % 4 == 0 && hmix_layout::scale_at % 4 == 0,
               "X-HMIX's regions stay 16-byte aligned");
 
 // Poll errors use the low 16 bits, with 8 and 9 reserved for PX1's prototype in its separate word; kernel data errors

@@ -46,11 +46,25 @@ struct component {
     int64_t card_bytes[2];
 };
 
+#if defined(FNFL_MODEL_FLASH_NEXT)
+constexpr int32_t n_tensors = 1256;
+constexpr int32_t n_components = 500;
+constexpr int32_t n_regions = 1108;
+constexpr int32_t n_ranges = 8780;
+constexpr int64_t weight_card_bytes[2] = {24969554176, 24966276352};
+#elif defined(FNFL_MODEL_FLASH_NEXT_CODER)
+constexpr int32_t n_tensors = 1256;
+constexpr int32_t n_components = 486;
+constexpr int32_t n_regions = 1108;
+constexpr int32_t n_ranges = 8780;
+constexpr int64_t weight_card_bytes[2] = {16478530816, 16475252992};
+#else
 constexpr int32_t n_tensors = 1054;
 constexpr int32_t n_components = 408;
 constexpr int32_t n_regions = 930;
 constexpr int32_t n_ranges = 6884;
 constexpr int64_t weight_card_bytes[2] = {19283440384, 19280817920};
+#endif
 
 extern const tensor_place tensors[n_tensors];
 extern const component components[n_components];

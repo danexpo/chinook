@@ -174,14 +174,25 @@ int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t
             }
             return nb * 64;
         }
-        case model::src_conv::q5_k_q8_0: {
-            if (len % 176 != 0) {
+        case model::src_conv::q5_k_q8_0:
+        case model::src_conv::q4_k_q8_0:
+        case model::src_conv::q6_k_q8_0:
+        case model::src_conv::iq4_xs_q8_0: {
+            const fn::quant::wfmt wf = c == model::src_conv::q5_k_q8_0 ? fn::quant::wfmt::q5_k
+                                     : c == model::src_conv::q4_k_q8_0 ? fn::quant::wfmt::q4_k
+                                     : c == model::src_conv::q6_k_q8_0 ? fn::quant::wfmt::q6_k
+                                                                       : fn::quant::wfmt::iq4_xs;
+            const int64_t sbb = c == model::src_conv::q5_k_q8_0 ? 176
+                              : c == model::src_conv::q4_k_q8_0 ? 144
+                              : c == model::src_conv::q6_k_q8_0 ? 210
+                                                                : 136;
+            if (len % sbb != 0) {
                 return -1;
             }
-            const int64_t nsb = len / 176;
+            const int64_t nsb = len / sbb;
             for (int64_t sb = 0; sb < nsb; ++sb) {
                 float vals[256];
-                fn::quant::decode_block(fn::quant::wfmt::q5_k, src + sb * 176, vals);
+                fn::quant::decode_block(wf, src + sb * sbb, vals);
                 for (int32_t g = 0; g < 8; ++g) {
                     const float * v = vals + g * 32;
                     float amax = 0.0f;
@@ -268,8 +279,10 @@ bool ex1_fmt(const char * name, experts::fmt & f) {
 
 constexpr int64_t hc_feat = fn::n_embd / 2; // 1,280 own features a stream
 constexpr int32_t hc_streams = fn::n_hc;
-constexpr int64_t hc_low = fn::n_hc_lowrank; // 256 (Qwen4)
+constexpr int64_t hc_low = fn::n_hc_lowrank; // 320 FN, 256 Qwen4
+#ifndef FNFL_MODEL_FN
 static_assert(hc_low % 256 == 0, "hc_low must be a multiple of 256 for Q5_K conversion");
+#endif
 
 // DR1: the draft's HC tensors are Q8_0 (GGUF blocks of 32 values: an FP16 scale, then 32 int8 codes); the HC layouts
 // hold them planar (hc.h): every code of the region, then every scale, each in the BF16 layout's element order
@@ -358,9 +371,10 @@ card_plan plan_card(const model::model & m, int32_t card, int64_t piece_bytes) {
             }
         } else if (rg.lay == layout::ex1_gate || rg.lay == layout::ex1_down) {
             const int64_t pe = per_expert(m, rg);
+            const int64_t n_ex = m.tp(rg.members[0]).ne[2];
             const int64_t step = std::max<int64_t>(1, piece_bytes / pe);
-            for (int64_t e0 = 0; e0 < fn::n_expert; e0 += step) {
-                const int64_t e1 = std::min<int64_t>(fn::n_expert, e0 + step);
+            for (int64_t e0 = 0; e0 < n_ex; e0 += step) {
+                const int64_t e1 = std::min<int64_t>(n_ex, e0 + step);
                 cp.units.push_back({r, e0, e1, rg.offset + e0 * pe, (e1 - e0) * pe});
             }
         } else {
@@ -473,6 +487,21 @@ bool fill_unit(const model::model & m, int32_t card, const unit & u, uint8_t * h
             const slice_info g = info_of(m, rg.members[0], card), up = info_of(m, rg.members[1], card);
             const int64_t pe = experts::gate_up_bytes(f);
             repack = true;
+            if (g.conv != model::src_conv::none || up.conv != model::src_conv::none) {
+                const int64_t n_rows = g.rows[0].count;
+                std::vector<uint8_t> gt(size_t(n_rows * g.row_out));
+                std::vector<uint8_t> ut(size_t(n_rows * up.row_out));
+                for (int64_t e = u.a; e < u.b; ++e) {
+                    const uint8_t * gsrc = g.base + e * g.matrix_bytes + g.rows[0].first * g.row_bytes;
+                    const uint8_t * usrc = up.base + e * up.matrix_bytes + up.rows[0].first * up.row_bytes;
+                    if (convert_run(g.conv, gsrc, n_rows * g.row_bytes, gt.data()) != n_rows * g.row_out ||
+                        convert_run(up.conv, usrc, n_rows * up.row_bytes, ut.data()) != n_rows * up.row_out ||
+                        !experts::pack_gate_up(f, gt.data(), ut.data(), (size_t)g.row_out, h + (e - u.a) * pe)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
             for (int64_t e = u.a; e < u.b; ++e) {
                 if (!experts::pack_gate_up(f, g.base + e * g.matrix_bytes + g.rows[0].first * g.row_bytes,
                                            up.base + e * up.matrix_bytes + up.rows[0].first * up.row_bytes,
@@ -547,14 +576,16 @@ bool check_shapes(const model::model & m, int32_t t, std::string & err) {
                 break;
             case layout::ex1_gate:
             case layout::ex1_up:
-                if (tp.ne[0] != fn::n_embd || tp.ne[1] != fn::n_ff_expert || tp.ne[2] != fn::n_expert ||
+                if (tp.ne[0] != fn::n_embd || tp.ne[1] != fn::n_ff_expert ||
+                    (tp.ne[2] != fn::n_expert && tp.ne[2] != fn::n_expert_draft) ||
                     cp.row_count != 1 || rows[0].first != card * experts::n_ff_card ||
                     rows[0].count != experts::n_ff_card || cp.col_count != 1 || cols[0].count != tp.ne[0]) {
                     return bad("not the EX1 gate/up shape");
                 }
                 break;
             case layout::ex1_down:
-                if (tp.ne[0] != fn::n_ff_expert || tp.ne[1] != fn::n_embd || tp.ne[2] != fn::n_expert ||
+                if (tp.ne[0] != fn::n_ff_expert || tp.ne[1] != fn::n_embd ||
+                    (tp.ne[2] != fn::n_expert && tp.ne[2] != fn::n_expert_draft) ||
                     cp.row_count != 1 || rows[0].count != tp.ne[1] || cp.col_count != 1 ||
                     cols[0].first != card * experts::n_ff_card || cols[0].count != experts::n_ff_card) {
                     return bad("not the EX1 down shape");
@@ -645,8 +676,9 @@ bool plan_regions(model::model & m, std::string & err) {
                 rg.bytes += m.tp(rg.members[1]).card[card].bytes;
             }
             if ((rg.lay == layout::ex1_gate || rg.lay == layout::ex1_down) && rg.bytes > 0 &&
-                rg.bytes != fn::n_expert * per_expert(m, rg)) {
-                err = std::string(m.tp(rg.members[0]).name) + ": the EX1 region is not " + std::to_string(fn::n_expert) + " packed experts";
+                rg.bytes != m.tp(rg.members[0]).ne[2] * per_expert(m, rg)) {
+                err = std::string(m.tp(rg.members[0]).name) + ": the EX1 region is not " +
+                      std::to_string(m.tp(rg.members[0]).ne[2]) + " packed experts";
                 return false;
             }
             if (rg.lay == layout::ex1_gate &&
@@ -722,7 +754,7 @@ bool resolve_draft_expert(model::model & m, int32_t t, const fnfl_gguf_tensor & 
     tp.block_bytes = blk_bytes;
     tp.stored_bytes = tp.ne[0] / blk_elems * blk_bytes * tp.ne[1] * tp.ne[2];
     for (int32_t card = 0; card < 2; ++card) {
-        const int64_t bytes = fn::n_expert * per;
+        const int64_t bytes = tp.ne[2] * per;
         m.placed_card_bytes[card] += bytes - tp.card[card].bytes;
         tp.card[card].bytes = bytes;
     }
@@ -771,7 +803,8 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
     }
     const bool   f32 = std::strcmp(gf, "F32") == 0, q8 = std::strcmp(gf, "Q8_0") == 0,
                  bf16 = std::strcmp(gf, "BF16") == 0, iq4nl = std::strcmp(gf, "IQ4_NL") == 0,
-                 q5k = std::strcmp(gf, "Q5_K") == 0;
+                 q4k = std::strcmp(gf, "Q4_K") == 0, q5k = std::strcmp(gf, "Q5_K") == 0,
+                 q6k = std::strcmp(gf, "Q6_K") == 0, iq4xs = std::strcmp(gf, "IQ4_XS") == 0;
     const bool   placed_bf16 = std::strcmp(tp.format, "BF16") == 0,
                  placed_q8   = std::strcmp(tp.format, "Q8_0") == 0;
     const std::string draft_pfx = "blk." + std::to_string(fn::n_layer) + ".";
@@ -780,6 +813,7 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
         const size_t sl = std::strlen(suf);
         return g.name.size() >= sl && g.name.compare(g.name.size() - sl, sl, suf) == 0;
     };
+    const bool   is_shexp_gu = ends_with(".ffn_gate_shexp.weight") || ends_with(".ffn_up_shexp.weight");
     const char * res         = gf;
     int32_t      rblk = g.block_elems, rbb = g.block_bytes;
     switch (tp.lay) {
@@ -793,8 +827,12 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::f32_bf16;
             } else if (bf16 && placed_q8) {
                 res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
-            } else if (q5k && placed_q8 && is_draft) {
-                res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::q5_k_q8_0;
+            } else if (placed_q8 && (is_draft || is_shexp_gu) && (q5k || q4k || q6k || iq4xs)) {
+                res = "Q8_0", rblk = 32, rbb = 34;
+                src.conv = q5k ? model::src_conv::q5_k_q8_0
+                         : q4k ? model::src_conv::q4_k_q8_0
+                         : q6k ? model::src_conv::q6_k_q8_0
+                               : model::src_conv::iq4_xs_q8_0;
             } else if (q8 && placed_bf16 && (ends_with(".ssm_alpha.weight") || ends_with(".ssm_beta.weight"))) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
             }  // TTTS3: Q8_0 placed BF16 (PLE key and value) stays Q8_0 as stored
@@ -825,16 +863,14 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
         case layout::ex1_up:
         case layout::ex1_down:
             {
+                if (tp.lay != layout::ex1_down && iq4xs && placed_q8) {
+                    res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::iq4_xs_q8_0;
+                    break;
+                }
                 experts::fmt f{};
                 if (!ex1_fmt(gf, f)) {
                     return refuse("not an EX1 expert format");
                 }
-#ifdef FNFL_HIP
-                if (tp.lay != layout::ex1_down &&
-                    (f == experts::fmt::iq2_xs || f == experts::fmt::iq2_s || f == experts::fmt::iq3_s)) {
-                    return refuse("IQ2_XS/IQ2_S/IQ3_S gate/up experts exceed RDNA2 64 KB LDS");
-                }
-#endif
                 break;
             }
     }
@@ -852,7 +888,7 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
             experts::fmt f{};
             ex1_fmt(res, f);
             bytes =
-                fn::n_expert * (tp.lay == layout::ex1_down ? experts::down_bytes(f) : experts::gate_up_bytes(f) / 2);
+                tp.ne[2] * (tp.lay == layout::ex1_down ? experts::down_bytes(f) : experts::gate_up_bytes(f) / 2);
         } else {
             int64_t sel = 0, cols = 0;
             for (int32_t i = 0; i < cp.row_count; ++i) {

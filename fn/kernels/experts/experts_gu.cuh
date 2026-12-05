@@ -516,6 +516,23 @@ using gu_q8_0 = gu_family<fmt::q8_0>;
 static_assert(gu_iq2::table == gu_u_table && gu_iq3::table == gu_u3_table && gu_iq2::b_min == 1 && gu_iq3::b_min == 4,
               "the IQ bodies' table regions and B");
 // the IQ bodies' pair switches (experts_gu_u_body.inc) list exactly their profiles' pairs, in order
+#ifdef FNFL_MODEL_FLASH_NEXT_CODER
+static_assert(pairs_are(gu_iq2::pairs,
+                        { pair_key(dfmt::iq4_xs, dfmt::iq3_s), pair_key(dfmt::q4_k, dfmt::q4_k),
+                          pair_key(dfmt::iq4_xs, dfmt::q6_k), pair_key(dfmt::iq3_s, dfmt::iq4_xs),
+                          pair_key(dfmt::iq3_s, dfmt::iq3_s), pair_key(dfmt::q4_k, dfmt::iq3_s),
+                          pair_key(dfmt::q4_k, dfmt::q5_k), pair_key(dfmt::q5_k, dfmt::q4_k),
+                          pair_key(dfmt::iq4_xs, dfmt::q4_k), pair_key(dfmt::iq4_xs, dfmt::iq4_xs),
+                          pair_key(dfmt::q8_0, dfmt::q8_0) }),
+              "the IQ2 body's pairs");
+static_assert(pairs_are(gu_iq3::pairs,
+                        { pair_key(dfmt::iq4_xs, dfmt::q6_k), pair_key(dfmt::iq3_s, dfmt::iq3_s),
+                          pair_key(dfmt::q4_k, dfmt::iq3_s), pair_key(dfmt::iq3_s, dfmt::q4_k),
+                          pair_key(dfmt::q6_k, dfmt::iq3_s), pair_key(dfmt::iq4_xs, dfmt::iq4_xs),
+                          pair_key(dfmt::iq4_xs, dfmt::q4_k), pair_key(dfmt::q4_k, dfmt::iq4_xs),
+                          pair_key(dfmt::q8_0, dfmt::q8_0) }),
+              "the IQ3 body's pairs");
+#else
 static_assert(pairs_are(gu_iq2::pairs,
                         { pair_key(dfmt::iq4_xs, dfmt::iq3_s), pair_key(dfmt::q4_k, dfmt::q4_k),
                           pair_key(dfmt::iq4_xs, dfmt::q6_k), pair_key(dfmt::iq3_s, dfmt::iq4_xs),
@@ -529,6 +546,7 @@ static_assert(pairs_are(gu_iq3::pairs,
                           pair_key(dfmt::q6_k, dfmt::iq3_s), pair_key(dfmt::iq4_xs, dfmt::iq4_xs),
                           pair_key(dfmt::iq4_xs, dfmt::q4_k), pair_key(dfmt::q4_k, dfmt::iq4_xs) }),
               "the IQ3 body's pairs");
+#endif
 
 // the family's shared pair for key (gate x 16 + up): body(gate, up) as integral constants, one block-uniform switch
 // whose cases are the family's pairs (its slots past pairs.n are no key's)
@@ -677,12 +695,19 @@ __device__ __forceinline__ void family_shared_unit(int32_t                key,
     }
 }
 // ME10: NB, the blocks a shard (72; 36 in gate_up_kernel_u_pair)
+// RDNA2 (64 KiB LDS): coder-IQ1_M converts all shared experts to Q8_0 (no IQ3_S shared grid needed), freeing 2 KiB
+// so B = 4 (spec_d = 3) fits comfortably in 64 KiB LDS.
+#if defined(FNFL_HIP) && defined(FNFL_MODEL_FLASH_NEXT_CODER)
+constexpr int32_t gu_u_sgrid_bytes = 0;
+#else
+constexpr int32_t gu_u_sgrid_bytes = 2048;
+#endif
 template <int B, typename FAM = gu_iq2, int NB = n_sm> __host__ __device__ constexpr int32_t gu_u_smem_bytes() {
-    return FAM::table + 2048 + B * (x_codes + x_meta) + 2 * B * 64 * red_stride * 4 + gu_meta_bytes<cap_of(B)> +
-           gu_list_bytes<cap_of(B), NB>;
+    return FAM::table + gu_u_sgrid_bytes + B * (x_codes + x_meta) + 2 * B * 64 * red_stride * 4 +
+           gu_meta_bytes<cap_of(B)> + gu_list_bytes<cap_of(B), NB>;
 }
 template <bool U, fmt F, dfmt FG, dfmt FU> __host__ __device__ constexpr int32_t gu_grid_region() {
-    return U ? gu_u_table + 2048 : gu_grid_len<F, FG, FU>();
+    return U ? gu_u_table + gu_u_sgrid_bytes : gu_grid_len<F, FG, FU>();
 }
 
 // Gate, up and GLU. One block an SM (72), 640 threads. Routed: thread rec = 8 j + rs owns sub-block j of rows rs + 8 m
@@ -763,7 +788,7 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel(gate_up_args a) 
     // read). The block's first unit comes from the order, so the ring's first loads follow the barrier.
     uint16_t * list = reinterpret_cast<uint16_t *>(smem + meta_off + gu_meta_bytes<C>);
     if (w == 0) {
-        build_meta_of<B>([&](int32_t i) { return __ldg(a.ids + i); }, *sv.m);
+        build_meta_of<B>([&](int32_t i) { return __ldg(a.ids + i); }, *sv.m, a.n_ex_lim);
         __syncwarp();
         if (sv.m->bad == 0) {
             block_units<X, C>(*sv.m, a.cw, static_cast<int32_t>(blockIdx.x), list,
@@ -1250,7 +1275,9 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
     constexpr int32_t n_runs = B * n_sub;
     constexpr int32_t n_run_it = (n_runs + gp_threads - 1) / gp_threads;
     const gu_layout gl = gu_layout_of(U ? static_cast<fmt>(a.u_f) : F);
-    const bool ex_iq3s = U ? a.u_fg == int32_t(dfmt::iq3_s) || a.u_fu == int32_t(dfmt::iq3_s) : extra_iq3s<F, FG, FU>();
+    const bool ex_iq3s =
+        U ? (gu_u_sgrid_bytes > 0 && (a.u_fg == int32_t(dfmt::iq3_s) || a.u_fu == int32_t(dfmt::iq3_s)))
+          : extra_iq3s<F, FG, FU>();
     const int32_t n_grid16 = gl.grid_len / 16;
     const int32_t n_sgrid16 = ex_iq3s ? 2048 / 16 : 0;
     constexpr int32_t n_grid_it = ((8192 + 2048) / 16 + gp_threads - 1) / gp_threads;
@@ -1287,7 +1314,7 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
     // warp 0: the routing meta and the block's units (gate_up_kernel's)
     uint16_t * list = reinterpret_cast<uint16_t *>(smem + meta_off + gu_meta_bytes<C>);
     if (w == 0) {
-        build_meta_of<B>([&](int32_t i) { return __ldg(a.ids + i); }, *sv.m);
+        build_meta_of<B>([&](int32_t i) { return __ldg(a.ids + i); }, *sv.m, a.n_ex_lim);
         __syncwarp();
         if (sv.m->bad == 0) {
             block_units<X, C>(*sv.m, a.cw, static_cast<int32_t>(blockIdx.x), list,
@@ -1542,6 +1569,9 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
                     FN_GU_PAIR(q5_k, q4_k)
                     FN_GU_PAIR(iq4_xs, q4_k)
                     FN_GU_PAIR(iq4_xs, iq4_xs)
+#ifdef FNFL_MODEL_FLASH_NEXT_CODER
+                    FN_GU_PAIR(q8_0, q8_0)
+#endif
                     default:
                         break;
                 }
@@ -1559,6 +1589,11 @@ template <bool X, bool U, fmt F, dfmt FG, dfmt FU, int B>
 bool launch_gate_up_px(const gate_up_args & a, cudaStream_t st) {
     constexpr int32_t smem = U ? gu_u_smem_bytes<B>() : gu_smem_bytes<F, FG, FU, B>();
     static_assert(smem <= 96 * 1024, "one block's shared memory");
+#ifdef FNFL_HIP
+    if constexpr (smem > 64 * 1024) {
+        return false;
+    }
+#endif
     static std::atomic<uint32_t> attr_done{0u};
     const void * k = reinterpret_cast<const void *>(gate_up_kernel_p<X, U, F, FG, FU, B>);
     if (!detail::smem_attr_once(attr_done, k, smem)) {
@@ -1577,6 +1612,11 @@ template <bool U, fmt F, dfmt FG, dfmt FU, int B> bool launch_gate_up_p(const ga
 template <bool X, fmt F, dfmt FG, dfmt FU, int B> bool launch_gate_up_x(const gate_up_args & a, cudaStream_t st) {
     constexpr int32_t smem = gu_smem_bytes<F, FG, FU, B>();
     static_assert(smem <= 96 * 1024, "one block's shared memory");
+#ifdef FNFL_HIP
+    if constexpr (smem > 64 * 1024) {
+        return false;
+    }
+#endif
     static std::atomic<uint32_t> attr_done{0u};
     if (!detail::smem_attr_once(attr_done, reinterpret_cast<const void *>(gate_up_kernel<X, F, FG, FU, B, gu_depth>),
                                 smem)) {
@@ -1607,6 +1647,7 @@ template <fmt F, dfmt FG, dfmt FU> bool gate_up_rows(int32_t rows, const gate_up
                 return launch_gate_up<F, FG, FU, 5>(a, st);
             }
             return false;
+#ifndef FNFL_MODEL_FN
         case 6:
             if constexpr (F != fmt::q8_0 && F != fmt::q2_0 && gu_smem_bytes<F, FG, FU, 6>() <= 96 * 1024) {
                 return launch_gate_up<F, FG, FU, 6>(a, st);
@@ -1622,6 +1663,7 @@ template <fmt F, dfmt FG, dfmt FU> bool gate_up_rows(int32_t rows, const gate_up
                 return launch_gate_up<F, FG, FU, 8>(a, st);
             }
             return false;
+#endif
         default:
             return false;
     }
@@ -1631,6 +1673,11 @@ template <fmt F, dfmt FG, dfmt FU> bool gate_up_rows(int32_t rows, const gate_up
 template <bool X, int B, typename FAM> bool launch_gate_up_ux(const gate_up_args & a, cudaStream_t st) {
     constexpr int32_t smem = gu_u_smem_bytes<B, FAM>();
     static_assert(smem <= 96 * 1024, "one block's shared memory");
+#ifdef FNFL_HIP
+    if constexpr (smem > 64 * 1024) {
+        return false;
+    }
+#endif
     static std::atomic<uint32_t> attr_done{0u};
     if (!detail::smem_attr_once(attr_done, reinterpret_cast<const void *>(gate_up_kernel_u<X, FAM, B, gu_depth>),
                                 smem)) {
@@ -1654,6 +1701,11 @@ constexpr bool is_iq2(fmt f) {
 template <int B, typename FAM> bool launch_gate_up_pair(const gate_up_pair_args & a, cudaStream_t st) {
     constexpr int32_t smem = gu_u_smem_bytes<B, FAM, n_sm / 2>();
     static_assert(smem <= 96 * 1024, "one block's shared memory");
+#ifdef FNFL_HIP
+    if constexpr (smem > 64 * 1024) {
+        return false;
+    }
+#endif
     static std::atomic<uint32_t> attr_done{0u};
     const void * k = reinterpret_cast<const void *>(gate_up_kernel_u_pair<true, FAM, B, gu_depth>);
     if (!detail::smem_attr_once(attr_done, k, smem)) {
@@ -1684,6 +1736,11 @@ bool launch_gate_up_lanes(const gate_up_lanes_args & a, cudaStream_t st) {
     static_assert(gu_list_ok<cap_of(B), NB>(), "a lane's units over NB blocks: one warp");
     constexpr int32_t smem = gu_u_smem_bytes<B, FAM, NB>();
     static_assert(smem <= 96 * 1024, "one block's shared memory");
+#ifdef FNFL_HIP
+    if constexpr (smem > 64 * 1024) {
+        return false;
+    }
+#endif
     static std::atomic<uint32_t> attr_done{0u};
     const void *                 k = reinterpret_cast<const void *>(gate_up_kernel_u_lanes<FAM, B, gu_depth, NB, NGRID>);
     if (!detail::smem_attr_once(attr_done, k, smem)) {
@@ -1759,6 +1816,7 @@ bool gate_up_body(fmt f, dfmt fg, dfmt fu, int32_t rows, const gate_up_args & a,
             return launch_gate_up_u<4, FAM>(u, st);
         case 5:
             return launch_gate_up_u<5, FAM>(u, st);
+#ifndef FNFL_MODEL_FN
         case 6:
             if constexpr (gu_u_smem_bytes<6, FAM>() <= 96 * 1024) {
                 return launch_gate_up_u<6, FAM>(u, st);
@@ -1774,6 +1832,7 @@ bool gate_up_body(fmt f, dfmt fg, dfmt fu, int32_t rows, const gate_up_args & a,
                 return launch_gate_up_u<8, FAM>(u, st);
             }
             return false;
+#endif
         default:
             return false;
     }
@@ -1785,6 +1844,19 @@ bool gate_up_body(fmt f, dfmt fg, dfmt fu, int32_t rows, const gate_up_args & a,
 // (SP2). SP4 H2 (map 2): the IQ2 body at B = 4 and 5 with the compact optional-row loop; the IQ3 and Q8_0 formats keep
 // SP2's kernels under map 2. XB3 C1 (map 3): the IQ2 formats as map 2, the IQ3 formats' B = 4 and 5 on the IQ3 body.
 template <fmt F> bool gate_up_deployed(dfmt fg, dfmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st) {
+#ifdef FNFL_HIP
+    // RDNA2/HIP: always dispatch per-triple gate_up_kernel (tiny I-cache footprint, ~150 VGPRs, zero scratch spill;
+    // avoids Clang 22 AMDGPU long-branch relaxation bugs in the 35K-instruction monolithic gu_iq2 mega-kernel).
+#define FN_EXPERTS_GU_CASE(rf, sgf, suf, layer)                                                                        \
+    if constexpr (F == fmt::rf) {                                                                                      \
+        if (fg == dfmt::sgf && fu == dfmt::suf) {                                                                      \
+            return gate_up_rows<fmt::rf, dfmt::sgf, dfmt::suf>(rows, a, st);                                           \
+        }                                                                                                              \
+    }
+    FN_EXPERTS_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
+#undef FN_EXPERTS_GU_CASE
+    return false;
+#else
     // SP4 (map 1): B = 4 and 5 of the target formats on the paired 320-thread kernel, the IQ2 formats in its IQ2 body
     if constexpr (F != fmt::q8_0) {
         if (rows >= 4 && a.map == 1) {
@@ -1886,6 +1958,7 @@ template <fmt F> bool gate_up_deployed(dfmt fg, dfmt fu, int32_t rows, const gat
 #undef FN_EXPERTS_GU_CASE
         return false;
     }
+#endif
 }
 
 // ME1: the Q4 candidate's K-quant routed formats take gate_up_kernel at every B (no paired kernel, no body) with the

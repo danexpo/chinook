@@ -1255,7 +1255,7 @@ bool resolve_draft_weights(const model & m, int32_t card, draft_weights & out, s
     out.k_norm = f32("attn_k_norm.weight", HD);
     out.enorm = f32("nextn.enorm.weight", F);
     out.hnorm = f32("nextn.hnorm.weight", int64_t(4) * F);
-    out.router = f32("ffn_gate_inp.weight", int64_t(NE) * D);
+    out.router = f32("ffn_gate_inp.weight", int64_t(fn::n_expert_draft) * D);
     out.sh_gate_w = f32("ffn_gate_inp_shexp.weight", D);
     if (out.q_norm == nullptr || out.k_norm == nullptr || out.enorm == nullptr || out.hnorm == nullptr ||
         out.router == nullptr || out.sh_gate_w == nullptr) {
@@ -1396,7 +1396,7 @@ template <typename Fn> void ws_items(layer_ws & w, int32_t rows, Fn && f) {
     f(reinterpret_cast<void **>(&w.pos), 4 * B * 4);
     f(reinterpret_cast<void **>(&w.depth), 4);
     f(reinterpret_cast<void **>(&w.cur), 8); // ME11: cur, then the GDN selector
-    f(reinterpret_cast<void **>(&w.logits), B * NE * 4);
+    f(reinterpret_cast<void **>(&w.logits), B * std::max(NE, fn::n_expert_draft) * 4);
     f(reinterpret_cast<void **>(&w.sg_logit), B * 4);
     f(reinterpret_cast<void **>(&w.sg), B * 4);
 }
@@ -1430,7 +1430,7 @@ std::vector<std::pair<dense_site, fn::dense::product_args>> launch_shapes() {
         launch(D, {{fmt::q8_0, QF}, {fmt::q8_0, HD}, {fmt::q8_0, HD}}),
         launch(D, {{fmt::q8_0, HD}, {fmt::q8_0, HD}}),
         launch(QH * HD, {{fmt::q8_0, D}}),
-        launch(D, {{fmt::f32, NE}, {fmt::f32, 1}}),
+        launch(D, {{fmt::f32, fn::n_expert_draft}, {fmt::f32, 1}}),
         // SP2 (sparse draft): the step-0 input with the index query, the catch-up's k, v with the index key
         launch(D, {{fmt::q8_0, QF}, {fmt::q8_0, HD}, {fmt::q8_0, HD}, {fmt::bf16, IQ}}),
         launch(D, {{fmt::q8_0, HD}, {fmt::q8_0, HD}, {fmt::bf16, fn::qsa::head_dim}}),

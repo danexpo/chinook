@@ -171,7 +171,7 @@ struct engine_config {
         experts;
     // ME3 (fn/cache_settings.h, with experts only): the prefiller's known-token short reads (rows; 0 none) and its
     // largest bulk chunk; the loan's startup check runs once the prefiller exists
-    int32_t short_read = 0, prompt_chunk = 8192;
+    int32_t short_read = 0, prompt_chunk = pf_chunk_rows;
     // FMU2: the joint verify round for 2..4 generating slots on resident TP (step_joint; eager: phased, no graphs);
     // joint_cache, the membership graph pairs kept (1 .. 8); joint_x16 (FMS2 item 7): the joint rounds' X-A and X-F in
     // 16 bits (FP16, judged by joint-kl; off: every lane bitwise its lone round)

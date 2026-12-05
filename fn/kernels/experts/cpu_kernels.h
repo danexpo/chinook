@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fn/model/shapes.h"
+
 // ME2: the routed experts' CPU row kernels, copied from Strata-V100 3d4ce4e0 (MIT; the notice is in each source file)
 // and reshaped only at their boundary (FNFL names, FNFL's format enum, no environment switches). They read GGUF's
 // native blocks, a row's blocks contiguous, so the caller un-permutes FNFL's packed layout into a scratch first
@@ -48,7 +50,7 @@ static_assert(sizeof(block_q8_k) == 292 && sizeof(block_q8_0) == 34 && sizeof(bl
 // image (69713b61), the order q2_down_rows reads; per pair p of 64-value blocks, qp[128p + 32k + 16h + i] =
 // q[128p + 64h + 4i + k], psum[8p + 4h + m] = the sum of q[128p + 64h + 16m .. + 16), pscale[8p + 2c + e] =
 // scale[4p + c]; bp_pairs = 5. The 32-byte alignment is the kernel's aligned loads'.
-constexpr int32_t act_q_n = 512;
+constexpr int32_t act_q_n = fn::n_ff_expert;
 struct act_q {
     alignas(64) int8_t q[act_q_n];
     float scale[act_q_n / 32];

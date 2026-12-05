@@ -132,7 +132,7 @@ bool kv_tier::init(const model & m, int32_t window, std::string & err, void * co
             int64_t bytes = 0;
             for (int32_t a = 0; a < n_attn; ++a) {
                 const char * cls = a == draft_attn ? "draft KV (F16)" : "target KV (K0)";
-                const std::string L = a == draft_attn ? "L40" : "L" + std::to_string(
+                const std::string L = a == draft_attn ? "L" + std::to_string(fn::n_layer) : "L" + std::to_string(
                     a * fn::full_attn_interval + fn::full_attn_interval - 1);
                 k.host_k[a] = reinterpret_cast<uint16_t *>(class_ptr(m, cls, L + " K", c, bytes, err));
                 k.host_v[a] = reinterpret_cast<uint16_t *>(class_ptr(m, cls, L + " V", c, bytes, err));

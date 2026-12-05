@@ -327,7 +327,8 @@ __device__ __forceinline__ void finish(const launch_desc & L, const mat_desc & m
 // lower ID) by threshold: T, a lower bound of the 10th largest p, keeps the candidates p >= T (at least 10, every one
 // of the 10 among them), which a bitonic network ranks.
 constexpr int32_t route_cand = 64; // candidates a row ranks; a row with more takes the narrower pass
-constexpr int32_t route_row_bytes = route_experts * 4 + route_cand * 8; // a row's e values, then its candidates
+constexpr int32_t route_experts_max = route_experts_draft > route_experts ? route_experts_draft : route_experts;
+constexpr int32_t route_row_bytes = route_experts_max * 4 + route_cand * 8; // a row's e values, then its candidates
 
 __device__ __forceinline__ uint32_t lanes_below(int32_t lane) {
     return (1u << lane) - 1u;
@@ -388,6 +389,7 @@ __device__ __forceinline__ int32_t route_put(float2 * cand, bool c, float p, int
 // The narrower pass, for a row with more than route_cand candidates (ties beyond the bound: equal or NaN logits): T =
 // the exact 10th largest p by ballot counts over its key's 32 bits; the candidates are p > T and the first 10 p == T
 // in ID order (at most 19). Rolled: it runs only for such rows.
+template <int32_t RE = route_experts>
 __device__ __forceinline__ int32_t route_narrow(const float * e, float2 * cand, float inv, int32_t lane) {
     uint32_t k = 0;
 #pragma unroll 1
@@ -395,7 +397,7 @@ __device__ __forceinline__ int32_t route_narrow(const float * e, float2 * cand, 
         const uint32_t probe = k | (1u << bit);
         int32_t c = 0;
 #pragma unroll 1
-        for (int32_t i = 0; i < route_experts / 32; ++i) {
+        for (int32_t i = 0; i < RE / 32; ++i) {
             c += __popc(__ballot_sync(0xffffffffu, route_key(route_p(e, inv, lane, i)) >= probe));
         }
         k = c >= route_used ? probe : k;
@@ -403,7 +405,7 @@ __device__ __forceinline__ int32_t route_narrow(const float * e, float2 * cand, 
     const float thr = __uint_as_float(k ^ ((k >> 31) != 0 ? 0x80000000u : 0xffffffffu));
     int32_t n = 0, ties = 0;
 #pragma unroll 1
-    for (int32_t i = 0; i < route_experts / 32; ++i) {
+    for (int32_t i = 0; i < RE / 32; ++i) {
         const float p = route_p(e, inv, lane, i);
         const uint32_t tb = __ballot_sync(0xffffffffu, p == thr);
         const bool c = p > thr || (p == thr && ties + __popc(tb & lanes_below(lane)) < route_used);
@@ -418,6 +420,7 @@ __device__ __forceinline__ int32_t route_narrow(const float * e, float2 * cand, 
 // them a divergent fallback path). Every value comes by value (a descriptor reference made each field a generic load,
 // DP2 R17a). sm: the block's route shared memory, route_row_bytes a row. Inlined at its call sites: out of line,
 // ptxas could not prove the warps converged either. FMU2: the joint kernel calls it per block of n_warps rows.
+template <int32_t RE = route_experts>
 __device__ __forceinline__ void route_epilogue(const float * logits, const float * gate, int32_t * ids, float * wts,
                                                float * sg, uint8_t * sm, int32_t rows) {
     const int32_t lane = lane_id(), w = static_cast<int32_t>(threadIdx.x >> 5);
@@ -426,11 +429,11 @@ __device__ __forceinline__ void route_epilogue(const float * logits, const float
     }
     const float g = __ldcg(gate + w);
     float * e = reinterpret_cast<float *>(sm + w * route_row_bytes);
-    float2 * cand = reinterpret_cast<float2 *>(e + route_experts);
+    float2 * cand = reinterpret_cast<float2 *>(e + RE);
     // the row's logits to shared memory, and their maximum
-    const float4 * src = reinterpret_cast<const float4 *>(logits + w * route_experts);
-    constexpr int32_t load_it = route_experts / 128;
-    static_assert(load_it * 128 == route_experts, "route_experts is a multiple of 128");
+    const float4 * src = reinterpret_cast<const float4 *>(logits + w * RE);
+    constexpr int32_t load_it = RE / 128;
+    static_assert(load_it * 128 == RE, "RE is a multiple of 128");
     float4 v[load_it];
 #pragma unroll
     for (int32_t j = 0; j < load_it; ++j) {
@@ -450,7 +453,7 @@ __device__ __forceinline__ void route_epilogue(const float * logits, const float
     // e = expf(l - max), the lane's sum in i order then a fixed tree, and the lane's largest e
     float sum = 0.0f, lmax = 0.0f;
 #pragma unroll 4
-    for (int32_t i = 0; i < route_experts / 32; ++i) {
+    for (int32_t i = 0; i < RE / 32; ++i) {
         const float x = expf(e[lane + 32 * i] - mx);
         e[lane + 32 * i] = x;
         sum += x;
@@ -478,7 +481,7 @@ __device__ __forceinline__ void route_epilogue(const float * logits, const float
     // the candidates, four experts a step, their loads ahead of the step's stores (which could alias them)
     int32_t n = 0;
 #pragma unroll 1
-    for (int32_t i = 0; i < route_experts / 32; i += 4) {
+    for (int32_t i = 0; i < RE / 32; i += 4) {
         float p[4];
 #pragma unroll
         for (int32_t u = 0; u < 4; ++u) {
@@ -490,13 +493,13 @@ __device__ __forceinline__ void route_epilogue(const float * logits, const float
         }
     }
     if (n > route_cand) {
-        n = route_narrow(e, cand, inv, lane);
+        n = route_narrow<RE>(e, cand, inv, lane);
     }
     __syncwarp();
-    // rank: a bitonic sort of the n (10 .. 64) candidates, padded to 16, 32 or 64 with -inf (pads' IDs above 511);
+    // rank: a bitonic sort of the n (10 .. 64) candidates, padded to 16, 32 or 64 with -inf (pads' IDs above RE-1);
     // element i = lane (and lane + 32): its block of k sorts descending when (i & k) == 0
     float pa = -INFINITY, pb = -INFINITY;
-    int32_t ia = route_experts + lane, ib = route_experts + 32 + lane;
+    int32_t ia = RE + lane, ib = RE + 32 + lane;
     if (lane < n) {
         const float2 c = cand[lane];
         pa = c.x;
@@ -1030,8 +1033,18 @@ __device__ __forceinline__ void product_body(const launch_desc & L, const stage_
             }
         }
         if (__syncthreads_or(last) != 0) {
-            route_epilogue(L.mats[L.route_logits].out, L.mats[L.route_gate].out, L.ids, L.wts, L.sg, sm + L.smem_route,
-                           B);
+            if constexpr (route_experts_draft != route_experts) {
+                if (L.mats[L.route_logits].m == route_experts_draft) {
+                    route_epilogue<route_experts_draft>(L.mats[L.route_logits].out, L.mats[L.route_gate].out, L.ids,
+                                                        L.wts, L.sg, sm + L.smem_route, B);
+                } else {
+                    route_epilogue<route_experts>(L.mats[L.route_logits].out, L.mats[L.route_gate].out, L.ids, L.wts,
+                                                  L.sg, sm + L.smem_route, B);
+                }
+            } else {
+                route_epilogue<route_experts>(L.mats[L.route_logits].out, L.mats[L.route_gate].out, L.ids, L.wts, L.sg,
+                                              sm + L.smem_route, B);
+            }
         }
     }
 }
@@ -2181,7 +2194,7 @@ __global__ void __launch_bounds__(n_threads, 1) joint_fs_kernel(const __grid_con
 // 72 blocks: row group g = block / 8 (groups 0..7 the logits' rows 64 g .. 64 g + 63, group 8 the shared gate's row)
 // and K slice ks = block % 8 (320 of 2,560). The block stages its slice of every activation row as FP16 hi and lo;
 // warp w takes m-tile w % 8 (8 weight rows) and K half w / 8 (160): per step of 32 K, quadpair p holds K 8p .. 8p + 7.
-constexpr int32_t rtc_k = 2048;                                            // the target's hidden size
+constexpr int32_t rtc_k = fn::n_embd;                                      // the target's hidden size
 constexpr int32_t rtc_slices = 8;                                          // K slices
 constexpr int32_t rtc_slice = rtc_k / rtc_slices;                          // 256
 constexpr int32_t rtc_half = rtc_slice / 2;                                // a warp's K (128)
@@ -2532,7 +2545,8 @@ bool describe(int32_t rows, const product_args & a, launch_desc & L) {
             return i >= 0 && i < a.n_mats && (a.mats[i].f == fmt::bf16 || a.mats[i].f == fmt::f32) &&
                    a.mats[i].m == m && a.mats[i].e == epi::f32 && a.mats[i].scale == nullptr;
         };
-        if (!route_mat(li, route_experts) || !route_mat(gi, 1) || li == gi || !aligned(a.mats[li].out, 16) ||
+        if ((!route_mat(li, route_experts) && !route_mat(li, route_experts_draft)) || !route_mat(gi, 1) || li == gi ||
+            !aligned(a.mats[li].out, 16) ||
             !aligned(a.route.ids, 4) || !aligned(a.route.wts, 4) || !aligned(a.route.sg, 4)) {
             return reject("router: BF16 or F32 logits [K -> 512] (16-byte aligned) and gate [K -> 1], unscaled, and "
                           "outputs",

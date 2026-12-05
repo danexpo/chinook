@@ -436,7 +436,7 @@ bool ctx_blob_self_test(std::string & report) {
         model::buffer_class ix{"target index keys and summaries", "", {}};
         ix.parts.push_back(model::part{"L3 summaries", {128 * 16384, 0}}); // 1 page = 16384 cells
         model::buffer_class di{"draft index (SP2)", "", {}};
-        di.parts.push_back(model::part{"L40 summaries", {128 * 16384, 0}});
+        di.parts.push_back(model::part{"L" + std::to_string(fn::n_layer) + " summaries", {128 * 16384, 0}});
         std::vector<const model::buffer_class *> tcls = {nullptr, &ix, nullptr, nullptr, nullptr, nullptr, &di, nullptr};
         std::vector<ctx_blob_sec> ts;
         int64_t ttot = 0;

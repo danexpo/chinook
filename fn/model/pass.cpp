@@ -83,6 +83,7 @@ bool embed(pass_card & p, int32_t rows, std::string & err) {
     a.err = p.c.rings->err(p.c.card);
     a.q8     = p.embd_q8;
     a.iq4_nl = p.embd_iq4_nl;
+    a.iq4_xs = p.embd_iq4_xs;
     return set_device(p, err) && (fn::embed::embed(rows, a, p.c.stream) ? true : fail(err, "embed"));
 }
 
@@ -441,6 +442,7 @@ bool pass_init(model & m, int32_t card, void * stream, const fn::round::desc * h
     const int32_t te = model::find("token_embd.weight");
     p.embd_q8        = te >= 0 && std::strcmp(m.tp(te).format, "Q8_0") == 0;  // TTTS2
     p.embd_iq4_nl    = te >= 0 && std::strcmp(m.tp(te).format, "IQ4_NL") == 0;
+    p.embd_iq4_xs    = te >= 0 && std::strcmp(m.tp(te).format, "IQ4_XS") == 0;
     if (p.token_embd == nullptr) {
         return false;
     }

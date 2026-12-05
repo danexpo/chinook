@@ -43,7 +43,11 @@ constexpr int32_t V = fn::head::n_vocab;       // 248,320
 constexpr int32_t VC = fn::head::n_vocab_card; // 124,160
 constexpr int32_t F = fn::hc::n_own;
 constexpr int32_t D = fn::n_embd;
+#ifdef FNFL_MODEL_FN
+const int32_t rec_layers[md::pass_max_records] = {11, 23, 35, 47};
+#else
 const int32_t rec_layers[md::pass_max_records] = {7, 19, 31, 39};
+#endif
 
 bool cuda_ok(cudaError_t e, const char * what) {
     if (e != cudaSuccess) {

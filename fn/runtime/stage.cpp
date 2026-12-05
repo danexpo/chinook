@@ -242,7 +242,7 @@ bool crossing::init(port & p, bool front, int32_t k, std::string & err) {
     big.half[1] = model::prompt_chunk_rows - model::prompt_half_rows;
     // MUP2: the most pieces (every piece's FFN messages carry a header): 128 of 64 rows
     std::string e2;
-    if (!model::prompt_set_pieces(big, model::prompt_chunk_rows / model::prompt_max_pieces, e2)) {
+    if (!model::prompt_set_pieces(big, std::max(model::prompt_piece_grid, model::prompt_chunk_rows / model::prompt_max_pieces), e2)) {
         return fail(err, "crossing: " + e2);
     }
     cap_ = model::prompt_path::crossing_bytes(big);

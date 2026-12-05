@@ -22,7 +22,7 @@
     };
     extern __shared__ uint4 smem_u4[];
     uint8_t * smem = reinterpret_cast<uint8_t *>(smem_u4);
-    constexpr int32_t xs_off = U ? FAM::table + 2048 : gu_grid_len<F, FG, FU>();
+    constexpr int32_t xs_off = U ? FAM::table + gu_u_sgrid_bytes : gu_grid_len<F, FG, FU>();
     constexpr int32_t xm_off = xs_off + B * x_codes;
     constexpr int32_t red_off = xm_off + B * x_meta;
     constexpr int32_t meta_off = red_off + 2 * B * 64 * red_stride * 4;
@@ -49,7 +49,9 @@
     // first weight chunks are issued.
     // the routed table (run-time data in the IQ2 body): a signed table is copied after the ring is primed
     const gu_layout gl = gu_layout_of(U ? static_cast<fmt>(a.u_f) : F);
-    const bool ex_iq3s = U ? a.u_fg == int32_t(dfmt::iq3_s) || a.u_fu == int32_t(dfmt::iq3_s) : extra_iq3s<F, FG, FU>();
+    const bool ex_iq3s =
+        U ? (gu_u_sgrid_bytes > 0 && (a.u_fg == int32_t(dfmt::iq3_s) || a.u_fu == int32_t(dfmt::iq3_s)))
+          : extra_iq3s<F, FG, FU>();
     const int32_t n_grid16 = gl.grid_len / 16;
     const int32_t n_sgrid16 = ex_iq3s ? 2048 / 16 : 0;
     static_assert(FAM::table / 16 + 2048 / 16 <= gu_threads, "one 16-byte load a thread");
@@ -75,7 +77,7 @@
     // read). The block's first unit comes from the order, so the ring's first loads follow the barrier.
     uint16_t * list = reinterpret_cast<uint16_t *>(smem + meta_off + gu_meta_bytes<C>);
     if (w == 0) {
-        build_meta_of<B>([&](int32_t i) { return __ldg(a.ids + i); }, *sv.m);
+        build_meta_of<B>([&](int32_t i) { return __ldg(a.ids + i); }, *sv.m, a.n_ex_lim);
         __syncwarp();
         if (sv.m->bad == 0) {
             block_units<X, C, NB>(*sv.m, a.cw, blk, list,
@@ -463,6 +465,9 @@
                 FN_GU_PAIR(q5_k, q4_k)
                 FN_GU_PAIR(iq4_xs, q4_k)
                 FN_GU_PAIR(iq4_xs, iq4_xs)
+#ifdef FNFL_MODEL_FLASH_NEXT_CODER
+                FN_GU_PAIR(q8_0, q8_0)
+#endif
                 default:
                     break;
             }
@@ -505,6 +510,9 @@
                     FN_GU_PAIR(iq4_xs, iq4_xs)
                     FN_GU_PAIR(iq4_xs, q4_k)
                     FN_GU_PAIR(q4_k, iq4_xs)
+#ifdef FNFL_MODEL_FLASH_NEXT_CODER
+                    FN_GU_PAIR(q8_0, q8_0)
+#endif
                     default:
                         break;
                 }
@@ -520,6 +528,9 @@
                     FN_GU_PAIR(q5_k, q4_k)
                     FN_GU_PAIR(iq4_xs, q4_k)
                     FN_GU_PAIR(iq4_xs, iq4_xs)
+#ifdef FNFL_MODEL_FLASH_NEXT_CODER
+                    FN_GU_PAIR(q8_0, q8_0)
+#endif
                     default:
                         break;
                 }

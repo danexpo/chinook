@@ -1,4 +1,5 @@
 #include "fn/xchg/prompt_xchg.h"
+#include "fn/model/shapes.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -9,7 +10,7 @@
 namespace fn::xchg {
 namespace {
 
-constexpr int32_t D  = 2048;
+constexpr int32_t D  = fn::n_embd;
 constexpr int32_t v8 = D / 8;  // 8-value groups a row
 
 __device__ __forceinline__ bool header_ok(const uint8_t * slot, uint64_t gen) {

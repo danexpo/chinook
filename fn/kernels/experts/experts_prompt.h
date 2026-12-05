@@ -65,17 +65,17 @@
 namespace fn::experts {
 
 constexpr int32_t ep_max_rows = 4096; // PB3's half (was 1,536)
-constexpr int32_t ep_max_pairs = ep_max_rows * 8;
+constexpr int32_t ep_max_pairs = ep_max_rows * fn::n_expert_used;
 constexpr int32_t ep_pass_rows = 48; // the largest task
 constexpr int32_t ep_min_task_rows = 40;
-constexpr int32_t ep_max_tasks = ep_max_pairs / ep_min_task_rows + 256;
+constexpr int32_t ep_max_tasks = ep_max_pairs / ep_min_task_rows + fn::n_expert;
 
 // the task size ep_group must use for a layer whose gate/up format is f: 40 pairs (48 rows of accumulators spill at 96
 // registers once the K loop is specialized on the task's row tiles, EP1 change 1); 0 for a format ep_gate_up does not
 // take
 int32_t ep_task_rows(fmt gate_up);
 constexpr int32_t ep_col_group = 512;
-constexpr int32_t ep_n_col_groups = 4;
+constexpr int32_t ep_n_col_groups = fn::n_embd / ep_col_group;
 
 // The prompt buffers of one card for R rows, each 256-byte aligned (R1's reservation): ids I32 [R][10]; the route
 // (offsets [513], sorted and pos [R x 10], tasks [ep_max_tasks][4], counters [8]); x F16 [R][2560]; glu F16
@@ -100,7 +100,7 @@ bool ep_task_offsets(const ep_route & r, int32_t * task_off, void * stream);
 // [8, ep_ladder_max_rows]), expert-major, and counters[2 + i] is its count (0 after a bad ID or without the list).
 // The per-task list still covers every expert
 constexpr int32_t ep_ladder_max_rows = 128;
-constexpr int32_t ep_max_ltasks      = ep_max_pairs / 8 + 256;
+constexpr int32_t ep_max_ltasks      = ep_max_pairs / 8 + fn::n_expert;
 
 struct ep_lists {
     int32_t * tasks[2] = { nullptr, nullptr };

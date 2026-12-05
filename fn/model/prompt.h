@@ -38,8 +38,15 @@
 
 namespace fn::model {
 
+#if defined(FNFL_HIP) && defined(FNFL_MODEL_FLASH_NEXT_CODER)
+// RDNA2 16 GiB cards: keep 14.43 GiB/card Flash-Next Coder 100% resident in VRAM by sizing the PB1 prefill arena
+// for 2,048-row chunks (1,024-row halves, ~350 MiB instead of 1.20 GiB).
+constexpr int32_t prompt_chunk_rows = 2048;
+constexpr int32_t prompt_half_rows = 1024;
+#else
 constexpr int32_t prompt_chunk_rows = 8192; // PB3: a whole 8,192 span (was 3,072 in halves of 1,536)
 constexpr int32_t prompt_half_rows = 4096;
+#endif
 // MUP2 piece 1: a chunk's sublayers run as pieces in row order (today's halves generalized), at most this many a chunk
 // (the P messages' generation carries the piece in 7 bits, fn/xchg/prompt_xchg.h pgen): 128, so the correctness cases'
 // 64-row pieces cover an 8,192-row chunk; serving's pieces are at least 1,024 rows (prefill.h pf_piece_floor_rows), at

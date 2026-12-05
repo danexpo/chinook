@@ -20,8 +20,8 @@ namespace {
 
 // ---- down -------------------------------------------------------------------------------------------------------
 constexpr int32_t max_rows_block = (D + (n_sm < n_sm_lanes3 ? n_sm : n_sm_lanes3) - 1) /
-                                   (n_sm < n_sm_lanes3 ? n_sm : n_sm_lanes3); // ceil(2048 / 72) = 29 (covers 72 and 80)
-constexpr int32_t dn_threads = 352;    // 11 warps: three groups of 4 R <= 116 item threads
+                                   (n_sm < n_sm_lanes3 ? n_sm : n_sm_lanes3);
+constexpr int32_t dn_threads = dn_fixed_threads; // 544 FN, 352 Qwen4
 // TTTS3: each format's walk, threads and depth are its codec's (codec.cuh dn_codec)
 constexpr int32_t dn_threads_strided = 512;
 
@@ -49,9 +49,9 @@ template <int C> struct dn_smem {
     meta_c<C> m;
 };
 #ifdef FNFL_HIP
-static_assert(sizeof(dn_smem<4>) <= 64 * 1024 && sizeof(dn_smem<8>) <= 64 * 1024, "down's shared memory fits 64 KB LDS");
+static_assert(sizeof(dn_smem<4>) <= 64 * 1024 && sizeof(dn_smem<max_rows>) <= 64 * 1024, "down's shared memory fits 64 KB LDS");
 #else
-static_assert(sizeof(dn_smem<4>) <= 96 * 1024 && sizeof(dn_smem<8>) <= 96 * 1024, "down's shared memory [C]");
+static_assert(sizeof(dn_smem<4>) <= 96 * 1024 && sizeof(dn_smem<max_rows>) <= 96 * 1024, "down's shared memory [C]");
 #endif
 
 // 16 int8 codes of a half run, transposed for Q2_0's 2-bit fields: word s holds elements s, s + 4, s + 8, s + 12
@@ -792,12 +792,14 @@ template <fmt F, fmt FS> bool down_rows(int32_t rows, const down_args & a, cudaS
             return launch_down<F, FS, 4>(a, st);
         case 5: // SP2: the target's verification rows; ME1: Q8_0 too (the Q4 candidate's down in five layers)
             return launch_down<F, FS, 5>(a, st);
+#ifndef FNFL_MODEL_FN
         case 6:
             return launch_down<F, FS, 6>(a, st);
         case 7:
             return launch_down<F, FS, 7>(a, st);
         case 8:
             return launch_down<F, FS, 8>(a, st);
+#endif
         default:
             return false;
     }
@@ -1088,7 +1090,9 @@ bool pack_gate_up(fmt f, const uint8_t * gate, const uint8_t * up, size_t row_by
 
 bool pack_down(fmt f, const uint8_t * down_rows_, size_t row_bytes, uint8_t * dst) {
     if (f == fmt::q5_k) {
-        static_assert(n_ff_card % 256 == 0, "Q5_K down card columns are whole superblocks");
+        if constexpr (n_ff_card % 256 != 0) {
+            return false;
+        } else {
         constexpr int32_t n_sb = n_ff_card / 256;
         if (down_rows_ == nullptr || dst == nullptr || row_bytes < size_t(n_sb) * 176) {
             return false;
@@ -1147,9 +1151,12 @@ bool pack_down(fmt f, const uint8_t * down_rows_, size_t row_bytes, uint8_t * ds
             }
         }
         return true;
+        }
     }
     if (f == fmt::q6_k) {
-        static_assert(n_ff_card % 256 == 0, "Q6_K down card columns are whole superblocks");
+        if constexpr (n_ff_card % 256 != 0) {
+            return false;
+        } else {
         constexpr int32_t n_sb = n_ff_card / 256;
         if (down_rows_ == nullptr || dst == nullptr || row_bytes < size_t(n_sb) * 210) {
             return false;
@@ -1199,6 +1206,7 @@ bool pack_down(fmt f, const uint8_t * down_rows_, size_t row_bytes, uint8_t * ds
             }
         }
         return true;
+        }
     }
     if (f == fmt::q5_1) { // ME1: 10 blocks of 24 bytes (FP16 d, FP16 m, qh word, 16 qs bytes) a row
         if (down_rows_ == nullptr || dst == nullptr || row_bytes < size_t(2 * n_item_k) * 24) {
@@ -1450,6 +1458,7 @@ bool write_meta(int32_t rows, const int32_t * ids, const class_table & cw, uint8
         case 5:
             meta_kernel<5><<<1, 32, 0, st>>>(ids, meta, cw);
             break;
+#ifndef FNFL_MODEL_FN
         case 6:
             meta_kernel<6><<<1, 32, 0, st>>>(ids, meta, cw);
             break;
@@ -1459,6 +1468,10 @@ bool write_meta(int32_t rows, const int32_t * ids, const class_table & cw, uint8
         default:
             meta_kernel<8><<<1, 32, 0, st>>>(ids, meta, cw);
             break;
+#else
+        default:
+            return false;
+#endif
     }
     return cudaPeekAtLastError() == cudaSuccess;
 }

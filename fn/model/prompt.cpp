@@ -349,9 +349,17 @@ int64_t prep_bytes() {
 
 }  // namespace
 
+#if defined(FNFL_HIP) && defined(FNFL_MODEL_FLASH_NEXT_CODER)
+// 2x 16 GiB RDNA2: read peer HC and PLE tensors directly over PCIe P2P BAR during prefill (decode never reads them),
+// saving ~640 MiB/card VRAM so Flash-Next Coder fits 100% resident in 16 GiB/card with 32K+ context.
+constexpr bool k_p2p_direct_replicas = true;
+#else
+constexpr bool k_p2p_direct_replicas = false;
+#endif
+
 int64_t prompt_replica_bytes(bool single, fn::ple::kv_fmt ple_kv, bool ple_conv32) {
     const int64_t norms = al(int64_t(D) * 4) + al(int64_t(4) * D * 4);
-    if (single) {
+    if (single || k_p2p_direct_replicas) {
         return norms + prep_bytes();
     }
     return int64_t(2) * fn::n_layer * al(hc_down_bytes + hc_up_bytes + hc_gamma_bytes) + al(ple_key_bytes_of(ple_kv)) +
@@ -1013,7 +1021,7 @@ bool prompt_path::init(model & m, pass_card * const p[2], draft_card * const d[2
         // the replicas' places (filled below): per layer and sublayer the peer's down, up and gamma, then PLE's, then the
         // draft's full norms; ME1, one device: the peer's resident HC and PLE tensors themselves, no copy
         bump r{ rep };
-        const bool one = m.single;
+        const bool one = m.single || k_p2p_direct_replicas;
         a.hc_attn.resize(fn::n_layer);
         a.hc_ffn.resize(fn::n_layer);
         for (int32_t l = 0; l < fn::n_layer; ++l) {
@@ -1198,8 +1206,9 @@ bool prompt_path::fill_replicas(std::string & err) {
         const auto    peer = [&](const void * dst, const void * src, int64_t n, const char * what) {
             return cuda_ok(cudaMemcpyPeer(const_cast<void *>(dst), dc, src, dp, size_t(n)), what, err);
         };
-        // ME1, one device: the HC and PLE pointers are the peer's resident tensors (init); the draft's norms only
-        for (int32_t l = 0; l < fn::n_layer && !m_->single; ++l) {
+        // ME1, one device (or RDNA2 P2P direct): the HC and PLE pointers are the peer's resident tensors (init); the draft's norms only
+        const bool one = m_->single || k_p2p_direct_replicas;
+        for (int32_t l = 0; l < fn::n_layer && !one; ++l) {
             if (!m_->win.layer(l)) {
                 continue;  // TTTS1: the other box's layer
             }
@@ -1214,7 +1223,7 @@ bool prompt_path::fill_replicas(std::string & err) {
             }
         }
         const fn::ple::weights & pw = p_[pc]->ple_w;
-        if (!m_->single && m_->win.ple() &&
+        if (!one && m_->win.ple() &&
             (!peer(a.ple_key[pc], pw.key, ple_key_bytes_of(pw.kv), "PLE key replica") ||
              !peer(a.ple_value[pc], pw.value, ple_value_bytes_of(pw.kv), "PLE value replica") ||
              !peer(a.ple_nk[pc], pw.norm_key, ple_norm_bytes, "PLE norm replica") ||
@@ -1493,6 +1502,7 @@ bool prompt_path::chunk_begin(const prompt_chunk & c, std::string & err) {
             ea.err = a.err;
             ea.q8      = p_[k]->embd_q8;  // TTTS2
             ea.iq4_nl  = p_[k]->embd_iq4_nl;
+            ea.iq4_xs  = p_[k]->embd_iq4_xs;
             if (phase == 0) {
                 if (!m_->single && lk.any_copied[k] &&
                     !cuda_ok(cudaStreamWaitEvent(s, static_cast<cudaEvent_t>(lk.copied[k]), 0), "emb reuse", err)) {

@@ -413,8 +413,15 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         return fail(err, "engine: no model, cells or draft subset");
     }
     if (c.spec_d < 1 || c.spec_d > max_spec_d) {
-        return fail(err, "engine: the proposal count d " + std::to_string(c.spec_d) + " is outside 1 .. 4 (SP2)");
+        return fail(err, "engine: the proposal count d " + std::to_string(c.spec_d) + " is outside 1 .. " +
+                             std::to_string(max_spec_d));
     }
+#if defined(FNFL_HIP) && defined(FNFL_MODEL_FN)
+    if (c.spec_d > 2) {
+        return fail(err, "engine: Flash-Next on RDNA2 (64 KiB LDS) supports --fnfl-spec-d 1..2 (got " +
+                             std::to_string(c.spec_d) + ")");
+    }
+#endif
     m_ = std::move(m);
     c_ = c;
     c_.draft.on = c_.dflash2_path.empty() || c_.hybrid; // speculation is the served path (MTP, DFlash2, or Hybrid)

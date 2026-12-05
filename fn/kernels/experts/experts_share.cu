@@ -14,7 +14,7 @@ constexpr int32_t row_threads = D / 8; // a row of F16 as 16-byte words, one a t
 constexpr int32_t drop_threads = 1024;
 constexpr int32_t drop_warps = drop_threads / 32;
 
-static_assert(D == 2048 && n_expert == 256 && ep_max_tasks <= 2 * drop_threads, "the shapes this file is written for");
+static_assert(D == fn::n_embd && n_expert == fn::n_expert && ep_max_tasks <= 2 * drop_threads, "the shapes this file is written for");
 
 __global__ void __launch_bounds__(row_threads) es_gather_kernel(const uint4 * x, const int32_t * rows, uint4 * out) {
     const int32_t i = static_cast<int32_t>(blockIdx.x), c = static_cast<int32_t>(threadIdx.x);

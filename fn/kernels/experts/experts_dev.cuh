@@ -41,7 +41,8 @@ template <int C> constexpr int32_t glu_codes_c = glu_slots_c<C> * n_ff_card;
 template <int C> constexpr int32_t glu_scales_c = glu_slots_c<C> * n_group * 8;
 
 static_assert(n_used * max_rows == max_slots, "slots are the routed pairs at the largest B");
-static_assert(n_ff_card == 256 && D == 2048 && n_expert == 256, "the shapes this file's layouts are written for");
+static_assert(n_ff_card == fn::n_ff_expert / 2 && D == fn::n_embd && n_expert == fn::n_expert,
+              "the shapes this file's layouts are written for");
 
 // ---- gate/up packed layout -------------------------------------------------------------------------------------
 // One tile per (expert, group g): rows r = 0..31 are gate channels 32g + r, rows 32..63 up channels 32g + r - 32, all

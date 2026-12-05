@@ -1,6 +1,7 @@
 #include "fn/kernels/experts/experts_cache.h"
 
 #include "fn/kernels/experts/experts.h"
+#include "fn/model/shapes.h"
 
 #include <cuda_runtime.h>
 
@@ -8,8 +9,8 @@ namespace fn::experts {
 
 namespace {
 
-constexpr int32_t n_ex = 256;
-constexpr int32_t n_used = 8;
+constexpr int32_t n_ex = fn::n_expert;
+constexpr int32_t n_used = fn::n_expert_used;
 constexpr int32_t resolve_threads = 64;
 
 // resolve: thread p < 10 B takes routing entry p. Every thread of an expert writes the same values to its table
@@ -64,7 +65,7 @@ __global__ void __launch_bounds__(apply_threads, 1) apply_kernel(uint64_t * word
 // is written only when it took a term. Contract: card 0's stream, after down (out complete) and the down flag (ext_ds
 // and the word written by the service before it). Registers: a handful; no shared memory.
 constexpr int32_t combine_threads = 256;
-constexpr int32_t combine_d = 2048;
+constexpr int32_t combine_d = fn::n_embd;
 static_assert(combine_d % combine_threads == 0, "whole blocks over the columns");
 __global__ void __launch_bounds__(combine_threads, 1) combine_kernel(combine_args a) {
     const uint64_t ext = *a.ext_slots;

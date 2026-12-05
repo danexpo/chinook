@@ -22,7 +22,7 @@ constexpr int32_t stats_per_thread = n_own / stats_threads;
 constexpr int32_t update_threads = 64;
 constexpr int32_t update_blocks = n_channel / update_threads; // 80
 constexpr float eps = 1e-6f;                                  // the model's rms epsilon (fn::rms_eps)
-constexpr float n_d = 2048.0f;                                // the norms' width: one stream, D
+constexpr float n_d = static_cast<float>(fn::n_embd);         // the norms' width: one stream, D
 
 static_assert(n_own % stats_threads == 0 && n_channel % update_threads == 0, "whole blocks");
 static_assert(n_stats <= stats_words && stats_words % 4 == 0, "a row is whole 16-byte words");

@@ -17,19 +17,30 @@ namespace fn::hc {
 namespace {
 
 constexpr int32_t n_stream = 4;
+#ifdef FNFL_MODEL_FN
+constexpr int32_t n_col = 5;         // hc_down: 256-feature columns of a stream's own half, one 16-byte load a lane
+constexpr int32_t n_oct = 5;         // hc_up: 64-wide octets of the low rank, eight lanes of 16 bytes
+constexpr int32_t n_rgrp = 3;        // row groups of a block
+constexpr int32_t rows_per_warp = 6; // weight loads a lane issues up front
+constexpr int32_t n_block = 72;      // 4 streams x 18 blocks (324 rows / 18)
+constexpr int32_t up_big_blocks = 56;
+constexpr int32_t hc_max_b = 5;      // SP2: up to 5-row verification pass (n_low_warp = 3*B <= 15)
+#else
 constexpr int32_t n_col = 4;         // hc_down: 256-feature columns of a stream's own half, one 16-byte load a lane
 constexpr int32_t n_oct = 4;         // hc_up: 64-wide octets of the low rank, eight lanes of 16 bytes
 constexpr int32_t n_rgrp = 4;        // row groups of a block
 constexpr int32_t rows_per_warp = 5; // weight loads a lane issues up front
+constexpr int32_t n_block = 52;      // 4 streams x 13 blocks (260 rows / 20)
+constexpr int32_t up_big_blocks = 36;
+constexpr int32_t hc_max_b = max_rows;
+#endif
 constexpr int32_t n_warp = n_col * n_rgrp;
 constexpr int32_t n_thread = 32 * n_warp;
-constexpr int32_t n_block = 52;      // 4 streams x 13 blocks (260 rows / 20)
 constexpr int32_t shipped_depth_down = 3; // HC1c: the stream depth down() and up() ship with (the fastest)
 constexpr int32_t shipped_depth_up = 3;
-constexpr int32_t down_rows = n_rgrp * rows_per_warp; // hc_down rows of one stream per block (20)
+constexpr int32_t down_rows = n_rgrp * rows_per_warp; // hc_down rows of one stream per block
 constexpr int32_t down_blocks_per_stream = n_rows_down / down_rows;
-constexpr int32_t up_feat_max = n_rgrp * rows_per_warp; // hc_up features per block: 36 blocks of 20, 16 of 19
-constexpr int32_t up_big_blocks = 36;
+constexpr int32_t up_feat_max = n_rgrp * rows_per_warp; // hc_up features per block
 constexpr int32_t n_stage_warp = n_own / 4 / 32; // hc_down: warps that stage, one float4 of each row a lane
 
 static_assert(fn::n_hc == n_stream && 2 * n_own == fn::n_embd && fn::n_hc_lowrank == n_down, "HC shapes");
@@ -636,7 +647,11 @@ __global__ void __launch_bounds__(n_thread, 1) hc_down_kernel(const typename dow
 template <int B, int D>
 __global__ void __launch_bounds__(n_thread, 1) hc_up_kernel(const up_args a) {
     static_assert(D >= 1 && D <= rows_per_warp, "stream depth");
+#ifdef FNFL_MODEL_FN
+    constexpr int32_t n_low_warp = 3 * B;               // warps 3b .. 3b+2 form row b's low, a float4 a lane (80 lanes)
+#else
     constexpr int32_t n_low_warp = 2 * B + 1;           // warps 2b..2b+1 form row b's low (64 lanes), warp 2B injects
+#endif
     constexpr int32_t n_mix_warp = n_warp - n_low_warp; // the others load gamma and x for the mix
     constexpr int32_t n_mix_iter = (n_stream * B + n_mix_warp - 1) / n_mix_warp;
     static_assert(n_mix_warp >= 1 && up_feat_max <= 32, "hc_up warp roles");
@@ -680,10 +695,17 @@ __global__ void __launch_bounds__(n_thread, 1) hc_up_kernel(const up_args a) {
 
     // Lane tt < 80 of row lb's 96 forms one float4 of low (tt % 16 is its shared slot: conflict-free stores). In the
     // last block lane 80 forms the four injection coefficients the same way, from q instead of u.
+#ifdef FNFL_MODEL_FN
+    const int32_t lb = warp / 3;
+    const int32_t tt = 32 * (warp - 3 * lb) + lane;
+    const bool lower = warp < n_low_warp && tt < 80;
+    const bool injector = warp < n_low_warp && tt == 80 && g == n_block - 1;
+#else
     const bool lower = warp < 2 * B;
     const bool injector = warp == 2 * B && lane < B && g == n_block - 1;
     const int32_t lb = lower ? warp / 2 : lane;
     const int32_t tt = lower ? 32 * (warp & 1) + lane : n_down / 4;
+#endif
     const int32_t j4 = 16 * (tt / 16) + 2 * (tt & 7) + ((tt >> 3) & 1);
     const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 vo = zero4, vp = zero4, uo[n_stream], up4[n_stream];
@@ -855,11 +877,19 @@ __device__ __forceinline__ void up2_body(const typename up2_param<Q>::type & p, 
     static_assert(!Q || ARM == 0, "Q8_0 weights take arm 0 (DR1)");
     const up2_args & a = up_base(p);
     constexpr int32_t D = shipped_depth_up;
+#ifdef FNFL_MODEL_FN
+    constexpr int32_t n_low_warp = 3 * B;
+#else
     constexpr int32_t n_low_warp = 2 * B + 1;
+#endif
     constexpr int32_t n_mix_warp = n_warp - n_low_warp;
     // SP2/DF2: when mix warps cannot cover all mix loads (or B == 8 where all 16 warps lower), mix loads go to the block's first lanes
     constexpr int32_t n_grp = 6; // 16-byte groups that cover any 17 or 18 consecutive features of a row
+#ifdef FNFL_MODEL_FN
+    constexpr bool inj_shared = false;
+#else
     constexpr bool inj_shared = 2 * B >= n_warp;
+#endif
     constexpr bool mix_all = n_mix_warp <= 0 || n_stream * B * n_grp > 32 * n_mix_warp;
     constexpr int32_t n_mix_lane = mix_all ? n_thread : 32 * n_mix_warp;
     constexpr int32_t mix_warp0 = mix_all ? 0 : n_low_warp; // the first mix warp
@@ -925,10 +955,17 @@ __device__ __forceinline__ void up2_body(const typename up2_param<Q>::type & p, 
     const uint4 * mp4 = reinterpret_cast<const uint4 *>(a.hc_ring);
     constexpr int32_t mrow4 = (H ? n_mom_head : n_mom) / 4;
     constexpr int32_t q4 = (4 + n_stream * n_down) / 4;
+#ifdef FNFL_MODEL_FN
+    const int32_t lb = warp / 3;
+    const int32_t tt = 32 * (warp - 3 * lb) + lane;
+    const bool lower = warp < n_low_warp && tt < 80;
+    const bool injector = !H && warp < n_low_warp && tt == 80 && g == n_block - 1;
+#else
     const bool lower = warp < 2 * B;
     const bool injector = !inj_shared && !H && warp == 2 * B && lane < B && g == n_block - 1;
     const int32_t lb = lower ? warp / 2 : lane;
     const int32_t tt = lower ? 32 * (warp & 1) + lane : n_down / 4;
+#endif
     const int32_t j4 = 16 * (tt / 16) + 2 * (tt & 7) + ((tt >> 3) & 1);
     const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 vo = zero4, uo[n_stream];
@@ -1270,7 +1307,7 @@ template <int B> constexpr int32_t sub_dyn_bytes() {
     return B > 4 ? (act > up ? act : up) : 0;
 #endif
 }
-static_assert(sub_dyn_bytes<max_rows>() <= 48 * 1024 && sizeof(up_dyn<max_rows>) <= 48 * 1024, "DF2: the B = 8 region fits 48 KB");
+static_assert(sub_dyn_bytes<hc_max_b>() <= 48 * 1024 && sizeof(up_dyn<hc_max_b>) <= 48 * 1024, "the max-B region fits 48 KB");
 
 // ME12, COMMON (the paired launch, FUSED): low and the inverse RMS come formed from common ([B][80] float4 of low in
 // the stored [row][octet][float4] order, then [B][4] inverse RMS; pair_common wrote them before the grid barrier), so
@@ -1280,11 +1317,19 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
                                          const float * own_ring, int32_t g, uint32_t mz,
                                          const float * common = nullptr) {
     constexpr int32_t D = shipped_depth_up;
+#ifdef FNFL_MODEL_FN
+    constexpr int32_t n_low_warp = 3 * B;
+#else
     constexpr int32_t n_low_warp = 2 * B + 1;
+#endif
     constexpr int32_t n_mix_warp = n_warp_up - n_low_warp;
     constexpr int32_t n_grp = n_run_feat / 4;           // 16-byte groups of a (row, stream) of the run
     constexpr int32_t row_u4 = n_stream * (n_down / 8); // uint4 of one feature's weights, all streams
+#ifdef FNFL_MODEL_FN
+    constexpr bool inj_shared = false;
+#else
     constexpr bool inj_shared = 2 * B >= n_warp_up;
+#endif
     constexpr bool mix_all = n_mix_warp <= 0 || n_stream * B * n_grp > 32 * n_mix_warp;
     constexpr int32_t n_mix_lane = mix_all ? n_thread_up : 32 * n_mix_warp;
     constexpr int32_t mix_warp0 = mix_all ? 0 : n_low_warp;
@@ -1334,10 +1379,17 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
 
     constexpr int32_t mrow4 = (H ? n_mom_head : n_mom) / 4;
     constexpr int32_t q4 = (4 + n_stream * n_down) / 4;
+#ifdef FNFL_MODEL_FN
+    const int32_t lb = warp / 3;
+    const int32_t tt = 32 * (warp - 3 * lb) + lane;
+    const bool lower = warp < n_low_warp && tt < 80;
+    const bool injector = !H && !COMMON && warp < n_low_warp && tt == 80 && g == n_up_block - 1;
+#else
     const bool lower = warp < 2 * B;
     const bool injector = !inj_shared && !H && !COMMON && warp == 2 * B && lane < B && g == n_up_block - 1;
     const int32_t lb = lower ? warp / 2 : lane;
     const int32_t tt = lower ? 32 * (warp & 1) + lane : n_down / 4;
+#endif
     const int32_t j4 = 16 * (tt / 16) + 2 * (tt & 7) + ((tt >> 3) & 1);
     int32_t at4[n_stream]; // the float4 of each stream's u (or q) this lane forms low (or inject) from
 #pragma unroll
@@ -2629,7 +2681,7 @@ template <int B> constexpr int32_t pair_dyn_bytes() {
     constexpr int32_t up = static_cast<int32_t>(sizeof(up_dyn<B>));
     return act > up ? act : up;
 }
-static_assert(pair_dyn_bytes<max_rows>() <= 48 * 1024 && pair_dyn_bytes<1>() <= 48 * 1024, "ME12: the union arena");
+static_assert(pair_dyn_bytes<hc_max_b>() <= 48 * 1024 && pair_dyn_bytes<1>() <= 48 * 1024, "ME12: the union arena");
 
 // Block 0 of the paired launch, after the first grid barrier (every moment of both shards landed): forms what the 80
 // up blocks of the four-launch order each formed again, once. Threads b < B: row b's four inverse RMS; then thread
@@ -2875,19 +2927,19 @@ template <template <int, int> class L, typename... Args> bool dispatch(int32_t r
         case 11: return L<1, 1>::run(args...);
         case 12: return L<1, 2>::run(args...);
         case 13: return L<1, 3>::run(args...);
-        case 15: return L<1, rows_per_warp>::run(args...);
+        case 10 + rows_per_warp: return L<1, rows_per_warp>::run(args...);
         case 21: return L<2, 1>::run(args...);
         case 22: return L<2, 2>::run(args...);
         case 23: return L<2, 3>::run(args...);
-        case 25: return L<2, rows_per_warp>::run(args...);
+        case 20 + rows_per_warp: return L<2, rows_per_warp>::run(args...);
         case 31: return L<3, 1>::run(args...);
         case 32: return L<3, 2>::run(args...);
         case 33: return L<3, 3>::run(args...);
-        case 35: return L<3, rows_per_warp>::run(args...);
+        case 30 + rows_per_warp: return L<3, rows_per_warp>::run(args...);
         case 41: return L<4, 1>::run(args...);
         case 42: return L<4, 2>::run(args...);
         case 43: return L<4, 3>::run(args...);
-        case 45: return L<4, rows_per_warp>::run(args...);
+        case 40 + rows_per_warp: return L<4, rows_per_warp>::run(args...);
         default: return false;
     }
 }
@@ -3063,12 +3115,14 @@ template <bool H> bool launch_pair_rows(int32_t rows, const pair_params & p, cud
             return launch_pair<4, H>(p, st);
         case 5:
             return launch_pair<5, H>(p, st);
+#ifndef FNFL_MODEL_FN
         case 6:
             return launch_pair<6, H>(p, st);
         case 7:
             return launch_pair<7, H>(p, st);
         case 8:
             return launch_pair<8, H>(p, st);
+#endif
         default:
             return false;
     }
@@ -3196,9 +3250,11 @@ bool down2(int32_t rows, const down2_args & a, void * stream) {
         case 3: return launch_down2<3, false>(a, st);
         case 4: return launch_down2<4, false>(a, st);
         case 5: return launch_down2<5, false>(a, st); // SP2
+#ifndef FNFL_MODEL_FN
         case 6: return launch_down2<6, false>(a, st);
         case 7: return launch_down2<7, false>(a, st);
         case 8: return launch_down2<8, false>(a, st);
+#endif
         default: return false;
     }
 }
@@ -3214,9 +3270,11 @@ bool up2(up_arm arm, int32_t rows, const up2_args & a, void * stream) {
         case 3: return launch_up2<3>(arm, a, st);
         case 4: return launch_up2<4>(arm, a, st);
         case 5: return launch_up2<5>(arm, a, st); // SP2
+#ifndef FNFL_MODEL_FN
         case 6: return launch_up2<6>(arm, a, st);
         case 7: return launch_up2<7>(arm, a, st);
         case 8: return launch_up2<8>(arm, a, st);
+#endif
         default: return false;
     }
 }
@@ -3232,9 +3290,11 @@ bool head_down2(int32_t rows, const down2_args & a, void * stream) {
         case 3: return launch_down2<3, true>(a, st);
         case 4: return launch_down2<4, true>(a, st);
         case 5: return launch_down2<5, true>(a, st); // SP2
+#ifndef FNFL_MODEL_FN
         case 6: return launch_down2<6, true>(a, st);
         case 7: return launch_down2<7, true>(a, st);
         case 8: return launch_down2<8, true>(a, st);
+#endif
         default: return false;
     }
 }
@@ -3250,9 +3310,11 @@ bool head_up2(int32_t rows, const up2_args & a, void * stream) {
         case 3: return launch_head_up2<3>(a, st);
         case 4: return launch_head_up2<4>(a, st);
         case 5: return launch_head_up2<5>(a, st); // SP2
+#ifndef FNFL_MODEL_FN
         case 6: return launch_head_up2<6>(a, st);
         case 7: return launch_head_up2<7>(a, st);
         case 8: return launch_head_up2<8>(a, st);
+#endif
         default: return false;
     }
 }
@@ -3268,9 +3330,11 @@ bool down2_q8(int32_t rows, const down2_q8_args & a, void * stream) {
         case 3: return launch_down2_q8<3, false>(a, st);
         case 4: return launch_down2_q8<4, false>(a, st);
         case 5: return launch_down2_q8<5, false>(a, st); // SP2
+#ifndef FNFL_MODEL_FN
         case 6: return launch_down2_q8<6, false>(a, st);
         case 7: return launch_down2_q8<7, false>(a, st);
         case 8: return launch_down2_q8<8, false>(a, st);
+#endif
         default: return false;
     }
 }
@@ -3291,12 +3355,14 @@ bool down2_q8_mix(int32_t rows, const down2_q8_args & a, void * stream) {
             return launch_down2_mix<4>(a, st);
         case 5:
             return launch_down2_mix<5>(a, st);
+#ifndef FNFL_MODEL_FN
         case 6:
             return launch_down2_mix<6>(a, st);
         case 7:
             return launch_down2_mix<7>(a, st);
         case 8:
             return launch_down2_mix<8>(a, st);
+#endif
         default:
             return false;
     }
@@ -3313,9 +3379,11 @@ bool up2_q8(int32_t rows, const up2_q8_args & a, void * stream) {
         case 3: return launch_up2_q8<3, false>(a, st);
         case 4: return launch_up2_q8<4, false>(a, st);
         case 5: return launch_up2_q8<5, false>(a, st); // SP2
+#ifndef FNFL_MODEL_FN
         case 6: return launch_up2_q8<6, false>(a, st);
         case 7: return launch_up2_q8<7, false>(a, st);
         case 8: return launch_up2_q8<8, false>(a, st);
+#endif
         default: return false;
     }
 }
@@ -3491,9 +3559,11 @@ bool head_down2_q8(int32_t rows, const down2_q8_args & a, void * stream) {
         case 3: return launch_down2_q8<3, true>(a, st);
         case 4: return launch_down2_q8<4, true>(a, st);
         case 5: return launch_down2_q8<5, true>(a, st); // SP2
+#ifndef FNFL_MODEL_FN
         case 6: return launch_down2_q8<6, true>(a, st);
         case 7: return launch_down2_q8<7, true>(a, st);
         case 8: return launch_down2_q8<8, true>(a, st);
+#endif
         default: return false;
     }
 }
@@ -3509,9 +3579,11 @@ bool head_up2_q8(int32_t rows, const up2_q8_args & a, void * stream) {
         case 3: return launch_up2_q8<3, true>(a, st);
         case 4: return launch_up2_q8<4, true>(a, st);
         case 5: return launch_up2_q8<5, true>(a, st); // SP2
+#ifndef FNFL_MODEL_FN
         case 6: return launch_up2_q8<6, true>(a, st);
         case 7: return launch_up2_q8<7, true>(a, st);
         case 8: return launch_up2_q8<8, true>(a, st);
+#endif
         default: return false;
     }
 }
@@ -3574,12 +3646,14 @@ bool sub(int32_t rows, int32_t mode, const sub_args & a, void * stream) {
             return launch_sub<4, false>(p, mode, st);
         case 5:
             return launch_sub<5, false>(p, mode, st); // SP2
+#ifndef FNFL_MODEL_FN
         case 6:
             return launch_sub<6, false>(p, mode, st);
         case 7:
             return launch_sub<7, false>(p, mode, st);
         case 8:
             return launch_sub<8, false>(p, mode, st);
+#endif
         default:
             return false;
     }
@@ -3603,12 +3677,14 @@ bool head_sub(int32_t rows, int32_t mode, const sub_args & a, void * stream) {
             return launch_sub<4, true>(p, mode, st);
         case 5:
             return launch_sub<5, true>(p, mode, st); // SP2
+#ifndef FNFL_MODEL_FN
         case 6:
             return launch_sub<6, true>(p, mode, st);
         case 7:
             return launch_sub<7, true>(p, mode, st);
         case 8:
             return launch_sub<8, true>(p, mode, st);
+#endif
         default:
             return false;
     }
@@ -3814,7 +3890,7 @@ bool probe(int32_t depth, const uint16_t * w_down, uint32_t * out, void * stream
         case 1: return launch_probe<1>(w_down, out, st);
         case 2: return launch_probe<2>(w_down, out, st);
         case 3: return launch_probe<3>(w_down, out, st);
-        case 5: return launch_probe<rows_per_warp>(w_down, out, st);
+        case rows_per_warp: return launch_probe<rows_per_warp>(w_down, out, st);
         default: return false;
     }
 }

@@ -1,7 +1,9 @@
 #pragma once
 
-// Qwen4-35B-A3B (qwen4exp) shapes. Counted from the deployed UD-Q8_K_XL GGUF metadata (FL2); the glue checks the file
-// against them at load.
+// Model shapes for qwen4exp targets:
+//   - default (FNFL_MODEL_QWEN4):            Qwen4-35B-A3B (40L, D=2048, 256 experts, top-8)
+//   - FNFL_MODEL_FLASH_NEXT (FNFL_MODEL_FN): Qwen3.8-Flash-Next (48L, D=2560, 512 experts, top-10)
+//   - FNFL_MODEL_FLASH_NEXT_CODER (FNFL_MODEL_FN): Qwen3.8-Flash-Next Coder pruned (48L, D=2560, 256 target / 512 draft experts, top-10)
 
 #include <cstdint>
 
@@ -9,6 +11,36 @@ namespace fn {
 
 constexpr const char * arch = "qwen4exp";
 
+#ifdef FNFL_MODEL_FN
+constexpr int32_t n_layer = 48;
+constexpr int32_t n_embd = 2560; // D
+constexpr int32_t n_ctx_train = 262144;
+
+constexpr int32_t n_hc = 4; // hyper-connection streams
+constexpr int32_t n_hc_lowrank = 320;
+
+constexpr int32_t n_head = 24;
+constexpr int32_t n_head_kv = 2;
+constexpr int32_t n_embd_head = 256; // key and value length
+constexpr int32_t full_attn_interval = 4;
+
+#ifdef FNFL_MODEL_FLASH_NEXT_CODER
+constexpr int32_t n_expert = 256;
+constexpr int32_t n_expert_draft = 512;
+#else
+constexpr int32_t n_expert = 512;
+constexpr int32_t n_expert_draft = 512;
+#endif
+constexpr int32_t n_expert_used = 10;
+constexpr int32_t n_ff_expert = 640;
+constexpr int32_t n_ff_shared = 640;
+
+constexpr int32_t ssm_d_conv = 4;
+constexpr int32_t ssm_d_state = 128;
+constexpr int32_t ssm_n_group = 16;
+constexpr int32_t ssm_dt_rank = 48;
+constexpr int32_t ssm_d_inner = 6144;
+#else
 constexpr int32_t n_layer = 40;
 constexpr int32_t n_embd = 2048; // D
 constexpr int32_t n_ctx_train = 1048576;
@@ -22,6 +54,7 @@ constexpr int32_t n_embd_head = 256; // key and value length
 constexpr int32_t full_attn_interval = 4;
 
 constexpr int32_t n_expert = 256;
+constexpr int32_t n_expert_draft = 256;
 constexpr int32_t n_expert_used = 8;
 constexpr int32_t n_ff_expert = 512;
 constexpr int32_t n_ff_shared = 512;
@@ -31,6 +64,7 @@ constexpr int32_t ssm_d_state = 128;
 constexpr int32_t ssm_n_group = 16;
 constexpr int32_t ssm_dt_rank = 32;
 constexpr int32_t ssm_d_inner = 4096;
+#endif
 
 constexpr float rms_eps = 1e-6f;
 

@@ -751,12 +751,14 @@ bool cu_regions(md::model & m, int32_t slot, std::vector<cu_region> & out) {
         const char * cls;
         const char * part; // null: every part
     };
+    const std::string dl_k = "L" + std::to_string(fn::n_layer) + " keys";
+    const std::string dl_s = "L" + std::to_string(fn::n_layer) + " summaries";
     const want wants[] = {{"draft round (DR1)", nullptr},
                           {"round and pass (TG1)", "hidden carry (FC-HEAD3, B <= 5)"},
                           {"round and pass (TG1)", "embedding boundary (B <= 5)"},
                           {"draft KV (F16)", nullptr},
-                          {"draft index (SP2)", "L40 keys"},
-                          {"draft index (SP2)", "L40 summaries"}};
+                          {"draft index (SP2)", dl_k.c_str()},
+                          {"draft index (SP2)", dl_s.c_str()}};
     for (const want & w : wants) {
         const md::reserved_class * rc = m.state_class(w.cls);
         if (rc == nullptr) {

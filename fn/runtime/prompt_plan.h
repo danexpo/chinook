@@ -47,9 +47,15 @@ namespace fn::runtime {
 constexpr int64_t pf_span = 8192; // no chunk crosses an absolute multiple; checkpoints sit on them
 // a chunk: two halves (FC-PF3). PB3: a whole 8,192 span a chunk (was 3,072), so each chunk's fixed cost (its sublayers'
 // weight conversions, its expert weight passes, the pipeline's fill and drain, the join) is spread over more rows
+#if defined(FNFL_HIP) && defined(FNFL_MODEL_FLASH_NEXT_CODER)
+constexpr int32_t pf_chunk_rows = 2048;
+constexpr int32_t pf_half_rows = 1024;
+constexpr int32_t pf_split_rows = 1024;
+#else
 constexpr int32_t pf_chunk_rows = 8192;
 constexpr int32_t pf_half_rows = 4096;
 constexpr int32_t pf_split_rows = 1536; // a chunk of at most this many rows runs as one half (as before PB3)
+#endif
 // MX3: with the expert cache (not its base arm) a chunk of at most a half's rows runs as one half, so it stages through
 // the ring and its routing, not the parity buffers' whole layers; the halves' buffers already hold 4,096 rows
 constexpr int32_t pf_cached_split_rows = pf_half_rows;

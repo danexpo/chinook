@@ -401,7 +401,7 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
         fprintf(stderr, "FNFL: joint router on the lone (bitwise) launch (FNFL_JOINT_ROUTER_TC=0)\n");
     }
     c.short_read = cached ? sv.short_read : 0;
-    c.prompt_chunk = sv.prompt_chunk;
+    c.prompt_chunk = std::min(sv.prompt_chunk, fn::model::prompt_chunk_rows);
     if (cached) { // ME1: one device or cached TP, the routed experts from the expert cache
         const fnfl_config cf = params.config;
         c.experts = [cf, sv](fn::model::model & mm, const fn::model::service_hook & hook,

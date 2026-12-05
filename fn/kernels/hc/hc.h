@@ -56,13 +56,15 @@
 //   inject[b][k]: B x 4;  mixed[b][c]: B x 1280
 // Every pointer must be 16-byte aligned (cudaMalloc gives 256) and the buffers must not overlap.
 
+#include "fn/model/shapes.h"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace fn::hc {
 
-constexpr int32_t n_own = 1024;   // features a card owns per stream
-constexpr int32_t n_down = 256;   // down rows (the low rank)
+constexpr int32_t n_own = fn::n_embd / 2;   // features a card owns per stream
+constexpr int32_t n_down = fn::n_hc_lowrank; // down rows (the low rank)
 constexpr int32_t n_inject = 4;   // injection rows
 constexpr int32_t n_rows_down = n_down + n_inject;
 constexpr int32_t n_mom = 4 + 4 * n_down + 4 * n_inject; // 1,300 F32 a row
@@ -74,7 +76,7 @@ constexpr int64_t w_down_elems = int64_t(4) * n_rows_down * n_own; // 1,658,880 
 constexpr int64_t w_up_elems = int64_t(n_own) * 4 * n_down;        // 1,638,400 BF16
 constexpr int64_t w_down_head_elems = int64_t(4) * n_down * n_own; // 1,638,400 BF16
 
-constexpr int64_t probe_out_elems = int64_t{52} * 16;
+constexpr int64_t probe_out_elems = n_down == 320 ? int64_t{72} * 15 : int64_t{52} * 16;
 
 // The activations of one sublayer on one card at max_rows, each 256-byte aligned (R1's reservation): hres and x
 // [B][4][1280], hx [B][1280], hpost [B][4], mom [B][1300], inject [B][4], mixed [B][1280] and full [B][2560], F32.

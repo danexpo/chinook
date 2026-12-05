@@ -17,8 +17,8 @@ namespace fn::dense::pdc {
 
 constexpr int32_t dp2_stage = 128;   // K a stage (two quarters of a 256-weight step)
 constexpr int32_t ex1_stage = 64;    // K a stage of EX1's down layout (one Q2_0 block, two IQ4_NL blocks)
-constexpr int32_t ex1_n     = 2048;  // the shared down's outputs a card
-constexpr int32_t ex1_k     = 256;   // its inputs (the card's channels)
+constexpr int32_t ex1_n     = fn::n_embd;           // the shared down's outputs a card
+constexpr int32_t ex1_k     = fn::n_ff_expert / 2;  // its inputs (the card's channels)
 
 // ---- small helpers -----------------------------------------------------------------------------------------------
 

@@ -62,6 +62,17 @@ Measured on 2× RX 6900 XT 16GB PCIe (`gfx1030`, ROCm 7.2.4, `HSA_ENABLE_SDMA=0 
 - **100% VRAM-resident:** ~21.7 GiB weights (~11 GiB/card), zero host-RAM engram offloading; remaining ~5 GiB/card supports `-np 2` / `-np 4` at `-c 32768` (pooled 2 MiB ROCm VMM KV pages) or up to `-c 49152` single-slot.
 - **100% greedy parity:** Verified character-for-character identical to stock `llama.cpp` across arithmetic, Fibonacci, and multi-block code generation.
 
+#### Qwen3.8-Flash-Next Coder (`-DFNFL_HIP=ON -DFNFL_MODEL=flash_next_coder`)
+
+48-layer Qwen3.8-Flash-Next (`D=2560`, 256 routed experts + Q2_0 MTP draft `blk.48`, `IQ1_M` / `IQ2_S` / `IQ3_XXS` / `IQ3_S`) running **100% VRAM-resident** on 2× RX 6900 XT 16GB (`14.43 GiB/card` weights, `0.37 GiB/card` free at `-c 32768`, zero CPU expert offload, `--fnfl-spec-d 2`):
+
+| Workload | Prefill (`pp`) | Decode (`tg`) | MTP Acceptance | Verification |
+|---|---:|---:|---:|---|
+| **Code / Math (`fib(20)`)** | — | **64.7 t/s** | 80.7% (`260/322`) | Exact Python output (`6765`) |
+| **Greedy Determinism (2 runs)** | — | **68.6 t/s** | `2.78 tok/step` | 100% token-identical |
+| **C++20 LRU Cache (512t)** | — | **55.8 t/s** | 62.1% (`283/456`) | Clean C++20 implementation |
+| **Needle-in-Haystack (2K / 13K / 24K)** | **878 / 1,044 / 1,036 t/s** | **60.4 / 65.4 / 67.3 t/s** | **77.3% / 90.3% / 93.3%** | **100% needle recall** (all 3 depths) |
+
 ### NVIDIA Volta — 2× Tesla V100 32GB PCIe (`UD-Q8_K_XL`, `-DFNFL_HIP=OFF`)
 
 Measured on 2× V100 32GB PCIe (`sm_70`, CUDA 12.9, `-np 4 -c 1048576`, pooled Q8 KV, sparse draft, `SPEC_D=2`, `--fnfl-adaptive-d 1`, `--fnfl-lookup 6`, `--fnfl-pc-evict-only --fnfl-pc-min-tokens 1024 --cache-ram 8192`):
@@ -125,6 +136,7 @@ ROCM_PATH=/opt/rocm HIP_PATH=/opt/rocm PATH="/opt/rocm/bin:$PATH" \
 cmake -S . -B build-chinook-hip \
   -DCMAKE_BUILD_TYPE=Release \
   -DFNFL_HIP=ON \
+  -DFNFL_MODEL=qwen4 \ # or flash_next_coder | flash_next
   -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
   -DCMAKE_HIP_FLAGS="--rocm-path=/opt/rocm -L/opt/rocm/lib" \
   -DLLAMA_BUILD_UI=OFF \

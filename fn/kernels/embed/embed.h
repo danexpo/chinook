@@ -24,16 +24,17 @@
 // Layouts (card r, F32): hres [B][4][1280], hpost [B][4], hx [B][1280]; 16-byte aligned. grids: fn::dense's grid
 // buffer (dense.h grid_table: iq3s_grid's 512 words first).
 
+#include "fn/model/shapes.h"
 #include "fn/xchg/xchg.h"
 
 #include <cstdint>
 
 namespace fn::embed {
 
-constexpr int32_t n_vocab = 248320;  // V (FC-K)
-constexpr int32_t n_own = 1024;      // features a card owns
-constexpr int32_t n_stream = 4;      // HC streams
-constexpr int32_t n_super = 4;       // IQ3_S superblocks of a card's row
+constexpr int32_t n_vocab = 248320;    // V (FC-K)
+constexpr int32_t n_own = fn::n_embd / 2; // features a card owns (1280 FN, 1024 Qwen4)
+constexpr int32_t n_stream = 4;        // HC streams
+constexpr int32_t n_super = n_own / 256; // superblocks of a card's row (5 FN, 4 Qwen4)
 constexpr int32_t super_bytes = 110; // block_iq3_s
 constexpr int32_t row_bytes = n_super * super_bytes;
 constexpr int32_t max_rows = 8; // DF2
@@ -51,6 +52,7 @@ struct args {
     // value d * q, one exact product (fn/quant's decode_q8_0); grids unused
     bool            q8     = false;
     bool            iq4_nl = false; // Qwen4 UD-Q4_K_XL: IQ4_NL table, [V][n_own/32*18] bytes; grids unused
+    bool            iq4_xs = false; // Flash-Next Coder: IQ4_XS table, [V][n_super*136] bytes; grids unused
 };
 
 // Host check before upload: every ID in [0, V). False (with a message naming the row and ID) otherwise.
@@ -80,10 +82,12 @@ struct rows_args {
     uint32_t *      err     = nullptr;
     bool            q8      = false;    // TTTS2: as args::q8
     bool            iq4_nl  = false;    // Qwen4 UD-Q4_K_XL: as args::iq4_nl
+    bool            iq4_xs  = false;    // Flash-Next Coder: as args::iq4_xs
 };
 
 constexpr int32_t q8_row_bytes     = n_own / 32 * 34;  // TTTS2: a card's Q8_0 row
 constexpr int32_t iq4_nl_row_bytes = n_own / 32 * 18;  // Qwen4 UD-Q4_K_XL: a card's IQ4_NL row
+constexpr int32_t iq4_xs_row_bytes = n_super * 136;    // Flash-Next Coder: a card's IQ4_XS row
 
 bool embed_rows(const rows_args & a, void * stream);
 // peer: the received [rows][1280] of card 1 - a.card

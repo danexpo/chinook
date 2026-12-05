@@ -154,6 +154,57 @@ __global__ void __launch_bounds__(row_threads) embed_rows_iq4_nl_kernel(const ro
     }
 }
 
+__global__ void __launch_bounds__(row_threads) embed_rows_iq4_xs_kernel(const rows_args a) {
+    const int32_t b  = static_cast<int32_t>(blockIdx.x);
+    const int32_t t  = static_cast<int32_t>(threadIdx.x);
+    const int32_t id = __ldg(a.tok + b);
+    if (id < 0 || id >= n_vocab) {
+        if (t == 0) {
+            atomicOr(a.err, err_token);
+        }
+        return;
+    }
+    const int32_t   sb  = t / 4;
+    const int32_t   q   = t % 4;
+    const uint8_t * blk = a.table + int64_t(id) * iq4_xs_row_bytes + sb * 136;
+    const float     d   = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk))));
+    const uint32_t  sh  = ld16(blk + 2);
+    const int32_t   c0  = sb * 256 + 64 * q;
+    const int32_t   cf  = a.card * n_own + c0;
+#pragma unroll
+    for (int32_t h = 0; h < 2; ++h) {
+        const int32_t   r  = 2 * q + h;
+        const uint32_t  sl = __ldg(blk + 4 + (r >> 1));
+        const int32_t   ls = static_cast<int32_t>(((sl >> (4 * (r & 1))) & 0xfu) | (((sh >> (2 * r)) & 3u) << 4));
+        const float     dl = d * static_cast<float>(ls - 32);
+        const uint8_t * qs = blk + 8 + 16 * r;
+#pragma unroll
+        for (int32_t k = 0; k < 4; ++k) {
+            const uint32_t x = ld32u(qs + 4 * k);
+            float4 lo, hi;
+            lo.x = dl * iq4_nl_val(x);
+            lo.y = dl * iq4_nl_val(x >> 8);
+            lo.z = dl * iq4_nl_val(x >> 16);
+            lo.w = dl * iq4_nl_val(x >> 24);
+            hi.x = dl * iq4_nl_val(x >> 4);
+            hi.y = dl * iq4_nl_val(x >> 12);
+            hi.z = dl * iq4_nl_val(x >> 20);
+            hi.w = dl * iq4_nl_val(x >> 28);
+            const int32_t j0 = 8 * h + k;
+            const int32_t j1 = 8 * h + 4 + k;
+            reinterpret_cast<float4 *>(a.own + int64_t(b) * n_own + c0)[j0]   = lo;
+            reinterpret_cast<float4 *>(a.full + int64_t(b) * n_full + cf)[j0] = lo;
+            reinterpret_cast<float4 *>(a.own + int64_t(b) * n_own + c0)[j1]   = hi;
+            reinterpret_cast<float4 *>(a.full + int64_t(b) * n_full + cf)[j1] = hi;
+#pragma unroll
+            for (int32_t s = 0; s < n_stream; ++s) {
+                reinterpret_cast<float4 *>(a.streams + (int64_t(b) * n_stream + s) * n_full + cf)[j0] = lo;
+                reinterpret_cast<float4 *>(a.streams + (int64_t(b) * n_stream + s) * n_full + cf)[j1] = hi;
+            }
+        }
+    }
+}
+
 // a thread a float4 of the peer's half
 __global__ void embed_join_kernel(const rows_args a, const float * peer) {
     const int64_t     i  = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -198,7 +249,7 @@ bool al16(const void * p) {
 }
 
 bool rows_ok(const rows_args & a, void * stream) {
-    if (a.rows < 1 || a.rows > prompt_max_rows || a.table == nullptr || (!a.q8 && !a.iq4_nl && !al16(a.grids)) || a.tok == nullptr ||
+    if (a.rows < 1 || a.rows > prompt_max_rows || a.table == nullptr || (!a.q8 && !a.iq4_nl && !a.iq4_xs && !al16(a.grids)) || a.tok == nullptr ||
         !al16(a.own) || !al16(a.full) || !al16(a.streams) || a.err == nullptr || (a.card != 0 && a.card != 1) ||
         stream == nullptr) {
         fprintf(stderr, "embed_rows: rejected (rows %d, card %d, or a null or misaligned pointer)\n", a.rows, a.card);
@@ -212,6 +263,10 @@ bool rows_ok(const rows_args & a, void * stream) {
 bool embed_rows(const rows_args & a, void * stream) {
     if (!rows_ok(a, stream)) {
         return false;
+    }
+    if (a.iq4_xs) {
+        embed_rows_iq4_xs_kernel<<<a.rows, row_threads, 0, static_cast<cudaStream_t>(stream)>>>(a);
+        return cudaPeekAtLastError() == cudaSuccess;
     }
     if (a.iq4_nl) {
         embed_rows_iq4_nl_kernel<<<a.rows, row_threads, 0, static_cast<cudaStream_t>(stream)>>>(a);

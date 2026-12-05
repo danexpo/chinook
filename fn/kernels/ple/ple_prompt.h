@@ -18,12 +18,14 @@
 // shuffle tree, then the warps in order). Not bitwise to decode (NC1 section 6). Reference (ple-prompt cases of
 // pe-test): FP64 of the pinned form; bounds E1's (stream update <= 1e-5 of max |ref| a row and stream).
 
+#include "fn/model/shapes.h"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace fn::ple {
 
-constexpr int32_t prompt_channels = 4 * 2048;  // 10,240
+constexpr int32_t prompt_channels = 4 * fn::n_embd;
 constexpr int32_t prompt_max_rows = 4096;
 
 struct prompt_weights {

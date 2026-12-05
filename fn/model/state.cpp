@@ -171,11 +171,12 @@ std::vector<buffer_class> state_classes(const state_params & p) {
     }
     out.push_back(kv);
 
+    const std::string dl = "L" + std::to_string(fn::n_layer);
     if (p.win.head) {  // TTTS1: the draft goes with the head
         out.push_back({
             "draft KV (F16)",
             "kv-cache-design.md: the draft block's F16 K and V, one head a card",
-            { both("L40 K", cells * kv_head_dim * 2), both("L40 V", cells * kv_head_dim * 2) }
+            { both(dl + " K", cells * kv_head_dim * 2), both(dl + " V", cells * kv_head_dim * 2) }
         });
     }
 
@@ -224,9 +225,9 @@ std::vector<buffer_class> state_classes(const state_params & p) {
                              "copied to card 1; the step's select depth (I32); on both cards",
                              {}};
     if (!key_tier) {
-        draft_index.parts.push_back(both("L40 keys", cells * fn::qsa::head_dim * 2));
+        draft_index.parts.push_back(both(dl + " keys", cells * fn::qsa::head_dim * 2));
     }
-    draft_index.parts.push_back(both("L40 summaries", (int64_t)fn::qsa::summary_bytes(blocks)));
+    draft_index.parts.push_back(both(dl + " summaries", (int64_t)fn::qsa::summary_bytes(blocks)));
     draft_index.parts.push_back(
         one("indexer q_proj copy", 1, int64_t(fn::qsa::n_idx_head) * fn::qsa::head_dim * fn::n_embd * 2));
     draft_index.parts.push_back(one("indexer k_proj copy", 1, int64_t(fn::qsa::head_dim) * fn::n_embd * 2));
@@ -239,7 +240,7 @@ std::vector<buffer_class> state_classes(const state_params & p) {
     if (key_tier && p.win.head) {
         out.push_back({"draft index keys (ME6)",
                        "qsa.h: the draft index's raw keys BF16 [cell][128] on both cards (kv_tier.h)",
-                       {both("L40 keys", cells * fn::qsa::head_dim * 2)}});
+                       {both(dl + " keys", cells * fn::qsa::head_dim * 2)}});
     }
 
     // DR1 Stage A's re-shard (98.68% of the subset's IDs fall in card 0's vocabulary shard): each card's copy of half
