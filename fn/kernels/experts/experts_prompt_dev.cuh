@@ -149,51 +149,76 @@ __device__ __forceinline__ uint32_t byte_of(uint32_t x, int32_t k) {
 // chunk q sits at row ^ (q << 4) (rows are 64-byte aligned, so the OR and the XOR do not carry). One register a row;
 // the four chunk addresses are rebuilt with one LOP3 each rather than held across the K loop.
 // threadIdx.x through a volatile read: not merged with an earlier read, so values derived from it are not held
+#ifdef FNFL_HIP
+using saddr_t = uintptr_t;
+#else
+using saddr_t = uint32_t;
+#endif
+
 __device__ __forceinline__ int32_t tid_fresh() {
+#ifdef FNFL_HIP
+    return static_cast<int32_t>(threadIdx.x);
+#else
     int32_t t;
     asm volatile("mov.u32 %0, %%tid.x;" : "=r"(t));
     return t;
+#endif
 }
-// a thread's own int4 in shared memory, read where it is used (asm volatile: not hoisted into a register)
 __device__ __forceinline__ int4 ld_ofs(const void * p) {
+#ifdef FNFL_HIP
+    return *reinterpret_cast<const int4 *>(p);
+#else
     int4 v;
     asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(p)))
                  : "memory");
     return v;
+#endif
 }
-// A line into L1 ahead of its __ldg (PB3): the staging threads' activation rows, two steps ahead, so the step's own
-// load is an L1 hit rather than an L2 round trip ahead of the shared store and the barrier
 __device__ __forceinline__ void prefetch_l1(const void * p) {
+#ifdef FNFL_HIP
+    (void)p;
+#else
     asm volatile("prefetch.global.L1 [%0];" ::"l"(p));
+#endif
 }
-// A line into L2 ahead of its __ldg (PB3): gate/up's weight lines, two steps ahead, so the load a step ahead waits on
-// L2 rather than DRAM (EP1: long scoreboard 24 % on the weight loads' consumers)
 __device__ __forceinline__ void prefetch_l2(const void * p) {
+#ifdef FNFL_HIP
+    (void)p;
+#else
     asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
+#endif
 }
-__device__ __forceinline__ uint32_t tile_row(const void * row, int32_t sw) {
+__device__ __forceinline__ saddr_t tile_row(const void * row, int32_t sw) {
+#ifdef FNFL_HIP
+    return reinterpret_cast<uintptr_t>(row) ^ (static_cast<uintptr_t>(sw) << 4);
+#else
     return static_cast<uint32_t>(__cvta_generic_to_shared(row)) | (static_cast<uint32_t>(sw) << 4);
+#endif
 }
-__device__ __forceinline__ void st_chunk(uint32_t row, int32_t q, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+__device__ __forceinline__ void st_chunk(saddr_t row, int32_t q, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+#ifdef FNFL_HIP
+    *reinterpret_cast<uint4 *>(row ^ (static_cast<uintptr_t>(q) << 4)) = make_uint4(a, b, c, d);
+#else
     asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(row ^ (static_cast<uint32_t>(q) << 4)), "r"(a),
                  "r"(b), "r"(c), "r"(d)
                  : "memory");
+#endif
 }
-// The activation tile's swizzle. A warp reads rows 8 t + r, one 16-byte chunk each, in quarter-warps of 8 lanes (rows
-// 0..3 or 4..7, each twice: broadcasts): rows r and r + 2 swap chunks, so the 4 rows of a quarter-warp sit in 4 different
-// bank groups and the loads and the staging stores are conflict-free (R6).
 __device__ __forceinline__ int32_t asw(int32_t row) {
     return (row >> 1) & 1;
 }
 
-// D += A B: one m8n8k4 product per quadpair, FP16 inputs, F32 accumulators (HMMA.884.F32)
 __device__ __forceinline__ void mma884(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+#ifdef FNFL_HIP
+    fnfl_hip_mma884(d, a0, a1, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, "
                  "{%10, %11}, {%0, %1, %2, %3, %4, %5, %6, %7};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
                  : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#endif
 }
 
 // ---- table builders (once per block) -----------------------------------------------------------------------------
@@ -485,7 +510,7 @@ template <fmt F> __device__ __forceinline__ uint4 kq_chunk(const kq_raw & r, con
 // EX1's packed down layout (experts.cu): Q2_0 chunks [j5][n] 16 B then d [j5][n] FP16; IQ4_NL chunks [j10][n] 16 B
 // then d [j5][n][2] FP16 (j5 = 64 inputs, j10 = 32).
 __host__ __device__ constexpr int32_t dn_bytes(fmt f) {
-    return f == fmt::q5_1 ? n_group * D * 24 : f == fmt::q8_0 ? n_group * D * 34 : f == fmt::q2_0 ? (n_group / 2) * D * 18 : n_group * D * 18;
+    return f == fmt::q5_k || f == fmt::q6_k ? n_group * D * 28 : f == fmt::q5_1 ? n_group * D * 24 : f == fmt::q8_0 ? n_group * D * 34 : f == fmt::q2_0 ? (n_group / 2) * D * 18 : n_group * D * 18;
 }
 
 struct dn_raw {
@@ -493,7 +518,7 @@ struct dn_raw {
     uint32_t d;
 };
 // ME1: Q5_1 (q as IQ4_NL's, d the block's FP16 d | m << 16, h its qh word); Q8_0 (q, q1 the block's int8 weights
-// 0..15 and 16..31)
+// 0..15 and 16..31); Qwen4 Q5_K & Q6_K down
 struct dn_raw_q5 {
     uint4 q;
     uint32_t d, h;
@@ -502,8 +527,22 @@ struct dn_raw_q8 {
     uint4 q, q1;
     uint32_t d;
 };
+struct dn_raw_q5k {
+    uint4 q;
+    uint32_t h;
+    float f, m;
+};
+struct dn_raw_q6k {
+    uint4 q;
+    uint2 qh;
+    uint32_t sc, d;
+};
 template <fmt F>
-using dn_raw_of = std::conditional_t<F == fmt::q5_1, dn_raw_q5, std::conditional_t<F == fmt::q8_0, dn_raw_q8, dn_raw>>;
+using dn_raw_of = std::conditional_t<
+    F == fmt::q5_1, dn_raw_q5,
+    std::conditional_t<
+        F == fmt::q8_0, dn_raw_q8,
+        std::conditional_t<F == fmt::q5_k, dn_raw_q5k, std::conditional_t<F == fmt::q6_k, dn_raw_q6k, dn_raw>>>>;
 // a staging thread's GLU values of one down step: Q2_0 a and b (16 halves), IQ4_NL a (8 halves)
 struct glu_raw {
     uint4 a, b;
@@ -513,7 +552,22 @@ struct glu_raw {
 template <fmt F>
 __device__ __forceinline__ dn_raw_of<F> dn_load(const uint8_t * w, int32_t eo, int32_t n16, int32_t j) {
     dn_raw_of<F> r;
-    if constexpr (F == fmt::q5_1) {
+    if constexpr (F == fmt::q5_k) {
+        const int32_t j5 = j >> 1, half = j & 1, n = n16 >> 4;
+        const int32_t de = eo + n_group * D * 16 + (j5 * D + n) * 24;
+        r.q = __ldg(reinterpret_cast<const uint4 *>(w + (eo + n16 + j * (D * 16))));
+        r.h = __ldg(reinterpret_cast<const uint32_t *>(w + de + 4 * half));
+        const uint2 fm = __ldg(reinterpret_cast<const uint2 *>(w + de + 8 + 8 * half));
+        r.f = __uint_as_float(fm.x);
+        r.m = __uint_as_float(fm.y);
+    } else if constexpr (F == fmt::q6_k) {
+        const int32_t j5 = j >> 1, half = j & 1, n = n16 >> 4;
+        r.q  = __ldg(reinterpret_cast<const uint4 *>(w + (eo + ((j5 * 3 + half) * D + n) * 16)));
+        r.qh = __ldg(reinterpret_cast<const uint2 *>(w + (eo + ((j5 * 3 + 2) * D + n) * 16 + half * 8)));
+        const uint2 de = __ldg(reinterpret_cast<const uint2 *>(w + (eo + (n_group / 2) * 3 * D * 16 + (j5 * D + n) * 8)));
+        r.sc = (de.x >> (16 * half)) & 0xffffu;
+        r.d  = de.y & 0xffffu;
+    } else if constexpr (F == fmt::q5_1) {
         // ME1: the qs as IQ4_NL's, then [j5][n] 16 B: qh0, qh1, d0 | m0 << 16, d1 | m1 << 16
         const int32_t e = eo + n_group * D * 16 + (j >> 1) * (D * 16) + n16 + 4 * (j & 1);
         r.q = __ldg(reinterpret_cast<const uint4 *>(w + (eo + n16 + j * (D * 16))));
@@ -556,7 +610,32 @@ __device__ __forceinline__ void table16(uint32_t q, const uint32_t (&t)[4], uint
 // weights 16 h + 2 p + (0, 4, 8, 12, 1, 5, 9, 13) of the step.
 template <fmt F>
 __device__ __forceinline__ uint4 dn_chunk(const dn_raw_of<F> & r, const uint32_t (&kv)[4], int32_t c) {
-    if constexpr (F == fmt::q5_1 || F == fmt::q8_0) {
+    if constexpr (F == fmt::q5_k) {
+        const uint32_t w  = c == 0 ? r.q.x : c == 1 ? r.q.y : c == 2 ? r.q.z : r.q.w;
+        const uint32_t lo = (w & 0x0f0f0f0fu) | (spread4(r.h >> (4 * c)) << 4);
+        const uint32_t hi = ((w >> 4) & 0x0f0f0f0fu) | (spread4(r.h >> (16 + 4 * c)) << 4);
+        auto pk = [&](uint32_t v, int32_t s) {
+            const float a = fmaf(static_cast<float>((v >> (8 * s)) & 0xffu), r.f, r.m);
+            const float b = fmaf(static_cast<float>((v >> (8 * (s + 1))) & 0xffu), r.f, r.m);
+            return h2_pack(a, b);
+        };
+        return make_uint4(pk(lo, 0), pk(lo, 2), pk(hi, 0), pk(hi, 2));
+    } else if constexpr (F == fmt::q6_k) {
+        const uint32_t w    = c == 0 ? r.q.x : c == 1 ? r.q.y : c == 2 ? r.q.z : r.q.w;
+        const uint32_t u_lo = (w & 0x0f0f0f0fu) | (((r.qh.x >> (2 * c)) & 0x03030303u) << 4);
+        const uint32_t u_hi = ((w >> 4) & 0x0f0f0f0fu) | (((r.qh.y >> (2 * c)) & 0x03030303u) << 4);
+        const uint32_t lo   = (u_lo & 0x1f1f1f1fu) | ((~u_lo & 0x20202020u) * 7u);
+        const uint32_t hi   = (u_hi & 0x1f1f1f1fu) | ((~u_hi & 0x20202020u) * 7u);
+        const float    dw   = __half2float(__ushort_as_half(static_cast<unsigned short>(r.d & 0xffffu)));
+        const float    fl   = dw * static_cast<float>(static_cast<int8_t>(r.sc & 0xffu));
+        const float    fh   = dw * static_cast<float>(static_cast<int8_t>((r.sc >> 8) & 0xffu));
+        auto pk = [](uint32_t v, int32_t s, float f) {
+            const float a = static_cast<float>(static_cast<int8_t>((v >> (8 * s)) & 0xffu)) * f;
+            const float b = static_cast<float>(static_cast<int8_t>((v >> (8 * (s + 1))) & 0xffu)) * f;
+            return h2_pack(a, b);
+        };
+        return make_uint4(pk(lo, 0, fl), pk(lo, 2, fl), pk(hi, 0, fh), pk(hi, 2, fh));
+    } else if constexpr (F == fmt::q5_1 || F == fmt::q8_0) {
         // ME1, in IQ4_NL's K order. Q5_1: code q (5 bits with qh) under 0x64 is 1024 + q exactly, minus 1024 is q;
         // q x d + m rounds once. Q8_0: q + 128 under 0x64 is 1152 + q, minus 1152 is q; times d rounds once
         constexpr uint32_t c64 = 0x64646464u;
@@ -630,6 +709,22 @@ __device__ __forceinline__ void mma_chunk(float (&acc)[NT][8], const uint4 & b, 
         mma884(acc[t], a.z, a.w, b.z, b.w);
     }
 }
+
+#ifdef FNFL_HIP
+template <int MAX_NT>
+__device__ __forceinline__ void mma_chunk_dyn(float (&acc)[MAX_NT][8], int32_t nt, const uint4 & b, const a_rows & ar,
+                                              int32_t q) {
+    const uint8_t * ab = (q & 1 ? ar.odd : ar.even) + 16 * q;
+#pragma unroll
+    for (int32_t t = 0; t < MAX_NT; ++t) {
+        if (t < nt) {
+            const uint4 a = *reinterpret_cast<const uint4 *>(ab + 8 * t * 64);
+            mma884(acc[t], a.x, a.y, b.x, b.y);
+            mma884(acc[t], a.z, a.w, b.z, b.w);
+        }
+    }
+}
+#endif
 
 // run(std::integral_constant<int, nt>) for nt in [1, RT]: the task's row tiles as a compile-time count
 template <int RT, typename F> __device__ __forceinline__ void with_nt(int32_t nt, const F & run) {

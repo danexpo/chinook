@@ -185,20 +185,32 @@ __global__ void __launch_bounds__(prep_threads) prepare_lanes_kernel(const __gri
 
 // D = A B + D, m8n8k4, F16 inputs, F32 accumulators (PTX ISA 9.7.14.5.14; fragments 9.7.14.5.1): a quadpair's
 // independent 8x8x4 product. A row-major: a lane's 4 halves are row lane % 4 (+4 for lanes >= 16), columns 0..3.
+#ifdef FNFL_HIP
+__device__ __noinline__ void mma_rc(float (&c)[8], uint2 a, uint2 b) {
+    fnfl_hip_mma884(c, a.x, a.y, b.x, b.y);
+}
+#else
 __device__ __forceinline__ void mma_rc(float (&c)[8], uint2 a, uint2 b) {
     asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
         "{%0, %1, %2, %3, %4, %5, %6, %7};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
         : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
 }
+#endif
 
 // as mma_rc with B row-major: a lane's 4 halves are row lane % 4, columns 0..3 (+4 for lanes >= 16)
+#ifdef FNFL_HIP
+__device__ __noinline__ void mma_rr(float (&c)[8], uint2 a, uint2 b) {
+    fnfl_hip_mma884_rr(c, a.x, a.y, b.x, b.y);
+}
+#else
 __device__ __forceinline__ void mma_rr(float (&c)[8], uint2 a, uint2 b) {
     asm("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
         "{%0, %1, %2, %3, %4, %5, %6, %7};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
         : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
 }
+#endif
 
 // accumulator i of a lane: row (lane & 1) + (i & 2) (+4 for lanes >= 16), column (i & 4) + (lane & 2) + (i & 1)
 __device__ __forceinline__ int32_t c_row(int32_t lane, int32_t i) {

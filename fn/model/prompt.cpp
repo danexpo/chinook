@@ -472,7 +472,12 @@ bool prompt_path::test_skew_experts(bool on, std::string & err) {
 
 namespace {
 
-std::atomic<bool> graphs_on{ true };  // APF2: the graph switch (the server's props)
+#ifdef FNFL_HIP
+// ROCm does not support capturing cross-device streams into a single multi-GPU HIP graph; eager prompt units are safe.
+std::atomic<bool> graphs_on{ false };  // APF2: the graph switch (the server's props)
+#else
+std::atomic<bool> graphs_on{ true };   // APF2: the graph switch (the server's props)
+#endif
 
 }  // namespace
 
@@ -1482,6 +1487,7 @@ bool prompt_path::chunk_begin(const prompt_chunk & c, std::string & err) {
             ea.streams = a.S;
             ea.err = a.err;
             ea.q8      = p_[k]->embd_q8;  // TTTS2
+            ea.iq4_nl  = p_[k]->embd_iq4_nl;
             if (phase == 0) {
                 if (!m_->single && lk.any_copied[k] &&
                     !cuda_ok(cudaStreamWaitEvent(s, static_cast<cudaEvent_t>(lk.copied[k]), 0), "emb reuse", err)) {
@@ -2163,8 +2169,15 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 const fn::hc::hct_weights & hp = sub == 0 ? a.hc_prep_attn[size_t(l)] : a.hc_prep_ffn[size_t(l)];
                 const fn::model::lad_key    kd = prompt_hc_key(false, ha.w.q8), ku = prompt_hc_key(true, ha.w.q8);
                 const fn::model::lad_cfg    cd = lad_route(kd, n, force_.hc), cu = lad_route(ku, n, force_.hc);
+#ifdef FNFL_HIP
+                // On HIP, use fused HC (skipping 13 MiB/layer hct_convert) for small chunks (<= 32 rows),
+                // and hipBLAS-accelerated converted HC for larger chunks.
+                const bool                  hz = (c.rows <= 32) || (!cd.retained() && !cu.retained());
+                const bool hconv = h == 0 && !hz && (lad_retained_any(kd, c, force_.hc) || lad_retained_any(ku, c, force_.hc));
+#else
                 const bool                  hz = !cd.retained() && !cu.retained();
                 const bool hconv = h == 0 && (lad_retained_any(kd, c, force_.hc) || lad_retained_any(ku, c, force_.hc));
+#endif
                 fn::hc::hct_route hr;
                 hr.down_tile   = cd.tile;
                 hr.down_splits = cd.splits;

@@ -119,11 +119,24 @@ struct rng {
 };
 
 uint16_t f16_rn(float f) {
+#ifdef FNFL_HIP
+    __half h = __float2half_rn(f);
+    uint16_t u = 0;
+    std::memcpy(&u, &h, 2);
+    return u;
+#else
     return __half_as_ushort(__float2half_rn(f));
+#endif
 }
 
 float from_f16(uint16_t h) {
+#ifdef FNFL_HIP
+    __half v{};
+    std::memcpy(&v, &h, 2);
+    return __half2float(v);
+#else
     return __half2float(__ushort_as_half(h));
+#endif
 }
 
 struct tally {

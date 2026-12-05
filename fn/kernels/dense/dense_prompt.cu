@@ -6,6 +6,10 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifdef FNFL_HIP
+#include <cublas_v2.h>
+#include <mutex>
+#endif
 
 #include <atomic>
 #include <cfloat>
@@ -392,7 +396,11 @@ using pt_small_shape = fn::tc::shape<pt_small_bn, 2, 2>;
 constexpr int32_t pt_small_threads = pt_small_shape::threads;
 constexpr int32_t pt_small_smem    = pt_small_shape::smem;
 
+#ifdef FNFL_HIP
+__global__ void __launch_bounds__(pt_small_threads, 1) pt_small_kernel(const pt_kargs k) {
+#else
 __global__ void __launch_bounds__(pt_small_threads, 4) pt_small_kernel(const pt_kargs k) {
+#endif
     extern __shared__ uint4 pt_sm[];
     const auto epi = [&](int32_t row, int32_t c0, const float (&v)[4]) { pt_epi(k, row, c0, v); };
     fn::tc::gemm_cta<pt_small_bn, 2, 2>(k.p, static_cast<int32_t>(blockIdx.y) * pt_small_shape::rows,
@@ -433,8 +441,12 @@ template <int32_t SK> __device__ __forceinline__ uint32_t pq_at(int32_t row, int
     return static_cast<uint32_t>(row * SK * 2 + 16 * ((k >> 3) ^ (row & 7)) + 2 * (k & 7));
 }
 
-__device__ __forceinline__ void pq_sts64(uint32_t addr, const uint2 & v) {
+__device__ __forceinline__ void pq_sts64(fn::tc::detail::saddr_t addr, const uint2 & v) {
+#ifdef FNFL_HIP
+    *reinterpret_cast<uint2 *>(addr) = v;
+#else
     asm volatile("st.shared.v2.u32 [%0], {%1, %2};" ::"r"(addr), "r"(v.x), "r"(v.y));
+#endif
 }
 
 // the stage's activation chunks a thread loads (all 128 threads), then stores
@@ -454,7 +466,7 @@ __device__ __forceinline__ void pq_load_a(const pq_kargs & k, int32_t row0, int3
     }
 }
 
-template <int32_t SK> __device__ __forceinline__ void pq_store_a(uint32_t abase, const pq_a_regs<SK> & r) {
+template <int32_t SK> __device__ __forceinline__ void pq_store_a(fn::tc::detail::saddr_t abase, const pq_a_regs<SK> & r) {
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
 #pragma unroll
     for (int32_t i = 0; i < pq_a_regs<SK>::IT; ++i) {
@@ -470,7 +482,7 @@ template <fmt F, pd_layout L>
 __device__ __forceinline__ void pq_decode(const pq_kargs & k,
                                           int32_t          colt0,
                                           int32_t          s,
-                                          uint32_t         bbase,
+                                          fn::tc::detail::saddr_t bbase,
                                           const uint4 &    kv,
                                           const uint32_t * grid_s) {
     constexpr int32_t  SK   = L == pd_layout::dp2 ? dp2_stage : ex1_stage;
@@ -539,7 +551,7 @@ __device__ __forceinline__ void pq_load_b16(const pq_kargs & k, int32_t colt0, i
     }
 }
 
-__device__ __forceinline__ void pq_store_b16(uint32_t bbase, const pq_b16_regs & r) {
+__device__ __forceinline__ void pq_store_b16(fn::tc::detail::saddr_t bbase, const pq_b16_regs & r) {
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const auto    f   = [](uint32_t h) {
         return __uint_as_float(h << 16);
@@ -559,7 +571,7 @@ __device__ __forceinline__ void pq_store_b16(uint32_t bbase, const pq_b16_regs &
 }
 
 // one stage's products: chunk c is k4 steps 2c (x, y) and 2c + 1 (z, w), in K order for every accumulator
-template <int32_t SK> __device__ __forceinline__ void pq_mma(uint32_t abase, uint32_t bbase, float (&acc)[2][8]) {
+template <int32_t SK> __device__ __forceinline__ void pq_mma(fn::tc::detail::saddr_t abase, fn::tc::detail::saddr_t bbase, float (&acc)[2][8]) {
     const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31, warp = static_cast<int32_t>(threadIdx.x) >> 5;
     const int32_t q = (lane >> 2) & 3, ra = (lane & 3) | ((lane >> 2) & 4);
     const int32_t ar0 = 32 * (warp & 1) + 8 * (q & 1) + ra, ar1 = ar0 + 16;
@@ -600,7 +612,7 @@ template <fmt F, pd_layout L> __global__ void __launch_bounds__(pq_threads) pq_k
     const int32_t           tid   = static_cast<int32_t>(threadIdx.x);
     const int32_t           row0  = static_cast<int32_t>(blockIdx.x) * pq_bm;
     const int32_t           colt0 = static_cast<int32_t>(blockIdx.y) * pq_bn;
-    const uint32_t          s0    = static_cast<uint32_t>(__cvta_generic_to_shared(pq_sm));
+    const fn::tc::detail::saddr_t s0 = fn::tc::detail::smem_addr(pq_sm);
     constexpr uint32_t      AB = pq_bm * SK * 2, BB = pq_bn * SK * 2;  // a stage's activation and weight bytes
     const auto              abuf = [&](int32_t b) {
         return s0 + static_cast<uint32_t>(b) * (AB + BB);
@@ -653,7 +665,7 @@ __global__ void __launch_bounds__(pq_threads) pqb_kernel(const pq_kargs k) {
     extern __shared__ uint4 pq_sm[];
     const int32_t           row0  = static_cast<int32_t>(blockIdx.x) * pq_bm;
     const int32_t           colt0 = static_cast<int32_t>(blockIdx.y) * pq_bn;
-    const uint32_t          s0    = static_cast<uint32_t>(__cvta_generic_to_shared(pq_sm));
+    const fn::tc::detail::saddr_t s0 = fn::tc::detail::smem_addr(pq_sm);
     constexpr uint32_t      AB = pq_bm * SK * 2, BB = pq_bn * SK * 2;
     const auto              abuf = [&](int32_t b) {
         return s0 + static_cast<uint32_t>(b) * (AB + BB);
@@ -1198,11 +1210,78 @@ bool dense_grouped() {
     return cur == 1;
 }
 
+#ifdef FNFL_HIP
+namespace {
+hipblasHandle_t hip_dense_blas_handle(int dev) {
+    static std::mutex mu;
+    static hipblasHandle_t h[8] = {};
+    if (dev < 0 || dev >= 8) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    if (h[dev] == nullptr) {
+        if (hipblasCreate(&h[dev]) != HIPBLAS_STATUS_SUCCESS) {
+            h[dev] = nullptr;
+        }
+    }
+    return h[dev];
+}
+bool hip_blas_prefill_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("FNFL_HIPBLAS_PREFILL");
+        return e == nullptr || e[0] != '0';
+    }();
+    return on;
+}
+}  // namespace
+#endif
+
 bool pd_tc(const pt_args & a, void * stream) {
     pt_kargs k = {};
     if (!pt_make(a, true, stream, k)) {
         return false;
     }
+#ifdef FNFL_HIP
+    if (hip_blas_prefill_enabled() && !a.big_tile && a.rows >= 32 && a.x.k_split == a.k && a.x.shift0 == 0 &&
+        a.col_scale == nullptr && a.row_scale == nullptr) {
+        int dev = -1;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            hipblasHandle_t bh = hip_dense_blas_handle(dev);
+            if (bh != nullptr && hipblasSetStream(bh, static_cast<cudaStream_t>(stream)) == HIPBLAS_STATUS_SUCCESS) {
+                const float alpha = 1.0f, beta = 0.0f;
+                if (a.out16 != nullptr && a.n_seg == 1 && a.seg[0].out == nullptr) {
+                    if (hipblasGemmEx(bh, HIPBLAS_OP_T, HIPBLAS_OP_N, a.n, a.rows, a.k, &alpha, a.w, HIP_R_16F, a.k,
+                                      a.x.a0, HIP_R_16F, static_cast<int>(a.x.ld0), &beta, a.out16, HIP_R_16F,
+                                      static_cast<int>(a.ld16), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) ==
+                        HIPBLAS_STATUS_SUCCESS) {
+                        return true;
+                    }
+                } else if (a.out16 == nullptr) {
+                    bool ok = true;
+                    int32_t start = 0;
+                    for (int32_t i = 0; i < a.n_seg && ok; ++i) {
+                        const int32_t seg_n = a.seg[i].end - start;
+                        ok = hipblasGemmEx(bh, HIPBLAS_OP_T, HIPBLAS_OP_N, seg_n, a.rows, a.k, &alpha,
+                                           a.w + int64_t(start) * a.k, HIP_R_16F, a.k, a.x.a0, HIP_R_16F,
+                                           static_cast<int>(a.x.ld0), &beta, a.seg[i].out, HIP_R_32F,
+                                           static_cast<int>(a.seg[i].ld), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) ==
+                             HIPBLAS_STATUS_SUCCESS;
+                        start = a.seg[i].end;
+                    }
+                    if (ok) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if (!a.big_tile) {
+        const dim3 grid((a.n + pt_small_bn - 1) / pt_small_bn,
+                        (a.rows + pt_small_shape::rows - 1) / pt_small_shape::rows);
+        pt_small_kernel<<<grid, pt_small_threads, pt_small_smem, static_cast<cudaStream_t>(stream)>>>(k);
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
+#endif
     if (a.rows <= pt_small_shape::rows && !a.big_tile) {  // MUP1 piece 2: a small read's tile (the same outputs)
         const dim3 grid((a.n + pt_small_bn - 1) / pt_small_bn, 1);
         pt_small_kernel<<<grid, pt_small_threads, pt_small_smem, static_cast<cudaStream_t>(stream)>>>(k);

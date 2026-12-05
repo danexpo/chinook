@@ -145,7 +145,7 @@ constexpr int32_t hc_own_at = max_rows * words_hc;
 // The same words as the lone layout, placed by the readers; no padding fits the slot, so a block's run starts 8-byte
 // aligned.
 // Host and device: the CUDA compiler sees __host__ __device__; a host compiler sees a plain function.
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define FN_XCHG_HD __host__ __device__
 #else
 #define FN_XCHG_HD

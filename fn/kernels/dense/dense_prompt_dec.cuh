@@ -29,21 +29,27 @@ __device__ __forceinline__ uint32_t hsub2(uint32_t a, uint32_t b) {
 
 // D += A B: one m8n8k4 product per quadpair, FP16 inputs, F32 accumulators (HMMA.884.F32)
 __device__ __forceinline__ void mma884(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+#ifdef FNFL_HIP
+    fnfl_hip_mma884(d, a0, a1, b0, b1);
+#else
     asm volatile(
         "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, "
         "{%10, %11}, {%0, %1, %2, %3, %4, %5, %6, %7};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
         : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#endif
 }
 
-// an A fragment (8 bytes) from shared memory, asm volatile so it stays beside its product: ptxas otherwise reads a
-// group's fragments of every tile ahead of the products and runs out of registers
 __device__ __forceinline__ uint2 lds64(const uint8_t * p) {
+#ifdef FNFL_HIP
+    return *reinterpret_cast<const uint2 *>(p);
+#else
     uint2 v;
     asm volatile("ld.shared.v2.u32 {%0, %1}, [%2];"
                  : "=r"(v.x), "=r"(v.y)
                  : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(p))));
     return v;
+#endif
 }
 
 // the C element i of a lane: its row and column in the quadpair's 8 x 8 block (m8n8k4, F32 accumulators)

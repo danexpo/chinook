@@ -81,7 +81,8 @@ bool embed(pass_card & p, int32_t rows, std::string & err) {
     a.hpost = p.emb_hpost;
     a.hx = p.emb_hx;
     a.err = p.c.rings->err(p.c.card);
-    a.q8    = p.embd_q8;
+    a.q8     = p.embd_q8;
+    a.iq4_nl = p.embd_iq4_nl;
     return set_device(p, err) && (fn::embed::embed(rows, a, p.c.stream) ? true : fail(err, "embed"));
 }
 
@@ -367,7 +368,8 @@ bool head_part(pass_card & p, int32_t rows, int32_t part, const use_counters & u
                                            fn::head::n_vocab_card,
                                            p.logits,
                                            nullptr,
-                                           p.out_q8 };
+                                           p.out_q8,
+                                           p.out_q6_k };
         // SM1: the decision's start in context (stamp_logits), only with a sampler, so TG1's graphs are unchanged
         ok = fn::head::logits(rows, la, p.c.stream) &&
              (o.sampling == nullptr || fn::round::stamp_logits(p.rstate, p.c.stream));
@@ -438,6 +440,7 @@ bool pass_init(model & m, int32_t card, void * stream, const fn::round::desc * h
     p.token_embd = tensor_ptr(m, "token_embd.weight", card, err);
     const int32_t te = model::find("token_embd.weight");
     p.embd_q8        = te >= 0 && std::strcmp(m.tp(te).format, "Q8_0") == 0;  // TTTS2
+    p.embd_iq4_nl    = te >= 0 && std::strcmp(m.tp(te).format, "IQ4_NL") == 0;
     if (p.token_embd == nullptr) {
         return false;
     }
@@ -477,6 +480,7 @@ bool pass_init(model & m, int32_t card, void * stream, const fn::round::desc * h
         }
         const int32_t oi = model::find("output.weight");
         p.out_q8         = oi >= 0 && std::strcmp(m.tp(oi).format, "Q8_0") == 0;
+        p.out_q6_k       = oi >= 0 && std::strcmp(m.tp(oi).format, "Q6_K") == 0;
         if (oi < 0 || oi >= (int32_t) m.dense_packed.size() || m.dense_packed[size_t(oi)] == 0) {
             return fail(err, "output.weight: not in DP2's packed layout (pack_dense_all)");
         }
@@ -909,7 +913,8 @@ bool joint_logits(joint_pass & jp, const use_counters & u, std::string & err) {
                           fn::head::n_vocab_card,
                           p.logits,
                           nullptr,
-                          p.out_q8 };
+                          p.out_q8,
+                          p.out_q6_k };
     }
     pass_card & p0 = *jp.lane[0];
     if (!set_device(p0, err)) {

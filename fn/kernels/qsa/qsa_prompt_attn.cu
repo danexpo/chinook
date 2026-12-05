@@ -146,17 +146,25 @@ static_assert(m_rows * tc_tile == 4 * at_threads, "softmax: 4 scores a thread");
 // A row-major: a lane's 4 halves are row lane % 4 (+4 for lanes >= 16), columns 0..3. B .col: column lane % 4 (+4),
 // rows 0..3; B .row: row lane % 4, columns 0..3 (+4 for lanes >= 16)
 __device__ __forceinline__ void mma_rc(float (&c)[8], uint2 a, uint2 b) {
+#ifdef FNFL_HIP
+    fnfl_hip_mma884(c, a.x, a.y, b.x, b.y);
+#else
     asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
         "{%0, %1, %2, %3, %4, %5, %6, %7};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
         : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
+#endif
 }
 
 __device__ __forceinline__ void mma_rr(float (&c)[8], uint2 a, uint2 b) {
+#ifdef FNFL_HIP
+    fnfl_hip_mma884_rr(c, a.x, a.y, b.x, b.y);
+#else
     asm("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
         "{%0, %1, %2, %3, %4, %5, %6, %7};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
         : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
+#endif
 }
 
 // accumulator i of a lane: row (lane & 1) + (i & 2) (+4 for lanes >= 16), column (i & 4) + (lane & 2) + (i & 1)

@@ -1,4 +1,5 @@
 #pragma once
+#include <cuda_runtime.h>
 
 // MUP1 piece 5: IMROPE's plane for a rotation pair, and a prompt row's rotary position. The sector rule is attend.cu's
 // norm_rope (pair i = sector, sections 11, 11, 10, 0 of n_rot = 64): plane 1 for i % 3 == 1 below 33, plane 2 for

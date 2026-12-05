@@ -334,10 +334,7 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
             return nullptr;
         }
     }
-    if (params.draft_path.empty()) {
-        err = "FNFL needs the MTP draft (-md): speculation is the served path, there is no draft-less mode";
-        return nullptr;
-    }
+    // Bundled MTP (e.g., Qwen4 UD-Q4_K_XL) carries blk.40.* in the main shards; if absent, open_model refuses missing draft tensors.
     // KV8: the 8-bit KV, resident TP on two cards only (Config A), and its default there (Amendment 1); one card and
     // the expert-cached configurations keep BF16
     fnfl_kv_choice kvc;
@@ -524,7 +521,13 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     fprintf(stderr, "FNFL: --fnfl-lookup %d (lookup drafts: %s)\n", fn::runtime::lookup_min_match(),
             fn::runtime::lookup_min_match() > 0 ? "on" : "off");
     fn::model::graph_copy_skip(params.config.graph_copy_skip);
-    fn::model::prompt_graphs(params.config.prompt_graphs);
+#ifdef FNFL_HIP
+    // ROCm does not support capturing cross-device streams into a single multi-GPU prompt graph.
+    const bool use_prompt_graphs = false;
+#else
+    const bool use_prompt_graphs = params.config.prompt_graphs;
+#endif
+    fn::model::prompt_graphs(use_prompt_graphs);
     fn::hc::set_hc_up_staged(params.config.hc_up_staged);
     fn::dense::set_dense_grouped(params.config.dense_grouped);
     fprintf(stderr,
@@ -532,7 +535,7 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
             "--fnfl-prompt-graphs %s; --fnfl-hc-up-staged %s; --fnfl-dense-grouped %s\n",
             params.config.hmix_route.empty() ? "peer (default)" : params.config.hmix_route.c_str(),
             params.config.hc_packed ? "on" : "off (default)", hc_route.empty() ? "peer (default)" : hc_route.c_str(), params.config.graph_copy_skip ? "on" : "off (default)",
-            params.config.prompt_graphs ? "on (default)" : "off", params.config.hc_up_staged ? "on" : "off (default)",
+            use_prompt_graphs ? "on (default)" : "off (HIP default)", params.config.hc_up_staged ? "on" : "off (default)",
             params.config.dense_grouped ? "on" : "off (default)");
     fn::loader::run_load_report lr;
     auto m = std::make_unique<fn::model::model>();

@@ -58,6 +58,8 @@
 
 #define FN_EXPERTS_Q4_DOWN_INSTANCES(X)                                                                                \
     X(q5_1, q8_0, 0) /* 43 layers */                                                                                   \
+    X(q5_k, q8_0, 0) /* Qwen4 UD-Q4_K_XL Q5_K down layers + draft */                                                   \
+    X(q6_k, q8_0, 1) /* Qwen4 UD-Q4_K_XL Q6_K down layers */                                                           \
     X(q8_0, q8_0, 2) /* layers 2,4,30,46,47 (the deployed list's draft entry, at B = 5 too) */
 
 // ME7: the Q2 draft's routed pairs (work/ME7's splice of Strata-V100 69713b61's Q2_0 experts into our MTP draft): Q2_0

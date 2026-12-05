@@ -13,6 +13,9 @@
 #include "fn/tools/test_dump.h"
 
 #include <cuda_runtime.h>
+#if defined(FNFL_HIP) && defined(__noinline__)
+#undef __noinline__
+#endif
 
 #include <algorithm>
 #include <chrono>

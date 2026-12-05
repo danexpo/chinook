@@ -19,13 +19,21 @@ namespace fn::dense {
 
 __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t s) {
     uint32_t r;
+#ifdef FNFL_HIP
+    r = __byte_perm(a, b, s);
+#else
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s));
+#endif
     return r;
 }
 
 // 0xff in each byte whose MSB is set (PRMT's sign-replicate selector)
 __device__ __forceinline__ uint32_t msb_mask(uint32_t x) {
+#ifdef FNFL_HIP
+    return ((x & 0x80808080u) >> 7) * 0xffu;
+#else
     return prmt(x, 0, 0xBA98u);
+#endif
 }
 // 0xff in byte i where bit i (lo) or bit 4 + i (hi) of the sign byte s is set (as the experts' kernels)
 __device__ __forceinline__ uint32_t sign_lo(uint32_t s) {
@@ -64,7 +72,11 @@ __device__ __forceinline__ void iq3s_decode(const iq3s_quarter & v, const uint32
 #pragma unroll
     for (int32_t t = 0; t < 16; ++t) {
         const uint32_t i = t & 3; // selectors i, 4 + i, then 0xc + i twice (sign mode)
+#ifdef FNFL_HIP
+        const uint32_t idx = ((word(v.qs, t >> 2) >> (8 * i)) & 0xffu) | (((hb[t >> 2] >> (8 * i)) & 1u) << 8);
+#else
         const uint32_t idx = prmt(word(v.qs, t >> 2), hb[t >> 2], 0xcc40u + 0x1111u * i);
+#endif
         const uint32_t g = grid[idx];
         const uint32_t sgw = t < 8 ? v.sg.x : v.sg.y;
         const uint32_t sb = (sgw >> (8 * ((t & 7) >> 1))) & 0xffu;

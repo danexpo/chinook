@@ -13,21 +13,33 @@ namespace {
 static_assert(desc_words <= 96, "begin copies the descriptor with up to three words a lane");
 
 __device__ __forceinline__ uint64_t globaltimer() {
+#ifdef FNFL_HIP
+    return static_cast<uint64_t>(wall_clock64()) * 10ULL; // gfx1030 wall_clock64 = 100 MHz (10 ns/tick)
+#else
     uint64_t t = 0;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 
 __device__ __forceinline__ uint64_t load_acquire_sys(const uint64_t * p) {
+#ifdef FNFL_HIP
+    return __hip_atomic_load(const_cast<uint64_t *>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
     uint64_t v = 0;
     asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
     return v;
+#endif
 }
 
 __device__ __forceinline__ uint32_t load_volatile(const uint32_t * p) {
+#ifdef FNFL_HIP
+    return __hip_atomic_load(const_cast<uint32_t *>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
     uint32_t v = 0;
     asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+#endif
 }
 
 // One warp. Every lane acquires the start flag itself (so each lane's slot reads are ordered after the host's slot

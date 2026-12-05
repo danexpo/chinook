@@ -233,11 +233,15 @@ __global__ void __launch_bounds__(256) qkv_kernel(const float * __restrict__ qkv
 // ---- attention --------------------------------------------------------------------------------------------------
 
 __device__ __forceinline__ void mma884(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+#ifdef FNFL_HIP
+    fnfl_hip_mma884(d, a0, a1, b0, b1);
+#else
     asm volatile(
         "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, "
         "{%10, %11}, {%0, %1, %2, %3, %4, %5, %6, %7};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
         : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#endif
 }
 
 constexpr int32_t at_q   = 64;               // queries a block

@@ -94,8 +94,9 @@ struct state_params {
     // (cell c, QSA layer o, group g at [c * 64 + 4 o + g]; fn/kernels/qsa/kv_q8.cuh). Two devices, resident only
     bool kv_q8 = false;
     window  win;  // TTTS1: the box's layers and extras (whole by default)
-    // TTTS2: output.weight is Q8_0 (UD-Q4_K_XL): the draft head copy holds Q8_0 rows (head::draft_head_bytes)
+    // TTTS2: output.weight is Q8_0 or Q6_K (Qwen4 UD-Q4_K_XL): the draft head copy holds the matching rows
     bool            head_q8    = false;
+    bool            head_q6_k  = false;
     // TTTS3: the PLE key and value's format (UD-Q4_K_XL: Q8_0 as stored) and TTTS2's F32 taps: their prompt replicas'
     // bytes (prompt_replica_bytes)
     fn::ple::kv_fmt ple_kv     = fn::ple::kv_fmt::bf16;

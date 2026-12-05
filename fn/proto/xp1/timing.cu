@@ -10,9 +10,13 @@ namespace fn::xp1 {
 namespace {
 
 __device__ __forceinline__ uint64_t globaltimer() {
+#ifdef FNFL_HIP
+    return static_cast<uint64_t>(wall_clock64()) * 10ull;
+#else
     uint64_t t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 
 __global__ void round_kernel(uint64_t * stamp, int32_t * counter, int32_t * decode, int32_t n_decode) {
@@ -74,8 +78,12 @@ constexpr uint32_t wait_budget = 1u << 24;
 
 __device__ __forceinline__ bool wait_flag(const uint32_t * f, uint32_t v) {
     for (uint32_t n = 0; n < wait_budget; ++n) {
+#ifdef FNFL_HIP
+        const uint32_t x = __hip_atomic_load(const_cast<uint32_t *>(f), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
         uint32_t x;
         asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(x) : "l"(f) : "memory");
+#endif
         if (x == v) {
             return true;
         }

@@ -123,9 +123,15 @@ __device__ __forceinline__ float kq_part(const kq_row & kr, const uint32_t (&act
 __device__ __forceinline__ void kq_store(float part, float * at, int32_t lane) {
     part += __shfl_xor_sync(0xffffffffu, part, 8);
     part += __shfl_xor_sync(0xffffffffu, part, 16);
+#ifdef FNFL_HIP
+    if (lane < 8) {
+        *at = part;
+    }
+#else
     const uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(at));
     asm volatile("{\n\t.reg .pred p;\n\tsetp.lt.s32 p, %0, 8;\n\t@p st.shared.f32 [%1], %2;\n\t}" ::"r"(lane), "r"(sa),
                  "f"(part));
+#endif
 }
 
 // a main chunk's row: byte t's low nibble is weight t, its high nibble weight t + 16; qh's bit t (Q5_K) is bit 4 of

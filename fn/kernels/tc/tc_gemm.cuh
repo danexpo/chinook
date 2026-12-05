@@ -89,24 +89,44 @@ __device__ __forceinline__ int32_t swz(int32_t x) {
     return ((x >> 1) & 1) | ((x >> 2) & 2);
 }
 
+#ifdef FNFL_HIP
+using saddr_t = uintptr_t;
+__device__ __forceinline__ saddr_t smem_addr(const void * p) { return reinterpret_cast<uintptr_t>(p); }
+#else
+using saddr_t = uint32_t;
+__device__ __forceinline__ saddr_t smem_addr(const void * p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
+#endif
+
 // D += A B: one m8n8k4 product per quadpair, FP16 inputs, F32 accumulators (HMMA.884.F32)
 __device__ __forceinline__ void mma884(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+#ifdef FNFL_HIP
+    fnfl_hip_mma884(d, a0, a1, b0, b1);
+#else
     asm volatile(
         "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, "
         "{%10, %11}, {%0, %1, %2, %3, %4, %5, %6, %7};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
         : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#endif
 }
 
 // a fragment pair (16 bytes: two k4 steps) from shared memory
-__device__ __forceinline__ uint4 lds128(uint32_t addr) {
+__device__ __forceinline__ uint4 lds128(saddr_t addr) {
+#ifdef FNFL_HIP
+    return *reinterpret_cast<const uint4 *>(addr);
+#else
     uint4 v;
     asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr));
     return v;
+#endif
 }
 
-__device__ __forceinline__ void sts128(uint32_t addr, const uint4 & v) {
+__device__ __forceinline__ void sts128(saddr_t addr, const uint4 & v) {
+#ifdef FNFL_HIP
+    *reinterpret_cast<uint4 *>(addr) = v;
+#else
     asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(addr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#endif
 }
 
 // the 16-byte chunk (row r, chunk c of the stage starting at K k0) of an activation operand; zero past the rows
@@ -163,7 +183,7 @@ __device__ __forceinline__ void gemm_cta_b(const problem & p,
     const int32_t  wm = warp & 1, wn = warp >> 1;
     const int32_t  q  = (lane >> 2) & 3;
     const int32_t  ra = (lane & 3) | ((lane >> 2) & 4);  // the lane's A row / B column in its quadpair's 8
-    const uint32_t s0 = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    const detail::saddr_t s0 = detail::smem_addr(smem);
 
     // shared offsets of the lane's fragments (stage 0; the chunk index is XORed in per read)
     uint32_t a_off[MI], b_off[NI];
@@ -208,7 +228,7 @@ __device__ __forceinline__ void gemm_cta_b(const problem & p,
         }
     };
     const auto store = [&](int32_t buf) {
-        const uint32_t base = s0 + static_cast<uint32_t>(buf * SB);
+        const detail::saddr_t base = s0 + static_cast<uint32_t>(buf * SB);
 #pragma unroll
         for (int32_t i = 0; i < A_ITER; ++i) {
             const int32_t ci  = tid + i * T;
@@ -233,7 +253,7 @@ __device__ __forceinline__ void gemm_cta_b(const problem & p,
         if (s + 1 < steps) {
             fetch(s + 1);
         }
-        const uint32_t base = s0 + static_cast<uint32_t>(buf * SB);
+        const detail::saddr_t base = s0 + static_cast<uint32_t>(buf * SB);
 #pragma unroll
         for (int32_t c = 0; c < 4; ++c) {  // a 16-byte chunk: k4 steps 2c, 2c + 1
             uint4 bf[NI], af[MI];

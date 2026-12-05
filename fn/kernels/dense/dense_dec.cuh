@@ -70,29 +70,49 @@ static_assert(step_bytes(fmt::q2_0, 4) == 512 + 64 && step_bytes(fmt::q2_0, 1) =
 // this form; XB1's probe 3 kept it against ld.global.cs.nc: equal at a dense point, 0.36 us faster cold at the shared
 // expert's). sm_70 rejects .cs with .L1::no_allocate.
 __device__ __forceinline__ uint4 ldw4(const uint8_t * p) {
+#ifdef FNFL_HIP
+    return *reinterpret_cast<const uint4 *>(p);
+#else
     uint4 v;
     asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
+#endif
 }
 __device__ __forceinline__ uint2 ldw2(const uint8_t * p) {
+#ifdef FNFL_HIP
+    return *reinterpret_cast<const uint2 *>(p);
+#else
     uint2 v;
     asm("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
     return v;
+#endif
 }
 __device__ __forceinline__ uint32_t ldw1(const uint8_t * p) {
+#ifdef FNFL_HIP
+    return *reinterpret_cast<const uint32_t *>(p);
+#else
     uint32_t v;
     asm("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
+#endif
 }
 __device__ __forceinline__ uint32_t ldh1(const uint8_t * p) {
+#ifdef FNFL_HIP
+    return *reinterpret_cast<const uint16_t *>(p);
+#else
     unsigned short v;
     asm("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
     return v;
+#endif
 }
 __device__ __forceinline__ uint32_t ldb1(const uint8_t * p) {
+#ifdef FNFL_HIP
+    return *p;
+#else
     unsigned short v;
     asm("ld.global.cs.u8 %0, [%1];" : "=h"(v) : "l"(p));
     return v;
+#endif
 }
 
 __device__ __forceinline__ float half_hi(uint32_t h2) {

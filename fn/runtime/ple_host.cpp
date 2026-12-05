@@ -6,6 +6,9 @@
 #include "fn/quant/formats.h"
 
 #include <cuda_runtime_api.h>
+#if defined(FNFL_HIP) && defined(__noinline__)
+#undef __noinline__
+#endif
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>

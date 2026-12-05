@@ -312,7 +312,7 @@ template <int32_t BM, int32_t BN, pl_src S> __device__ __forceinline__ void pl_b
 }
 
 template <int32_t BM, int32_t BN, pl_src S>
-__global__ void __launch_bounds__(fn::tc::ltile<BM, BN>::threads) pl_kernel(const __grid_constant__ pl_kargs k) {
+__global__ void __launch_bounds__((fn::tc::ltile<BM, BN>::threads)) pl_kernel(const __grid_constant__ pl_kargs k) {
     pl_body<BM, BN, S>(k);
 }
 

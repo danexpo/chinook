@@ -37,37 +37,51 @@ __device__ __forceinline__ uint32_t f16x2(float f) {
 }
 
 // D += A B, one m8n8k4 product a quadpair (HMMA.884, F32 accumulators)
+#ifdef FNFL_HIP
+__device__ __noinline__ void mma884(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+    fnfl_hip_mma884(d, a0, a1, b0, b1);
+}
+#else
 __device__ __forceinline__ void mma884(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, "
                  "{%10, %11}, {%0, %1, %2, %3, %4, %5, %6, %7};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
                  : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
 }
+#endif
 
-// 16 bytes of shared memory, asm volatile so the load stays beside its products (ptxas otherwise reads every n-tile's
-// fragments ahead and runs out of registers)
 __device__ __forceinline__ uint4 lds128(const void * p) {
+#ifdef FNFL_HIP
+    return *reinterpret_cast<const uint4 *>(p);
+#else
     uint4 v;
     asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(p))));
     return v;
+#endif
 }
 
-// 4 bytes of shared memory, asm volatile for the same reason (the products' F32 tails)
 __device__ __forceinline__ uint32_t lds32(const void * p) {
+#ifdef FNFL_HIP
+    return *reinterpret_cast<const uint32_t *>(p);
+#else
     uint32_t v;
     asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(p))));
     return v;
+#endif
 }
 
-// 8 bytes of shared memory, asm volatile for the same reason (the products' F32 tails)
 __device__ __forceinline__ float2 lds64f(const void * p) {
+#ifdef FNFL_HIP
+    return *reinterpret_cast<const float2 *>(p);
+#else
     float2 v;
     asm volatile("ld.shared.v2.f32 {%0, %1}, [%2];"
                  : "=f"(v.x), "=f"(v.y)
                  : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(p))));
     return v;
+#endif
 }
 
 // the A row (and B column) a lane holds in its quadpair

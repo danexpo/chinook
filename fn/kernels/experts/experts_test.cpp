@@ -58,8 +58,8 @@ constexpr int32_t n_sm = 72;                // the gate/up grid: the snake deal 
 
 fn::quant::wfmt to_quant(fmt f) {
     using fn::quant::wfmt;
-    static const wfmt q[11] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s, wfmt::q2_0,
-                               wfmt::iq4_nl,  wfmt::q8_0,   wfmt::q4_k,  wfmt::q5_k,    wfmt::q5_1}; // fmt's order
+    static const wfmt q[12] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s, wfmt::q2_0,
+                               wfmt::iq4_nl,  wfmt::q8_0,   wfmt::q4_k,  wfmt::q5_k,    wfmt::q5_1,  wfmt::q6_k}; // fmt's order
     return q[static_cast<int32_t>(f)];
 }
 
@@ -2529,16 +2529,20 @@ constexpr uint32_t poison_word = 0xa5a5a5a5u; // the outputs' fill before a laun
 // Every launch gets the device's opt-in maximum of dynamic shared memory (the kernels have no static shared memory,
 // and none reads the size), at least what each needs.
 struct base_kernels {
+#ifndef FNFL_HIP
     std::vector<cudaLibrary_t> libs;
     std::map<std::string, cudaKernel_t> k;
+#endif
     int32_t smem = 0;
     base_kernels() = default;
     base_kernels(const base_kernels &) = delete;
     base_kernels & operator=(const base_kernels &) = delete;
     ~base_kernels() {
+#ifndef FNFL_HIP
         for (cudaLibrary_t l : libs) {
             cudaLibraryUnload(l);
         }
+#endif
     }
 };
 
@@ -2561,6 +2565,11 @@ std::string base_key(const std::string & demangled) {
 }
 
 bool load_base(const std::string & dir, int device, base_kernels & bk) {
+#ifdef FNFL_HIP
+    (void)dir; (void)device; (void)bk;
+    fprintf(stderr, "xb3-bitwise: cubin loading not supported on HIP\n");
+    return false;
+#else
     namespace fsys = std::filesystem;
     std::error_code ec;
     for (const auto & de : fsys::directory_iterator(dir, ec)) {
@@ -2611,9 +2620,14 @@ bool load_base(const std::string & dir, int device, base_kernels & bk) {
     printf("xb3-bitwise: %zu base kernels from %s, %d B dynamic shared memory each\n", bk.k.size(), dir.c_str(),
            bk.smem);
     return true;
+#endif
 }
 
 bool base_launch(const base_kernels & bk, const std::string & key, int32_t threads, void * args) {
+#ifdef FNFL_HIP
+    (void)bk; (void)key; (void)threads; (void)args;
+    return false;
+#else
     const auto it = bk.k.find(key);
     if (it == bk.k.end()) {
         fprintf(stderr, "xb3-bitwise: no base kernel %s\n", key.c_str());
@@ -2624,6 +2638,7 @@ bool base_launch(const base_kernels & bk, const std::string & key, int32_t threa
                                     size_t(bk.smem), cudaStreamPerThread),
                    key.c_str()) &&
            cuda_ok(cudaStreamSynchronize(cudaStreamPerThread), key.c_str());
+#endif
 }
 
 // the first differing byte of two buffers as "what offset N", or empty

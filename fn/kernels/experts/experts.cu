@@ -27,17 +27,31 @@ constexpr int32_t dn_threads_strided = 512;
 // SP2: C, the routing capacity (cap_of(B)): capacity 4 is the layout B <= 4 had before SP2
 template <int C> struct dn_smem {
     static constexpr int32_t gs = glu_slots_c<C>;
+#ifdef FNFL_HIP
+    // raw is staged & unpacked before walk.run ever writes part; union keeps dn_smem<8> (58.6 KB) within RDNA2 64 KB LDS
+    union {
+        uint8_t raw[glu_codes_c<C> + glu_scales_c<C>];
+        float part[gs][n_item_k][max_rows_block];
+    };
+#else
     uint8_t raw[glu_codes_c<C> + glu_scales_c<C>]; // the GLU slots as gate_up wrote them, staged once (R3): codes,
                                                    // then {d, s}
+#endif
     uint8_t act[gs * act_stride];
     float da[gs][n_group];
     int32_t asum[gs][n_group];
+#ifndef FNFL_HIP
     float part[gs][n_item_k][max_rows_block];
+#endif
     float wts[meta_c<C>::slots]; // the router weights [B][10], read in the final sum
     float sg[C];                 // the shared expert's weights [B]
     meta_c<C> m;
 };
+#ifdef FNFL_HIP
+static_assert(sizeof(dn_smem<4>) <= 64 * 1024 && sizeof(dn_smem<8>) <= 64 * 1024, "down's shared memory fits 64 KB LDS");
+#else
 static_assert(sizeof(dn_smem<4>) <= 96 * 1024 && sizeof(dn_smem<8>) <= 96 * 1024, "down's shared memory [C]");
+#endif
 
 // 16 int8 codes of a half run, transposed for Q2_0's 2-bit fields: word s holds elements s, s + 4, s + 8, s + 12
 __device__ __forceinline__ uint4 transpose16(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
@@ -884,6 +898,8 @@ const char * fmt_name(fmt f) {
             return "Q5_K";
         case fmt::q5_1:
             return "Q5_1";
+        case fmt::q6_k:
+            return "Q6_K";
     }
     return "?";
 }
@@ -914,6 +930,8 @@ int64_t down_bytes(fmt f) {
            f == fmt::iq4_nl ? dn_codec<fmt::iq4_nl>::expert_bytes :
            f == fmt::q8_0   ? dn_codec<fmt::q8_0>::expert_bytes :
            f == fmt::q5_1   ? dn_codec<fmt::q5_1>::expert_bytes :
+           f == fmt::q5_k   ? dn_codec<fmt::q5_k>::expert_bytes :
+           f == fmt::q6_k   ? dn_codec<fmt::q6_k>::expert_bytes :
                               0;
 }
 
@@ -1068,6 +1086,119 @@ bool pack_gate_up(fmt f, const uint8_t * gate, const uint8_t * up, size_t row_by
 }
 
 bool pack_down(fmt f, const uint8_t * down_rows_, size_t row_bytes, uint8_t * dst) {
+    if (f == fmt::q5_k) {
+        static_assert(n_ff_card % 256 == 0, "Q5_K down card columns are whole superblocks");
+        constexpr int32_t n_sb = n_ff_card / 256;
+        if (down_rows_ == nullptr || dst == nullptr || row_bytes < size_t(n_sb) * 176) {
+            return false;
+        }
+        auto f16_f32 = [](const uint8_t * p) -> float {
+            uint16_t h = 0;
+            std::memcpy(&h, p, 2);
+            const uint32_t s = uint32_t(h >> 15) << 31;
+            const uint32_t e = (h >> 10) & 0x1fu;
+            const uint32_t m = h & 0x3ffu;
+            if (e == 0) {
+                const float v = static_cast<float>(m) * (1.0f / 16777216.0f);
+                return s ? -v : v;
+            }
+            const uint32_t u = e == 31 ? (s | 0x7f800000u | (m << 13)) : (s | ((e + 112u) << 23) | (m << 13));
+            float out = 0.0f;
+            std::memcpy(&out, &u, 4);
+            return out;
+        };
+        const int64_t d_plane = int64_t(n_item_k) * 2 * D * 16;
+        for (int32_t n = 0; n < D; ++n) {
+            const uint8_t * row = down_rows_ + size_t(n) * row_bytes;
+            for (int32_t sb = 0; sb < n_sb; ++sb) {
+                const uint8_t * blk  = row + size_t(sb) * 176;
+                const float     d    = f16_f32(blk);
+                const float     dmin = f16_f32(blk + 2);
+                const uint8_t * qh   = blk + 16;
+                const uint8_t * qs   = blk + 48;
+                for (int32_t r = 0; r < 8; r += 2) {
+                    const int32_t   j5  = sb * 4 + r / 2;
+                    const uint8_t * ql  = qs + (r / 2) * 32;
+                    uint8_t         c0[16], c1[16];
+                    uint32_t        qh0 = 0, qh1 = 0;
+                    for (int32_t t = 0; t < 16; ++t) {
+                        c0[t] = static_cast<uint8_t>((ql[t] & 0xfu) | ((ql[t + 16] & 0xfu) << 4));
+                        c1[t] = static_cast<uint8_t>((ql[t] >> 4) | ((ql[t + 16] >> 4) << 4));
+                    }
+                    for (int32_t t = 0; t < 32; ++t) {
+                        qh0 |= static_cast<uint32_t>((qh[t] >> r) & 1u) << t;
+                        qh1 |= static_cast<uint32_t>((qh[t] >> (r + 1)) & 1u) << t;
+                    }
+                    uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+                    scale_min_k4(r, blk + 4, sc0, m0);
+                    scale_min_k4(r + 1, blk + 4, sc1, m1);
+                    dn_d_q5k de{};
+                    de.qh0 = qh0;
+                    de.qh1 = qh1;
+                    de.f0  = d * static_cast<float>(sc0);
+                    de.m0  = -dmin * static_cast<float>(m0);
+                    de.f1  = d * static_cast<float>(sc1);
+                    de.m1  = -dmin * static_cast<float>(m1);
+                    put(dst + ((int64_t(j5) * 2 + 0) * D + n) * 16, c0, 16);
+                    put(dst + ((int64_t(j5) * 2 + 1) * D + n) * 16, c1, 16);
+                    put(dst + d_plane + (int64_t(j5) * D + n) * 24, reinterpret_cast<const uint8_t *>(&de), 24);
+                }
+            }
+        }
+        return true;
+    }
+    if (f == fmt::q6_k) {
+        static_assert(n_ff_card % 256 == 0, "Q6_K down card columns are whole superblocks");
+        constexpr int32_t n_sb = n_ff_card / 256;
+        if (down_rows_ == nullptr || dst == nullptr || row_bytes < size_t(n_sb) * 210) {
+            return false;
+        }
+        const int64_t d_plane = int64_t(n_item_k) * 3 * D * 16;
+        for (int32_t n = 0; n < D; ++n) {
+            const uint8_t * row = down_rows_ + size_t(n) * row_bytes;
+            for (int32_t sb = 0; sb < n_sb; ++sb) {
+                const uint8_t * blk = row + size_t(sb) * 210;
+                uint8_t         q[256];
+                for (int32_t half = 0; half < 2; ++half) {
+                    const uint8_t * ql = blk + half * 64;
+                    const uint8_t * qh = blk + 128 + half * 32;
+                    for (int32_t l = 0; l < 32; ++l) {
+                        q[half * 128 + l + 0]  = static_cast<uint8_t>((ql[l] & 0xfu) | (((qh[l] >> 0) & 3u) << 4));
+                        q[half * 128 + l + 32] = static_cast<uint8_t>((ql[l + 32] & 0xfu) | (((qh[l] >> 2) & 3u) << 4));
+                        q[half * 128 + l + 64] = static_cast<uint8_t>((ql[l] >> 4) | (((qh[l] >> 4) & 3u) << 4));
+                        q[half * 128 + l + 96] = static_cast<uint8_t>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4));
+                    }
+                }
+                for (int32_t j = 0; j < 4; ++j) {
+                    const int32_t j5 = sb * 4 + j;
+                    const uint8_t * q64 = q + j * 64;
+                    uint8_t         c0[16], c1[16];
+                    for (int32_t t = 0; t < 16; ++t) {
+                        c0[t] = static_cast<uint8_t>((q64[t] & 0xfu) | ((q64[t + 16] & 0xfu) << 4));
+                        c1[t] = static_cast<uint8_t>((q64[t + 32] & 0xfu) | ((q64[t + 48] & 0xfu) << 4));
+                    }
+                    uint32_t hw[4] = {};
+                    for (int32_t sub = 0; sub < 4; ++sub) {
+                        uint32_t w = 0;
+                        for (int32_t wi = 0; wi < 4; ++wi) {
+                            for (int32_t b = 0; b < 4; ++b) {
+                                w |= static_cast<uint32_t>((q64[16 * sub + 4 * wi + b] >> 4) & 3u) << (8 * b + 2 * wi);
+                            }
+                        }
+                        hw[sub] = w;
+                    }
+                    uint8_t de[8] = {};
+                    std::memcpy(de, blk + 192 + 4 * j, 4); // 4 int8 scales
+                    std::memcpy(de + 4, blk + 208, 2);     // FP16 d
+                    put(dst + ((int64_t(j5) * 3 + 0) * D + n) * 16, c0, 16);
+                    put(dst + ((int64_t(j5) * 3 + 1) * D + n) * 16, c1, 16);
+                    put(dst + ((int64_t(j5) * 3 + 2) * D + n) * 16, reinterpret_cast<const uint8_t *>(hw), 16);
+                    put(dst + d_plane + (int64_t(j5) * D + n) * 8, de, 8);
+                }
+            }
+        }
+        return true;
+    }
     if (f == fmt::q5_1) { // ME1: 10 blocks of 24 bytes (FP16 d, FP16 m, qh word, 16 qs bytes) a row
         if (down_rows_ == nullptr || dst == nullptr || row_bytes < size_t(2 * n_item_k) * 24) {
             return false;

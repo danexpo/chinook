@@ -1701,8 +1701,12 @@ __global__ void __launch_bounds__(n_thread_up, 1) hc_sub_kernel(const sub_params
                                                     2 * ((t - v_pairs) % run_pairs);
                 uint2 * src = reinterpret_cast<uint2 *>(p.land_src + w);
                 const uint2 v = fn::xchg::poll2(src, p.u.err, fn::xchg::err_poll_hc);
+#ifdef FNFL_HIP
+                *reinterpret_cast<uint2 *>(const_cast<float *>(p.u.hc_ring) + w) = v;
+#else
                 asm volatile("st.global.v2.u32 [%0], {%1, %2};" ::"l"(p.u.hc_ring + w), "r"(v.x), "r"(v.y)
                              : "memory");
+#endif
                 if ((p.u.hc_packed & 4) != 0) { // the host route: the receiver resets its host slot
                     fn::xchg::reset2(src);
                 }
@@ -1821,14 +1825,22 @@ __device__ __forceinline__ float rs8(const float (&v)[8], int32_t lane, int32_t 
 // the thread and block index read afresh (asm volatile), so the values formed from them are not held across the
 // down passes and up's groups (they spilled)
 __device__ __forceinline__ int32_t fresh_tid() {
+#ifdef FNFL_HIP
+    return static_cast<int32_t>(threadIdx.x);
+#else
     int32_t t;
     asm volatile("mov.u32 %0, %%tid.x;" : "=r"(t));
     return t;
+#endif
 }
 __device__ __forceinline__ int32_t fresh_block() {
+#ifdef FNFL_HIP
+    return static_cast<int32_t>(blockIdx.x);
+#else
     int32_t b;
     asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(b));
     return b;
+#endif
 }
 
 // the joint launch's dynamic region at U lanes: the down phase's act (a pass's two lanes' rows), sums, squares and the
@@ -2429,6 +2441,7 @@ template <int U, int LR, bool H, bool Q = false> __device__ __forceinline__ void
             const uint2 *          q1 = qbase(sa.run(sa.n - 1));
             const unsigned short * d0 = dbase(sa.run(0));
             const unsigned short * d1 = dbase(sa.run(sa.n - 1));
+#ifndef FNFL_HIP
 #pragma unroll
             for (int32_t q = 0; q < up_rows; ++q) {
                 asm volatile("prefetch.global.L2 [%0];" ::"l"(q0 + q * row_u4));
@@ -2436,14 +2449,21 @@ template <int U, int LR, bool H, bool Q = false> __device__ __forceinline__ void
                 asm volatile("prefetch.global.L2 [%0];" ::"l"(d0 + q * row_d));
                 asm volatile("prefetch.global.L2 [%0];" ::"l"(d1 + q * row_d));
             }
+#else
+            (void)q0; (void)q1; (void)d0; (void)d1;
+#endif
         } else {
             const uint4 * w0 = wbase(sa.run(0));
             const uint4 * w1 = wbase(sa.run(sa.n - 1));
+#ifndef FNFL_HIP
 #pragma unroll
             for (int32_t q = 0; q < up_rows; ++q) {
                 asm volatile("prefetch.global.L2 [%0];" ::"l"(w0 + q * row_u4));
                 asm volatile("prefetch.global.L2 [%0];" ::"l"(w1 + q * row_u4));
             }
+#else
+            (void)w0; (void)w1;
+#endif
         }
     }
     typename w_slot<Q>::type wq[up_rows] = {};  // the held run's packed weights
@@ -2492,8 +2512,12 @@ template <int U, int LR, bool H, bool Q = false> __device__ __forceinline__ void
                 const float4 a1 = su.lows[i][o][k8 + 8];
                 // the weights widened at each use (dot8: dot8f's fmaf in its order, bitwise), so only the packed run is
                 // held across the groups; z, an opaque zero each slot, keeps the permutes in the loop
+#ifdef FNFL_HIP
+                uint32_t z = 0u;
+#else
                 uint32_t z;
                 asm volatile("mov.u32 %0, 0;" : "=r"(z));
+#endif
                 float v[up_rows];
 #pragma unroll
                 for (int32_t q = 0; q < up_rows; ++q) {
@@ -2547,9 +2571,13 @@ __global__ void __launch_bounds__(n_thread_up, 1) hc_sub_joint_kernel(const __gr
                                                             2 * ((t - v_pairs) % run_pairs);
                         uint2 *       src = reinterpret_cast<uint2 *>(p.p[k].land_src + w);
                         const uint2   v   = fn::xchg::poll2(src, p.p[k].u.err, fn::xchg::err_poll_hc);
+#ifdef FNFL_HIP
+                        *reinterpret_cast<uint2 *>(const_cast<float *>(p.p[k].u.hc_ring) + w) = v;
+#else
                         asm volatile("st.global.v2.u32 [%0], {%1, %2};" ::"l"(p.p[k].u.hc_ring + w), "r"(v.x),
                                      "r"(v.y)
                                      : "memory");
+#endif
                         fn::xchg::reset2(src);
                     }
                 }

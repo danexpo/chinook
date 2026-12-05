@@ -51,6 +51,13 @@ bool cuda_ok(cudaError_t e, const char * what, std::string & err) {
 // ME3: a graph node's type read from the driver (CUgraphNodeType, numbered as cudaGraphNodeType), through the
 // runtime's entry point (no driver link); -1 when it cannot be read
 int32_t driver_node_type(cudaGraphNode_t node) {
+#ifdef FNFL_HIP
+    hipGraphNodeType t = hipGraphNodeTypeEmpty;
+    if (hipGraphNodeGetType(node, &t) != hipSuccess) {
+        return -1;
+    }
+    return static_cast<int32_t>(t);
+#else
     void * fn = nullptr;
     cudaDriverEntryPointQueryResult q = cudaDriverEntryPointSymbolNotFound;
     if (cudaGetDriverEntryPointByVersion("cuGraphNodeGetType", &fn, 12000, cudaEnableDefault, &q) != cudaSuccess ||
@@ -64,6 +71,7 @@ int32_t driver_node_type(cudaGraphNode_t node) {
         return -1;
     }
     return static_cast<int32_t>(t);
+#endif
 }
 
 double seconds(clock_t_::time_point a, clock_t_::time_point b) {
@@ -968,7 +976,8 @@ bool target::prompt_head(std::string & err) {
                                                    fn::head::n_vocab_card,
                                                    p.logits,
                                                    nullptr,
-                                                   p.out_q8 };
+                                                   p.out_q8,
+                                                   p.out_q6_k };
                 ok = fn::head::logits(1, la, st_[c]);
             }
             if (!ok) {
@@ -2609,7 +2618,7 @@ bool target::dflash2_step(int32_t d, round_result & r, std::string & err, bool a
         fn::dense::product_args pa;
         pa.k        = D;
         pa.n_mats   = 1;
-        pa.mats[0].f   = p_[c].out_q8 ? fn::dense::fmt::q8_0 : fn::dense::fmt::q5_k;
+        pa.mats[0].f   = p_[c].out_q8 ? fn::dense::fmt::q8_0 : p_[c].out_q6_k ? fn::dense::fmt::q6_k : fn::dense::fmt::q5_k;
         pa.mats[0].m   = fn::head::n_vocab_card;
         pa.mats[0].w   = p_[c].out_w;
         pa.mats[0].out = p_[c].logits;

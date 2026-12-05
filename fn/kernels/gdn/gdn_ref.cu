@@ -39,23 +39,35 @@ __host__ __device__ constexpr int32_t split_rows(int32_t s) {
 // sigmoid(x) = 1 / (1 + 2^(-x log2 e)): ex2.approx.ftz and rcp.approx.ftz, about 2 ulp each; the denominator is at least
 // 1, so the flush to zero never applies to it (2^(...) underflowing to 0 gives 1, overflowing to inf gives 0).
 __device__ __forceinline__ float sigmoid_fast(float x) {
+#ifdef FNFL_HIP
+    return 1.0f / (1.0f + exp2f(x * -1.44269504088896341f));
+#else
     float e = 0.0f, r = 0.0f;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(x * -1.44269504088896341f));
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.0f + e));
     return r;
+#endif
 }
 
 // 1 / sqrt(x) for x >= fn::rms_eps (never a denormal): rsqrt.approx.ftz, about 2 ulp
 __device__ __forceinline__ float rsqrt_fast(float x) {
+#ifdef FNFL_HIP
+    return rsqrtf(x);
+#else
     float r = 0.0f;
     asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
     return r;
+#endif
 }
 
 // the hand-off's fences: acquire-release at device scope (fence.acq_rel.gpu), the order the protocol needs, lighter than
 // __threadfence()'s sequentially consistent fence
 __device__ __forceinline__ void fence_acq_rel_gpu() {
+#ifdef FNFL_HIP
+    __threadfence();
+#else
     asm volatile("fence.acq_rel.gpu;" ::: "memory");
+#endif
 }
 
 __device__ __forceinline__ float warp_sum(float v) {

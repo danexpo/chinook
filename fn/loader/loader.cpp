@@ -3,6 +3,7 @@
 #include "fn/borrowed/gguf_tensors.h"
 #include "fn/kernels/experts/experts.h"
 #include "fn/model/shapes.h"
+#include "fn/quant/decode.h"
 #include "fn/quant/formats.h"
 
 #include <cuda_runtime_api.h>
@@ -173,6 +174,38 @@ int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t
             }
             return nb * 64;
         }
+        case model::src_conv::q5_k_q8_0: {
+            if (len % 176 != 0) {
+                return -1;
+            }
+            const int64_t nsb = len / 176;
+            for (int64_t sb = 0; sb < nsb; ++sb) {
+                float vals[256];
+                fn::quant::decode_block(fn::quant::wfmt::q5_k, src + sb * 176, vals);
+                for (int32_t g = 0; g < 8; ++g) {
+                    const float * v = vals + g * 32;
+                    float amax = 0.0f;
+                    for (int32_t i = 0; i < 32; ++i) {
+                        const float av = std::fabs(v[i]);
+                        if (av > amax) {
+                            amax = av;
+                        }
+                    }
+                    uint8_t * db = dst + (sb * 8 + g) * 34;
+                    const float d = amax / 127.0f;
+                    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+                    const uint16_t d16 = fn::quant::f32_to_f16(d);
+                    std::memcpy(db, &d16, 2);
+                    for (int32_t i = 0; i < 32; ++i) {
+                        int32_t q = static_cast<int32_t>(std::lroundf(v[i] * id));
+                        if (q > 127) q = 127;
+                        if (q < -127) q = -127;
+                        db[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(q));
+                    }
+                }
+            }
+            return nsb * 272;
+        }
     }
     return -1;
 }
@@ -222,7 +255,7 @@ bool ex1_fmt(const char * name, experts::fmt & f) {
         {"IQ2_XXS", experts::fmt::iq2_xxs}, {"IQ2_XS", experts::fmt::iq2_xs}, {"IQ2_S", experts::fmt::iq2_s},
         {"IQ3_XXS", experts::fmt::iq3_xxs}, {"IQ3_S", experts::fmt::iq3_s},   {"Q2_0", experts::fmt::q2_0},
         {"IQ4_NL", experts::fmt::iq4_nl},   {"Q8_0", experts::fmt::q8_0},     {"Q4_K", experts::fmt::q4_k},
-        {"Q5_K", experts::fmt::q5_k},       {"Q5_1", experts::fmt::q5_1}, // ME1: the Q4 candidate's routed formats
+        {"Q5_K", experts::fmt::q5_k},       {"Q5_1", experts::fmt::q5_1}, {"Q6_K", experts::fmt::q6_k}, // ME1 + Qwen4 UD-Q4_K_XL
     };
     for (const auto & e : table) {
         if (std::strcmp(e.first, name) == 0) {
@@ -380,8 +413,18 @@ bool fill_unit(const model::model & m, int32_t card, const unit & u, uint8_t * h
                             }
                             const int64_t row = c * R + row0 + j;
                             if (q8) {
-                                q8_split(s.at(0, j, c), hc_feat / q8_block, h + row * hc_feat,
-                                         h + n_codes + row * (hc_feat / q8_block) * 2);
+                                if (s.conv == model::src_conv::q5_k_q8_0) {
+                                    uint8_t tmp[hc_feat / q8_block * q8_block_bytes];
+                                    if (convert_run(s.conv, s.at(0, j, c), (hc_feat / 256) * 176, tmp) !=
+                                        static_cast<int64_t>(sizeof(tmp))) {
+                                        return false;
+                                    }
+                                    q8_split(tmp, hc_feat / q8_block, h + row * hc_feat,
+                                             h + n_codes + row * (hc_feat / q8_block) * 2);
+                                } else {
+                                    q8_split(s.at(0, j, c), hc_feat / q8_block, h + row * hc_feat,
+                                             h + n_codes + row * (hc_feat / q8_block) * 2);
+                                }
                             } else if (!hc_row_bf16(s, j, c, hc_feat, h + row * hc_feat * 2)) {
                                 return false;
                             }
@@ -399,7 +442,18 @@ bool fill_unit(const model::model & m, int32_t card, const unit & u, uint8_t * h
                     const int64_t row = f * hc_streams + c;
                     const uint8_t * src = s.base + (s.rows[c].first + f) * s.row_bytes;
                     if (q8) {
-                        q8_split(src, hc_low / q8_block, h + row * hc_low, h + n_codes + row * (hc_low / q8_block) * 2);
+                        if (s.conv == model::src_conv::q5_k_q8_0) {
+                            uint8_t tmp[hc_low / q8_block * q8_block_bytes];
+                            if (convert_run(s.conv, src, (hc_low / 256) * 176, tmp) !=
+                                static_cast<int64_t>(sizeof(tmp))) {
+                                return false;
+                            }
+                            q8_split(tmp, hc_low / q8_block, h + row * hc_low,
+                                     h + n_codes + row * (hc_low / q8_block) * 2);
+                        } else {
+                            q8_split(src, hc_low / q8_block, h + row * hc_low,
+                                     h + n_codes + row * (hc_low / q8_block) * 2);
+                        }
                     } else {
                         const int64_t src_len = s.conv == model::src_conv::f32_bf16 ? hc_low * 4
                                               : s.conv == model::src_conv::q8_bf16  ? (hc_low / 32) * 34
@@ -703,9 +757,12 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
         return refuse("not the placed shape, or a format FNFL does not place");
     }
     const bool   f32 = std::strcmp(gf, "F32") == 0, q8 = std::strcmp(gf, "Q8_0") == 0,
-                 bf16 = std::strcmp(gf, "BF16") == 0, iq4nl = std::strcmp(gf, "IQ4_NL") == 0;
+                 bf16 = std::strcmp(gf, "BF16") == 0, iq4nl = std::strcmp(gf, "IQ4_NL") == 0,
+                 q5k = std::strcmp(gf, "Q5_K") == 0;
     const bool   placed_bf16 = std::strcmp(tp.format, "BF16") == 0,
                  placed_q8   = std::strcmp(tp.format, "Q8_0") == 0;
+    const std::string draft_pfx = "blk." + std::to_string(fn::n_layer) + ".";
+    const bool   is_draft    = g.name.rfind(draft_pfx, 0) == 0;
     const auto ends_with = [&](const char * suf) {
         const size_t sl = std::strlen(suf);
         return g.name.size() >= sl && g.name.compare(g.name.size() - sl, sl, suf) == 0;
@@ -723,6 +780,8 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::f32_bf16;
             } else if (bf16 && placed_q8) {
                 res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
+            } else if (q5k && placed_q8 && is_draft) {
+                res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::q5_k_q8_0;
             } else if (q8 && placed_bf16 && (ends_with(".ssm_alpha.weight") || ends_with(".ssm_beta.weight"))) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
             }  // TTTS3: Q8_0 placed BF16 (PLE key and value) stays Q8_0 as stored
@@ -731,6 +790,8 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
         case layout::hc_up:
             if (q8 && placed_bf16) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
+            } else if (q5k && placed_q8) {
+                res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::q5_k_q8_0;
             } else if (!q8 && !bf16) {
                 return refuse("an HC layout holds Q8_0 or BF16");
             }
@@ -740,6 +801,8 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::f32_bf16;
             } else if (q8 && placed_bf16) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
+            } else if (q5k && placed_q8) {
+                res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::q5_k_q8_0;
             } else if (!q8 && !bf16) {
                 return refuse("an HC inject is BF16, Q8_0 or F32 (as BF16)");
             }
@@ -822,7 +885,7 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     if (!fnfl_gguf_shard_paths(p.model_path, paths, err)) {
         return false;
     }
-    const bool has_separate_draft = !p.draft_path.empty();
+    const bool has_separate_draft = !p.draft_path.empty() && p.draft_path != p.model_path;
     if (has_separate_draft) {
         paths.push_back(p.draft_path);
     }
@@ -959,21 +1022,21 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
         }
         m.files.push_back(std::move(f));
     }
-    // ME7: the draft's routed gate, up and down in one format: Q8_0 (placed) or Q2_0 (the opt-in); a mix is refused
+    // ME7: the draft's routed gate, up and down in one format: Q8_0, Q2_0, or Q5_K (Qwen4 UD-Q4_K_XL); a mix is refused
     {
-        int32_t n_q2 = 0, n_seen = 0;
+        int32_t n_q2 = 0, n_q5k = 0, n_seen = 0;
         for (int32_t t2 = 0; t2 < model::n_tensors; ++t2) {
             if (draft_expert_tensor(model::tensors[t2].name) && seen[t2]) {
                 ++n_seen;
-                n_q2 += std::strcmp(m.tp(t2).format, "Q2_0") == 0 ? 1 : 0;
+                n_q2  += std::strcmp(m.tp(t2).format, "Q2_0") == 0 ? 1 : 0;
+                n_q5k += std::strcmp(m.tp(t2).format, "Q5_K") == 0 ? 1 : 0;
             }
         }
-        if (n_seen == 3 && n_q2 != 0 && n_q2 != 3) {
-            err = "the draft's routed experts mix formats (" + draft_formats + "): gate, up and down are all Q8_0 or "
-                  "all Q2_0";
+        if (n_seen == 3 && ((n_q2 != 0 && n_q2 != 3) || (n_q5k != 0 && n_q5k != 3))) {
+            err = "the draft's routed experts mix formats (" + draft_formats + "): gate, up and down must share one format";
             return false;
         }
-        m.draft_expert_format = n_q2 == 3 ? "Q2_0" : "Q8_0";
+        m.draft_expert_format = n_q2 == 3 ? "Q2_0" : n_q5k == 3 ? "Q5_K" : "Q8_0";
     }
     for (int32_t t2 = 0; t2 < model::n_tensors; ++t2) {
         if (!seen[t2]) {

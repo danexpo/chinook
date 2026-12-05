@@ -124,9 +124,13 @@ __global__ void __launch_bounds__(combine_threads, 1) finish_kernel(combine_args
 }
 
 __device__ __forceinline__ uint64_t globaltimer() {
+#ifdef FNFL_HIP
+    return static_cast<uint64_t>(wall_clock64()) * 10ULL;
+#else
     uint64_t t = 0;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 
 __global__ void __launch_bounds__(32, 1) wait_kernel(wait_args a) {

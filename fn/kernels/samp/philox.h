@@ -11,7 +11,7 @@
 
 #include <cstdint>
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define FN_SAMP_HD __host__ __device__
 #else
 #define FN_SAMP_HD

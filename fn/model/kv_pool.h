@@ -108,9 +108,10 @@ class kv_pool {
   private:
     struct slice {
         int32_t cls = 0, part = 0;
-        int64_t off = 0;   // the part's offset in the class's range
-        int64_t bytes = 0; // a page's slice of it
-        int64_t at = 0;    // its offset in a physical page
+        int64_t off = 0;    // the part's offset in the class's range
+        int64_t bytes = 0;  // one VMM mapping chunk of it
+        int64_t stride = 0; // a full page's slice of the part (== bytes on CUDA)
+        int64_t at = 0;     // its offset in a physical page
     };
     struct pclass {
         std::string name;
@@ -133,6 +134,9 @@ class kv_pool {
     std::vector<uint64_t> page_handle_[2]; // per card, [physical page * slices + slice]
     std::vector<uint64_t> va_[2];          // per card, [slot * classes + class] the range's start (0: none)
     std::vector<uint64_t> tail_handle_[2]; // per card, [slot * classes + class] (0: none)
+#ifdef FNFL_HIP
+    std::vector<std::vector<uint64_t>> tail_chunks_[2]; // per card, [slot * classes + class][chunk] (uniform gran_ chunks)
+#endif
     kv_pages pages_;
     int32_t fail_card_ = -1, fail_after_ = -1; // TEST ONLY (test_fail_map)
 };

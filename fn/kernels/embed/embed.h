@@ -49,7 +49,8 @@ struct args {
     uint32_t * err = nullptr;        // this card's error word
     // TTTS2: the table is Q8_0 (UD-Q4_K_XL), [V][1360] bytes (40 blocks of an FP16 d and 32 int8 q a card's row), each
     // value d * q, one exact product (fn/quant's decode_q8_0); grids unused
-    bool            q8    = false;
+    bool            q8     = false;
+    bool            iq4_nl = false; // Qwen4 UD-Q4_K_XL: IQ4_NL table, [V][n_own/32*18] bytes; grids unused
 };
 
 // Host check before upload: every ID in [0, V). False (with a message naming the row and ID) otherwise.
@@ -78,9 +79,11 @@ struct rows_args {
     float *         streams = nullptr;  // [rows][4][2560]
     uint32_t *      err     = nullptr;
     bool            q8      = false;    // TTTS2: as args::q8
+    bool            iq4_nl  = false;    // Qwen4 UD-Q4_K_XL: as args::iq4_nl
 };
 
-constexpr int32_t q8_row_bytes = n_own / 32 * 34;  // TTTS2: a card's Q8_0 row
+constexpr int32_t q8_row_bytes     = n_own / 32 * 34;  // TTTS2: a card's Q8_0 row
+constexpr int32_t iq4_nl_row_bytes = n_own / 32 * 18;  // Qwen4 UD-Q4_K_XL: a card's IQ4_NL row
 
 bool embed_rows(const rows_args & a, void * stream);
 // peer: the received [rows][1280] of card 1 - a.card

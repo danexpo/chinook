@@ -99,8 +99,16 @@ rings::rings(int32_t dev0, int32_t dev1) {
     bool ok = true;
     for (int32_t c = 0; c < 2 && ok; ++c) {
         device_scope ds(dev_[c]);
+#ifdef FNFL_HIP
+        ok = ds.ok &&
+             cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&buf_[c]), size_t(card_words) * sizeof(float),
+                                           hipDeviceMallocUncached), "hipExtMalloc rings") &&
+             cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&err_[c]), sizeof(uint32_t),
+                                           hipDeviceMallocUncached), "hipExtMalloc err");
+#else
         ok = ds.ok && cuda_ok(cudaMalloc(&buf_[c], size_t(card_words) * sizeof(float)), "cudaMalloc rings") &&
              cuda_ok(cudaMalloc(&err_[c], sizeof(uint32_t)), "cudaMalloc err");
+#endif
         if (ok && dev_[0] != dev_[1] && hmix_host_enabled()) { // one device: one stream, the landing would deadlock
             ok = cuda_ok(cudaHostAlloc(&hbuf_[c], size_t(n_slot) * slot_bytes(msg::hmix),
                                        cudaHostAllocPortable | cudaHostAllocMapped),

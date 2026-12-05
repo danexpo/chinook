@@ -5,6 +5,27 @@
 #include <cstdlib>
 
 // the real runtime entry points (the linker's --wrap names)
+#ifdef FNFL_HIP
+#define __real_cudaLaunchKernel             __real_hipLaunchKernel
+#define __real_cudaLaunchCooperativeKernel  __real_hipLaunchCooperativeKernel
+#define __real_cudaMemcpyAsync              __real_hipMemcpyAsync
+#define __real_cudaMemcpyPeerAsync          __real_hipMemcpyPeerAsync
+#define __real_cudaMemcpy2DAsync            __real_hipMemcpy2DAsync
+#define __real_cudaMemsetAsync              __real_hipMemsetAsync
+#define __real_cudaMemset2DAsync            __real_hipMemset2DAsync
+#define __real_cudaEventRecord              __real_hipEventRecord
+#define __real_cudaStreamWaitEvent          __real_hipStreamWaitEvent
+#define __wrap_cudaLaunchKernel             __wrap_hipLaunchKernel
+#define __wrap_cudaLaunchCooperativeKernel  __wrap_hipLaunchCooperativeKernel
+#define __wrap_cudaMemcpyAsync              __wrap_hipMemcpyAsync
+#define __wrap_cudaMemcpyPeerAsync          __wrap_hipMemcpyPeerAsync
+#define __wrap_cudaMemcpy2DAsync            __wrap_hipMemcpy2DAsync
+#define __wrap_cudaMemsetAsync              __wrap_hipMemsetAsync
+#define __wrap_cudaMemset2DAsync            __wrap_hipMemset2DAsync
+#define __wrap_cudaEventRecord              __wrap_hipEventRecord
+#define __wrap_cudaStreamWaitEvent          __wrap_hipStreamWaitEvent
+#endif
+
 extern "C" {
 cudaError_t __real_cudaLaunchKernel(const void * f, dim3 g, dim3 b, void ** args, size_t smem, cudaStream_t s);
 cudaError_t __real_cudaLaunchCooperativeKernel(const void * f,

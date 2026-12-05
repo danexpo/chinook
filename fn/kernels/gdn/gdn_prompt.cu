@@ -21,11 +21,19 @@ constexpr int32_t db      = 16;             // the solve's diagonal block
 constexpr int32_t nbd     = C / db;
 constexpr int32_t bs      = db * (db + 1);  // a stored 16 x 16 block, rows padded to 17
 // prep's shared memory: K and Q (then V) [64][132], A and T as the 10 lower 16 x 16 blocks each, the off-diagonal
-// stage's products [3][16][17], G, beta and beta exp(G) [64] each
+// stage's products [3][16][17], G, beta and beta exp(G) [64] each. On HIP, Q/V are read via L1/L2 __ldg so prep_smem
+// stays 58.2 KB (< 64 KB RDNA2 LDS).
+#ifdef FNFL_HIP
+constexpr int32_t pm_k = 0, pm_a = pm_k + C * ks, pm_t = pm_a + 10 * bs, pm_x = pm_t + 10 * bs,
+                  pm_g = pm_x + 3 * bs, pm_b = pm_g + C, pm_sb = pm_b + C, pm_floats = pm_sb + C;
+constexpr int32_t prep_smem = pm_floats * 4;
+static_assert(prep_smem <= 64 * 1024, "prep's shared memory fits RDNA2 64 KiB LDS");
+#else
 constexpr int32_t pm_k = 0, pm_q = pm_k + C * ks, pm_a = pm_q + C * ks, pm_t = pm_a + 10 * bs, pm_x = pm_t + 10 * bs,
                   pm_g = pm_x + 3 * bs, pm_b = pm_g + C, pm_sb = pm_b + C, pm_floats = pm_sb + C;
 constexpr int32_t prep_smem = pm_floats * 4;
 static_assert(prep_smem <= 96 * 1024, "prep's shared memory fits one SM's opt-in 96 KiB");
+#endif
 // the WY item's layout (prompt_wy_item_floats)
 constexpr int32_t wy_w = 0, wy_u = wy_w + C * head_dim, wy_p = wy_u + C * head_dim, wy_eg = wy_p + C * C,
                   wy_wd = wy_eg + C;
@@ -44,16 +52,24 @@ static_assert(wg_qsc % 4 == 0 && wg_kt % 4 == 0 && wg_floats % 4 == 0, "16-byte 
 constexpr int32_t slices = 4, srow = head_dim / slices, n_units = n_head * slices;
 
 __device__ __forceinline__ float sigmoid_fast(float x) {  // gdn.cu's form (beta)
+#ifdef FNFL_HIP
+    return 1.0f / (1.0f + exp2f(x * -1.44269504088896341f));
+#else
     float e = 0.0f, r = 0.0f;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(x * -1.44269504088896341f));
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.0f + e));
     return r;
+#endif
 }
 
 __device__ __forceinline__ float rsqrt_fast(float x) {  // gdn.cu's form (the q and k norms)
+#ifdef FNFL_HIP
+    return rsqrtf(x);
+#else
     float r = 0.0f;
     asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
     return r;
+#endif
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -194,7 +210,9 @@ __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
     extern __shared__ float4 smem4[];
     float *                  sm  = reinterpret_cast<float *>(smem4);
     float *                  Ks  = sm + pm_k;
+#ifndef FNFL_HIP
     float *                  QVs = sm + pm_q;
+#endif
     float *                  As  = sm + pm_a;
     float *                  Ts  = sm + pm_t;
     float *                  Xs  = sm + pm_x;
@@ -209,22 +227,32 @@ __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
     constexpr int32_t per = C * head_dim / 4 / threads; // float4s a thread stages from a [64][128] tile
     static_assert(per * threads == C * head_dim / 4, "the tile's float4s split evenly over the threads");
     {
-        float4 kv[per], qv[per];
+        float4 kv[per];
+#ifndef FNFL_HIP
+        float4 qv[per];
+#endif
 #pragma unroll
         for (int32_t q = 0; q < per; ++q) {
             const int32_t e = tid + q * threads, t = e / (head_dim / 4), c4 = e % (head_dim / 4);
-            kv[q] = qv[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            kv[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#ifndef FNFL_HIP
+            qv[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#endif
             if (t < nt) {
                 const float * row = a.conv_out + int64_t(t0 + t) * n_channel;
                 kv[q] = __ldg(reinterpret_cast<const float4 *>(row + k_first + grp * head_dim) + c4);
+#ifndef FNFL_HIP
                 qv[q] = __ldg(reinterpret_cast<const float4 *>(row + q_first + grp * head_dim) + c4);
+#endif
             }
         }
 #pragma unroll
         for (int32_t q = 0; q < per; ++q) {
             const int32_t e = tid + q * threads, t = e / (head_dim / 4), c4 = e % (head_dim / 4);
             reinterpret_cast<float4 *>(Ks + t * ks)[c4] = kv[q];
+#ifndef FNFL_HIP
             reinterpret_cast<float4 *>(QVs + t * ks)[c4] = qv[q];
+#endif
         }
     }
     __syncthreads();
@@ -237,7 +265,13 @@ __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
         float4 qr[4], kr[4], kc[4];
 #pragma unroll
         for (int32_t i = 0; i < 4; ++i) {
+#ifdef FNFL_HIP
+            const int32_t qt = ty + 16 * i;
+            qr[i] = qt < nt ? __ldg(reinterpret_cast<const float4 *>(a.conv_out + int64_t(t0 + qt) * n_channel + q_first + grp * head_dim) + k4)
+                            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#else
             qr[i] = reinterpret_cast<const float4 *>(QVs + (ty + 16 * i) * ks)[k4];
+#endif
             kr[i] = reinterpret_cast<const float4 *>(Ks + (ty + 16 * i) * ks)[k4];
             kc[i] = reinterpret_cast<const float4 *>(Ks + (tx + 16 * i) * ks)[k4];
         }
@@ -264,7 +298,13 @@ __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
 #pragma unroll 1
         for (int32_t r = 0; r < 8; ++r) {
             const int32_t t = 8 * w + r;
+#ifdef FNFL_HIP
+            const float4 qv4 = t < nt ? __ldg(reinterpret_cast<const float4 *>(a.conv_out + int64_t(t0 + t) * n_channel + q_first + grp * head_dim) + lane)
+                                      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float qs = sc_row128(qv4, q16 + t * head_dim, lane);
+#else
             const float qs = sc_row128(reinterpret_cast<const float4 *>(QVs + t * ks)[lane], q16 + t * head_dim, lane);
+#endif
             if (lane == 0) {
                 gi[wg_qsc + t] = qs;
             }
@@ -357,6 +397,7 @@ __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
 
         // 3. V of the head over Q or the previous head's V (rows past nt zero); the diagonal blocks' inverses, a warp
         // each, lane c (< 16) column c by forward substitution
+#ifndef FNFL_HIP
         {
             float4 vv[per]; // PB3: a thread's loads issued together, then stored
 #pragma unroll
@@ -375,6 +416,7 @@ __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
                 reinterpret_cast<float4 *>(QVs + t * ks)[c4] = vv[q];
             }
         }
+#endif
         {
             const int32_t w = tid >> 5, c = tid & 31;
             if (w < nbd && c < db) {
@@ -440,8 +482,15 @@ __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
                     const int32_t s = db * sb + q;
                     const float4 k0 = reinterpret_cast<const float4 *>(Ks + s * ks)[tx];
                     const float4 k1 = reinterpret_cast<const float4 *>(Ks + s * ks)[tx + 16];
+#ifdef FNFL_HIP
+                    const float4 v0 = s < nt ? __ldg(reinterpret_cast<const float4 *>(a.conv_out + int64_t(t0 + s) * n_channel + v_first + h * head_dim) + tx)
+                                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    const float4 v1 = s < nt ? __ldg(reinterpret_cast<const float4 *>(a.conv_out + int64_t(t0 + s) * n_channel + v_first + h * head_dim) + tx + 16)
+                                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#else
                     const float4 v0 = reinterpret_cast<const float4 *>(QVs + s * ks)[tx];
                     const float4 v1 = reinterpret_cast<const float4 *>(QVs + s * ks)[tx + 16];
+#endif
                     const float kv[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
                     const float vv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
                     const float fw = SBs[s], fu = Bs[s];

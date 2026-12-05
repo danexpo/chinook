@@ -128,9 +128,9 @@ constexpr int32_t profile_of(fmt f, fn::dense::fmt g, fn::dense::fmt u, fmt d, f
 
 // every compiled profile's gate/up triples and down pairs as flat sets, built at compile time: the launches' checks
 // are one indexed read (TTTS3 Amendment 1 line 3: no search over the profiles a launch)
-constexpr int32_t n_fmts  = int32_t(fmt::q5_1) + 1;
+constexpr int32_t n_fmts  = int32_t(fmt::q6_k) + 1;
 constexpr int32_t n_dfmts = int32_t(fn::dense::fmt::f32) + 1;
-static_assert(n_fmts == 11 && n_dfmts == 10, "the format enums (experts.h, dense.h)");
+static_assert(n_fmts == 12 && n_dfmts == 10, "the format enums (experts.h, dense.h)");
 
 struct compiled_sets {
     bool gu[n_fmts][n_dfmts][n_dfmts] = {};

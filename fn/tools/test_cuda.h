@@ -3,6 +3,9 @@
 // TFC: the checks' CUDA status test (test support, host code): each check keeps its own tag in the message
 
 #include <cuda_runtime.h>
+#if defined(FNFL_HIP) && !defined(__HIPCC__) && defined(__noinline__)
+#undef __noinline__
+#endif
 
 #include <cstdio>
 

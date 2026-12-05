@@ -7,6 +7,10 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifdef FNFL_HIP
+#include <cublas_v2.h>
+#include <mutex>
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -940,7 +944,11 @@ struct up_epi {
 // APF1 Part 4: MODE 0 the converted coefficients (w.down), 1 and 2 the fused loaders (BF16, Q8_0 halves); MI 2 the
 // small tile (64 rows a CTA) for chunks of at most 64 rows. The same products in the same K order: bitwise
 template <int32_t MODE = 0, int32_t MI = 4>
-__global__ void __launch_bounds__(fn::tc::shape<64, MI>::threads, MI == 4 ? 3 : 4) hct_down_kernel(const hcp_args    a,
+#ifdef FNFL_HIP
+__global__ void __launch_bounds__((fn::tc::shape<64, MI>::threads), 1) hct_down_kernel(const hcp_args    a,
+#else
+__global__ void __launch_bounds__((fn::tc::shape<64, MI>::threads), MI == 4 ? 3 : 4) hct_down_kernel(const hcp_args    a,
+#endif
                                                                                                    const hct_weights w,
                                                                                                    const hct_scr sc) {
     extern __shared__ uint4 dn_sm[];
@@ -984,7 +992,7 @@ __global__ void __launch_bounds__(fn::tc::shape<64, MI>::threads, MI == 4 ? 3 : 
 // weights (row-tile-major order streamed all of them from memory for every two row tiles)
 // APF1 Part 4: MODE and MI as hct_down_kernel's
 template <int32_t MODE = 0, int32_t MI = 4>
-__global__ void __launch_bounds__(fn::tc::shape<128, MI, 4>::threads, MI == 4 ? 2 : 3)
+__global__ void __launch_bounds__((fn::tc::shape<128, MI, 4>::threads), MI == 4 ? 2 : 3)
 hct_up_kernel(const hcp_args a, const hct_weights w, const hct_scr sc) {
     extern __shared__ uint4 up_sm[];
     fn::tc::problem         p;
@@ -1030,7 +1038,11 @@ __device__ __forceinline__ int32_t rot(int32_t row) {
 }  // namespace upe
 
 template <int32_t MODE>
+#ifdef FNFL_HIP
+__global__ void __launch_bounds__(upe::sh::threads, 1)
+#else
 __global__ void __launch_bounds__(upe::sh::threads, 3)
+#endif
 hct_upe_kernel(const hcp_args a, const hct_weights w, const hct_scr sc) {
     extern __shared__ uint4 upe_sm[];
     float * const   stg = reinterpret_cast<float *>(upe_sm);
@@ -1105,12 +1117,13 @@ hct_upe_kernel(const hcp_args a, const hct_weights w, const hct_scr sc) {
     }
 }
 
+#ifndef FNFL_HIP
 // APF2: the ladder's tiles for the fused route's two products (fn/kernels/tc/tc_ladder.cuh), MODE 1 (BF16 halves)
 // or 2 (Q8_0 halves), the same loaders, operands and epilogues as hct_down_kernel / hct_up_kernel. The down's four
 // streams are one launch: grid y = stream x the column tiles over its 320 low rows (the last tile's columns past 320
 // read zero and are not written); K 2,560. The up: grid y the column tiles of its 10,240; K 320. Split K over grid z.
 template <int32_t MODE, int32_t BM, int32_t BN>
-__global__ void __launch_bounds__(fn::tc::ltile<BM, BN>::threads) hcl_down_kernel(const hcp_args          a,
+__global__ void __launch_bounds__((fn::tc::ltile<BM, BN>::threads)) hcl_down_kernel(const hcp_args          a,
                                                                                   const hct_weights       w,
                                                                                   const hct_scr           sc,
                                                                                   const fn::tc::lsplit    ws,
@@ -1138,7 +1151,7 @@ __global__ void __launch_bounds__(fn::tc::ltile<BM, BN>::threads) hcl_down_kerne
 }
 
 template <int32_t MODE, int32_t BM, int32_t BN>
-__global__ void __launch_bounds__(fn::tc::ltile<BM, BN>::threads) hcl_up_kernel(const hcp_args       a,
+__global__ void __launch_bounds__((fn::tc::ltile<BM, BN>::threads)) hcl_up_kernel(const hcp_args       a,
                                                                                 const hct_weights    w,
                                                                                 const hct_scr        sc,
                                                                                 const fn::tc::lsplit ws,
@@ -1157,6 +1170,7 @@ __global__ void __launch_bounds__(fn::tc::ltile<BM, BN>::threads) hcl_up_kernel(
     const up_epi epi{ a, w, sc };
     fn::tc::lgemm<BM, BN>(a.rows, n_down, splits, ws, reinterpret_cast<uint8_t *>(hl_sm), al, bl, epi);
 }
+#endif
 
 bool al16(const void * p) {
     return p != nullptr && (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
@@ -1288,16 +1302,155 @@ bool hct_scales(const hcp_weights & a, const hct_weights & w, void * stream) {
 
 namespace {
 
+#ifdef FNFL_HIP
+__global__ void __launch_bounds__(256) hct_down_scale_kernel(float * mom, const float * x_s, const float * down_s,
+                                                             int32_t rows) {
+    const int32_t j = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int32_t r = static_cast<int32_t>(blockIdx.y);
+    const int32_t s = static_cast<int32_t>(blockIdx.z);
+    if (j >= n_down || r >= rows) {
+        return;
+    }
+    const float xs = __ldg(x_s + int64_t(r) * 4 + s);
+    const float ds = __ldg(down_s + s * J + j);
+    mom[int64_t(r) * hcp_mom + 4 + n_down * s + j] *= xs * ds;
+}
+
+__global__ void __launch_bounds__(256) hct_up_epi_kernel(const hcp_args a, const hct_weights w, const hct_scr sc,
+                                                         const float * tmp, int32_t r0, int32_t tr) {
+    const int32_t f  = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int32_t lr = static_cast<int32_t>(blockIdx.y);
+    if (f >= D || lr >= tr) {
+        return;
+    }
+    const int32_t row = r0 + lr;
+    const int32_t cb  = 8 * (f / 2) + 2 * (f & 1);
+    const int32_t col[4] = { cb, cb + 1, cb + 4, cb + 5 };
+    const float   ls     = sc.l_s[row];
+    const float * trow   = tmp + int64_t(lr) * NB;
+    float         mixed  = 0.0f;
+#pragma unroll
+    for (int32_t s = 0; s < 4; ++s) {
+        const float g  = trow[col[s]] * ls * __ldg(w.up_s + col[s]);
+        const float ri = a.rinv[int64_t(row) * 4 + s];
+        const float gx = gamma_of<hcp_form::replicated>(a.w, s, f) * a.x[(int64_t(row) * 4 + s) * D + f];
+        mixed          = fmaf(gx * ri, sigm(g), mixed);
+    }
+    mixed = 0.25f * mixed;
+    if (a.mixed != nullptr) {
+        a.mixed[int64_t(row) * a.ld_mixed + f] = mixed;
+    }
+    if (a.mixed16 != nullptr) {
+        if (!(fabsf(mixed) <= 65504.0f) && a.err != nullptr) {
+            atomicOr(a.err, 1u);
+        }
+        a.mixed16[int64_t(row) * a.ld_mixed16 + f] = __half_as_ushort(__float2half_rn(mixed));
+    }
+}
+
+struct hip_hc_blas_ctx {
+    hipblasHandle_t handle = nullptr;
+    float *         up_tmp = nullptr;
+};
+
+constexpr int32_t hip_up_tile_rows = 256;
+
+hip_hc_blas_ctx * hip_hc_blas(int dev) {
+    static std::mutex      mu;
+    static hip_hc_blas_ctx ctx[8];
+    if (dev < 0 || dev >= 8) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    if (ctx[dev].handle == nullptr) {
+        if (hipblasCreate(&ctx[dev].handle) != HIPBLAS_STATUS_SUCCESS) {
+            ctx[dev].handle = nullptr;
+            return nullptr;
+        }
+    }
+    if (ctx[dev].up_tmp == nullptr) {
+        if (cudaMalloc(&ctx[dev].up_tmp, size_t(hip_up_tile_rows) * NB * sizeof(float)) != cudaSuccess) {
+            ctx[dev].up_tmp = nullptr;
+            return nullptr;
+        }
+    }
+    return &ctx[dev];
+}
+
+bool hip_hc_blas_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("FNFL_HIPBLAS_PREFILL");
+        return e == nullptr || e[0] != '0';
+    }();
+    return on;
+}
+#endif
+
 template <int32_t MODE, int32_t MI>
 void launch_down(const hcp_args & a, const hct_weights & w, const hct_scr & sc, cudaStream_t s) {
-    using dn            = fn::tc::shape<64, MI>;
+#ifdef FNFL_HIP
+    if constexpr (MODE == 0) {
+        if (hip_hc_blas_enabled() && a.rows >= 32) {
+            int dev = -1;
+            if (cudaGetDevice(&dev) == cudaSuccess) {
+                hip_hc_blas_ctx * c = hip_hc_blas(dev);
+                if (c != nullptr && hipblasSetStream(c->handle, s) == HIPBLAS_STATUS_SUCCESS) {
+                    const float alpha = 1.0f, beta = 0.0f;
+                    if (hipblasGemmStridedBatchedEx(
+                            c->handle, HIPBLAS_OP_T, HIPBLAS_OP_N, n_down, a.rows, D, &alpha, w.down, HIP_R_16F, D,
+                            int64_t(J) * D, sc.x16, HIP_R_16F, 4 * D, D, &beta, a.mom + 4, HIP_R_32F, hcp_mom, n_down,
+                            4, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS) {
+                        hct_down_scale_kernel<<<dim3((n_down + 255) / 256, static_cast<uint32_t>(a.rows), 4), 256, 0,
+                                                s>>>(a.mom, sc.x_s, w.down_s, a.rows);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    constexpr int32_t EFF_MI = 2;
+#else
+    constexpr int32_t EFF_MI = MI;
+#endif
+    using dn            = fn::tc::shape<64, EFF_MI>;
     const uint32_t rows = static_cast<uint32_t>(a.rows);
-    hct_down_kernel<MODE, MI>
+    hct_down_kernel<MODE, EFF_MI>
         <<<dim3(n_down / 64, (rows + dn::rows - 1) / dn::rows, 4), dn::threads, dn::smem, s>>>(a, w, sc);
 }
 
 template <int32_t MODE, int32_t MI>
 void launch_up(const hcp_args & a, const hct_weights & w, const hct_scr & sc, cudaStream_t s) {
+#ifdef FNFL_HIP
+    if constexpr (MODE == 0) {
+        if (hip_hc_blas_enabled() && a.rows >= 32) {
+            int dev = -1;
+            if (cudaGetDevice(&dev) == cudaSuccess) {
+                hip_hc_blas_ctx * c = hip_hc_blas(dev);
+                if (c != nullptr && hipblasSetStream(c->handle, s) == HIPBLAS_STATUS_SUCCESS) {
+                    const float alpha = 1.0f, beta = 0.0f;
+                    bool        ok    = true;
+                    for (int32_t r0 = 0; r0 < a.rows && ok; r0 += hip_up_tile_rows) {
+                        const int32_t tr = a.rows - r0 < hip_up_tile_rows ? a.rows - r0 : hip_up_tile_rows;
+                        ok = hipblasGemmEx(c->handle, HIPBLAS_OP_T, HIPBLAS_OP_N, NB, tr, n_down, &alpha, w.up,
+                                           HIP_R_16F, n_down, sc.l16 + int64_t(r0) * n_down, HIP_R_16F, n_down, &beta,
+                                           c->up_tmp, HIP_R_32F, NB, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) ==
+                             HIPBLAS_STATUS_SUCCESS;
+                        if (ok) {
+                            hct_up_epi_kernel<<<dim3((D + 255) / 256, static_cast<uint32_t>(tr)), 256, 0, s>>>(
+                                a, w, sc, c->up_tmp, r0, tr);
+                        }
+                    }
+                    if (ok) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    const uint32_t rows = static_cast<uint32_t>(a.rows);
+    hct_upe_kernel<MODE><<<dim3((rows + upe::sh::rows - 1) / upe::sh::rows, NB / 128), upe::sh::threads,
+                            upe::smem, s>>>(a, w, sc);
+#else
     if constexpr (MI == 4) {
         if (hc_up_staged()) {
             const uint32_t rows = static_cast<uint32_t>(a.rows);
@@ -1309,6 +1462,7 @@ void launch_up(const hcp_args & a, const hct_weights & w, const hct_scr & sc, cu
     using up            = fn::tc::shape<128, MI, 4>;
     const uint32_t rows = static_cast<uint32_t>(a.rows);
     hct_up_kernel<MODE, MI><<<dim3((rows + up::rows - 1) / up::rows, NB / 128), up::threads, up::smem, s>>>(a, w, sc);
+#endif
 }
 
 template <int32_t MODE, int32_t MI>
@@ -1320,6 +1474,7 @@ void launch_mix(const hcp_args & a, const hct_combine & cb, const hct_weights & 
     launch_up<MODE, MI>(a, w, sc, s);
 }
 
+#ifndef FNFL_HIP
 // APF2: the ladder's products. hcl_with(t, product, run): run(kernel, ltile, column tiles of the launch's grid y)
 template <int32_t MODE, typename Fn> bool hcl_with(int32_t t, int32_t product, Fn && run) {
     return fn::tc::lad_with_tile(t, [&](auto sh) {
@@ -1330,6 +1485,7 @@ template <int32_t MODE, typename Fn> bool hcl_with(int32_t t, int32_t product, F
         return run(hcl_up_kernel<MODE, T::bm, T::bn>, sh, NB / T::bn);
     });
 }
+#endif
 
 int32_t hcl_k(int32_t product) {
     return product == 0 ? D : n_down;
@@ -1345,6 +1501,7 @@ bool hcl_fits(int32_t product, int32_t rows, int32_t t, int32_t splits, const fn
     return fn::tc::lad_ws_fits(ws, hcl_tile_count(product, rows, t), splits, tl.bm, tl.bn);
 }
 
+#ifndef FNFL_HIP
 template <int32_t MODE>
 bool hcl_launch(const hcp_args &       a,
                 const hct_weights &    w,
@@ -1385,6 +1542,7 @@ void launch_mix_ladder(const hcp_args &       a,
         hcl_launch<MODE>(a, w, sc, 1, r.up_tile, r.up_splits, ws, s);
     }
 }
+#endif
 
 bool mix_ok(const hcp_args & a, const hct_combine & cb, uint8_t * scratch, void * stream) {
     return common_ok(a, stream) && a.w.form == hcp_form::replicated && scratch != nullptr &&
@@ -1444,6 +1602,11 @@ bool hct_mix_ladder(const hcp_args &       a,
                     const hct_route &      r,
                     const fn::tc::lad_ws & ws,
                     void *                 stream) {
+#ifdef FNFL_HIP
+    (void)r;
+    (void)ws;
+    return hct_mix_fused(a, cb, scales, scratch, stream);
+#else
     const bool dn_ok = r.down_tile < 0 ? r.down_splits == 1 : hcl_fits(0, a.rows, r.down_tile, r.down_splits, ws);
     const bool up_ok = r.up_tile < 0 ? r.up_splits == 1 : hcl_fits(1, a.rows, r.up_tile, r.up_splits, ws);
     if (!mix_ok(a, cb, scratch, stream) || scales.down_s == nullptr || scales.up_s == nullptr || !dn_ok || !up_ok) {
@@ -1461,8 +1624,10 @@ bool hct_mix_ladder(const hcp_args &       a,
         launch_mix_ladder<1>(a, cb, w, sc, r, ws, s);
     }
     return cudaPeekAtLastError() == cudaSuccess;
+#endif
 }
 
+#ifndef FNFL_HIP
 namespace {
 
 template <int32_t MODE> bool hcl_attr_mode() {
@@ -1481,6 +1646,7 @@ template <int32_t MODE> bool hcl_attr_mode() {
 }
 
 }  // namespace
+#endif
 
 namespace {
 std::atomic<int32_t> g_up_staged{ -1 };  // -1: unset (FNFL_HC_UP_STAGED decides on first use)
@@ -1504,10 +1670,18 @@ bool hc_up_staged() {
 }
 
 bool hcl_attributes() {
+#ifdef FNFL_HIP
+    return true;
+#else
     return hcl_attr_mode<1>() && hcl_attr_mode<2>();
+#endif
 }
 
 bool hcl_resources(bool q8, int32_t product, int32_t t, fn::tc::lad_resources & r) {
+#ifdef FNFL_HIP
+    (void)q8; (void)product; (void)t; (void)r;
+    return false;
+#else
     const auto get = [&](auto kern, auto sh, int32_t) {
         using T               = decltype(sh);
         cudaFuncAttributes at = {};
@@ -1526,6 +1700,7 @@ bool hcl_resources(bool q8, int32_t product, int32_t t, fn::tc::lad_resources & 
         return false;
     }
     return q8 ? hcl_with<2>(t, product, get) : hcl_with<1>(t, product, get);
+#endif
 }
 
 bool hcp_kernel_resources(int32_t which, hcp_resources & r) {

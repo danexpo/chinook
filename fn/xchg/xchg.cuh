@@ -91,12 +91,19 @@ __device__ __forceinline__ bool landed(uint4 v, uint32_t sent = sentinel) {
 
 // one poll: a volatile 16-byte load (bypasses L1, so a later poll sees the peer's store)
 __device__ __forceinline__ uint4 load_poll(const uint4 * p) {
+#ifdef FNFL_HIP
+    uint4 v;
+    asm volatile("global_load_dwordx4 %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)"
+                 : "=v"(v) : "v"(p) : "memory");
+    return v;
+#else
     uint4 v;
     asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p)
                  : "memory");
     return v;
+#endif
 }
 
 // Polls the N 16-byte words p[i] until none holds the sentinel sent; v[i] receives them. Each pass reloads only the
@@ -219,10 +226,17 @@ __device__ __forceinline__ void put_words(uint32_t * local, uint32_t * peer, int
             // was split into two words
             const uint32_t w0 = img[i0 + lo];
             const uint32_t w1 = img[i0 + lo + 1];
+#ifdef FNFL_HIP
+            *reinterpret_cast<uint2 *>(peer + g0 + lo) = make_uint2(w0, w1);
+            if (local != nullptr) {
+                *reinterpret_cast<uint2 *>(local + g0 + lo) = make_uint2(w0, w1);
+            }
+#else
             asm volatile("st.global.v2.u32 [%0], {%1, %2};" ::"l"(peer + g0 + lo), "r"(w0), "r"(w1) : "memory");
             if (local != nullptr) {
                 asm volatile("st.global.v2.u32 [%0], {%1, %2};" ::"l"(local + g0 + lo), "r"(w0), "r"(w1) : "memory");
             }
+#endif
         } else { // a lone word or three: rolled, as the joint X-HC runs are even and never reach it
 #pragma unroll 1
             for (int32_t i = lo; i < hi; ++i) {
@@ -243,9 +257,16 @@ __device__ __forceinline__ int32_t hcp_at(int32_t s, int32_t j, int32_t b) {
 
 // one poll of an 8-byte word pair (T-GREEDY), as load_poll
 __device__ __forceinline__ uint2 load_poll2(const uint2 * p) {
+#ifdef FNFL_HIP
+    uint2 v;
+    asm volatile("global_load_dwordx2 %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)"
+                 : "=v"(v) : "v"(p) : "memory");
+    return v;
+#else
     uint2 v;
     asm volatile("ld.volatile.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
     return v;
+#endif
 }
 
 // Polls the 8-byte pair *p until neither word holds the sentinel, as poll; returns what it last saw.

@@ -113,7 +113,8 @@ constexpr struct {
     { "Q8_0",    fn::experts::fmt::q8_0    },
     { "Q4_K",    fn::experts::fmt::q4_k    },
     { "Q5_K",    fn::experts::fmt::q5_k    }, // TTTS2: UD-Q4_K_XL
-    { "Q5_1",    fn::experts::fmt::q5_1    }
+    { "Q5_1",    fn::experts::fmt::q5_1    },
+    { "Q6_K",    fn::experts::fmt::q6_k    }
 };
 
 bool expert_fmt(const char * f, int32_t & out) {
@@ -1277,15 +1278,17 @@ bool resolve_draft_weights(const model & m, int32_t card, draft_weights & out, s
     // ME7: the routed experts as this load resolved them (model::tp: Q8_0, or the opt-in Q2_0), one format for gate/up
     // and down; the shared expert Q8_0 either way
     const char * rf = m.tp(gi).format;
-    const bool routed = (std::strcmp(rf, "Q8_0") == 0 || std::strcmp(rf, "Q2_0") == 0) &&
+    const bool routed = (std::strcmp(rf, "Q8_0") == 0 || std::strcmp(rf, "Q2_0") == 0 || std::strcmp(rf, "Q5_K") == 0) &&
                         std::strcmp(m.tp(di).format, rf) == 0;
     if (!routed || std::strcmp(m.tp(si).format, "Q8_0") != 0 || rows != D || cols != FFS ||
         si >= (int32_t) m.dense_packed.size() || m.dense_packed[size_t(si)] != 2 || m.tp(gi).lay != layout::ex1_gate ||
         m.tp(di).lay != layout::ex1_down) {
-        return fail(err, tname(L, "ffn experts") + ": not Q8_0 or Q2_0 routed (one format), Q8_0 shared, in EX1's "
+        return fail(err, tname(L, "ffn experts") + ": not Q8_0, Q2_0 or Q5_K routed (one format), Q8_0 shared, in EX1's "
                                                     "packed layouts (pack_draft)");
     }
-    out.ex_fmt = int32_t(std::strcmp(rf, "Q2_0") == 0 ? fn::experts::fmt::q2_0 : fn::experts::fmt::q8_0);
+    out.ex_fmt = int32_t(std::strcmp(rf, "Q2_0") == 0   ? fn::experts::fmt::q2_0
+                         : std::strcmp(rf, "Q5_K") == 0 ? fn::experts::fmt::q5_k
+                                                        : fn::experts::fmt::q8_0);
     return true;
 }
 

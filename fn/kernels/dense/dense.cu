@@ -48,20 +48,32 @@ constexpr int32_t runs_step = step_k / 32;  // staged runs of 32 values a step
 // ---- device helpers ---------------------------------------------------------------------------------------------
 // a line into L2 ahead of its use (PTX prefetch.global.L2: no register, no wait)
 __device__ __forceinline__ void prefetch_l2(const void * p) {
+#ifdef FNFL_HIP
+    (void)p;
+#else
     asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
+#endif
 }
 
 // The lane index read afresh (volatile), so per-unit address terms built from it are not hoisted out of the unit loop
 // and held live across every format's path (that pushed the kernel past 128 registers)
 __device__ __forceinline__ int32_t lane_id() {
+#ifdef FNFL_HIP
+    return static_cast<int32_t>(threadIdx.x & 31);
+#else
     int32_t l;
     asm volatile("mov.u32 %0, %%laneid;" : "=r"(l));
     return l;
+#endif
 }
 // v, hidden from the optimizer, so a value derived from it is computed where it is used, not hoisted and held
 __device__ __forceinline__ int32_t opaque(int32_t v) {
+#ifdef FNFL_HIP
+    return v;
+#else
     asm volatile("" : "+r"(v));
     return v;
+#endif
 }
 
 // ---- units -----------------------------------------------------------------------------------------------------
@@ -348,7 +360,11 @@ __device__ __forceinline__ float route_p(const float * e, float inv, int32_t lan
 // range test it has for other x
 __device__ __forceinline__ float rcp_normal(float x) {
     float r;
+#ifdef FNFL_HIP
+    r = 1.0f / x;
+#else
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+#endif
     const float t = fmaf(x, r, -1.0f);
     return fmaf(r, -t, r);
 }

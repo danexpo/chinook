@@ -140,8 +140,12 @@ __device__ __forceinline__ uint4 ld_kv(const uint16_t * p) {
 // a diagnostic stamp (qa2-bench diag): thread 0's globaltimer at phase k of the CTA's first unit
 __device__ __forceinline__ void stamp(const kargs & a, int32_t k, bool first) {
     if (a.stamps != nullptr && first && threadIdx.x == 0) {
+#ifdef FNFL_HIP
+        uint64_t t = static_cast<uint64_t>(wall_clock64()) * 10ULL;
+#else
         uint64_t t = 0;
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
         a.stamps[blockIdx.x * n_stamp + k] = t;
     }
 }
@@ -252,8 +256,12 @@ template <bool Q8> __device__ void prepare(const kargs & a, const plan & pl, int
     if (lane == 0) {
         atomicAdd(a.ready, 1u);
         if (a.stamps != nullptr) {
+#ifdef FNFL_HIP
+            uint64_t t = static_cast<uint64_t>(wall_clock64()) * 10ULL;
+#else
             uint64_t t = 0;
             asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
             a.stamps[gridDim.x * n_stamp + task] = t;
         }
     }
@@ -266,7 +274,11 @@ __device__ void acquire(const kargs & a) {
         const uint32_t target = static_cast<uint32_t>(n_task_row * a.rows);
         uint32_t n = 0, v = 0;
         for (;;) {
+#ifdef FNFL_HIP
+            v = __hip_atomic_load(a.ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(a.ready) : "memory");
+#endif
             if (v >= target) {
                 break;
             }
@@ -424,7 +436,8 @@ template <bool Q8> __device__ void run_unit(const kargs & a, const plan & pl, sm
     using cells_t = typename cells_of<Q8>::type;
     const cells_t ks = cells_of<Q8>::make(a, false, sm.cell, w, lane, n_w, pl.depth);
     const cells_t vs = cells_of<Q8>::make(a, true, sm.cell, w, lane, n_w, pl.depth);
-    using slot_t = decltype(ks.load(0, false, std::declval<bool &>()));
+    bool slot_dummy_b = false;
+    using slot_t = decltype(ks.load(0, false, slot_dummy_b));
 
     // pass 1: scores. Cells k + 1 .. k + 4 in flight (slot k % 4, a compile-time index: R12); before the first
     // unit's acquire only cells below depth are loaded.
@@ -463,7 +476,9 @@ template <bool Q8> __device__ void run_unit(const kargs & a, const plan & pl, sm
         }
     }
     if (a.stamps != nullptr && first) {
+#ifndef FNFL_HIP
         asm volatile("" ::"f"(q[0][0]), "f"(q[group - 1][7])); // the stamp waits for the q loads
+#endif
         stamp(a, 7, first);
     }
     bool unused = false;

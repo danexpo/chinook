@@ -106,7 +106,7 @@ template <int32_t BN, int32_t T, typename CH> struct b_chunks {
         }
     }
 
-    __device__ __forceinline__ void store(uint32_t sb, const raw & r) const {
+    __device__ __forceinline__ void store(detail::saddr_t sb, const raw & r) const {
         const int32_t tid = static_cast<int32_t>(threadIdx.x);
 #pragma unroll
         for (int32_t i = 0; i < IT; ++i) {
@@ -148,7 +148,7 @@ __device__ __forceinline__ void lgemm_at(int32_t        row0,
     const int32_t     q     = (lane >> 2) & 3;
     const int32_t     qm    = q % sh::QM, qn = q / sh::QM;
     const int32_t     ra    = (lane & 3) | ((lane >> 2) & 4);
-    const uint32_t    s0    = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    const detail::saddr_t s0 = detail::smem_addr(smem);
     const int32_t     split = static_cast<int32_t>(blockIdx.z);
 
     uint32_t a_off[sh::MT], b_off[sh::NT];
@@ -195,7 +195,7 @@ __device__ __forceinline__ void lgemm_at(int32_t        row0,
         bl.fetch(sbr, col0, k0);
     };
     const auto store = [&](int32_t buf) {
-        const uint32_t base = s0 + static_cast<uint32_t>(buf * SB);
+        const detail::saddr_t base = s0 + static_cast<uint32_t>(buf * SB);
 #pragma unroll
         for (int32_t i = 0; i < sh::A_IT; ++i) {
             const int32_t ci = tid + i * T;
@@ -217,7 +217,7 @@ __device__ __forceinline__ void lgemm_at(int32_t        row0,
         if (s + 1 < nst) {
             fetch(st0 + s + 1);
         }
-        const uint32_t base = s0 + static_cast<uint32_t>(buf * SB);
+        const detail::saddr_t base = s0 + static_cast<uint32_t>(buf * SB);
 #pragma unroll
         for (int32_t c = 0; c < 4; ++c) {  // a 16-byte chunk: k4 steps 2c, 2c + 1
             // the B fragments for the chunk, then one A fragment at a time (a 64 x 64 warp's 128 accumulators leave

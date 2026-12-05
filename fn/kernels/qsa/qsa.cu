@@ -255,10 +255,19 @@ __device__ __forceinline__ float dot4(const float (&s)[4], float4 a, float acc) 
 }
 
 // 16 bytes from a shared-window byte address
-__device__ __forceinline__ float4 lds128(uint32_t addr) {
+#ifdef FNFL_HIP
+using saddr_t = uintptr_t;
+#else
+using saddr_t = uint32_t;
+#endif
+__device__ __forceinline__ float4 lds128(saddr_t addr) {
+#ifdef FNFL_HIP
+    return *reinterpret_cast<const float4 *>(addr);
+#else
     float4 v;
     asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "r"(addr));
     return v;
+#endif
 }
 
 __device__ __forceinline__ uint4 load_chunk(const uint4 * p, bool ok) {
@@ -328,7 +337,11 @@ template <int B, int D, int QA, bool L> __device__ __forceinline__ void score_bo
     }
     __syncthreads();
 
-    const uint32_t qs_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&qs[0][0]));
+#ifdef FNFL_HIP
+    const saddr_t qs_addr = reinterpret_cast<uintptr_t>(&qs[0][0]);
+#else
+    const saddr_t qs_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&qs[0][0]));
+#endif
     for (; tile < n_tiles; tile += G) {
         const int next = tile + G;
         const uint4 * nxt = a.summaries + static_cast<int64_t>(next) * tile_u4 + lane;
@@ -336,7 +349,7 @@ template <int B, int D, int QA, bool L> __device__ __forceinline__ void score_bo
 
         // the queries do not change from tile to tile; an opaque zero keeps ptxas from hoisting their shared reads
         // out of the loop into registers
-        const uint32_t qrow = qs_addr + order_after(static_cast<uint32_t>(tile), a.mz);
+        const saddr_t qrow = qs_addr + order_after(static_cast<uint32_t>(tile), a.mz);
         float acc[NV];
 #pragma unroll
         for (int v = 0; v < NV; ++v) {
@@ -351,7 +364,7 @@ template <int B, int D, int QA, bool L> __device__ __forceinline__ void score_bo
             const bool same = c0 + D < n_chunk;
             const uint4 * src = same ? cur + (c0 + D) * chunk_u4 : nxt;
             const bool src_ok = same ? cur_ok : next_ok;
-            const uint32_t qc = qrow + 16u * c0;
+            const saddr_t qc = qrow + 16u * c0;
 #pragma unroll
             for (int j = 0; j < D; ++j) {
                 // take: chunk c's bytes leave the ring through an opaque-zero OR (after chunk c - 1's last FMA), so
@@ -368,11 +381,11 @@ template <int B, int D, int QA, bool L> __device__ __forceinline__ void score_bo
                 // vector v's query reads wait for vector v - LAG's FMAs: at most LAG vectors' query values in registers
                 // (LAG 1 at B >= 3 keeps D = 4 within 704 threads' registers). The shared byte address ORs in the opaque
                 // zero: (x & mz) | qj is one LOP3 (ALU pipe) a vector, and the vector's offset is the load's immediate.
-                const uint32_t qj = qc + 16u * j;
+                const saddr_t qj = qc + 16u * j;
 #pragma unroll
                 for (int v = 0; v < NV; ++v) {
                     const uint32_t x = v < LAG ? z : __float_as_uint(acc[v - LAG]);
-                    const uint32_t qa = (x & a.mz) | qj;
+                    const saddr_t qa = static_cast<saddr_t>(x & a.mz) | qj;
                     acc[v] = dot4(s, lds128(qa + static_cast<uint32_t>(v * head_dim * 4)), acc[v]);
                 }
                 z = __float_as_uint(acc[NV - 1]);
@@ -436,15 +449,19 @@ struct select_kargs {
     int32_t max_cells, rows;
 };
 
+#ifdef FNFL_HIP
+constexpr int32_t top_bits = 14;          // 16K bins = 32 KB hist so sel_smem (50.5 KB) fits RDNA2 64 KB LDS
+#else
 constexpr int32_t top_bits = 15;          // the first digit: a key's top 15 bits
-constexpr int32_t n_bins = 1 << top_bits; // 16-bit counts, two a word: 64 KB of shared memory
+#endif
+constexpr int32_t n_bins = 1 << top_bits; // 16-bit counts, two a word: 64 KB (CUDA) or 32 KB (HIP) of shared memory
 constexpr int32_t bins_per_thread = n_bins / sel_threads;
 constexpr int32_t fine_bits = 9;          // the digits after it, only for a bin over fin_cap (ties)
 constexpr int32_t fin_cap = 128;          // a bin one warp finishes: four order values a lane
 constexpr int32_t fail_regs = 8;          // failing tiles a warp keeps in registers (256 a CTA)
 constexpr int32_t fail_packed_max = 2000; // up to this many failing tiles no 16-bit count can wrap
 constexpr int32_t order_bits = 48;        // an order value: the key, then the inverted block ID
-static_assert(bins_per_thread == 32, "find_top walks 16 count words a thread");
+static_assert(bins_per_thread == 32 || bins_per_thread == 16, "find_top walks 8 or 16 count words a thread");
 static_assert(2 * sel_threads == max_tiles, "a thread owns two tiles");
 static_assert(2 * max_tiles + (tile_blocks - 2) * fail_packed_max < 65536, "16-bit counts");
 static_assert((1 << fine_bits) <= sel_threads, "find_small: a bin a thread");
@@ -511,12 +528,13 @@ __device__ __forceinline__ uint32_t word_of(const uint4 & v, int k) {
 __device__ void find_top(sel_smem & s, const int rank, int * sw) {
     const int tid = threadIdx.x;
     const int lo = n_bins - bins_per_thread * (tid + 1);
-    // the counts as 16-byte vectors; lo / 2 is a multiple of 16 words
+    // the counts as 16-byte vectors; lo / 2 is a multiple of 8 or 16 words
+    constexpr int n_vec = bins_per_thread / 8;
     const uint4 * h4 = reinterpret_cast<const uint4 *>(s.hist + lo / 2);
-    uint4 v[4];
+    uint4 v[n_vec];
     int sum = 0;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < n_vec; ++k) {
         v[k] = h4[k];
         sum += (v[k].x & 0xffff) + (v[k].x >> 16) + (v[k].y & 0xffff) + (v[k].y >> 16) + (v[k].z & 0xffff) +
                (v[k].z >> 16) + (v[k].w & 0xffff) + (v[k].w >> 16);
@@ -532,11 +550,11 @@ __device__ void find_top(sel_smem & s, const int rank, int * sw) {
     if (c < rank && rank <= c + sum) {
         // the owner reads its run again rather than keep 16 registers live across the scan
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < n_vec; ++k) {
             v[k] = h4[k];
         }
 #pragma unroll
-        for (int k = 15; k >= 0; --k) {
+        for (int k = bins_per_thread / 2 - 1; k >= 0; --k) {
             const uint32_t w = word_of(v[k >> 2], k & 3);
             const int hi = static_cast<int>(w >> 16);
             const int lw = static_cast<int>(w & 0xffff);
@@ -1453,7 +1471,11 @@ __device__ __forceinline__ void sc_merge(uint32_t & k1, uint32_t & i1, uint32_t 
     sc_push(k1, i1, k2, i2, pk2, pi2);
 }
 
+#ifdef FNFL_HIP
+__global__ void __launch_bounds__(256, 1) prompt_score_tc_kernel(int32_t          rows,
+#else
 __global__ void __launch_bounds__(256, 2) prompt_score_tc_kernel(int32_t          rows,
+#endif
                                                                  int32_t          pos0,
                                                                  int32_t          tiles,
                                                                  const uint4 *    summaries,
@@ -1570,9 +1592,17 @@ __global__ void __launch_bounds__(256, 2) prompt_score_tc_kernel(int32_t        
                 const float   s   = (lane & 1) ? ((p0 + r0) + p2) + r2 : ((r0 + p0) + r2) + p2;
                 const int32_t b   = tile * tile_blocks + col;
                 const uint32_t key = b < n_vis ? select_key(s) : 0u;
+#ifdef FNFL_HIP
+                // Under -ffast-math, Clang can reassociate the even/odd lane branches of `s` differently by 1 ULP;
+                // always store `keys[b]` from the even lane so `keys[b]` is bitwise identical to `best1`/`best2`.
+                if (on && (lane & 1) == 0) {
+                    keys[static_cast<int64_t>(row) * max_blocks + b] = key;
+                }
+#else
                 if (on && (lane & 1) == ni) {
                     keys[static_cast<int64_t>(row) * max_blocks + b] = key;
                 }
+#endif
                 sc_push(k1, i1, k2, i2, key == 0u ? 0u : key, key == 0u ? 0xffu : static_cast<uint32_t>(col));
             }
         }

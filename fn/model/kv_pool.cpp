@@ -46,13 +46,44 @@ template <typename F> bool entry(const char * name, F & out) {
     return true;
 }
 
+#ifdef FNFL_HIP
+namespace {
+CUresult hip_vmm_reserve(CUdeviceptr * p, size_t sz, size_t al, CUdeviceptr addr, unsigned long long fl) {
+    void * vp = nullptr;
+    CUresult r = hipMemAddressReserve(&vp, sz, al, reinterpret_cast<void *>(addr), fl);
+    if (r == hipSuccess && p) *p = reinterpret_cast<CUdeviceptr>(vp);
+    return r;
+}
+CUresult hip_vmm_free(CUdeviceptr p, size_t sz) { return hipMemAddressFree(reinterpret_cast<void *>(p), sz); }
+CUresult hip_vmm_map(CUdeviceptr p, size_t sz, size_t off, CUmemGenericAllocationHandle h, unsigned long long fl) {
+    return hipMemMap(reinterpret_cast<void *>(p), sz, off, h, fl);
+}
+CUresult hip_vmm_unmap(CUdeviceptr p, size_t sz) { return hipMemUnmap(reinterpret_cast<void *>(p), sz); }
+CUresult hip_vmm_access(CUdeviceptr p, size_t sz, const CUmemAccessDesc * d, size_t n) {
+    return hipMemSetAccess(reinterpret_cast<void *>(p), sz, d, n);
+}
+} // namespace
+#endif
+
 const vmm_api & vmm() {
     static const vmm_api api = [] {
         vmm_api a;
+#ifdef FNFL_HIP
+        a.granularity  = &hipMemGetAllocationGranularity;
+        a.create       = &hipMemCreate;
+        a.release      = &hipMemRelease;
+        a.reserve      = &hip_vmm_reserve;
+        a.address_free = &hip_vmm_free;
+        a.map          = &hip_vmm_map;
+        a.unmap        = &hip_vmm_unmap;
+        a.set_access   = &hip_vmm_access;
+        a.ok           = true;
+#else
         a.ok = entry("cuMemGetAllocationGranularity", a.granularity) && entry("cuMemCreate", a.create) &&
                entry("cuMemRelease", a.release) && entry("cuMemAddressReserve", a.reserve) &&
                entry("cuMemAddressFree", a.address_free) && entry("cuMemMap", a.map) && entry("cuMemUnmap", a.unmap) &&
                entry("cuMemSetAccess", a.set_access);
+#endif
         return a;
     }();
     return api;
@@ -183,11 +214,24 @@ void kv_pool::release_all() {
             for (size_t k = 0; k < nc; ++k) {
                 const size_t i = size_t(s) * nc + k;
                 const pclass & pc = cls_[k];
+#ifdef FNFL_HIP
+                if (i < tail_chunks_[c].size() && !tail_chunks_[c][i].empty()) {
+                    const int64_t g = gran_[c];
+                    for (size_t j = 0; j < tail_chunks_[c][i].size(); ++j) {
+                        const CUdeviceptr at =
+                            CUdeviceptr(va_[c][i]) + CUdeviceptr(pc.tail_off[c] + int64_t(j) * g);
+                        (void)a.unmap(at, size_t(g));
+                        (void)a.release(CUmemGenericAllocationHandle(tail_chunks_[c][i][j]));
+                    }
+                    tail_chunks_[c][i].clear();
+                }
+#else
                 if (i < tail_handle_[c].size() && tail_handle_[c][i] != 0) {
                     a.unmap(CUdeviceptr(va_[c][i]) + CUdeviceptr(pc.tail_off[c]), size_t(pc.tail[c]));
                     a.release(CUmemGenericAllocationHandle(tail_handle_[c][i]));
                     tail_handle_[c][i] = 0;
                 }
+#endif
                 if (i < va_[c].size() && va_[c][i] != 0) {
                     a.address_free(CUdeviceptr(va_[c][i]), size_t(pc.range[c]));
                     va_[c][i] = 0;
@@ -233,6 +277,12 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
             m_ = nullptr;
             return false;
         }
+#ifdef FNFL_HIP
+        // ROCm reports 4 KiB minimum granularity, but KFD VMM sub-range access checks require 2 MiB alignment (matching CUDA).
+        if (g < (size_t(2) << 20)) {
+            g = size_t(2) << 20;
+        }
+#endif
         gran_[c] = static_cast<int64_t>(g);
     }
     // the layout: per-cell parts on the granularity with page slices on it, the fixed parts after them
@@ -272,14 +322,30 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
                                              "-byte granularity, or after a fixed part");
                     }
                     pc.per_cell[size_t(p)] = 1;
+#ifdef FNFL_HIP
+                    // ROCm's hipMemSetAccess requires uniform chunk size across all mappings in a VA reservation.
+                    for (int64_t sub = 0; sub < sl; sub += g) {
+                        slice s;
+                        s.cls = static_cast<int32_t>(k);
+                        s.part = p;
+                        s.off = off + sub;
+                        s.bytes = g;
+                        s.stride = sl;
+                        s.at = page_bytes_[c];
+                        page_bytes_[c] += g;
+                        slices_[c].push_back(s);
+                    }
+#else
                     slice s;
                     s.cls = static_cast<int32_t>(k);
                     s.part = p;
                     s.off = off;
                     s.bytes = sl;
+                    s.stride = sl;
                     s.at = page_bytes_[c];
                     page_bytes_[c] += sl;
                     slices_[c].push_back(s);
+#endif
                     cell_end = std::max(cell_end, off + b);
                 } else if (b == bh) {
                     fixed_start = fixed_start < 0 ? off : std::min(fixed_start, off);
@@ -310,6 +376,9 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
     for (int32_t c = 0; c < 2; ++c) {
         va_[c].assign(size_t(n_slots) * nc, 0);
         tail_handle_[c].assign(size_t(n_slots) * nc, 0);
+#ifdef FNFL_HIP
+        tail_chunks_[c].assign(size_t(n_slots) * nc, {});
+#endif
         page_handle_[c].clear();
     }
     const auto undo = [&](bool r) {
@@ -342,6 +411,25 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
                 }
                 va_[c][i] = uint64_t(v);
                 if (pc.tail[c] > 0) {
+#ifdef FNFL_HIP
+                    const int64_t g = gran_[c];
+                    for (int64_t sub = 0; sub < pc.tail[c]; sub += g) {
+                        CUmemGenericAllocationHandle th = 0;
+                        if (!cu_ok(a.create(&th, size_t(g), &p, 0), "fixed tail create", err)) {
+                            return undo(false);
+                        }
+                        tail_chunks_[c][i].push_back(uint64_t(th));
+                        const CUdeviceptr at = v + CUdeviceptr(pc.tail_off[c] + sub);
+                        if (!cu_ok(a.map(at, size_t(g), 0, th, 0), "fixed tail map", err) ||
+                            !cu_ok(a.set_access(at, size_t(g), acc, 2), "fixed tail access", err)) {
+                            return undo(false);
+                        }
+                    }
+                    const CUdeviceptr tail_at = v + CUdeviceptr(pc.tail_off[c]);
+                    if (cudaMemset(reinterpret_cast<void *>(tail_at), 0, size_t(pc.tail[c])) != cudaSuccess) {
+                        return undo(fail(err, "KV pool: fixed tail zero"));
+                    }
+#else
                     CUmemGenericAllocationHandle th = 0;
                     if (!cu_ok(a.create(&th, size_t(pc.tail[c]), &p, 0), "fixed tail create", err)) {
                         return undo(false);
@@ -353,6 +441,7 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
                         cudaMemset(reinterpret_cast<void *>(at), 0, size_t(pc.tail[c])) != cudaSuccess) {
                         return undo(err.empty() ? fail(err, "KV pool: fixed tail zero") : false);
                     }
+#endif
                 }
             }
         }
@@ -413,7 +502,7 @@ bool kv_pool::map_page(int32_t slot, int32_t logical, int32_t phys, std::string 
             }
             const CUmemGenericAllocationHandle h = CUmemGenericAllocationHandle(page_handle_[c][size_t(phys) * ns + k]);
             const CUdeviceptr at = CUdeviceptr(va_[c][size_t(slot) * nc + size_t(s.cls)]) +
-                                   CUdeviceptr(s.off + int64_t(logical) * s.bytes);
+                                   CUdeviceptr(s.off + int64_t(logical) * s.stride);
             if (!cu_ok(a.map(at, size_t(s.bytes), 0, h, 0), "page map", err)) {
                 return false;
             }
@@ -434,7 +523,7 @@ bool kv_pool::unmap_page(int32_t slot, int32_t logical, std::string & err) {
         cudaSetDevice(m_->device[c]);
         for (const slice & s : slices_[c]) {
             const CUdeviceptr at = CUdeviceptr(va_[c][size_t(slot) * nc + size_t(s.cls)]) +
-                                   CUdeviceptr(s.off + int64_t(logical) * s.bytes);
+                                   CUdeviceptr(s.off + int64_t(logical) * s.stride);
             // a slice of a partly mapped page (a failed map) is not mapped: its unmap fails, harmlessly
             ok = a.unmap(at, size_t(s.bytes)) == CUDA_SUCCESS && ok;
         }
@@ -487,7 +576,7 @@ bool kv_pool::ensure(int32_t slot, int64_t cells, std::string & err, bool * capa
         for (int32_t j = 0; j < static_cast<int32_t>(taken.size()); ++j) {
             for (const slice & s : slices_[c]) {
                 const uint64_t at =
-                    va_[c][size_t(slot) * nc + size_t(s.cls)] + uint64_t(s.off + int64_t(first + j) * s.bytes);
+                    va_[c][size_t(slot) * nc + size_t(s.cls)] + uint64_t(s.off + int64_t(first + j) * s.stride);
                 // reason: the mapped virtual address as the runtime's pointer
                 if (cudaMemset(reinterpret_cast<void *>(at), 0, size_t(s.bytes)) != cudaSuccess) {
                     return fail(err, "KV pool: zeroing a new page");
@@ -525,7 +614,7 @@ int64_t kv_pool::live_bytes(int32_t slot, const std::string & name, int32_t part
         }
         for (const slice & s : slices_[card]) {
             if (cls_[size_t(s.cls)].name == name && s.part == part) {
-                return int64_t(pages_.mapped(slot)) * s.bytes;
+                return int64_t(pages_.mapped(slot)) * s.stride;
             }
         }
     }

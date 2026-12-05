@@ -1,3 +1,14 @@
+#ifdef FNFL_HIP
+#include "fn/kernels/experts/experts_ladder.h"
+namespace fn::experts {
+int32_t el_rows(int32_t tile) { return tile >= 0 && tile < el_n_tiles ? fn::tc::lad_tiles[tile].bm : 0; }
+bool el_takes_gate_up(fmt) { return false; }
+bool el_takes_down(fmt) { return false; }
+bool ep_gate_up_ladder(fmt, int32_t, int32_t, const ep_gate_up_args &, const int32_t *, const int32_t *, void *) { return false; }
+bool ep_down_ladder(fmt, int32_t, int32_t, const ep_down_args &, const int32_t *, const int32_t *, void *) { return false; }
+bool el_resources(int32_t, fmt, int32_t, fn::tc::lad_resources &) { return false; }
+} // namespace fn::experts
+#else
 // APF2: the ladder's grouped experts (experts_ladder.h). Built with relocatable device code (the launcher's device
 // launch), in its own library, so experts_prompt.cu's per-task kernels keep their code.
 
@@ -331,3 +342,5 @@ bool el_resources(int32_t product, fmt f, int32_t t, fn::tc::lad_resources & r) 
 }
 
 }  // namespace fn::experts
+
+#endif

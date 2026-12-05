@@ -78,11 +78,11 @@ constexpr int32_t kvalues_off = 17408;
 constexpr int32_t n_item_k = n_ff_card / 64;
 
 __host__ __device__ constexpr int32_t down_chunks(fmt f) {
-    return f == fmt::q2_0 ? 1 : f == fmt::q8_0 ? 4 : 2;
+    return f == fmt::q2_0 ? 1 : f == fmt::q8_0 ? 4 : f == fmt::q6_k ? 3 : 2;
 }
 // bytes of item j5's d entry of one output row
 __host__ __device__ constexpr int32_t down_d_bytes(fmt f) {
-    return f == fmt::q2_0 ? 2 : f == fmt::q5_1 ? 16 : 4;
+    return f == fmt::q2_0 ? 2 : f == fmt::q5_1 ? 16 : f == fmt::q5_k ? 24 : f == fmt::q6_k ? 8 : 4;
 }
 
 // ---- the distinct experts of the launch (both kernels): experts_meta.cuh's meta, read at entry (XB2) ----------
@@ -94,9 +94,13 @@ template <typename M> __device__ __forceinline__ int32_t slot_of(const M & m, in
 // The sign of each byte of x's MSBs replicated over the byte: PRMT's sign-replicate selector (not reachable through
 // __byte_perm, which ignores bit 3 of each selector nibble).
 __device__ __forceinline__ uint32_t msb_mask(uint32_t x) {
+#ifdef FNFL_HIP
+    return ((x & 0x80808080u) >> 7) * 0xffu;
+#else
     uint32_t r;
     asm("prmt.b32 %0, %1, 0, 0xBA98;" : "=r"(r) : "r"(x));
     return r;
+#endif
 }
 
 // 0xff in byte i where bit i (lo) or bit 4 + i (hi) of the sign byte s is set; the multiply moves bit i to bit 8 i + 7
@@ -112,24 +116,31 @@ __device__ __forceinline__ uint32_t sign_hi(uint32_t s) {
 // first (one more LOP3 ... 0x7777 a call); the IQ2 selectors never set it, so the raw form is exact. prmt.b32 reads
 // only the selector's low 16 bits.
 __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) {
+#ifdef FNFL_HIP
+    return __byte_perm(a, b, sel);
+#else
     uint32_t r;
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));
     return r;
+#endif
 }
-// FMS4 item 2: the eight sign bits of a 7-bit group (IQ2_XXS, IQ2_XS): the parity of the seven at bit 7 (ggml's
-// ksigns_iq2xs). s7 < 128, so nothing carries into bits 0..6; the bits above 7 are junk that iq2_signed drops. One
-// multiply-add: written in C++, the compiler knows the bits are disjoint and emits a shift and a LOP3 merge instead.
 __device__ __forceinline__ uint32_t sign8_of7(uint32_t s7) {
+#ifdef FNFL_HIP
+    return static_cast<uint32_t>(__popc(s7)) * 128u + s7;
+#else
     uint32_t r;
     asm("mad.lo.u32 %0, %1, 128, %2;" : "=r"(r) : "r"(static_cast<uint32_t>(__popc(s7))), "r"(s7));
     return r;
+#endif
 }
-// FMS4 item 2: a | (b & M) as one LOP3. Written in C++, the selector's two merges are reassociated into three LOP3s
-// ((o & M2) | (e & M1), then | g32).
 template <uint32_t M> __device__ __forceinline__ uint32_t or_and(uint32_t a, uint32_t b) {
+#ifdef FNFL_HIP
+    return a | (b & M);
+#else
     uint32_t r;
     asm("lop3.b32 %0, %1, %2, %3, 0xf8;" : "=r"(r) : "r"(a), "r"(b), "n"(M));
     return r;
+#endif
 }
 // FMS4 item 2: an IQ2 grid entry's 8 signed bytes, weights 0..3 in lo and 4..7 in hi, from its selector entry g32
 // (nibble k: the level code of byte k) and its sign bits s8 (bit k: weight k negative; bits above 7 ignored). Sign k

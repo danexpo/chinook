@@ -196,9 +196,15 @@ __device__ __forceinline__ void row_out1(const row_dec & rd, const uint32_t (&ac
     part += __shfl_xor_sync(0xffffffffu, part, 8);
     part += __shfl_xor_sync(0xffffffffu, part, 16);
     // a predicated store, so no branch (and no BSSY) around it ahead of the other rows' shuffles (K1b)
+#ifdef FNFL_HIP
+    if (lane < 8) {
+        *(red_row + r * red_stride + w) = part;
+    }
+#else
     const uint32_t at = static_cast<uint32_t>(__cvta_generic_to_shared(red_row + r * red_stride + w));
     asm volatile("{\n\t.reg .pred p;\n\tsetp.lt.s32 p, %0, 8;\n\t@p st.shared.f32 [%1], %2;\n\t}" ::"r"(lane), "r"(at),
                  "f"(part));
+#endif
 }
 
 // XB3 K1b at B = 4: row_out's da read from shared memory at each use (rows b of the staged run meta from p on), not
@@ -266,9 +272,15 @@ __device__ __forceinline__ void row_out_c(const row_dec & rd, const uint8_t * xs
         }
         part += __shfl_xor_sync(0xffffffffu, part, 8);
         part += __shfl_xor_sync(0xffffffffu, part, 16);
+#ifdef FNFL_HIP
+        if (lane < 8) {
+            *(red_buf + (b * 64 + r) * red_stride + w) = part;
+        }
+#else
         const uint32_t at = static_cast<uint32_t>(__cvta_generic_to_shared(red_buf + (b * 64 + r) * red_stride + w));
         asm volatile("{\n\t.reg .pred p;\n\tsetp.lt.s32 p, %0, 8;\n\t@p st.shared.f32 [%1], %2;\n\t}" ::"r"(lane),
                      "r"(at), "f"(part));
+#endif
     }
 }
 
@@ -359,8 +371,12 @@ template <dfmt FD> __device__ __forceinline__ const uint8_t * sh_step(const uint
 // v, hidden from the optimizer (DP2's opaque): an item's addresses are computed at its load, not hoisted to the unit's
 // start and held (four IQ3_S cursors of five pointers spilled at B = 4)
 __device__ __forceinline__ int32_t opaque(int32_t v) {
+#ifdef FNFL_HIP
+    return v;
+#else
     asm volatile("" : "+r"(v));
     return v;
+#endif
 }
 
 template <dfmt FD>

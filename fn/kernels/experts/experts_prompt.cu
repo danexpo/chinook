@@ -45,7 +45,7 @@ template <bool X, fmt F> __global__ void __launch_bounds__(nt_threads, 1) ep_gat
     constexpr int32_t rep = G.rep > 0 ? G.rep : 1; // ME1: the K-quants have no table
     const uint32_t lo = static_cast<uint32_t>((lane % rep) * G.eb);
     const int32_t srow = tid >> 2, sq = tid & 3; // staging
-    const uint32_t srow_a = tile_row(at + srow * 64, asw(srow));
+    const saddr_t srow_a = tile_row(at + srow * 64, asw(srow));
     constexpr int32_t n_steps = D / ks;
     constexpr int32_t TB = ep_tile_bytes(F);
     const int32_t task = block_task<X>(a);
@@ -75,7 +75,7 @@ template <bool X, fmt F> __global__ void __launch_bounds__(nt_threads, 1) ep_gat
         const auto x_load = [&](int32_t j) -> uint4 {
             return sreal ? __ldg(reinterpret_cast<const uint4 *>(a.x + xo + j * ks)) : make_uint4(0, 0, 0, 0);
         };
-        const auto x_stage = [&](const uint4 & v, uint32_t abuf) {
+        const auto x_stage = [&](const uint4 & v, saddr_t abuf) {
             if (tid < n_stage) {
                 st_chunk(abuf, sq, v.x, v.y, v.z, v.w);
             }
@@ -88,6 +88,121 @@ template <bool X, fmt F> __global__ void __launch_bounds__(nt_threads, 1) ep_gat
             }
         };
 
+#ifdef FNFL_HIP
+        {
+            float acc[RT][8];
+#pragma unroll
+            for (int32_t t = 0; t < RT; ++t) {
+#pragma unroll
+                for (int32_t i = 0; i < 8; ++i) {
+                    acc[t][i] = 0.0f;
+                }
+            }
+            raw_of<F> raw[2];
+            {
+                const int4 o = ld_ofs(ofs + 16 * tid);
+                raw[0] = raw_load<F>(wb, o, 0);
+                raw_prefetch<F>(wb, o, 1);
+            }
+            x_prefetch(2);
+            x_stage(x_load(0), srow_a);
+            x_stage(x_load(1), srow_a + a_tile);
+            __syncthreads();
+            const auto step = [&](auto tile, int32_t j) {
+                constexpr int32_t T = decltype(tile)::value;
+                constexpr int32_t P = T & 1;
+                if constexpr (F == fmt::q8_0) {
+                    if (j + 2 < n_steps) {
+                        x_stage(x_load(j + 2), srow_a + ((T + 2) & 3) * a_tile);
+                    }
+                    const a_rows ar = {arow.even + T * a_tile, arow.odd + T * a_tile};
+                    mma_chunk_dyn<RT>(acc, nt, q8_chunk(raw[P], 0), ar, 0);
+                    mma_chunk_dyn<RT>(acc, nt, q8_chunk(raw[P], 1), ar, 1);
+                    if (j + 1 < n_steps) {
+                        const int4 o = ld_ofs(ofs + 16 * tid);
+                        raw[P ^ 1] = raw_load<F>(wb, o, j + 1);
+                    }
+                    mma_chunk_dyn<RT>(acc, nt, q8_chunk(raw[P], 2), ar, 2);
+                    mma_chunk_dyn<RT>(acc, nt, q8_chunk(raw[P], 3), ar, 3);
+                } else if constexpr (is_kq(F)) {
+                    if (j + 2 < n_steps) {
+                        x_stage(x_load(j + 2), srow_a + ((T + 2) & 3) * a_tile);
+                    }
+                    const a_rows ar = {arow.even + T * a_tile, arow.odd + T * a_tile};
+                    const gu_scale sc = kq_scale(raw[P]);
+                    mma_chunk_dyn<RT>(acc, nt, kq_chunk<F>(raw[P], sc, 0), ar, 0);
+                    mma_chunk_dyn<RT>(acc, nt, kq_chunk<F>(raw[P], sc, 2), ar, 2);
+                    if (j + 1 < n_steps) {
+                        const int4 o = ld_ofs(ofs + 16 * tid);
+                        raw[P ^ 1] = raw_load<F>(wb, o, j + 1);
+                    }
+                    mma_chunk_dyn<RT>(acc, nt, kq_chunk<F>(raw[P], sc, 1), ar, 1);
+                    mma_chunk_dyn<RT>(acc, nt, kq_chunk<F>(raw[P], sc, 3), ar, 3);
+                } else {
+                    if (j + 1 < n_steps) {
+                        const int4 o = ld_ofs(ofs + 16 * tid);
+                        raw[P ^ 1] = raw_load<F>(wb, o, j + 1);
+                    }
+                    if (j + 2 < n_steps) {
+                        x_stage(x_load(j + 2), srow_a + ((T + 2) & 3) * a_tile);
+                    }
+                    const a_rows ar = {arow.even + T * a_tile, arow.odd + T * a_tile};
+                    gu_scale sc = gu_scale_of<F>(raw[P], 0);
+#pragma unroll 1
+                    for (int32_t l = 0; l < 4; ++l) {
+                        if (two_scales(F) && l == 2) {
+                            sc = gu_scale_of<F>(raw[P], 1);
+                        }
+                        mma_chunk_dyn<RT>(acc, nt, gu_chunk<F>(raw[P], sc, tb, lo, l), ar, l);
+                    }
+                }
+                if constexpr ((T & 1) != 0) {
+                    __syncthreads();
+                }
+            };
+            static_assert(n_steps % gu_tiles == 0, "whole rings");
+#pragma unroll 1
+            for (int32_t j = 0; j < n_steps; j += gu_tiles) {
+                step(std::integral_constant<int32_t, 0>{}, j);
+                step(std::integral_constant<int32_t, 1>{}, j + 1);
+                step(std::integral_constant<int32_t, 2>{}, j + 2);
+                step(std::integral_constant<int32_t, 3>{}, j + 3);
+            }
+            const int2 fr = task_rows(a.route.tasks, block_task_fresh<X>(a));
+            const int32_t etid = tid_fresh(), elane = etid & 31, ew = etid >> 5, eqp = (elane >> 2) & 3;
+            const bool eup = eqp >= 2;
+#pragma unroll
+            for (int32_t t = 0; t < RT; ++t) {
+                if (t < nt) {
+                    float gv[4], uv[4];
+#pragma unroll
+                    for (int32_t k = 0; k < 4; ++k) {
+                        const float send = eup ? acc[t][k] : acc[t][k + 4];
+                        const float got = __shfl_xor_sync(0xffffffffu, send, 8);
+                        gv[k] = eup ? got : acc[t][k];
+                        uv[k] = eup ? acc[t][k + 4] : got;
+                    }
+#pragma unroll
+                    for (int32_t k = 0; k < 4; k += 2) {
+                        const int32_t i = eup ? k + 4 : k;
+                        const int32_t row = 8 * t + c_row(elane, i);
+                        if (row < fr.y) {
+                            const int32_t chan = 16 * ew + 8 * (eqp & 1) + c_col(elane, i);
+                            const float v0 = gv[k] / (1.0f + expf(-gv[k])) * uv[k];
+                            const float v1 = gv[k + 1] / (1.0f + expf(-gv[k + 1])) * uv[k + 1];
+                            const int64_t o = int64_t(fr.x + row) * n_ff_card + chan;
+                            const uint32_t hv = __half_as_ushort(__float2half_rn(v0)) |
+                                                (static_cast<uint32_t>(__half_as_ushort(__float2half_rn(v1))) << 16);
+                            *reinterpret_cast<uint32_t *>(a.glu + o) = hv;
+                            if (a.glu_f32 != nullptr) {
+                                *reinterpret_cast<float2 *>(a.glu_f32 + o) = make_float2(v0, v1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#else
         with_nt<RT>(nt, [&](auto ntc) {
             constexpr int32_t NT = decltype(ntc)::value;
             float acc[NT][8];
@@ -230,6 +345,7 @@ template <bool X, fmt F> __global__ void __launch_bounds__(nt_threads, 1) ep_gat
                 }
             }
         });
+#endif
     }
 }
 
@@ -290,7 +406,7 @@ template <bool X, fmt F> __global__ void __launch_bounds__(dn_threads, 1) ep_dow
         const bool stager = tid < (q2 ? n_stage / 2 : n_stage);
         const bool sreal = stager && xrow < tk.n;
         const int32_t go = (tk.first + (sreal ? xrow : 0)) * n_ff_card + (q2 ? 8 * xq : 4 * xq);        // F16 elements
-        const uint32_t xrow_a = tile_row(at + xrow * 64, asw(xrow)) ^ (static_cast<uint32_t>(xq) << 4); // chunk xq
+        const saddr_t xrow_a = tile_row(at + xrow * 64, asw(xrow)) ^ (static_cast<uint32_t>(xq) << 4); // chunk xq
         const auto x_load = [&](int32_t j) -> glu_raw {
             const uint4 z4 = make_uint4(0, 0, 0, 0);
             if constexpr (q2) {
@@ -303,7 +419,7 @@ template <bool X, fmt F> __global__ void __launch_bounds__(dn_threads, 1) ep_dow
                 return {make_uint4(u.x, u.y, v.x, v.y), z4};
             }
         };
-        const auto x_stage = [&](const glu_raw & x, uint32_t abuf) {
+        const auto x_stage = [&](const glu_raw & x, saddr_t abuf) {
             if constexpr (q2) {
                 const uint32_t wk[8] = {x.a.x, x.a.y, x.a.z, x.a.w, x.b.x, x.b.y, x.b.z, x.b.w}; // (n0, n1), ...
 #pragma unroll
@@ -331,6 +447,63 @@ template <bool X, fmt F> __global__ void __launch_bounds__(dn_threads, 1) ep_dow
             }
         }
         __syncthreads(); // every step's tile; read-only from here
+#ifdef FNFL_HIP
+        {
+            float acc[max_rt][8];
+            const auto step = [&](auto par, int32_t g, int32_t j) {
+                constexpr int32_t P = decltype(par)::value;
+                if (j + 1 < n_steps) {
+                    raw[P ^ 1] = dn_load<F>(wb, eo, n16 + g * g16, j + 1);
+                } else if (g + 1 < ep_n_col_groups) {
+                    raw[P ^ 1] = dn_load<F>(wb, eo, n16 + (g + 1) * g16, 0);
+                }
+                const a_rows ar = {arow.even + j * a_tile, arow.odd + j * a_tile};
+#pragma unroll
+                for (int32_t cq = 0; cq < 4; ++cq) {
+                    mma_chunk_dyn<max_rt>(acc, nt, dn_chunk<F>(raw[P], kv, cq), ar, cq);
+                }
+            };
+#pragma unroll 1
+            for (int32_t g = 0; g < ep_n_col_groups; ++g) {
+#pragma unroll
+                for (int32_t t = 0; t < max_rt; ++t) {
+#pragma unroll
+                    for (int32_t i = 0; i < 8; ++i) {
+                        acc[t][i] = 0.0f;
+                    }
+                }
+#pragma unroll 1
+                for (int32_t j = 0; j < n_steps; j += 2) {
+                    step(std::integral_constant<int32_t, 0>{}, g, j);
+                    step(std::integral_constant<int32_t, 1>{}, g, j + 1);
+                }
+                const int2 fr = task_rows(a.route.tasks, block_task<X>(a));
+                bool big = false;
+#pragma unroll
+                for (int32_t t = 0; t < max_rt; ++t) {
+                    if (t < nt) {
+#pragma unroll
+                        for (int32_t i = 0; i < 8; i += 2) {
+                            const int32_t row = 8 * t + c_row(lane, i);
+                            if (row < fr.y) {
+                                const int32_t cc = ep_col_group * g + 32 * w + 8 * qp + c_col(lane, i);
+                                const int64_t o = int64_t(fr.x + row) * D + cc;
+                                if (a.part16 != nullptr) {
+                                    big = big || !(fabsf(acc[t][i]) <= 65504.0f) || !(fabsf(acc[t][i + 1]) <= 65504.0f);
+                                    *reinterpret_cast<uint32_t *>(a.part16 + o) = h2_pack(acc[t][i], acc[t][i + 1]);
+                                } else {
+                                    *reinterpret_cast<float2 *>(a.part + o) = make_float2(acc[t][i], acc[t][i + 1]);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (big) {
+                    atomicOr(a.err, a.err_bit);
+                }
+            }
+        }
+#else
         with_nt<max_rt>(nt, [&](auto ntc) {
             constexpr int32_t NT = decltype(ntc)::value;
             float acc[NT][8];
@@ -387,6 +560,7 @@ template <bool X, fmt F> __global__ void __launch_bounds__(dn_threads, 1) ep_dow
                 }
             }
         });
+#endif
     }
 }
 
@@ -680,11 +854,20 @@ template <fmt F> bool launch_down(const ep_down_args & a, cudaStream_t st) {
 } // namespace
 
 bool ep_prompt_attributes() {
+#ifdef FNFL_HIP
+    // IQ2_XS / IQ2_S / IQ3_S replicate 64 KB lookup tables + activation tiles (> 64 KB RDNA2 LDS);
+    // Qwen4 uses Q4_K / Q5_K / Q6_K / Q8_0 (0 B lookup table -> ~10 KB LDS).
+    return gate_up_attr<false, fmt::iq2_xxs>() && gate_up_attr<false, fmt::iq3_xxs>() &&
+           gate_up_attr<false, fmt::q4_k>() && gate_up_attr<false, fmt::q5_k>() && gate_up_attr<false, fmt::q8_0>() &&
+           down_attr<false, fmt::q2_0>() && down_attr<false, fmt::iq4_nl>() && down_attr<false, fmt::q5_1>() &&
+           down_attr<false, fmt::q5_k>() && down_attr<false, fmt::q6_k>() && down_attr<false, fmt::q8_0>();
+#else
     return gate_up_attr<false, fmt::iq2_xxs>() && gate_up_attr<false, fmt::iq2_xs>() &&
            gate_up_attr<false, fmt::iq2_s>() && gate_up_attr<false, fmt::iq3_xxs>() &&
            gate_up_attr<false, fmt::iq3_s>() && gate_up_attr<false, fmt::q4_k>() && gate_up_attr<false, fmt::q5_k>() &&
            down_attr<false, fmt::q2_0>() && down_attr<false, fmt::iq4_nl>() && down_attr<false, fmt::q5_1>() &&
-           down_attr<false, fmt::q8_0>();
+           down_attr<false, fmt::q5_k>() && down_attr<false, fmt::q6_k>() && down_attr<false, fmt::q8_0>();
+#endif
 }
 
 size_t ep_workspace_bytes(int32_t rows) {
@@ -801,6 +984,10 @@ bool ep_down(fmt f, int32_t rows, const ep_down_args & a, void * stream) {
             return launch_down<fmt::iq4_nl>(a, st);
         case fmt::q5_1:
             return launch_down<fmt::q5_1>(a, st);
+        case fmt::q5_k:
+            return launch_down<fmt::q5_k>(a, st);
+        case fmt::q6_k:
+            return launch_down<fmt::q6_k>(a, st);
         case fmt::q8_0:
             return launch_down<fmt::q8_0>(a, st);
         default:
