@@ -3,11 +3,11 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/NVIDIA_CUDA-sm__70_Volta-10B981?style=for-the-badge&logo=nvidia&logoColor=white" alt="NVIDIA CUDA sm_70">
-  <img src="https://img.shields.io/badge/AMD_ROCm_HIP-gfx1030_RDNA2-EF4444?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm HIP gfx1030">
-  <img src="https://img.shields.io/badge/Model-Qwen4--35B--A3B-F59E0B?style=for-the-badge" alt="Qwen4-35B-A3B">
-  <img src="https://img.shields.io/badge/Parity-100%25_Greedy_Exact-3B82F6?style=for-the-badge" alt="100% Greedy Parity">
-  <img src="https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge" alt="MIT License">
+  <img src="https://img.shields.io/badge/NVIDIA_CUDA-sm__70_Volta-5B6E84?style=flat-square&labelColor=171C25&logo=nvidia&logoColor=EDE7DA" alt="NVIDIA CUDA sm_70">
+  <img src="https://img.shields.io/badge/AMD_ROCm_HIP-gfx1030_RDNA2-D95B32?style=flat-square&labelColor=171C25&logo=amd&logoColor=EDE7DA" alt="AMD ROCm HIP gfx1030">
+  <img src="https://img.shields.io/badge/Model-Qwen4--35B--A3B-283140?style=flat-square&labelColor=171C25" alt="Qwen4-35B-A3B">
+  <img src="https://img.shields.io/badge/Parity-100%25_Greedy_Exact-283140?style=flat-square&labelColor=171C25" alt="100% Greedy Parity">
+  <img src="https://img.shields.io/badge/License-MIT-283140?style=flat-square&labelColor=171C25" alt="MIT License">
 </p>
 
 <p align="center">
@@ -183,5 +183,5 @@ Chinook builds directly on the FNFL ecosystem and wider open-source inference co
 Detailed engine architecture, kernel design, and server docs live under [`docs/fnfl/`](docs/fnfl/).
 
 <p align="center">
-  <img src="media/chinook-mark.png" alt="Chinook Emblem" width="72">
+  <img src="media/chinook-mark.svg" alt="Chinook Emblem" width="76">
 </p>

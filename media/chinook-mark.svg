@@ -1,0 +1,20 @@
+<svg viewBox="0 0 240 240" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <clipPath id="badgeClip">
+      <circle cx="120" cy="120" r="100"/>
+    </clipPath>
+  </defs>
+  <circle cx="120" cy="120" r="108" fill="#181D26" stroke="#EDE7DA" stroke-width="3"/>
+  <circle cx="120" cy="120" r="100" fill="#13171F" stroke="#303B4A" stroke-width="1.5"/>
+  <g clip-path="url(#badgeClip)">
+    <path d="M 8 64 C 72 64, 118 58, 152 76 C 180 91, 198 100, 232 100" stroke="#EDE7DA" stroke-width="7.5" stroke-linecap="round"/>
+    <path d="M 8 86 C 72 86, 114 80, 148 99 C 176 114, 196 123, 232 123" stroke="#D95B32" stroke-width="10" stroke-linecap="round"/>
+    <path d="M 8 108 C 66 108, 102 103, 134 121 C 160 136, 178 143, 212 143" stroke="#5B6E84" stroke-width="6" stroke-linecap="round"/>
+    <polygon points="10,224 84,126 146,224" fill="#2A3442"/>
+    <polygon points="84,126 108,166 86,184 56,162" fill="#EDE7DA" fill-opacity="0.92"/>
+    <polygon points="62,224 148,108 232,224" fill="#1F2733"/>
+    <polygon points="148,108 164,158 136,182 108,164" fill="#EDE7DA"/>
+    <polygon points="148,108 188,164 164,158" fill="#5B6E84"/>
+    <path d="M 62 224 L 148 108 L 232 224" stroke="#EDE7DA" stroke-width="2" stroke-linejoin="miter"/>
+  </g>
+</svg>
