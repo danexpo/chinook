@@ -11,8 +11,8 @@
 </p>
 
 <p align="center">
-  <strong>Run Qwen4-35B-A3B at 200–380 tokens/sec on used workhorse GPUs.</strong><br>
-  A drop-in <code>llama-server</code> replacement for standard GGUF models supporting single-GPU (<code>--fnfl-single-card</code>), dual-GPU tensor parallelism, and multi-node split stages — pushing <strong>3–5.6× stock <code>llama.cpp</code></strong> on <strong>NVIDIA Tesla V100</strong> and <strong>AMD RX 6900 XT</strong> with <strong>100% lossless, bit-exact greedy output</strong>.
+  <strong>Run Qwen4-35B-A3B (200–380 t/s), Gemma 4 26B-A4B (200–243 t/s), and Qwen3.8-27B (60–66 t/s) on used workhorse GPUs.</strong><br>
+  A drop-in <code>llama-server</code> replacement for standard GGUF models supporting single-GPU (<code>--fnfl-single-card</code>), dual-GPU tensor/expert parallelism, and multi-node split stages — pushing <strong>2.5–5.6× stock <code>llama.cpp</code></strong> on <strong>NVIDIA Tesla V100</strong> and <strong>AMD RX 6900 XT</strong> with <strong>100% lossless, bit-exact greedy output</strong>.
 </p>
 
 <p align="center">
@@ -30,10 +30,10 @@
 
 Older workhorse GPUs like used **Tesla V100 32GB** and **Radeon RX 6900 XT 16GB** cards still pack serious memory bandwidth, but stock inference engines leave most of it on the table on modern sparse MoE + hybrid-attention models. Chinook replaces the hot path end to end:
 
-- **Drop-in `llama-server` replacement:** Speaks the same OpenAI and Anthropic APIs with Jinja tool calling and multi-slot serving, loading standard Unsloth `UD-Q8_K_XL` and `UD-Q4_K_XL` GGUF files straight off disk with zero model conversion.
-- **3–5.6× lossless speedups on older workhorse silicon:** Hand-tuned CUDA and ROCm HIP kernels paired with built-in speculative decoding scale from single-card (`--fnfl-single-card`) to dual-GPU tensor parallelism — hitting **200–238 t/s** on 2× RX 6900 XT and **286–380 t/s** (plus **6,300+ t/s** prefill) on 2× Tesla V100, verified 100% character-for-character identical to stock `llama.cpp` under greedy decoding.
+- **Drop-in `llama-server` replacement:** Speaks the same OpenAI and Anthropic APIs with Jinja tool calling and multi-slot serving, auto-dispatching **Qwen4-35B-A3B**, **Gemma 4 26B-A4B (+ `-md` MTP)**, **Qwen3.8-27B / Qwen3.5**, and **Qwen3.8-Flash-Next Coder** straight from standard GGUF files with zero model conversion.
+- **2.5–5.6× lossless speedups on older workhorse silicon:** Hand-tuned CUDA and ROCm HIP kernels paired with built-in speculative decoding scale from single-card (`--fnfl-single-card`) to dual-GPU parallelism — hitting **200–243 t/s** on Gemma 4 26B-A4B, **200–238 t/s** on Qwen4-35B-A3B, and **60–66 t/s** on dense Qwen3.8-27B on 2× RX 6900 XT, plus **286–380 t/s** (**6,300+ t/s** prefill) on 2× Tesla V100, verified 100% character-for-character identical to stock `llama.cpp` under greedy decoding.
 - **Built for real multi-user & coding-agent workloads:** Simultaneous multi-slot serving with live 2 MiB VMM KV reclaim, instant host-RAM prompt restore (**~123 ms** on evicted 12K conversations with 0 ms/turn steady-state tax), and 0 GiB VRAM host-CPU vision (`mmproj-BF16.gguf`).
-- **One unified codebase across NVIDIA and AMD:** Over **97% shared** across NVIDIA Volta (`sm_70`) and AMD RDNA2 (`gfx1030`), and pairs naturally with [Tarmac](https://github.com/danexpo/tarmac) when pooling mixed NVIDIA, AMD, and Intel Arc machines behind one local endpoint.
+- **One unified codebase across NVIDIA and AMD:** Over **97% shared** across NVIDIA Volta (`sm_70`) and AMD RDNA2 (`gfx1030`) *(Qwen4-35B-A3B verified live on both V100 CUDA and 6900 XT HIP; Gemma 4 & Qwen3.8-27B verified live on ROCm HIP with CUDA `sm_70` paths ready for testing)*, and pairs naturally with [Tarmac](https://github.com/danexpo/tarmac) when pooling mixed NVIDIA, AMD, and Intel Arc machines behind one local endpoint.
 
 ---
 
@@ -160,7 +160,10 @@ flowchart LR
 ### Option A: Build & Run on 2× AMD RX 6900 XT (ROCm HIP)
 
 ```bash
-# Configure and build for RDNA2 (gfx1030)
+# 1. Build the symbol-prefixed CPU ggml helper library (one-time, fetches pinned ggml via tools/get-ggml.sh)
+./tools/build-ggml-cpu.sh
+
+# 2. Configure and build for RDNA2 (gfx1030)
 # ROCM_PATH / -DCMAKE_HIP_FLAGS prevent Clang from mis-detecting /opt/rocm/lib/lib on Arch/ROCm 7.2+
 ROCM_PATH=/opt/rocm HIP_PATH=/opt/rocm PATH="/opt/rocm/bin:$PATH" \
 cmake -S . -B build-chinook-hip \
@@ -171,7 +174,7 @@ cmake -S . -B build-chinook-hip \
   -DCMAKE_HIP_FLAGS="--rocm-path=/opt/rocm -L/opt/rocm/lib" \
   -DLLAMA_BUILD_UI=OFF \
   -DLLAMA_USE_PREBUILT_UI=OFF \
-  -DFNFL_GGML_DIR=/path/to/prefixed-fnflggml
+  -DFNFL_GGML_DIR="$(pwd)/build-fnflggml"
 
 cmake --build build-chinook-hip --target llama-server fnfl-adaptive-test fnfl-safety -j "$(nproc)"
 ./build-chinook-hip/bin/fnfl-adaptive-test
@@ -189,11 +192,10 @@ HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0 \
   -md /path/to/mtp-gemma-4-26B-A4B-it-Q8_0.gguf \
   -np 1 -c 32768 --fnfl-spec-d 4 --host 127.0.0.1 --port 8080
 
-# Launch Qwen3.8-27B with bundled MTP (auto-dispatched by the same binary)
+# Launch Qwen3.8-27B with bundled MTP (auto-dispatched; auto-uses bundled draft subset in models/)
 HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0 \
   ./build-chinook-hip/bin/llama-server \
   -m /path/to/Qwen3.8-27B-UD-Q5_K_XL.gguf \
-  --fnfl-draft-subset models/draft-vocab-qwen3.8-flash-next.txt \
   -np 1 -c 32768 --fnfl-spec-d 3 --host 127.0.0.1 --port 8080
 ```
 
@@ -207,15 +209,17 @@ Useful overrides for `chinook-hip-run.sh`:
 ### Option B: Build & Run on 2× NVIDIA Tesla V100 (CUDA 12.x)
 
 ```bash
-# Fetch pinned ggml subtree if not already present
-./tools/get-ggml.sh
+# 1. Build the symbol-prefixed CPU ggml helper library (one-time)
+./tools/build-ggml-cpu.sh
 
+# 2. Configure and build for Volta (sm_70)
 cmake -S . -B build-fnfl-dev -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DFNFL_HIP=OFF \
   -DCMAKE_CUDA_ARCHITECTURES=70 \
   -DLLAMA_BUILD_UI=OFF \
-  -DLLAMA_USE_PREBUILT_UI=OFF
+  -DLLAMA_USE_PREBUILT_UI=OFF \
+  -DFNFL_GGML_DIR="$(pwd)/build-fnflggml"
 
 ninja -C build-fnfl-dev -j "$(nproc)" llama-server fnfl-safety fnfl-adaptive-test
 ./build-fnfl-dev/bin/fnfl-safety state-blob-test

@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 
 static_assert(sizeof(fnfl_step_result::tokens) / sizeof(int32_t) == fn::runtime::max_step_tokens,
@@ -41,8 +42,32 @@ static_assert(sizeof(fnfl_step_result::think_extra) == sizeof(fnfl_step_result::
 
 namespace {
 
-// the draft subset when the server names none (DR1 Stage C's)
+// the draft subset when the server names none: prefer the bundled repo file (CWD or relative to the binary),
+// then fall back to the historical DR1 Stage C path
+constexpr const char * bundled_subset = "models/draft-vocab-qwen3.8-flash-next.txt";
 constexpr const char * default_subset = "~/src/flashnext/work/DR1/stageC/subset/draft-subset.ids";
+
+std::string resolve_default_subset(bool allow_empty) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path rel(bundled_subset);
+    if (fs::is_regular_file(rel, ec)) {
+        return fs::weakly_canonical(rel, ec).string();
+    }
+    // Check relative to the llama-server binary (e.g., build-chinook-hip/bin/llama-server -> ../../models/...)
+    const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec && !exe.empty()) {
+        fs::path dir = exe.parent_path();
+        for (int up = 0; up < 4 && !dir.empty(); ++up) {
+            const fs::path cand = dir / rel;
+            if (fs::is_regular_file(cand, ec)) {
+                return cand.string();
+            }
+            dir = dir.parent_path();
+        }
+    }
+    return allow_empty ? std::string() : std::string(default_subset);
+}
 
 } // namespace
 
@@ -351,9 +376,15 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
         return nullptr;
     }
     if (g.arch == "qwen35") {
+        fnfl_load_params q35_params = params;
+        if (q35_params.config.draft_subset == "none") {
+            q35_params.config.draft_subset.clear();
+        } else if (q35_params.config.draft_subset.empty()) {
+            q35_params.config.draft_subset = resolve_default_subset(/*allow_empty=*/true);
+        }
         auto * eng = new fnfl_engine();
         eng->q35 = std::make_unique<fn::qwen35::engine>();
-        if (!eng->q35->load(params, meta, err)) {
+        if (!eng->q35->load(q35_params, meta, err)) {
             delete eng;
             return nullptr;
         }
@@ -469,7 +500,9 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     c.dflash2_retrieve  = params.config.dflash2_retrieve;
     c.hybrid            = params.config.hybrid;
     c.small_read_rows = params.config.small_read_rows;  // MUP1
-    c.draft.subset = params.config.draft_subset.empty() ? default_subset : params.config.draft_subset;
+    c.draft.subset = params.config.draft_subset.empty()
+                         ? resolve_default_subset(/*allow_empty=*/false)
+                         : params.config.draft_subset;
     c.eog = params.eog_ids;
     for (const int32_t id : params.config.test_eog) {
         if (std::find(c.eog.begin(), c.eog.end(), id) == c.eog.end()) {
