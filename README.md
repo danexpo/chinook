@@ -42,6 +42,8 @@ Measured on 2× RX 6900 XT 16GB PCIe (`gfx1030`, ROCm 7.2.4, `HSA_ENABLE_SDMA=0 
 | **256-tok Code Refactor / Edit** | ~81.0 t/s | 213.0 t/s | **238.0 t/s** | **2.94×** *(+12% vs port v1)* |
 | **Long Context Decode (44.6K ctx)** | ~70.0 t/s *(40K)* | — | **145.0 t/s** | **2.07×** |
 | **4-Way Concurrent (`-np 4 -c 32768`)** | — | — | **146–181 t/s / slot** | Live 2 MiB VMM reclaim |
+| **Evicted 3.7K Conv TTFT (`--fnfl-pc-evict-only`)** | — | — | **201.3 ms** *(29.2 ms RAM adopt)* | **9.8×** vs cold *(100% exact)* |
+| **CPU Vision (`--mmproj mmproj-BF16.gguf`)** | — | — | **0 GiB VRAM** *(~1.1 GiB host RAM)* | `148.7 t/s` post-encode |
 | **20K-Token Prefill** | 2,380 t/s | 376.6 t/s | **1,884.3 t/s** | **5.00×** vs port v1 *(10.74 s)* |
 
 - **100% VRAM-resident:** ~21.7 GiB weights (~11 GiB/card), zero host-RAM engram offloading; remaining ~5 GiB/card supports `-np 2` / `-np 4` at `-c 32768` (pooled 2 MiB ROCm VMM KV pages) or up to `-c 49152` single-slot.
@@ -100,24 +102,32 @@ flowchart LR
 
 ```bash
 # Configure and build for RDNA2 (gfx1030)
-cmake -S . -B build-fnfl-hip \
+# ROCM_PATH / -DCMAKE_HIP_FLAGS prevent Clang from mis-detecting /opt/rocm/lib/lib on Arch/ROCm 7.2+
+ROCM_PATH=/opt/rocm HIP_PATH=/opt/rocm PATH="/opt/rocm/bin:$PATH" \
+cmake -S . -B build-chinook-hip \
   -DCMAKE_BUILD_TYPE=Release \
   -DFNFL_HIP=ON \
   -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
+  -DCMAKE_HIP_FLAGS="--rocm-path=/opt/rocm -L/opt/rocm/lib" \
   -DLLAMA_BUILD_UI=OFF \
   -DLLAMA_USE_PREBUILT_UI=OFF \
   -DFNFL_GGML_DIR=/path/to/prefixed-fnflggml
 
-cmake --build build-fnfl-hip --target llama-server fnfl-adaptive-test -j "$(nproc)"
-./build-fnfl-hip/bin/fnfl-adaptive-test
+cmake --build build-chinook-hip --target llama-server fnfl-adaptive-test fnfl-safety -j "$(nproc)"
+./build-chinook-hip/bin/fnfl-adaptive-test
+./build-chinook-hip/bin/fnfl-safety state-blob-test
 
-# Launch (includes mandatory HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0)
-MODEL_PATH=/path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf ./chinook-hip-run.sh
+# Launch (includes mandatory HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0 and --fnfl-pc-evict-only)
+MODEL_PATH=/path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+CHINOOK_MMPROJ=/path/to/mmproj-BF16.gguf \
+  ./chinook-hip-run.sh
 ```
 
 Useful overrides for `chinook-hip-run.sh`:
 - `CHINOOK_HOST` / `CHINOOK_PORT` (default `127.0.0.1` / `8080`)
 - `CHINOOK_PARALLEL` / `CHINOOK_CTX` (default `2` slots / `32768`; `-np 4 -c 32768` and `-np 1 -c 49152` also verified)
+- `CHINOOK_MMPROJ` / `CHINOOK_VISION_THREADS` (optional; requires **`mmproj-BF16.gguf`**, runs 100% on host CPU with 0 GiB VRAM)
+- `CHINOOK_PC` / `CHINOOK_CACHE_RAM` / `CHINOOK_PC_MIN_TOKENS` (default `evict` / `8192` MiB / `1024` tokens; set `CHINOOK_PC=off` to disable)
 - `CHINOOK_SPEC_D` / `CHINOOK_ADAPTIVE_D` / `CHINOOK_MTP_TAU` / `CHINOOK_LOOKUP` (default `4` / `1` / `ev` / `6`)
 
 ### Option B: Build & Run on 2× NVIDIA Tesla V100 (CUDA 12.x)
