@@ -37,6 +37,9 @@ static_assert(k_max_verify <= static_cast<int32_t>(sizeof(fnfl_step_result{}.thi
               k_max_verify <= static_cast<int32_t>(sizeof(fnfl_step_result{}.think_extra) / sizeof(int32_t)) &&
               k_max_verify <= 32, "k_max_verify exceeds fnfl_step_result think arrays / think_forced bits");
 
+static_assert(k_dflash2_spec_d >= 1 && k_dflash2_spec_d <= k_max_verify - 1,
+              "the default DFlash2 draft depth must fit one verify batch");
+
 // Default minimum n-gram copy length (draft tokens) that takes a verify wider than spec_d
 constexpr int32_t k_lookup_burst_min_default = 6;
 
@@ -201,6 +204,56 @@ int32_t sample_from_logits(const float * logits, int32_t V, const fnfl_sampling 
         if (u <= 0.0f) return e.id;
     }
     return cand.back().id;
+}
+
+// ---- Host-RAM state blob (fnfl_state_bytes / dump / adopt) ----
+// Layout: blob_header, then one equal-sized section per card c = 0..n_cards-1:
+//   for each FullAttn layer i (attn_idx order): K rows [0, pos), V rows [0, pos)   (FP16 [n_kv_card][head_dim] a row)
+//   MTP (has_mtp only): K rows [0, mtp_pos), V rows [0, mtp_pos), then h_nextn row 0 (F32 [n_embd])
+//   gdn_state (F32 [n_gdn][v_head_card][d_state][d_state]), gdn_conv (F32 [n_gdn][d_conv - 1][conv_ch])
+constexpr uint32_t k_blob_magic   = static_cast<uint32_t>('Q') | (static_cast<uint32_t>('3') << 8) |
+                                    (static_cast<uint32_t>('5') << 16) | (static_cast<uint32_t>('S') << 24);
+constexpr uint32_t k_blob_version = 1;
+
+struct blob_header {
+    uint32_t magic       = k_blob_magic;
+    uint32_t version     = k_blob_version;
+    // model / launch fingerprint
+    int32_t  n_layer     = 0;
+    int32_t  n_embd      = 0;
+    int32_t  n_cards     = 0;
+    int32_t  n_full      = 0;
+    int32_t  n_gdn       = 0;
+    int32_t  has_mtp     = 0;
+    int32_t  has_dflash2 = 0;
+    int32_t  n_kv_card   = 0;
+    int32_t  head_dim    = 0;
+    int32_t  v_head_card = 0;
+    int32_t  d_state     = 0;
+    int32_t  conv_ch     = 0;
+    int32_t  d_conv      = 0;
+    // the slot's state
+    int32_t  pos         = 0;
+    int32_t  mtp_pos     = 0;
+    int32_t  pending     = -1; // informational: adopt always resumes with pending = -1 (the next prefill samples)
+    int32_t  n_tokens    = 0;  // == pos
+    int32_t  reserved    = 0;  // keeps the header free of padding (deterministic blob bytes)
+    uint64_t tok_hash    = 0;  // FNV-1a 64 of tokens [0, pos)
+    int64_t  bytes       = 0;  // the whole blob, header included
+};
+static_assert(sizeof(blob_header) == 96, "blob_header must have no padding");
+
+uint64_t token_hash(const int32_t * t, int64_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (int64_t i = 0; i < n; ++i) {
+        uint32_t v = static_cast<uint32_t>(t[i]);
+        for (int b = 0; b < 4; ++b) {
+            h ^= static_cast<uint64_t>(v & 0xffu);
+            h *= 1099511628211ull;
+            v >>= 8;
+        }
+    }
+    return h;
 }
 
 } // namespace
@@ -1068,6 +1121,113 @@ struct engine::impl {
         reset_gpu_state();
         tokens.clear();
     }
+
+    // ---- State blob helpers ----
+    blob_header blob_fingerprint() const {
+        blob_header h;
+        h.n_layer     = hp.n_layer;
+        h.n_embd      = hp.n_embd;
+        h.n_cards     = n_cards;
+        h.n_full      = hp.n_full_layers();
+        h.n_gdn       = hp.n_gdn_layers();
+        h.has_mtp     = use_mtp ? 1 : 0;
+        h.has_dflash2 = df2 != nullptr ? 1 : 0; // configured, not use_df2 (a runtime error may turn drafting off)
+        h.n_kv_card   = hp.n_head_kv / n_cards;
+        h.head_dim    = hp.head_dim;
+        h.v_head_card = hp.ssm_dt_rank / n_cards;
+        h.d_state     = hp.ssm_d_state;
+        h.conv_ch     = (2 * (hp.ssm_n_group / n_cards) + h.v_head_card) * hp.ssm_d_state;
+        h.d_conv      = hp.ssm_d_conv;
+        return h;
+    }
+
+    static bool same_model(const blob_header & a, const blob_header & b) {
+        return a.n_layer == b.n_layer && a.n_embd == b.n_embd && a.n_cards == b.n_cards && a.n_full == b.n_full &&
+               a.n_gdn == b.n_gdn && a.has_mtp == b.has_mtp && a.has_dflash2 == b.has_dflash2 &&
+               a.n_kv_card == b.n_kv_card && a.head_dim == b.head_dim && a.v_head_card == b.v_head_card &&
+               a.d_state == b.d_state && a.conv_ch == b.conv_ch && a.d_conv == b.d_conv;
+    }
+
+    size_t blob_kv_row_bytes() const {
+        return static_cast<size_t>(hp.n_head_kv / n_cards) * hp.head_dim * sizeof(uint16_t);
+    }
+    size_t blob_gdn_s_bytes() const {
+        return static_cast<size_t>(hp.n_gdn_layers()) * (hp.ssm_dt_rank / n_cards) * hp.ssm_d_state *
+               hp.ssm_d_state * sizeof(float);
+    }
+    size_t blob_gdn_c_bytes() const {
+        const int32_t conv_ch = (2 * (hp.ssm_n_group / n_cards) + hp.ssm_dt_rank / n_cards) * hp.ssm_d_state;
+        return static_cast<size_t>(hp.n_gdn_layers()) * (hp.ssm_d_conv - 1) * conv_ch * sizeof(float);
+    }
+    // one card's section at (at_pos, at_mtp)
+    size_t blob_card_bytes(int32_t at_pos, int32_t at_mtp) const {
+        const size_t kv = blob_kv_row_bytes();
+        size_t n = 2 * static_cast<size_t>(hp.n_full_layers()) * static_cast<size_t>(at_pos) * kv +
+                   blob_gdn_s_bytes() + blob_gdn_c_bytes();
+        if (use_mtp) {
+            n += 2 * static_cast<size_t>(at_mtp) * kv + static_cast<size_t>(hp.n_embd) * sizeof(float);
+        }
+        return n;
+    }
+    int64_t blob_bytes(int32_t at_pos, int32_t at_mtp) const {
+        return static_cast<int64_t>(sizeof(blob_header) +
+                                    static_cast<size_t>(n_cards) * blob_card_bytes(at_pos, at_mtp));
+    }
+    // the MTP KV rows the slot's state carries (0 without the bundled MTP)
+    int32_t blob_mtp_rows() const { return use_mtp ? std::max(0, std::min(mtp_pos, pos)) : 0; }
+
+    // Copies every card's section between the device state and blob + sizeof(blob_header), the cards in parallel
+    // (each on its own stream, synchronized before and after). to_host: dump; else adopt.
+    bool blob_copy(uint8_t * blob, int32_t at_pos, int32_t at_mtp, bool to_host, std::string & err) {
+        const size_t kv_row    = blob_kv_row_bytes();
+        const size_t kv_stride = static_cast<size_t>(n_ctx) * kv_row; // one KV layer, bytes
+        const size_t card      = blob_card_bytes(at_pos, at_mtp);
+        const size_t s_bytes   = blob_gdn_s_bytes();
+        const size_t c_bytes   = blob_gdn_c_bytes();
+        const int32_t n_full   = hp.n_full_layers();
+        std::atomic<bool> ok{true};
+        pool.run([&](int32_t c) {
+            card_ctx &   cc = cards[c];
+            cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
+            (void)cudaSetDevice(cc.device);
+            bool     good = cudaStreamSynchronize(st) == cudaSuccess;
+            uint8_t *     h = blob + sizeof(blob_header) + static_cast<size_t>(c) * card;
+            auto xfer = [&](void * dev, size_t n) {
+                if (!good || n == 0) return;
+                good = (to_host ? cudaMemcpyAsync(h, dev, n, cudaMemcpyDeviceToHost, st)
+                                : cudaMemcpyAsync(dev, h, n, cudaMemcpyHostToDevice, st)) == cudaSuccess;
+                h += n;
+            };
+            auto * kb = reinterpret_cast<uint8_t *>(cc.k_cache);
+            auto * vb = reinterpret_cast<uint8_t *>(cc.v_cache);
+            for (int32_t i = 0; i < n_full; ++i) {
+                xfer(kb + static_cast<size_t>(i) * kv_stride, static_cast<size_t>(at_pos) * kv_row);
+                xfer(vb + static_cast<size_t>(i) * kv_stride, static_cast<size_t>(at_pos) * kv_row);
+            }
+            if (use_mtp) {
+                const int32_t mi = cc.mtp.block.attn_idx;
+                if (mi < n_full) {
+                    good = false;
+                } else {
+                    xfer(kb + static_cast<size_t>(mi) * kv_stride, static_cast<size_t>(at_mtp) * kv_row);
+                    xfer(vb + static_cast<size_t>(mi) * kv_stride, static_cast<size_t>(at_mtp) * kv_row);
+                    xfer(cc.h_nextn, static_cast<size_t>(hp.n_embd) * sizeof(float));
+                }
+            }
+            xfer(cc.gdn_state, s_bytes);
+            xfer(cc.gdn_conv, c_bytes);
+            if (cudaStreamSynchronize(st) != cudaSuccess) good = false;
+            if (!good) {
+                (void)cudaGetLastError();
+                ok.store(false);
+            }
+        });
+        if (!ok.load()) {
+            err = to_host ? "qwen35: state dump: a device copy failed" : "qwen35: state adopt: a device copy failed";
+            return false;
+        }
+        return true;
+    }
 };
 
 // ---- Public engine methods ----
@@ -1111,7 +1271,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         // honored within 1..7 (and later within the drafter's block_size - 1)
         p_->spec_d = params.config.spec_d_explicit
                          ? std::max(1, std::min(k_max_verify - 1, params.config.spec_d))
-                         : k_max_verify - 1;
+                         : k_dflash2_spec_d;
     } else {
         p_->spec_d = std::max(1, std::min(k_max_b - 1, params.config.spec_d));
     }
@@ -1196,7 +1356,12 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         P.df2_tau      = params.config.dflash2_tau > 0.0f ? params.config.dflash2_tau : 0.0f;
         P.df2_selector = !(std::getenv("CHINOOK_DFLASH2_SELECTOR") != nullptr &&
                            !env_flag("CHINOOK_DFLASH2_SELECTOR"));
-        P.df2_subset   = env_flag("CHINOOK_DFLASH2_SUBSET");
+        // Drafts project through the draft subset lm_head whenever a subset is loaded (the default bundled one
+        // included): faster on both backends with exact greedy parity; CHINOOK_DFLASH2_SUBSET=0 projects through
+        // the full lm_head, =1 asks for the subset explicitly
+        const char * sub_env = std::getenv("CHINOOK_DFLASH2_SUBSET");
+        P.df2_subset         = (sub_env != nullptr && *sub_env != '\0') ? env_flag("CHINOOK_DFLASH2_SUBSET")
+                                                                        : P.cards[0].draft_subset_n > 0;
         if (P.df2_subset) {
             for (int32_t c = 0; c < n_cards; ++c) {
                 card_ctx & cc = P.cards[c];
@@ -1755,8 +1920,103 @@ fnfl_status engine::release_slot(int32_t slot) {
     return FNFL_OK;
 }
 
+int32_t engine::held(int32_t slot) const { return slot == 0 ? p_->pos : 0; }
+
 std::string engine::last_error() const { return p_->last_err; }
 bool engine::resident_tp() const { return p_->n_cards == 2; }
+
+int64_t engine::state_size(int32_t slot, std::string & err) const {
+    const impl & p = *p_;
+    if (slot != 0) {
+        err = "qwen35: only slot 0";
+        return -1;
+    }
+    if (p.pos <= 0 || p.rj.active || static_cast<int64_t>(p.tokens.size()) < p.pos) {
+        err = "qwen35: the slot holds no state";
+        return -1;
+    }
+    return p.blob_bytes(p.pos, p.blob_mtp_rows());
+}
+
+fnfl_status engine::state_dump(int32_t slot, void * dst, int64_t bytes, std::string & err) {
+    impl & p = *p_;
+    if (slot != 0 || dst == nullptr || p.pos <= 0 || p.rj.active ||
+        static_cast<int64_t>(p.tokens.size()) < p.pos) {
+        err = "qwen35: state dump: no such slot, buffer or state";
+        return FNFL_BAD_REQUEST;
+    }
+    const int32_t at_mtp = p.blob_mtp_rows();
+    const int64_t need   = p.blob_bytes(p.pos, at_mtp);
+    if (bytes < need) {
+        err = "qwen35: state dump: the buffer is smaller than the state";
+        return FNFL_BAD_REQUEST;
+    }
+    blob_header h = p.blob_fingerprint();
+    h.pos         = p.pos;
+    h.mtp_pos     = at_mtp;
+    h.pending     = p.pending;
+    h.n_tokens    = p.pos;
+    h.tok_hash    = token_hash(p.tokens.data(), p.pos);
+    h.bytes       = need;
+    auto * out    = static_cast<uint8_t *>(dst);
+    std::memcpy(out, &h, sizeof(h));
+    return p.blob_copy(out, p.pos, at_mtp, /*to_host=*/true, err) ? FNFL_OK : FNFL_ERROR;
+}
+
+fnfl_status engine::state_adopt(int32_t slot, const void * src, int64_t bytes, const int32_t * pfx, int64_t n_pfx,
+                                std::string & err) {
+    impl & p = *p_;
+    if (slot != 0 || src == nullptr || pfx == nullptr || bytes < static_cast<int64_t>(sizeof(blob_header))) {
+        err = "qwen35: state adopt: no such slot, blob or prefix";
+        return FNFL_BAD_REQUEST;
+    }
+    if (p.rj.active) {
+        err = "qwen35: state adopt: a read is in progress";
+        return FNFL_BAD_REQUEST;
+    }
+    blob_header h;
+    std::memcpy(&h, src, sizeof(h));
+    if (h.magic != k_blob_magic || h.version != k_blob_version || !impl::same_model(h, p.blob_fingerprint())) {
+        err = "qwen35: state adopt: the blob is not this engine's state (model, cards or drafter differ)";
+        return FNFL_BAD_REQUEST;
+    }
+    if (h.pos <= 0 || h.pos >= p.n_ctx || h.n_tokens != h.pos || static_cast<int64_t>(h.pos) != n_pfx ||
+        h.mtp_pos < 0 || h.mtp_pos > h.pos || (h.has_mtp == 0 && h.mtp_pos != 0) ||
+        token_hash(pfx, n_pfx) != h.tok_hash) {
+        err = "qwen35: state adopt: the blob is not the state of these tokens";
+        return FNFL_BAD_REQUEST;
+    }
+    if (h.bytes != bytes || p.blob_bytes(h.pos, h.mtp_pos) != bytes) {
+        err = "qwen35: state adopt: the blob's size does not match its header";
+        return FNFL_BAD_REQUEST;
+    }
+    // Every row a later step reads is overwritten here (KV rows >= pos are written before they are attended, the
+    // GDN states and conv windows are whole); a failed copy leaves a mixed state, so the slot is reset
+    if (!p.blob_copy(const_cast<uint8_t *>(static_cast<const uint8_t *>(src)), h.pos, h.mtp_pos,
+                     /*to_host=*/false, err)) {
+        p.reset_state();
+        return FNFL_ERROR;
+    }
+    if (p.df2 != nullptr) {
+        // DFlash2's sliding-window ring is not in the blob: it restarts empty (its ring is position-tagged, so the
+        // next prefill's suffix rows land at their own positions); drafts are proposals the target verifies
+        std::string derr;
+        if (!p.df2->reset_slot(0, p.cards[0].stream, derr) ||
+            cudaStreamSynchronize(static_cast<cudaStream_t>(p.cards[0].stream)) != cudaSuccess) {
+            p.reset_state();
+            err = "qwen35: state adopt: dflash2 reset: " + derr;
+            return FNFL_ERROR;
+        }
+    }
+    p.tokens.assign(pfx, pfx + n_pfx);
+    p.pos       = h.pos;
+    p.mtp_pos   = h.mtp_pos;
+    p.pending   = -1;
+    p.bootstrap = false;
+    p.budget    = 0;
+    p.gen_count = 0;
+    return FNFL_OK;
+}
 
 fnfl_status engine::read_begin(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
                                int32_t * n_processed, std::string & err) {

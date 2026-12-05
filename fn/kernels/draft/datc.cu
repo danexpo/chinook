@@ -1,5 +1,7 @@
 #include "fn/kernels/act/act_warp.cuh"
 #include "fn/kernels/draft/draft.h"
+#include "fn/kernels/mma_sm61.cuh"
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/model/shapes.h"
 #include "fn/xchg/xchg.cuh"
 
@@ -178,7 +180,7 @@ struct prepare_lanes_args {
     prepare_args a[fn::xchg::max_lanes];
 };
 
-__global__ void __launch_bounds__(prep_threads) prepare_lanes_kernel(const __grid_constant__ prepare_lanes_args p) {
+__global__ void __launch_bounds__(prep_threads) prepare_lanes_kernel(const FNFL_GRID_CONSTANT prepare_lanes_args p) {
     prepare_block<false, true>(p.a[blockIdx.y], 0, nullptr);
 }
 
@@ -192,10 +194,14 @@ __device__ __noinline__ void mma_rc(float (&c)[8], uint2 a, uint2 b) {
 }
 #else
 __device__ __forceinline__ void mma_rc(float (&c)[8], uint2 a, uint2 b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    fnfl_sm61_mma884(c, a.x, a.y, b.x, b.y);  // Pascal: no tensor cores
+#else
     asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
         "{%0, %1, %2, %3, %4, %5, %6, %7};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
         : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
+#endif
 }
 #endif
 
@@ -206,10 +212,14 @@ __device__ __noinline__ void mma_rr(float (&c)[8], uint2 a, uint2 b) {
 }
 #else
 __device__ __forceinline__ void mma_rr(float (&c)[8], uint2 a, uint2 b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    fnfl_sm61_mma884_rr(c, a.x, a.y, b.x, b.y);  // Pascal: no tensor cores
+#else
     asm("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
         "{%0, %1, %2, %3, %4, %5, %6, %7};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
         : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
+#endif
 }
 #endif
 

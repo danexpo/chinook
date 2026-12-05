@@ -9,6 +9,7 @@
 #include "fn/kernels/experts/experts_dev.cuh"
 #include "fn/kernels/experts/experts_inst.h"
 #include "fn/kernels/experts/profiles.h"
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/xchg/xchg.cuh"
 
 #include <atomic>
@@ -1151,7 +1152,7 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel_u(gate_up_args a
 // its block i % 36 of 36 (the deal over 36 blocks), on that shard's arguments read in place from the parameter
 // (__grid_constant__: no copy); every other part is gate_up_kernel_u's body
 template <bool X, typename FAM, int B, int DEPTH>
-__global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel_u_pair(const __grid_constant__ gate_up_pair_args p) {
+__global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel_u_pair(const FNFL_GRID_CONSTANT gate_up_pair_args p) {
     constexpr int32_t NB = n_sm / 2;
     constexpr int32_t NGRID = n_sm;
     const int32_t shard = static_cast<int32_t>(blockIdx.x) / NB;
@@ -1164,7 +1165,7 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel_u_pair(const __g
 // k = i / NB as its block i % NB of NB (the deal over NB blocks, NB = NGRID / lanes), on that lane's arguments read in
 // place (__grid_constant__); every other part is gate_up_kernel_u's body. X false only (resident weights)
 template <typename FAM, int B, int DEPTH, int NB, int NGRID = n_sm>
-__global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel_u_lanes(const __grid_constant__ gate_up_lanes_args p) {
+__global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel_u_lanes(const FNFL_GRID_CONSTANT gate_up_lanes_args p) {
     constexpr bool X = false;
     const int32_t ln = static_cast<int32_t>(blockIdx.x) / NB;
     const gate_up_args & a = p.s[ln];

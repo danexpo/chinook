@@ -1,6 +1,7 @@
 #include "fn/kernels/qsa/qsa.h"
 #include "fn/kernels/qsa/imrope.cuh"
 #include "fn/kernels/qsa/qsa_prompt.h"
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/kernels/tc/tc_gemm.cuh"
 #include "fn/model/shapes.h"
 #include "fn/xchg/xchg.h"
@@ -225,7 +226,7 @@ struct update_lanes_kargs {
     const int32_t * rows[fn::xchg::max_lanes];
 };
 
-__global__ void __launch_bounds__(128) summary_update_lanes_kernel(const __grid_constant__ update_lanes_kargs p) {
+__global__ void __launch_bounds__(128) summary_update_lanes_kernel(const FNFL_GRID_CONSTANT update_lanes_kargs p) {
     update_warp<true>(p.a[blockIdx.y], p.rows[blockIdx.y]);
 }
 
@@ -434,7 +435,7 @@ struct score_lanes_kargs {
 
 template <int B, int D>
 __global__ void __launch_bounds__(score_threads<D>(), 1)
-score_lanes_kernel(const __grid_constant__ score_lanes_kargs p) {
+score_lanes_kernel(const FNFL_GRID_CONSTANT score_lanes_kargs p) {
     score_body<B, D, 0, true>(p.a[blockIdx.y]);
 }
 
@@ -945,7 +946,7 @@ struct select_lanes_kargs {
     select_kargs a[fn::xchg::max_lanes];
 };
 
-__global__ void __launch_bounds__(sel_threads, 1) select_lanes_kernel(const __grid_constant__ select_lanes_kargs p) {
+__global__ void __launch_bounds__(sel_threads, 1) select_lanes_kernel(const FNFL_GRID_CONSTANT select_lanes_kargs p) {
     extern __shared__ uint4 dyn[];
     sel_smem & s = *reinterpret_cast<sel_smem *>(dyn);
     const select_kargs & a = p.a[blockIdx.y];

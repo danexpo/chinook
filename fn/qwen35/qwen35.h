@@ -13,6 +13,10 @@
 
 namespace fn::qwen35 {
 
+// The draft depth a --fnfl-dflash2 launch runs at unless --fnfl-spec-d is explicit (B = 8 verify; the engine then
+// clamps it to the drafter's block_size - 1). The launch plan (CHINOOK_PLAN) reports the same number.
+constexpr int32_t k_dflash2_spec_d = 7;
+
 class engine {
 public:
     engine();
@@ -36,6 +40,9 @@ public:
 
     fnfl_status release_slot(int32_t slot);
 
+    // the tokens whose target KV / GDN state the slot holds (fnfl_slot_held)
+    int32_t held(int32_t slot) const;
+
     std::string last_error() const;
 
     bool resident_tp() const;
@@ -46,6 +53,15 @@ public:
     fnfl_read_status read_step(int32_t slot, int32_t n_groups);
     void read_cancel(int32_t slot);
     bool read_info(int32_t slot, fnfl_read_report & info) const;
+
+    // The prompt cache's host-RAM state blob (fnfl_state_bytes / dump / adopt): the slot's exact state at pos held
+    // tokens - per card the FullAttn KV rows [0, pos), every GDN recurrent state + conv window, and with the bundled
+    // MTP its KV rows [0, mtp_pos) + the paired target hidden row. Adopting restores it bit for bit (the DFlash2
+    // drafter's window restarts empty: drafts are only proposals, the target verifies every token).
+    int64_t     state_size(int32_t slot, std::string & err) const;
+    fnfl_status state_dump(int32_t slot, void * dst, int64_t bytes, std::string & err);
+    fnfl_status state_adopt(int32_t slot, const void * src, int64_t bytes, const int32_t * pfx, int64_t n_pfx,
+                            std::string & err);
 
     // Pool report
     bool pool(fnfl_pool_report & out) const;

@@ -1,5 +1,6 @@
 #include "fn/kernels/experts/experts_prompt.h"
 #include "fn/kernels/experts/experts_prompt_dev.cuh"
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/model/shapes.h"
 
 #include <cuda_fp16.h>
@@ -206,7 +207,7 @@ template <bool X, fmt F> __global__ void __launch_bounds__(nt_threads, 1) ep_gat
             }
         }
 #else
-        with_nt<RT>(nt, [&](auto ntc) {
+        with_nt<RT>(nt, [&](auto ntc) FNFL_SM61_INLINE {
             constexpr int32_t NT = decltype(ntc)::value;
             float acc[NT][8];
 #pragma unroll
@@ -510,7 +511,7 @@ template <bool X, fmt F> __global__ void __launch_bounds__(dn_threads, 1) ep_dow
             }
         }
 #else
-        with_nt<max_rt>(nt, [&](auto ntc) {
+        with_nt<max_rt>(nt, [&](auto ntc) FNFL_SM61_INLINE {
             constexpr int32_t NT = decltype(ntc)::value;
             float acc[NT][8];
             // step j of group g: the next step's weights (j + 1, or the next group's step 0) into the other slot
@@ -685,7 +686,7 @@ __global__ void __launch_bounds__(grp_threads, 1) ep_group_kernel(const int32_t 
             bad = 1;
             e = 0;
         }
-        const uint32_t mm = __match_any_sync(0xffffffffu, e);
+        const uint32_t mm = fnfl_match_any_sync(0xffffffffu, e);
         if (on && (mm & lt) == 0) {
             s.hist[w][e] = static_cast<uint16_t>(s.hist[w][e] + __popc(mm)); // off lanes match only each other
         }
@@ -763,7 +764,7 @@ __global__ void __launch_bounds__(grp_threads, 1) ep_group_kernel(const int32_t 
     for (int32_t p = p0; p < p1; p += 32) {
         const bool on = p + lane < p1;
         const int32_t e = on ? __ldg(ids + p + lane) : -1;
-        const uint32_t mm = __match_any_sync(0xffffffffu, e);
+        const uint32_t mm = fnfl_match_any_sync(0xffffffffu, e);
         if (on) {
             const int32_t at_ = s.off[e] + s.hist[w][e] + __popc(mm & lt);
             rt.sorted[at_] = p + lane;

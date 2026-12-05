@@ -10,6 +10,7 @@
 // Its publication is gate_up's launch end; the down launch that follows it on the stream reads it with plain loads.
 
 #include "fn/kernels/experts/experts.h"
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/model/shapes.h"
 
 #include <cuda_runtime.h>
@@ -69,8 +70,8 @@ template <int B, typename ID> __device__ __forceinline__ void build_meta_of(cons
     const bool bad0 = lane < n && (v0 < 0 || v0 >= n_ex_lim);
     const bool bad1 = lane + 32 < n && (v1 < 0 || v1 >= n_ex_lim);
     const uint32_t bad = __ballot_sync(full, bad0 || bad1);
-    const uint32_t mm0 = __match_any_sync(full, v0);
-    const uint32_t mm1 = __match_any_sync(full, v1);
+    const uint32_t mm0 = fnfl_match_any_sync(full, v0);
+    const uint32_t mm1 = fnfl_match_any_sync(full, v1);
     const bool first0 = lane < n && (mm0 & lt) == 0;
     bool first1 = lane + 32 < n && (mm1 & lt) == 0;
     int32_t cross = -1; // entry 32 + lane equals entry cross < 32

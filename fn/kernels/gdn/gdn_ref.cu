@@ -65,6 +65,8 @@ __device__ __forceinline__ float rsqrt_fast(float x) {
 __device__ __forceinline__ void fence_acq_rel_gpu() {
 #ifdef FNFL_HIP
     __threadfence();
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    __threadfence();  // Pascal: membar.gl (fence.acq_rel is sm_70+)
 #else
     asm volatile("fence.acq_rel.gpu;" ::: "memory");
 #endif

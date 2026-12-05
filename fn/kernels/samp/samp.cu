@@ -1,6 +1,7 @@
 #include "fn/kernels/samp/samp.h"
 
 #include "fn/kernels/samp/philox.h"
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/xchg/xchg.cuh"
 #include "fn/xchg/xchg.h"
 
@@ -1505,7 +1506,7 @@ __global__ void __launch_bounds__(n_thread) resolve_kernel(const kargs a) {
                 in = (key & mask) == prefix;
             }
             const uint32_t d = in ? static_cast<uint32_t>(key >> shift) & 255u : 256u + static_cast<uint32_t>(lane);
-            const uint32_t peers = __match_any_sync(0xffffffffu, d);
+            const uint32_t peers = fnfl_match_any_sync(0xffffffffu, d);
             uint64_t tot = 0ull;
             for (int32_t j = 0; j < 32; ++j) {
                 const uint64_t mj = __shfl_sync(0xffffffffu, in ? mass : 0ull, j);

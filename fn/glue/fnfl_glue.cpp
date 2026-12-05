@@ -486,6 +486,13 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
             why += " spec_d per arch/backend;";
         }
     }
+    // qwen35 + --fnfl-dflash2: the engine drafts a whole block (spec_d = fn::qwen35::k_dflash2_spec_d) unless
+    // --fnfl-spec-d is explicit, with or without the autoconfig; the plan reports the depth that runs
+    const bool spec_d_df2 = q35 && !c.dflash2_path.empty() && !c.spec_d_explicit;
+    if (spec_d_df2 && c.spec_d != fn::qwen35::k_dflash2_spec_d) {
+        c.spec_d = fn::qwen35::k_dflash2_spec_d;
+        why += " spec_d per dflash2 block;";
+    }
     const bool lookup_env = std::getenv("FNFL_LOOKUP") != nullptr;
     bool lookup_auto = false;
     if (auto_on && c.lookup < 0 && !lookup_env && (core || q35 || g4)) {
@@ -601,7 +608,8 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
                  "host_embd=%s md=%s%s mmproj=%s%s draft_subset=%s host_avail=%s autoconfig=%s\n",
                  n_dev, gpus.c_str(), g.arch.c_str(), g.format_name.c_str(), double(g.size) / 1073741824.0, engine,
                  c.single_card >= 0 ? (" card " + std::to_string(c.single_card)).c_str() : "", c.spec_d,
-                 c.spec_d_explicit ? "explicit" : auto_on ? "auto" : "default", lookup_txt.c_str(),
+                 c.spec_d_explicit ? "explicit" : spec_d_df2 ? "auto: dflash2" : auto_on ? "auto" : "default",
+                 lookup_txt.c_str(),
                  c.host_embd ? (embd_auto ? "on (auto)" : "on") : "off",
                  p.draft_path.empty() ? (g4 ? "none" : "bundled/none") : p.draft_path.c_str(), md_auto ? " (auto)" : "",
                  c.mmproj.empty() ? "none" : c.mmproj.c_str(), mmproj_auto ? " (auto, vision_host)" : "",
@@ -699,6 +707,27 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     if (!err.empty()) {
         return nullptr;
     }
+#ifndef FNFL_HIP
+    {
+        const int32_t check_devs[2] = {
+            params.config.single_card >= 0 ? params.config.single_card : 0,
+            params.config.single_card >= 0 ? params.config.single_card : 1,
+        };
+        const int32_t n_check = params.config.single_card >= 0 ? 1 : 2;
+        for (int32_t i = 0; i < n_check; ++i) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, check_devs[i]) == cudaSuccess && prop.major < 7) {
+                err = std::string("qwen4exp: device ") + std::to_string(check_devs[i]) + " (" + prop.name +
+                      ", sm_" + std::to_string(prop.major) + std::to_string(prop.minor) +
+                      ") has 48 KiB max shared memory per block and " + std::to_string(prop.multiProcessorCount) +
+                      " SMs; the Qwen4 persistent kernels currently require sm_70+ (>=64 KiB dynamic shared memory). "
+                      "On Pascal (sm_61), Chinook supports Qwen3.5/Qwen3.8 (qwen35 + DFlash2) and Gemma 4 (gemma4 + MTP).";
+                return nullptr;
+            }
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     meta = fnfl_model_meta();
     meta.arch = g.arch;
     meta.name = g.name;
@@ -1240,8 +1269,7 @@ uint32_t fnfl_think_utf8_entry(int32_t token, const char * bytes, size_t n) {
 // P1: the state blob for the server's prompt cache; the split pipe (TTTS1) does not carry blobs
 int64_t fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & err) {
     if (engine != nullptr && engine->q35 != nullptr) {
-        err = "qwen35: state blob not enabled";
-        return -1;
+        return engine->q35->state_size(slot, err);
     }
     if (engine != nullptr && engine->g4 != nullptr) {
         return engine->g4->state_size(slot, err);
@@ -1259,8 +1287,7 @@ int64_t fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & err) 
 
 fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int64_t bytes, std::string & err) {
     if (engine != nullptr && engine->q35 != nullptr) {
-        err = "qwen35: state blob not enabled";
-        return FNFL_NOT_BUILT;
+        return engine->q35->state_dump(slot, dst, bytes, err);
     }
     if (engine != nullptr && engine->g4 != nullptr) {
         return engine->g4->state_save(slot, dst, bytes, err);
@@ -1282,8 +1309,7 @@ fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int6
 fnfl_status fnfl_state_adopt(fnfl_engine * engine, int32_t slot, const void * src, int64_t bytes,
                              const int32_t * pfx, int64_t n_pfx, std::string & err) {
     if (engine != nullptr && engine->q35 != nullptr) {
-        err = "qwen35: state blob not enabled";
-        return FNFL_NOT_BUILT;
+        return engine->q35->state_adopt(slot, src, bytes, pfx, n_pfx, err);
     }
     if (engine != nullptr && engine->g4 != nullptr) {
         return engine->g4->state_load(slot, src, bytes, pfx, n_pfx, err);
@@ -1857,7 +1883,7 @@ fnfl_status fnfl_set_pos_offset(fnfl_engine * engine, int32_t slot, int32_t off)
 }
 
 int32_t fnfl_slot_held(const fnfl_engine * engine, int32_t slot) {
-    if (engine != nullptr && engine->q35 != nullptr) return 0;
+    if (engine != nullptr && engine->q35 != nullptr) return engine->q35->held(slot);
     if (engine != nullptr && engine->g4 != nullptr) return engine->g4->held(slot);
     return engine == nullptr ? 0 : static_cast<int32_t>(engine->rt.held(slot));
 }

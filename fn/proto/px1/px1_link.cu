@@ -1,3 +1,4 @@
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/proto/px1/px1_link.h"
 
 #include "fn/kernels/experts/experts.h"
@@ -111,7 +112,7 @@ __global__ void __launch_bounds__(32) gate_kernel(volatile uint32_t * arrive, co
             st[s_gate] = gtime();
             return;
         }
-        __nanosleep(100);
+        fnfl_nanosleep(100);
     }
     atomicOr(err, err_gate);
 }

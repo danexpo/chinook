@@ -1,6 +1,7 @@
 #include "fn/kernels/round/round.h"
 
 #include "fn/kernels/round/version.h"
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/xchg/xchg.h"
 
 #include <cuda_runtime.h>
@@ -25,6 +26,10 @@ __device__ __forceinline__ uint64_t globaltimer() {
 __device__ __forceinline__ uint64_t load_acquire_sys(const uint64_t * p) {
 #ifdef FNFL_HIP
     return __hip_atomic_load(const_cast<uint64_t *>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    const uint64_t v = *reinterpret_cast<const volatile uint64_t *>(p);  // Pascal: volatile load + system fence
+    __threadfence_system();
+    return v;
 #else
     uint64_t v = 0;
     asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
@@ -54,7 +59,7 @@ __global__ void __launch_bounds__(32) begin_kernel(const begin_args a) {
             late = true;
             break;
         }
-        __nanosleep(32);
+        fnfl_nanosleep(32);
     }
     const uint32_t * src = reinterpret_cast<const uint32_t *>(a.host_ring + r % ring);
     uint32_t * dst = reinterpret_cast<uint32_t *>(a.dev);

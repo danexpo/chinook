@@ -1,5 +1,6 @@
 #include "fn/kernels/act/act_warp.cuh"
 #include "fn/kernels/draft/draft.h"
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/model/shapes.h"
 #include "fn/xchg/xchg.cuh"
 
@@ -147,7 +148,7 @@ struct recv_lanes_args {
     const int32_t * rows[fn::xchg::max_lanes];
 };
 
-__global__ void __launch_bounds__(send_threads) send_lanes_kernel(const __grid_constant__ send_lanes_args p) {
+__global__ void __launch_bounds__(send_threads) send_lanes_kernel(const FNFL_GRID_CONSTANT send_lanes_args p) {
     const int32_t u = static_cast<int32_t>(blockIdx.y);
     const int32_t i = static_cast<int32_t>(blockIdx.x) / n_seg;
     if (i >= *p.rows[u]) {
@@ -156,7 +157,7 @@ __global__ void __launch_bounds__(send_threads) send_lanes_kernel(const __grid_c
     send_block(p.a[u], i, static_cast<int32_t>(blockIdx.x) % n_seg);
 }
 
-__global__ void __launch_bounds__(recv_threads) recv_lanes_kernel(const __grid_constant__ recv_lanes_args p) {
+__global__ void __launch_bounds__(recv_threads) recv_lanes_kernel(const FNFL_GRID_CONSTANT recv_lanes_args p) {
     const int32_t u = static_cast<int32_t>(blockIdx.y);
     if (static_cast<int32_t>(blockIdx.x) >= *p.rows[u]) {
         return;

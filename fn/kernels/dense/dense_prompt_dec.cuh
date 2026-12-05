@@ -7,6 +7,7 @@
 
 #include "fn/kernels/dense/dense_dec.cuh"
 #include "fn/kernels/dense/dense_prompt.h"
+#include "fn/kernels/mma_sm61.cuh"
 #include "fn/kernels/tc/tc_gemm.cuh"
 
 #include <cuda_fp16.h>
@@ -31,6 +32,8 @@ __device__ __forceinline__ uint32_t hsub2(uint32_t a, uint32_t b) {
 __device__ __forceinline__ void mma884(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
 #ifdef FNFL_HIP
     fnfl_hip_mma884(d, a0, a1, b0, b1);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    fnfl_sm61_mma884(d, a0, a1, b0, b1);  // Pascal: no tensor cores
 #else
     asm volatile(
         "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, "

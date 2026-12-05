@@ -3,6 +3,7 @@
 #include "fn/kernels/act/act_device.cuh"
 #include "fn/kernels/gdn/gdn_conv.cuh"
 #include "fn/kernels/round/version.h"
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/model/shapes.h"
 #include "fn/xchg/xchg.h"
 
@@ -62,6 +63,8 @@ __device__ __forceinline__ float rsqrt_fast(float x) {
 __device__ __forceinline__ void fence_acq_rel_gpu() {
 #ifdef FNFL_HIP
     __threadfence();
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    __threadfence();  // Pascal: membar.gl (fence.acq_rel is sm_70+)
 #else
     asm volatile("fence.acq_rel.gpu;" ::: "memory");
 #endif
@@ -371,7 +374,7 @@ struct core_lanes_kargs {
 };
 
 template <int32_t B>
-__global__ void __launch_bounds__(threads, 2) core_lanes_kernel(const __grid_constant__ core_lanes_kargs p) {
+__global__ void __launch_bounds__(threads, 2) core_lanes_kernel(const FNFL_GRID_CONSTANT core_lanes_kargs p) {
     core_body<B>(p.a[blockIdx.y]);
 }
 

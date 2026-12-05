@@ -91,7 +91,8 @@ const vmm_api & vmm() {
 
 bool cu_ok(CUresult r, const char * what, std::string & err) {
     if (r != CUDA_SUCCESS) {
-        err = std::string("KV pool: ") + what + ": CUresult " + std::to_string(static_cast<int32_t>(r));
+        err = std::string("KV pool: ") + what + ": CUresult " + std::to_string(static_cast<int32_t>(r)) +
+              " (hint: pass -np 1 to bypass CUDA VMM)";
         return false;
     }
     return true;

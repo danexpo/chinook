@@ -63,8 +63,8 @@ public:
     // tiny tap-landing + lm_head scratch buffers also live on `dev1` (Card 1; may equal dev0 in single-card mode).
     // Candidate selector codebooks stay in host RAM (~254 MiB BF16, 0 MiB GPU VRAM).
     // prompt_lanes: prefill tap staging lanes (2 = Qwen4 runtime's double-buffered reads; 1 = single-lane callers).
-    // Weight format: FP16 by default. Q8 (int8 rows + per-32 FP16 scales, ~half the VRAM) when CHINOOK_DFLASH2_Q8=1,
-    // or automatically when hidden_size >= 4096 and Card 0 has <= 17 GiB total VRAM (CHINOOK_DFLASH2_Q8=0 forbids it).
+    // Weight format: Q8 (int8 rows + per-32 FP16 scales, ~half the VRAM) by default when hidden_size >= 4096 (any card),
+    // FP16 otherwise (Qwen4's 2048-wide drafter). CHINOOK_DFLASH2_Q8=1 forces Q8, =0 / off / false / no forces FP16.
     bool init(const std::string & model_path, int32_t n_slots, int32_t dev0, bool tap_pre, std::string & err,
               int32_t dev1 = -1, int32_t retrieve_chunks = 0, int32_t prompt_lanes = 2);
     void destroy();

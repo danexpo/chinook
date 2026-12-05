@@ -6,6 +6,7 @@
 #include "fn/kernels/dense/iq3s.cuh"
 #include "fn/kernels/gdn/gdn_conv.cuh"
 #include "fn/kernels/round/version.h"
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/xchg/xchg.cuh"
 
 #include <cuda_fp16.h>
@@ -1050,20 +1051,20 @@ __device__ __forceinline__ void product_body(const launch_desc & L, const stage_
 }
 
 template <int B, bool W32>
-__global__ void __launch_bounds__(n_threads, 1) product_kernel(const __grid_constant__ launch_desc L) {
+__global__ void __launch_bounds__(n_threads, 1) product_kernel(const FNFL_GRID_CONSTANT launch_desc L) {
     product_body<B, W32>(L);
 }
 
 // TTTS6: the lone launch of UD-Q4_K_XL's joint draft step (product_args::q8): Q8_0 only, or Q8_0 and BF16
 template <int B, fset S>
-__global__ void __launch_bounds__(n_threads, 1) product_fs_kernel(const __grid_constant__ launch_desc L,
-                                                                  const __grid_constant__ stage_steps M) {
+__global__ void __launch_bounds__(n_threads, 1) product_fs_kernel(const FNFL_GRID_CONSTANT launch_desc L,
+                                                                  const FNFL_GRID_CONSTANT stage_steps M) {
     product_body<B, false, S>(L, &M);
 }
 
 // TTTS3: the lone launch of Q8_0F matrices (describe: those only, F32 epilogues), run_units' unit walk
 template <int B>
-__global__ void __launch_bounds__(n_threads, 1) product_q8f_kernel(const __grid_constant__ launch_desc L) {
+__global__ void __launch_bounds__(n_threads, 1) product_q8f_kernel(const FNFL_GRID_CONSTANT launch_desc L) {
     const int32_t gw = static_cast<int32_t>(threadIdx.x >> 5) * n_sm + static_cast<int32_t>(blockIdx.x);
     for (int32_t mi = 0; mi < L.n_mats; ++mi) {
         const mat_desc & md = L.mats[mi];
@@ -1080,7 +1081,7 @@ __global__ void __launch_bounds__(n_threads, 1) product_q8f_kernel(const __grid_
 // FMS2 (build item 2, the joint catch-up's eh_proj): the lone launch, whose blocks all return at once when
 // *gate <= at (a device word, read once a block, so every block takes the same branch)
 template <int B>
-__global__ void __launch_bounds__(n_threads, 1) product_gated_kernel(const __grid_constant__ launch_desc L,
+__global__ void __launch_bounds__(n_threads, 1) product_gated_kernel(const FNFL_GRID_CONSTANT launch_desc L,
                                                                      const int32_t * gate, int32_t at) {
     if (*gate <= at) {
         return;
@@ -1090,10 +1091,10 @@ __global__ void __launch_bounds__(n_threads, 1) product_gated_kernel(const __gri
 
 // TTTS6: the gated launch's Q8_0 instance (product_args::q8)
 template <int B, fset S>
-__global__ void __launch_bounds__(n_threads, 1) product_gated_fs_kernel(const __grid_constant__ launch_desc L,
+__global__ void __launch_bounds__(n_threads, 1) product_gated_fs_kernel(const FNFL_GRID_CONSTANT launch_desc L,
                                                                         const int32_t *                     gate,
                                                                         int32_t                             at,
-                                                                        const __grid_constant__ stage_steps M) {
+                                                                        const FNFL_GRID_CONSTANT stage_steps M) {
     if (*gate <= at) {
         return;
     }
@@ -2014,7 +2015,7 @@ __device__ __forceinline__ void run_q8f_joint(const joint_desc & J, const mat_de
 // TTTS3: the joint launch of Q8_0F matrices (product_joint: those only, F32 epilogues, no X-HMIX, router or peer),
 // run_units_joint's unit walk
 template <int U, int LR>
-__global__ void __launch_bounds__(n_threads, 1) joint_q8f_kernel(const __grid_constant__ joint_desc J) {
+__global__ void __launch_bounds__(n_threads, 1) joint_q8f_kernel(const FNFL_GRID_CONSTANT joint_desc J) {
     const launch_desc & L  = J.L;
     const int32_t       gw = static_cast<int32_t>(threadIdx.x >> 5) * n_sm + static_cast<int32_t>(blockIdx.x);
     for (int32_t mi = 0; mi < L.n_mats; ++mi) {
@@ -2179,14 +2180,14 @@ __device__ __forceinline__ void joint_body(const joint_desc & J, const stage_ste
 }
 
 template <int U, int LR, bool F16>
-__global__ void __launch_bounds__(n_threads, 1) joint_kernel(const __grid_constant__ joint_desc J) {
+__global__ void __launch_bounds__(n_threads, 1) joint_kernel(const FNFL_GRID_CONSTANT joint_desc J) {
     joint_body<U, LR, F16, fset::all>(J, nullptr);
 }
 
 // TTTS6: the joint launch of UD-Q4_K_XL's sites (product_args::q8): Q8_0 only, or Q8_0 and BF16
 template <int U, int LR, bool F16, fset S>
-__global__ void __launch_bounds__(n_threads, 1) joint_fs_kernel(const __grid_constant__ joint_desc  J,
-                                                                const __grid_constant__ stage_steps M) {
+__global__ void __launch_bounds__(n_threads, 1) joint_fs_kernel(const FNFL_GRID_CONSTANT joint_desc  J,
+                                                                const FNFL_GRID_CONSTANT stage_steps M) {
     joint_body<U, LR, F16, S>(J, &M);
 }
 
@@ -2219,7 +2220,7 @@ __device__ __forceinline__ uint32_t rtc_f16(uint32_t v) {
 
 // FMS13: U lanes of LR rows, packed as joint_kernel's (row b = LR u + i, memory row mrow(b))
 template <int U, int LR>
-__global__ void __launch_bounds__(n_threads, 1) router_tc_kernel(const __grid_constant__ joint_desc J) {
+__global__ void __launch_bounds__(n_threads, 1) router_tc_kernel(const FNFL_GRID_CONSTANT joint_desc J) {
     constexpr int32_t       R = LR * U, NT = (R + 7) / 8, steps = rtc_half / 32;
     const launch_desc & L = J.L;
     extern __shared__ uint4 smem4[];

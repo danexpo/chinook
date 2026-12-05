@@ -4,6 +4,7 @@
 #include "fn/kernels/experts/experts_dev.cuh"
 #include "fn/kernels/experts/experts_inst.h"
 #include "fn/kernels/experts/profiles.h"
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/xchg/xchg.cuh"
 #include "fn/xchg/xchg.h"
 
@@ -564,7 +565,7 @@ struct down_lanes_kargs {
 // ends each vb before the next one's items write the partials.
 template <fmt F, fmt FS, int B, int DEPTH, int NB, int NGRID = n_sm>
 __global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes(
-    const __grid_constant__ down_lanes_kargs p) {
+    const FNFL_GRID_CONSTANT down_lanes_kargs p) {
     constexpr int32_t NT = dn_codec<F>::threads;
     constexpr int32_t L = NGRID / NB;
     static_assert(L * NB == NGRID && L >= 2 && L <= max_lanes, "the lanes share the grid blocks evenly");

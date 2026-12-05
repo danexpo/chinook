@@ -1,6 +1,7 @@
 #include "fn/kernels/experts/experts_cache.h"
 
 #include "fn/kernels/experts/experts.h"
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/model/shapes.h"
 
 #include <cuda_runtime.h>
@@ -142,7 +143,7 @@ __global__ void __launch_bounds__(32, 1) wait_kernel(wait_args a) {
     const uint32_t target = a.need != nullptr ? *reinterpret_cast<const volatile uint32_t *>(a.need) : a.value;
     uint32_t ns = 32;
     while (static_cast<int32_t>(*reinterpret_cast<const volatile uint32_t *>(a.word) - target) < 0) {
-        __nanosleep(ns);
+        fnfl_nanosleep(ns);
         ns = ns < 256 ? ns * 2 : ns;
     }
     __threadfence();

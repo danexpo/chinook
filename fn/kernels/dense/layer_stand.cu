@@ -19,9 +19,15 @@ __global__ void __launch_bounds__(512) stand_kernel(const uint4 * p, int64_t n, 
                          : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                          : "l"(p + i));
         } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+            asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"  // Pascal: no L1 eviction hints
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(p + i));
+#else
             asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
                          : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                          : "l"(p + i));
+#endif
         }
         x ^= v.x ^ v.y ^ v.z ^ v.w;
     }

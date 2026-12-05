@@ -3,6 +3,7 @@
 #include "fn/kernels/act/act_warp.cuh"
 #include "fn/kernels/qsa/kv_q8.cuh"
 #include "fn/kernels/qsa/qsa.h"
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/model/shapes.h"
 #include "fn/xchg/xchg.h"
 
@@ -278,6 +279,9 @@ __device__ void acquire(const kargs & a) {
         for (;;) {
 #ifdef FNFL_HIP
             v = __hip_atomic_load(a.ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+            v = *reinterpret_cast<const volatile uint32_t *>(a.ready);  // Pascal: volatile load + device fence
+            __threadfence();
 #else
             asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(a.ready) : "memory");
 #endif
@@ -288,7 +292,7 @@ __device__ void acquire(const kargs & a) {
                 atomicOr(a.error, 1u);
                 break;
             }
-            __nanosleep(64);
+            fnfl_nanosleep(64);
         }
     }
     __syncthreads();
@@ -785,7 +789,7 @@ __device__ __forceinline__ bool refused(const kargs & a, const plan & p) {
 // Every lane at the same rows (the host checks). Index spaces, lane after lane: prepare tasks 13 B a lane over the
 // grid's warps, units over the CTAs (a lane at a refused depth has none), finish tasks rows x 96 a lane over the warps.
 template <bool Q8>
-__global__ void __launch_bounds__(threads, 2) attend_lanes_kernel(const __grid_constant__ lanes_kargs p) {
+__global__ void __launch_bounds__(threads, 2) attend_lanes_kernel(const FNFL_GRID_CONSTANT lanes_kargs p) {
     __shared__ smem_t sm;
     __shared__ plan pl[fn::xchg::max_lanes];
     __shared__ int32_t cu[fn::xchg::max_lanes + 1]; // units before lane k's

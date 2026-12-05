@@ -1,6 +1,7 @@
 #include "fn/kernels/hc/hc.h"
 
 #include "fn/kernels/act/act_device.cuh"
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/model/shapes.h"
 #include "fn/xchg/xchg.cuh"
 
@@ -1239,7 +1240,7 @@ struct up2_q8_lanes_args {
 };
 
 template <int B>
-__global__ void __launch_bounds__(n_thread, 1) hc_down_lanes_kernel(const __grid_constant__ down2_q8_lanes_args p) {
+__global__ void __launch_bounds__(n_thread, 1) hc_down_lanes_kernel(const FNFL_GRID_CONSTANT down2_q8_lanes_args p) {
     down_phase<B, shipped_depth_down, true, false, true, false, n_thread>(p.a[blockIdx.y], nullptr, blockIdx.x);
 }
 
@@ -1249,13 +1250,13 @@ template <int B> __global__ void __launch_bounds__(n_thread, 1) hc_down_mix_kern
 }
 
 template <int B>
-__global__ void __launch_bounds__(n_thread, 1) hc_down_mix_lanes_kernel(const __grid_constant__ down2_q8_lanes_args p) {
+__global__ void __launch_bounds__(n_thread, 1) hc_down_mix_lanes_kernel(const FNFL_GRID_CONSTANT down2_q8_lanes_args p) {
     down_phase<B, shipped_depth_down, true, false, true, false, n_thread, false, true>(p.a[blockIdx.y], nullptr,
                                                                                        blockIdx.x);
 }
 
 template <int B>
-__global__ void __launch_bounds__(n_thread, 1) hc_up2_lanes_kernel(const __grid_constant__ up2_q8_lanes_args p) {
+__global__ void __launch_bounds__(n_thread, 1) hc_up2_lanes_kernel(const FNFL_GRID_CONSTANT up2_q8_lanes_args p) {
     up2_body<B, 0, false, true>(p.a[blockIdx.y], static_cast<int32_t>(blockIdx.x));
 }
 
@@ -1264,12 +1265,12 @@ __global__ void __launch_bounds__(n_thread, 1) hc_up2_lanes_kernel(const __grid_
 // the hidden carry, slot state, so rows B .. 4 stay as the lone launch at B leaves them
 template <int B>
 __global__ void __launch_bounds__(n_thread, 1) hc_head_down_lanes_kernel(
-    const __grid_constant__ down2_q8_lanes_args p) {
+    const FNFL_GRID_CONSTANT down2_q8_lanes_args p) {
     down_phase<B, shipped_depth_down, true, true, true, false, n_thread>(p.a[blockIdx.y], nullptr, blockIdx.x);
 }
 
 template <int B>
-__global__ void __launch_bounds__(n_thread, 1) hc_head_up2_lanes_kernel(const __grid_constant__ up2_q8_lanes_args p) {
+__global__ void __launch_bounds__(n_thread, 1) hc_head_up2_lanes_kernel(const FNFL_GRID_CONSTANT up2_q8_lanes_args p) {
     up2_body<B, 0, true, true>(p.a[blockIdx.y], static_cast<int32_t>(blockIdx.x));
 }
 
@@ -2607,7 +2608,7 @@ template <int U, int LR, bool H, bool Q = false> __device__ __forceinline__ void
 }
 
 template <int U, int LR, bool H>
-__global__ void __launch_bounds__(n_thread_up, 1) hc_sub_joint_kernel(const __grid_constant__ sub_joint_params p,
+__global__ void __launch_bounds__(n_thread_up, 1) hc_sub_joint_kernel(const FNFL_GRID_CONSTANT sub_joint_params p,
                                                                       int32_t                                  mode) {
     if ((mode & 1) != 0) {
         down_wide<U, LR, H>(p);
@@ -2654,7 +2655,7 @@ __global__ void __launch_bounds__(n_thread_up, 1) hc_sub_joint_kernel(const __gr
 // TTTS4 item 3: hc_sub_joint_kernel on the target's Q8_0 weights (down the mixed layout, up up2_q8's), its own
 // instances, so the BF16 instances are unchanged
 template <int U, int LR>
-__global__ void __launch_bounds__(n_thread_up, 1) hc_sub_joint_q8_kernel(const __grid_constant__ sub_joint_params p,
+__global__ void __launch_bounds__(n_thread_up, 1) hc_sub_joint_q8_kernel(const FNFL_GRID_CONSTANT sub_joint_params p,
                                                                          int32_t mode) {
     if ((mode & 1) != 0) {
         down_wide<U, LR, false, true>(p);
@@ -2783,7 +2784,7 @@ template <int B, bool H> __device__ __forceinline__ void pair_common(const pair_
 // spills at B = 5): one task's weights and shared arrays at a time, and a block barrier between a block's two tasks
 // covers the first's last shared reads. No block leaves before either grid barrier (every poll is bounded).
 template <int B, bool H>
-__global__ void __launch_bounds__(n_thread_up, 1) hc_pair_kernel(const __grid_constant__ pair_params pp) {
+__global__ void __launch_bounds__(n_thread_up, 1) hc_pair_kernel(const FNFL_GRID_CONSTANT pair_params pp) {
     const int32_t b = blockIdx.x;
     // each task with its shard's arguments as constant-bank operands (a runtime-indexed shard would hold its pointers
     // in registers across the task and spill)

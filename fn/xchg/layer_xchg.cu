@@ -8,6 +8,7 @@
 // without fast math (fn/CMakeLists.txt); a NaN payload word is canonicalized, nothing else changes. Polls are
 // bounded (poll_budget) and report through the card's error word.
 
+#include "fn/kernels/sm61_compat.cuh"
 #include "fn/xchg/xchg.cuh"
 #include "fn/xchg/xchg.h"
 #include "fn/model/shapes.h"
@@ -236,7 +237,7 @@ struct select_recv_kargs {
     int32_t rows;
 };
 
-__global__ void __launch_bounds__(128) send_select_lanes_kernel(const __grid_constant__ select_send_kargs p) {
+__global__ void __launch_bounds__(128) send_select_lanes_kernel(const FNFL_GRID_CONSTANT select_send_kargs p) {
     const int32_t k = static_cast<int32_t>(blockIdx.y);
     send_select_body(p.rows, p.offsets[k], p.body[k], p.peer[k]);
 }
@@ -314,7 +315,7 @@ __global__ void __launch_bounds__(select_recv_threads) recv_select_kernel(int32_
 }
 
 __global__ void __launch_bounds__(select_recv_threads)
-recv_select_lanes_kernel(const __grid_constant__ select_recv_kargs p) {
+recv_select_lanes_kernel(const FNFL_GRID_CONSTANT select_recv_kargs p) {
     const int32_t k = static_cast<int32_t>(blockIdx.x);
     recv_select_body(p.rows, p.slot[k], p.offsets[k], p.body[k], p.err[k]);
 }

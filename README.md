@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/NVIDIA_CUDA-sm__70_Volta-5B6E84?style=flat-square&labelColor=171C25&logo=nvidia&logoColor=EDE7DA" alt="NVIDIA CUDA sm_70">
+  <img src="https://img.shields.io/badge/NVIDIA_CUDA-sm__70_Volta_%7C_sm__61_Pascal-5B6E84?style=flat-square&labelColor=171C25&logo=nvidia&logoColor=EDE7DA" alt="NVIDIA CUDA sm_70 and sm_61">
   <img src="https://img.shields.io/badge/AMD_ROCm_HIP-gfx1030_RDNA2-D95B32?style=flat-square&labelColor=171C25&logo=amd&logoColor=EDE7DA" alt="AMD ROCm HIP gfx1030">
   <img src="https://img.shields.io/badge/Models-Qwen4_%7C_Flash--Next_%7C_Qwen3.8--27B_%7C_Gemma_4-283140?style=flat-square&labelColor=171C25" alt="Supported Models">
   <img src="https://img.shields.io/badge/Parity-100%25_Greedy_Exact-283140?style=flat-square&labelColor=171C25" alt="100% Greedy Parity">
@@ -11,8 +11,8 @@
 </p>
 
 <p align="center">
-  <strong>Run Qwen4-35B-A3B (200–380 t/s), Gemma 4 26B-A4B (164–243 t/s), and Qwen3.8-27B (60–103 t/s) on used workhorse GPUs.</strong><br>
-  A drop-in <code>llama-server</code> replacement for standard GGUF models supporting single-GPU (<code>--fnfl-single-card</code>), dual-GPU tensor/expert parallelism, and multi-node split stages — pushing <strong>2.1–5.6× stock <code>llama.cpp</code></strong> on <strong>NVIDIA Tesla V100</strong> and <strong>AMD RX 6900 XT</strong> with <strong>100% lossless greedy parity</strong>.
+  <strong>Run Qwen4-35B-A3B (200–380 t/s), Gemma 4 26B-A4B (164–322 t/s), and Qwen3.8-27B (85–145 t/s) on used workhorse GPUs.</strong><br>
+  A drop-in <code>llama-server</code> replacement for standard GGUF models supporting zero-flag auto-configuration, single-GPU (<code>--fnfl-single-card</code>), dual-GPU tensor/expert parallelism, and multi-node split stages — pushing <strong>2.1–5.6× stock <code>llama.cpp</code></strong> on <strong>NVIDIA Tesla V100</strong> and <strong>AMD RX 6900 XT</strong> (plus experimental <strong>Tesla P40 <code>sm_61</code></strong> support for <code>qwen35</code> &amp; <code>gemma4</code>) with <strong>100% lossless greedy parity</strong>.
 </p>
 
 <p align="center">
@@ -31,9 +31,9 @@
 Older workhorse GPUs like used **Tesla V100 32GB** and **Radeon RX 6900 XT 16GB** cards still pack serious memory bandwidth, but stock inference engines leave most of it on the table on modern sparse MoE + hybrid-attention models. Chinook replaces the hot path end to end:
 
 - **Drop-in `llama-server` replacement:** Speaks the same OpenAI and Anthropic APIs with Jinja tool calling and multi-slot serving, auto-dispatching **Qwen4-35B-A3B**, **Gemma 4 26B-A4B (+ `-md` MTP)**, **Qwen3.8-27B / Qwen3.5**, and **Qwen3.8-Flash-Next Coder** straight from standard GGUF files with zero model conversion.
-- **2.1–5.6× lossless speedups on older workhorse silicon:** Hand-tuned CUDA and ROCm HIP kernels paired with built-in speculative decoding scale from single-card (`--fnfl-single-card`) to dual-GPU parallelism — hitting **286–380 t/s** on Qwen4-35B-A3B (**6,316 t/s** prefill), **164–194 t/s** on Gemma 4 26B-A4B, and **85–103 t/s** on dense Qwen3.8-27B on 2× Tesla V100, plus **200–243 t/s** on Gemma 4 26B-A4B, **204–238 t/s** on Qwen4-35B-A3B, and **60–66 t/s** on Qwen3.8-27B on 2× RX 6900 XT.
-- **Built for real multi-user & coding-agent workloads:** Simultaneous multi-slot serving with live 2 MiB VMM KV reclaim, instant host-RAM prompt restore (**~123 ms** on evicted 12K conversations with 0 ms/turn steady-state tax), and 0 GiB VRAM host-CPU vision (`mmproj-BF16.gguf`).
-- **One unified codebase across NVIDIA and AMD:** Over **97% shared** across NVIDIA Volta (`sm_70`) and AMD RDNA2 (`gfx1030`) — **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, and **Qwen3.8-27B** are all verified live on both 2× Tesla V100 (CUDA) and 2× RX 6900 XT (ROCm HIP) — and pairs naturally with [Tarmac](https://github.com/danexpo/tarmac) when pooling mixed NVIDIA, AMD, and Intel Arc machines behind one local endpoint.
+- **2.1–5.6× lossless speedups on older workhorse silicon:** Hand-tuned CUDA and ROCm HIP kernels paired with built-in speculative decoding (bundled MTP, 6-gram lookup, and native Q8 **DFlash2** block drafting) scale from single-card (`--fnfl-single-card`) to dual-GPU parallelism — hitting **286–380 t/s** on Qwen4-35B-A3B (**6,316 t/s** prefill), **164–277 t/s** on Gemma 4 26B-A4B, and **110–145 t/s** on dense Qwen3.8-27B on 2× Tesla V100, plus **200–322 t/s** on Gemma 4 26B-A4B, **204–238 t/s** on Qwen4-35B-A3B, and **85–110 t/s** on dense Qwen3.8-27B on 2× RX 6900 XT.
+- **Built for real multi-user & coding-agent workloads:** Simultaneous multi-slot serving with live 2 MiB VMM KV reclaim, instant host-RAM prompt restore (**11.9 ms** on 2.2K Qwen3.8-27B turns, **~123 ms** on evicted 12K Qwen4 conversations with 0 ms/turn steady-state tax), shared-prefix checkpoints & in-flight prefill coalescing, `/proc/meminfo` host-RAM admission, structured `context_over_budget` errors, and 0 GiB VRAM host-CPU vision (`mmproj-BF16.gguf`).
+- **One unified codebase across NVIDIA and AMD:** Over **97% shared** across NVIDIA Volta (`sm_70`), AMD RDNA2 (`gfx1030`), and Pascal (`sm_61` for `qwen35` & `gemma4`) — **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, and **Qwen3.8-27B** are all verified live on both 2× Tesla V100 (CUDA) and 2× RX 6900 XT (ROCm HIP) — and pairs naturally with [Tarmac](https://github.com/danexpo/tarmac) when pooling mixed NVIDIA, AMD, and Intel Arc machines behind one local endpoint.
 
 ---
 
@@ -87,17 +87,19 @@ Measured on 2× RX 6900 XT 16GB PCIe (`gfx1030`, ROCm 7.2.4, `HSA_ENABLE_SDMA=0 
 
 #### Qwen3.8-27B & Qwen3.5 Dense-Hybrid Family (`general.architecture = "qwen35"`, auto-dispatched)
 
-Dynamic-GGUF dense-hybrid engine (64L `D=5120`, `FFN=17408`, 48 GDN + 16 Full Attn + bundled `blk.64` MTP, supporting `Q4_0 / Q8_0 / Q4_K / Q5_K / Q6_K / IQ4_NL / IQ4_XS / BF16 / F32`) running 100% VRAM-resident on 2× RX 6900 XT (`10.07 GiB/card`, `4.31 / 4.63 GiB` free at `-c 32768`; also scales dynamically to smaller dense models like `Qwen3.5-9B` single-card):
+Dynamic-GGUF dense-hybrid engine (64L `D=5120`, `FFN=17408`, 48 GDN + 16 Full Attn + bundled `blk.64` MTP + native Q8 **DFlash2** `--fnfl-dflash2` block drafting, supporting `Q4_0 / Q8_0 / Q4_K / Q5_K / Q6_K / IQ4_NL / IQ4_XS / BF16 / F32`) running 100% VRAM-resident on 2× RX 6900 XT (`9.60 GiB/card` with auto `--fnfl-host-embd`, `2.50 / 5.00 GiB` free at `-c 32768` even with 1.84 GiB Q8 DFlash2 loaded on GPU0; also supports `--fnfl-pc` host-RAM state blobs & shared-prefix checkpoints — **11.9 ms** warm adopt on 2.2K tokens vs 11.3 s cold — and scales dynamically to smaller dense models like `Qwen3.5-9B` single-card):
 
-| Workload (2× RX 6900 XT, `UD-Q5_K_XL`) | Stock `llama.cpp` (ROCm) | **Chinook (`d=3` / `d=4`, bundled MTP)** | Speedup vs Stock | Verification |
-|---|---:|---:|---:|---|
-| **Short Code (`fib(20)`, greedy)** | 20.8 t/s | **65.6 / 60.4 t/s** *(92.1% at `d=2`)* | **2.90–3.15×** | **100% exact** (129/129 chars) |
-| **Math Step-by-Step (160t, greedy)** | 20.9 t/s | **63.6 t/s** *(`d=3`)* | **3.05×** | **100% exact** (442/442 chars) |
-| **C++20 LRU Cache (384t, greedy)** | 20.9 t/s | **59.8 / 62.9 t/s** *(80.5% / 77.6% MTP)* | **2.87–3.02×** | **100% exact** (581/581 chars) |
-| **Python Refactor (384t, greedy)** | 20.8 t/s | **61.8 / 64.1 t/s** *(82.8% / 79.1% MTP)* | **2.97–3.08×** | **100% exact** |
-| **22.4 GiB `Q6_K_L` (`orcarouter`)** | — | **64.1 t/s** *(`11.22 GiB/card`, `3.68 GiB` free)* | — | Verified `Q6_K`/`Q4_0`/`Q8_0` |
-| **Needle-in-Haystack (2K / 13K / 24K)** | 19.8 t/s *(13K)* | **47.0 / 32.6 / 24.2 t/s** *(`199 / 125 / 91 t/s` pp)* | **1.65×** *(13K)* | **100% recall** (all 3 depths) |
-| **`Qwen3.5-9B` (`Q4_K_M`, 1× 6900 XT)** | — | **66.8 t/s** *(`--fnfl-single-card 0`, no MTP)* | — | Verified dynamic TP=1 |
+| Workload (2× RX 6900 XT, `Q5_K_M`) | Stock `llama.cpp` (ROCm) | Chinook Bundled MTP (`d=3`) | **Chinook + DFlash2 Q8 (`d=7`, default)** | Speedup vs Stock | Verification |
+|---|---:|---:|---:|---:|---|
+| **Code Edit / Refactor (`edit`, greedy)** | ~20.1 t/s | **75.8 t/s** *(80.7 w/ lk6)* | **110.4 t/s** | **5.49×** | **100% exact** |
+| **Short Code (`fib(20)`, greedy)** | 20.8 t/s | **74.4 t/s** | **103.8 t/s** *(87.2% DF2)* | **4.99×** | **100% exact** |
+| **Math Step-by-Step (256t, greedy)** | 20.9 t/s | **72.7 t/s** | **93.5 t/s** *(84.9% DF2)* | **4.47×** | **100% exact** |
+| **Python Refactor (384t, greedy)** | 20.8 t/s | **70.5 t/s** | **90.0 t/s** | **4.33×** | **100% exact** |
+| **C++20 LRU Cache (384t, greedy)** | 20.9 t/s | **67.0 t/s** | **84.5 t/s** | **4.04×** | **100% exact** |
+| **Multi-Turn Prefix Adopt (`--fnfl-pc`, 2.2K)** | 11,324 ms *(cold)* | — | **11.9 ms** *(287 MiB RAM adopt)* | **950×** *(prefill)* | **100% exact** |
+| **22.4 GiB `Q6_K_L` (`orcarouter`)** | — | **64.1 t/s** *(`11.22 GiB/card`, `3.68 GiB` free)* | — | — | Verified `Q6_K`/`Q4_0`/`Q8_0` |
+| **Needle-in-Haystack (2K / 13K / 24K)** | 19.8 t/s *(13K)* | **47.0 / 32.6 / 24.2 t/s** *(`199 / 125 / 91 t/s` pp)* | — | **1.65×** *(13K)* | **100% recall** (all 3 depths) |
+| **`Qwen3.5-9B` (`Q4_K_M`, 1× 6900 XT)** | — | **66.8 t/s** *(`--fnfl-single-card 0`, no MTP)* | — | — | Verified dynamic TP=1 |
 
 ### NVIDIA Volta — 2× Tesla V100 32GB PCIe (`UD-Q8_K_XL`, `-DFNFL_HIP=OFF`)
 
@@ -128,17 +130,18 @@ Measured on 2× Tesla V100 32GB PCIe (`sm_70`, CUDA 12.9, `-c 32768 -np 1`, `6.5
 | **Python Refactor (384t, greedy)** | 93.0 t/s | 113.8 t/s | **163.8 / 161.1 t/s** *(69.2% / 66.7% MTP)* | **1.73–1.76×** |
 | **Needle-in-Haystack (2K / 13K / 24K)** | 85.6 t/s *(13K)* | — | **164.3 / 146.6 / 133.1 t/s** *(`1,046 / 835 / 724 t/s` pp)* | **1.71×** *(100% recall, all 3 depths)* |
 
-#### Qwen3.8-27B on 2× Tesla V100 (`Q5_K_M` + bundled `blk.64` MTP, auto-dispatched)
+#### Qwen3.8-27B on 2× Tesla V100 (`Q5_K_M` + bundled MTP or native DFlash2 Q8, auto-dispatched)
 
-Measured on 2× Tesla V100 32GB PCIe (`sm_70`, CUDA 12.9, `Swift-1.5-Qwen3.8-27B-Q5_K_M.gguf`, `-c 32768 -np 1`, `10.01 GiB/card` weights, `20.0 GiB/card` free; single-card via `--fnfl-single-card 0` uses `19.73 GiB` with `8.71 GiB` free):
+Measured on 2× Tesla V100 32GB PCIe (`sm_70`, CUDA 12.9, `Swift-1.5-Qwen3.8-27B-Q5_K_M.gguf`, `-c 32768 -np 1`, `10.01 GiB/card` weights, `17.73 / 20.2 GiB` free with Q8 DFlash2 loaded; single-card via `--fnfl-single-card 0` uses `19.73 GiB` with `8.71 GiB` free; `--fnfl-pc` adopts 2.2K-token state blobs in **28.9 ms** with exact parity):
 
-| Workload (2× Tesla V100, `Q5_K_M`) | Stock `llama.cpp` (CUDA) | Chinook 1× V100 + MTP (`d=3`) | **Chinook 2× V100 + MTP (`d=3` / `d=4`)** | Speedup vs Stock | Verification |
-|---|---:|---:|---:|---:|---|
-| **Short Code (`fib(20)`, greedy)** | 33.3 t/s | **59.8 t/s** *(1.80× 2× stock!)* | **89.8 / 102.6 t/s** | **2.70–3.08×** | **100% exact** vs stock |
-| **Math Step-by-Step (256t, greedy)** | 33.3 t/s | — | **87.8 / 91.7 t/s** | **2.64–2.75×** | **100% exact** vs stock |
-| **Python Refactor (384t, greedy)** | 33.3 t/s | **55.1 t/s** *(1.65× 2× stock!)* | **84.4 / 87.9 t/s** | **2.53–2.64×** | **100% exact** vs stock |
-| **C++20 LRU Cache (384t, greedy)** | 33.3 t/s | **53.3 t/s** *(1.60× 2× stock!)* | **81.5 / 85.3 t/s** | **2.45–2.56×** | **100% exact** vs stock |
-| **Needle-in-Haystack (2K / 13K / 24K)** | 29.6 t/s *(13K)* | — | **73.5 / 46.1 / 33.6 t/s** *(`607 / 266 / 169 t/s` pp)* | **1.56×** *(13K)* | **100% recall** (all 3 depths) |
+| Workload (2× Tesla V100, `Q5_K_M`) | Stock `llama.cpp` (CUDA) | Chinook 1× V100 + MTP | Chinook 2× V100 + MTP (`d=4`) | **Chinook 2× V100 + DFlash2 Q8 (`d=7`)** | Speedup vs Stock | Verification |
+|---|---:|---:|---:|---:|---:|---|
+| **Code Edit / Refactor (`edit`, greedy)** | 33.3 t/s | — | **123.7 t/s** | **144.7 t/s** | **4.35×** | **100% exact** |
+| **Short Code (`fib(20)`, greedy)** | 33.3 t/s | **59.8 t/s** *(1.80× 2× stock!)* | **124.7 t/s** | **135.1 t/s** *(87.2% DF2)* | **4.06×** | **100% exact** |
+| **Math Step-by-Step (256t, greedy)** | 33.3 t/s | — | **110.6 t/s** | **121.8 t/s** *(84.9% DF2)* | **3.66×** | **100% exact** |
+| **Python Refactor (384t, greedy)** | 33.3 t/s | **55.1 t/s** *(1.65× 2× stock!)* | **105.9 t/s** | **115.6 t/s** | **3.47×** | **100% exact** |
+| **C++20 LRU Cache (384t, greedy)** | 33.3 t/s | **53.3 t/s** *(1.60× 2× stock!)* | **102.8 t/s** | **110.2 t/s** | **3.31×** | **100% exact** |
+| **Needle-in-Haystack (2K / 13K / 24K)** | 29.6 t/s *(13K)* | — | **73.5 / 46.1 / 33.6 t/s** *(`607 / 266 / 169 t/s` pp)* | — | **1.56×** *(13K)* | **100% recall** (all 3 depths) |
 
 ---
 
@@ -181,6 +184,23 @@ flowchart LR
 
 ## Quick Start
 
+### One-Command Installer (CUDA & ROCm)
+
+```bash
+# Auto-detects CUDA (sm_70 / sm_61 / ...) or ROCm HIP (gfx1030), builds pinned CPU ggml, llama-server, and runs unit tests:
+./tools/install.sh
+
+# Explicit target overrides:
+./tools/install.sh --hip --arch gfx1030     # AMD RX 6900 XT (ROCm)
+./tools/install.sh --cuda --arch 70         # NVIDIA Tesla V100 (Volta)
+./tools/install.sh --cuda --arch 61         # NVIDIA Tesla P40 (Pascal — experimental, qwen35 + gemma4)
+
+# Preview Chinook's zero-flag auto-config plan without loading weights:
+CHINOOK_EXPLAIN=1 ./build-chinook-*/bin/llama-server -m /path/to/model.gguf
+```
+
+> **Tesla P40 (`sm_61` Pascal) note:** Full `llama-server` compiles cleanly for `-DCMAKE_CUDA_ARCHITECTURES=61` (CUDA 12.x) using native GP102 `dp4a` INT8 kernels + FP32 MMA emulation (`fn/kernels/mma_sm61.cuh`). On Pascal, **`qwen35` (Qwen3.5/Qwen3.8-27B + DFlash2)** and **`gemma4` (Gemma 4 26B-A4B / 31B + MTP)** run natively with ≤48 KiB shared memory and plain `cudaMalloc`. The persistent `qwen4exp` kernels currently require `sm_70+` (>48 KiB dynamic shared memory) and fail fast with a diagnostic on `< sm_70`.
+
 ### Option A: Build & Run on 2× AMD RX 6900 XT (ROCm HIP)
 
 ```bash
@@ -216,11 +236,12 @@ HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0 \
   -md /path/to/mtp-gemma-4-26B-A4B-it-Q8_0.gguf \
   -np 1 -c 32768 --fnfl-spec-d 4 --host 127.0.0.1 --port 8080
 
-# Launch Qwen3.8-27B with bundled MTP (auto-dispatched; auto-uses bundled draft subset in models/)
+# Launch Qwen3.8-27B with bundled MTP or native Q8 DFlash2 (auto-dispatched; auto-enables --fnfl-host-embd on 16GB cards & draft subset)
 HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0 \
   ./build-chinook-hip/bin/llama-server \
-  -m /path/to/Qwen3.8-27B-UD-Q5_K_XL.gguf \
-  -np 1 -c 32768 --fnfl-spec-d 3 --host 127.0.0.1 --port 8080
+  -m /path/to/Qwen3.8-27B-Q5_K_M.gguf \
+  --fnfl-dflash2 /path/to/qwen38-27b-dflash2 \
+  --fnfl-pc -np 1 -c 32768 --host 127.0.0.1 --port 8080
 ```
 
 Useful overrides for `chinook-hip-run.sh`:
