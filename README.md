@@ -1,16 +1,39 @@
-# Chinook
+<p align="center">
+  <img src="media/chinook-hero.png" alt="Chinook — Dual-GPU Speculative LLM Engine for NVIDIA Tesla V100 (CUDA sm_70) and AMD Radeon RX 6900 XT (HIP gfx1030)" width="100%">
+</p>
 
-**A unified dual-GPU CUDA & ROCm HIP speculative LLM inference engine** built for older workhorse silicon — running **Qwen4-35B-A3B** at **3–5.6× stock `llama.cpp`** on both **2× NVIDIA Tesla V100 32GB (`sm_70`, CUDA 12.9)** and **2× AMD Radeon RX 6900 XT 16GB (`gfx1030`, ROCm 7.2+)** from a single codebase (`-DFNFL_HIP=OFF` / `-DFNFL_HIP=ON`).
+<p align="center">
+  <img src="https://img.shields.io/badge/NVIDIA_CUDA-sm__70_Volta-10B981?style=for-the-badge&logo=nvidia&logoColor=white" alt="NVIDIA CUDA sm_70">
+  <img src="https://img.shields.io/badge/AMD_ROCm_HIP-gfx1030_RDNA2-EF4444?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm HIP gfx1030">
+  <img src="https://img.shields.io/badge/Model-Qwen4--35B--A3B-F59E0B?style=for-the-badge" alt="Qwen4-35B-A3B">
+  <img src="https://img.shields.io/badge/Parity-100%25_Greedy_Exact-3B82F6?style=for-the-badge" alt="100% Greedy Parity">
+  <img src="https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge" alt="MIT License">
+</p>
 
-Chinook evolves out of [`danexpo/fnfl-v100-qwen4`](https://github.com/danexpo/fnfl-v100-qwen4) and the Volta **FNFL** ("Flash Next For Life") engine lineage, unifying custom tensor-parallel P2P ring kernels, pooled VMM Q8 KV caching, adaptive MTP + EV-tau speculation, 6-gram lookup drafting, host-RAM prompt state caching, and native DFlash2/Hybrid drafting across both NVIDIA and AMD hardware.
+<p align="center">
+  <strong>Heavy-lift dual-GPU speculative LLM inference for older workhorse silicon.</strong><br>
+  One unified C++/CUDA/HIP codebase (<code>-DFNFL_HIP=OFF</code> / <code>-DFNFL_HIP=ON</code>) pushing <strong>3–5.6× stock <code>llama.cpp</code></strong> on both <strong>2× Tesla V100 32GB</strong> and <strong>2× RX 6900 XT 16GB</strong>.
+</p>
+
+<p align="center">
+  <a href="#performance">Performance</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#native-cuda-dflash2--hybrid-dual-drafter-2-v100">DFlash2 &amp; Hybrid</a> ·
+  <a href="#credits--upstream-lineage">Credits</a>
+</p>
 
 ---
 
 ## Performance
 
-### 1. AMD RDNA2 — 2× Radeon RX 6900 XT 16GB (`UD-Q4_K_XL`, `-DFNFL_HIP=ON`)
+<p align="center">
+  <img src="media/chinook-benchmarks.png" alt="Chinook Dual-Architecture Performance vs Stock llama.cpp on 2x NVIDIA Tesla V100 32GB (CUDA) and 2x AMD RX 6900 XT 16GB (HIP)" width="100%">
+</p>
 
-All measurements on 2× RX 6900 XT 16GB PCIe (`gfx1030`, ROCm 7.2.4, `HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0`, bundled `blk.40` MTP, `--fnfl-spec-d 4 --fnfl-adaptive-d 1 --fnfl-mtp-tau ev --fnfl-lookup 6`):
+### AMD RDNA2 — 2× Radeon RX 6900 XT 16GB (`UD-Q4_K_XL`, `-DFNFL_HIP=ON`)
+
+Measured on 2× RX 6900 XT 16GB PCIe (`gfx1030`, ROCm 7.2.4, `HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0`, bundled `blk.40` MTP, `--fnfl-spec-d 4 --fnfl-adaptive-d 1 --fnfl-mtp-tau ev --fnfl-lookup 6`):
 
 | Workload | Stock `llama.cpp` (ROCm) | Initial HIP Port | **Chinook (`-DFNFL_HIP=ON`)** | Speedup vs Stock |
 |---|---:|---:|---:|---:|
@@ -18,19 +41,15 @@ All measurements on 2× RX 6900 XT 16GB PCIe (`gfx1030`, ROCm 7.2.4, `HSA_ENABLE
 | **256-tok Python Code (LRU Cache)** | ~59.0 t/s | 160.5 t/s | **202.3 t/s** | **3.43×** *(+26% vs port v1)* |
 | **256-tok Code Refactor / Edit** | ~81.0 t/s | 213.0 t/s | **238.0 t/s** | **2.94×** *(+12% vs port v1)* |
 | **Long Context Decode (44.6K ctx)** | ~70.0 t/s *(40K)* | — | **145.0 t/s** | **2.07×** |
-| **4-Way Concurrent (`-np 4 -c 32768`)** | — | — | **146–181 t/s / slot** | Live VMM page reclaim |
+| **4-Way Concurrent (`-np 4 -c 32768`)** | — | — | **146–181 t/s / slot** | Live 2 MiB VMM reclaim |
 | **20K-Token Prefill** | 2,380 t/s | 376.6 t/s | **1,884.3 t/s** | **5.00×** vs port v1 *(10.74 s)* |
 
-- **100% VRAM-resident:** ~21.7 GiB weights (~11 GiB/card), zero host-RAM engram offloading required; remaining ~5 GiB/card supports `-np 2` / `-np 4` at `-c 32768` (pooled 2 MiB ROCm VMM KV pages) or up to `-c 49152` single-slot.
+- **100% VRAM-resident:** ~21.7 GiB weights (~11 GiB/card), zero host-RAM engram offloading; remaining ~5 GiB/card supports `-np 2` / `-np 4` at `-c 32768` (pooled 2 MiB ROCm VMM KV pages) or up to `-c 49152` single-slot.
 - **100% greedy parity:** Verified character-for-character identical to stock `llama.cpp` across arithmetic, Fibonacci, and multi-block code generation.
 
-### 2. NVIDIA Volta — 2× Tesla V100 32GB PCIe (`UD-Q8_K_XL`, `-DFNFL_HIP=OFF`)
+### NVIDIA Volta — 2× Tesla V100 32GB PCIe (`UD-Q8_K_XL`, `-DFNFL_HIP=OFF`)
 
-<p align="center">
-  <img src="media/fnfl-qwen4-improvements.png" alt="2x V100 headline improvements: 380.6 t/s code editing, 6,316 t/s prefill, 123 ms evicted TTFT, 1.05M pooled Q8 KV cells, +8.8% adaptive depth, 0.017 KLD near-BF16 UD-Q8_K_XL" width="100%">
-</p>
-
-All measurements on 2× V100 32GB PCIe (`sm_70`, CUDA 12.9, `-np 4 -c 1048576`, pooled Q8 KV, sparse draft, `SPEC_D=2`, `--fnfl-adaptive-d 1`, `--fnfl-lookup 6`, `--fnfl-pc-evict-only --fnfl-pc-min-tokens 1024 --cache-ram 8192`):
+Measured on 2× V100 32GB PCIe (`sm_70`, CUDA 12.9, `-np 4 -c 1048576`, pooled Q8 KV, sparse draft, `SPEC_D=2`, `--fnfl-adaptive-d 1`, `--fnfl-lookup 6`, `--fnfl-pc-evict-only --fnfl-pc-min-tokens 1024 --cache-ram 8192`):
 
 | Workload | Stock `llama.cpp` Q8 | Base / Fixed FNFL Qwen4 | **Chinook (`-DFNFL_HIP=OFF`)** |
 |---|---:|---:|---:|
@@ -43,11 +62,19 @@ All measurements on 2× V100 32GB PCIe (`sm_70`, CUDA 12.9, `-np 4 -c 1048576`, 
 | **Evicted 12K Conv TTFT (`--fnfl-pc`)** | 1,899 ms | 1,899 ms | **123 ms** *(15.4× faster, 61.7 ms RAM adopt)* |
 | **Per-Turn State Cache Tax (`--fnfl-pc-evict-only`)** | — | ~224 ms/turn | **0 ms/turn** *(snapshots only evicted slots ≥1024t)* |
 
-VRAM footprint: **~28.9 / 32 GiB per V100** (~2.2 GiB/card free after CUDA graphs) with **1,048,576 pooled Q8 KV cells** (64 pages = 4× full 262K slots simultaneously) and CPU vision.
+VRAM footprint: **~28.9 / 32 GiB per V100** (~2.2 GiB/card free after CUDA graphs) with **1,048,576 pooled Q8 KV cells** (64 pages = 4× full 262K slots simultaneously), mlocked host-RAM PLE, and CPU vision (`0.0171` mean KLD / `95.49%` top-1 agreement vs BF16).
 
 ---
 
-## Architecture Highlights
+## Architecture
+
+```mermaid
+flowchart LR
+    API["llama-server<br/>OpenAI + Anthropic API · Jinja · Slots"] --> RT["Chinook Runtime<br/>Adaptive MTP · EV-tau · 6-gram Lookup · DFlash2 · State Cache"]
+    RT --> CORE["Shared Engine Core (97%+ shared)<br/>40L Qwen4 (GDN + QSA + MoE + HC + PLE) · Pooled Q8 VMM KV · P2P Rings"]
+    CORE -->|"-DFNFL_HIP=OFF"| CUDA["NVIDIA Volta Backend (sm_70)<br/>PTX mma.m8n8k4 · CUDA Graphs · 1.05M VMM KV · UD-Q8_K_XL"]
+    CORE -->|"-DFNFL_HIP=ON"| HIP["AMD RDNA2 Backend (gfx1030)<br/>fn/hip_shim · fdot2 MMA · 0-Spill Experts · hipBLAS Prefill<br/>global_load_dwordx4 P2P · 2 MiB VMM KV · UD-Q4_K_XL"]
+```
 
 ### Unified AMD RDNA2 HIP Backend (`-DFNFL_HIP=ON`)
 - **Zero-regression single codebase (`fn/hip_shim/`):** Thin Wave32 (`gfx1030`) compatibility shim keeping NVIDIA V100 CUDA (`-DFNFL_HIP=OFF`) 100% untouched while sharing 97%+ of the engine.
@@ -140,12 +167,13 @@ Chinook includes a native CUDA implementation of the **DFlash2** parallel block 
 
 ## Credits & Upstream Lineage
 
-Chinook stands on the shoulders of the FNFL ecosystem and wider open-source inference community:
+Chinook builds directly on the FNFL ecosystem and wider open-source inference community:
 
 - **[`bitexploder/fnfl-v100`](https://github.com/bitexploder/fnfl-v100)** — Created the original from-scratch **FNFL** ("Flash Next For Life") Volta inference engine (`v0.1`–`v0.5.0`): custom `sm_70` CUDA kernels for GEMM, MoE, GDN, QSA, and PLE; 2-card tensor-parallel CUDA graphs and ring exchange; pooled 8-bit multi-slot KV caching; speculative MTP decoding; and concurrent reader-beside-writer scheduling.
 - **[`apschaefer/fnfl-v100-cpuvision-ablit`](https://github.com/apschaefer/fnfl-v100-cpuvision-ablit)** — Added `--fnfl-vision-host` (host-CPU vision projection reclaiming ~0.8 GiB/card), image-handling fixes based on upstream reports by [@odyssey1794](https://github.com/bitexploder/fnfl-v100/issues/4), `tools/get-ggml.sh`, and Docker tooling.
 - **[`random25252/fnfl-v100`](https://github.com/random25252/fnfl-v100)** (`iq3s-swift` branch) — Authored the exchange-route switches, prefill optimizations, and zero-cost n-gram lookup drafting (`--fnfl-lookup N`).
 - **[`keberhart/fnfl-v100-draft-substitution`](https://github.com/keberhart/fnfl-v100-draft-substitution)** — Authored the host-RAM prompt state cache (`--fnfl-pc`), OpenAI/Prometheus draft telemetry, and per-slot AIMD adaptive draft depth controller.
+- **[`danexpo/fnfl-v100-qwen4`](https://github.com/danexpo/fnfl-v100-qwen4)** — Original Qwen4-35B-A3B V100 port, DFlash2/Hybrid drafter, and initial RDNA2 HIP lineage.
 - **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)** — HTTP server (`llama-server`), OpenAI/Anthropic API layers, Jinja chat templating, tokenizer, and `ggml` foundation.
 - **Qwen Team** & **Unsloth** — For `Qwen/Qwen4-35B-A3B` and the `UD-Q8_K_XL` / `UD-Q4_K_XL` / `MTP` / `mmproj` releases.
 
@@ -153,3 +181,7 @@ Chinook stands on the shoulders of the FNFL ecosystem and wider open-source infe
 
 ## Documentation
 Detailed engine architecture, kernel design, and server docs live under [`docs/fnfl/`](docs/fnfl/).
+
+<p align="center">
+  <img src="media/chinook-mark.png" alt="Chinook Emblem" width="72">
+</p>
