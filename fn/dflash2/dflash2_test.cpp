@@ -236,7 +236,7 @@ static float det_val(uint64_t seed) {
 } // namespace
 
 int main(int argc, char ** argv) {
-    const std::string model_dir = (argc > 1) ? argv[1] : "/data/localai/models/qwen4-35b-a3b-q8/dflash2";
+    const std::string model_dir = (argc > 1) ? argv[1] : "./models/dflash2";
 
     fn::dflash2::engine eng;
     std::string err;

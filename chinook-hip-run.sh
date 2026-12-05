@@ -6,7 +6,7 @@
 set -euo pipefail
 
 CHINOOK_DIR="${CHINOOK_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
-MODEL_PATH="${MODEL_PATH:-/home/danexpo/Work/localai/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}"
+MODEL_PATH="${MODEL_PATH:-${CHINOOK_DIR}/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}"
 BIN="${CHINOOK_BIN:-${CHINOOK_DIR}/build-fnfl-hip/bin/llama-server}"
 
 HOST="${CHINOOK_HOST:-127.0.0.1}"
