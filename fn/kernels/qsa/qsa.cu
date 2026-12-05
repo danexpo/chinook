@@ -16,7 +16,11 @@
 namespace fn::qsa {
 namespace {
 
+#ifdef FNFL_HIP
+constexpr int32_t n_sm = 80; // RX 6900 XT (gfx1030): 80 CUs
+#else
 constexpr int32_t n_sm = 72; // the PG500-216 (GUIDE section 1)
+#endif
 constexpr int32_t max_tiles = max_blocks / tile_blocks;
 constexpr int32_t chunk_u4 = tile_blocks; // uint4 stride between a tile's chunks
 constexpr int32_t tile_u4 = n_chunk * chunk_u4;
@@ -1568,11 +1572,20 @@ __global__ void __launch_bounds__(256, 2) prompt_score_tc_kernel(int32_t        
         }
 #pragma unroll
         for (int32_t j = 0; j < 16; ++j) {  // k-steps 2 j, 2 j + 1
+#ifdef FNFL_HIP
+            const auto a0 = fnfl_hip_mma884_aprep(af[j].x, af[j].y);
+            const auto a1 = fnfl_hip_mma884_aprep(af[j].z, af[j].w);
+#endif
 #pragma unroll
             for (int32_t ni = 0; ni < 2; ++ni) {
                 const uint4 bf = *reinterpret_cast<const uint4 *>(kh + (16 * ni + 8 * (qp >> 1) + ra) * sc_stride + 8 * j);
+#ifdef FNFL_HIP
+                fnfl_hip_mma884_with_a(acc[ni], a0, bf.x, bf.y);
+                fnfl_hip_mma884_with_a(acc[ni], a1, bf.z, bf.w);
+#else
                 fn::tc::detail::mma884(acc[ni], af[j].x, af[j].y, bf.x, bf.y);
                 fn::tc::detail::mma884(acc[ni], af[j].z, af[j].w, bf.z, bf.w);
+#endif
             }
         }
         // the epilogue: columns 16 ni + 8 (qp >> 1) + cc + {0, 1, 4, 5}

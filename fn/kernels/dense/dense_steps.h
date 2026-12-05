@@ -15,8 +15,14 @@ namespace fn::dense {
 // hull of the steps its quantized units read (unit u runs on block u mod 72; none when hi[b] is 0). They depend only on
 // the launch's shape (K, its matrices' tile sizes, tiles and splits), so a site computes them once (stage_steps_of) and
 // its launches point at them; k and n_units name the shape, and a launch whose own differ is rejected.
+#ifdef FNFL_HIP
+constexpr int32_t dense_n_sm = 80; // RX 6900 XT (gfx1030): 80 CUs, one block a CU
+#else
+constexpr int32_t dense_n_sm = 72; // the PG500-216 (GUIDE section 1): one block an SM
+#endif
+
 struct stage_steps {
-    uint8_t lo[72] = {}, hi[72] = {};
+    uint8_t lo[dense_n_sm] = {}, hi[dense_n_sm] = {};
     int32_t k = 0, n_units = 0;
 };
 

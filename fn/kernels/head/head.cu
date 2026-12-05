@@ -17,7 +17,11 @@ static_assert((fn::embed::err_token & 0xffffu) == 0u && (fn::head::err_all_nan &
 namespace fn::head {
 namespace {
 
+#ifdef FNFL_HIP
+constexpr int32_t n_block = 80;   // one per CU (RX 6900 XT gfx1030)
+#else
 constexpr int32_t n_block = 72;   // one per SM
+#endif
 constexpr int32_t n_thread = 448; // 14 warps: at n = 124,160 a block's 432 float4s of a row are one load a lane
 constexpr int32_t n_warp = n_thread / 32;
 constexpr int32_t work_counter_at = max_rows * 8; // bytes: max_rows U64 bests, then the arrival counter

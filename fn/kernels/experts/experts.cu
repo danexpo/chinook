@@ -19,7 +19,8 @@ namespace fn::experts {
 namespace {
 
 // ---- down -------------------------------------------------------------------------------------------------------
-constexpr int32_t max_rows_block = (D + n_sm - 1) / n_sm; // ceil(2048 / 72) = 29
+constexpr int32_t max_rows_block = (D + (n_sm < n_sm_lanes3 ? n_sm : n_sm_lanes3) - 1) /
+                                   (n_sm < n_sm_lanes3 ? n_sm : n_sm_lanes3); // ceil(2048 / 72) = 29 (covers 72 and 80)
 constexpr int32_t dn_threads = 352;    // 11 warps: three groups of 4 R <= 116 item threads
 // TTTS3: each format's walk, threads and depth are its codec's (codec.cuh dn_codec)
 constexpr int32_t dn_threads_strided = 512;
@@ -561,12 +562,12 @@ struct down_lanes_kargs {
 // 2560 vb / 72, R 35 or 36), walk, shared item and weighted sum are down_kernel's, after one staging of the lane's GLU
 // slots, so the lane's out is bitwise its own down launch's (which block runs an item changes no result). A barrier
 // ends each vb before the next one's items write the partials.
-template <fmt F, fmt FS, int B, int DEPTH, int NB>
+template <fmt F, fmt FS, int B, int DEPTH, int NB, int NGRID = n_sm>
 __global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes(
     const __grid_constant__ down_lanes_kargs p) {
     constexpr int32_t NT = dn_codec<F>::threads;
-    constexpr int32_t L = n_sm / NB;
-    static_assert(L * NB == n_sm && L >= 2 && L <= max_lanes, "the lanes share the 72 blocks evenly");
+    constexpr int32_t L = NGRID / NB;
+    static_assert(L * NB == NGRID && L >= 2 && L <= max_lanes, "the lanes share the grid blocks evenly");
     constexpr int32_t C = cap_of(B);
     const int32_t ln = static_cast<int32_t>(blockIdx.x) / NB;
     const down_lane_karg & l = p.s[ln];
@@ -575,7 +576,7 @@ __global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes(
     extern __shared__ uint4 smem_u4[];
     dn_smem<C> & s = *reinterpret_cast<dn_smem<C> *>(smem_u4);
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
-    const uint32_t mz = gridDim.x == n_sm ? 0u : ~0u;
+    const uint32_t mz = gridDim.x == NGRID ? 0u : ~0u;
 
     // the GLU slots, codes then scales (down_kernel's staging)
     constexpr int32_t n_stage = (n_used + 1) * B;
@@ -608,7 +609,7 @@ __global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes(
     __syncthreads();
     const meta_c<C> & m = s.m;
     constexpr int32_t hw = fn::xchg::words_half;
-    static_assert(D == 2 * hw && (int64_t(D) * (n_sm / 2)) / n_sm == hw, "the halves split at a whole vb");
+    static_assert(D == 2 * hw && (int64_t(D) * (NGRID / 2)) / NGRID == hw, "the halves split at a whole vb");
     if (m.bad != 0) {
         if (tid == 0 && vb0 == 0 && a.status != nullptr) {
             *a.status = 1u;
@@ -618,8 +619,8 @@ __global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes(
 #pragma unroll 1
         for (int32_t v = 0; l.peer != nullptr && v < L; ++v) {
             const int32_t vb = vb0 + v;
-            const int32_t n0 = static_cast<int32_t>((int64_t(D) * vb) / n_sm);
-            const int32_t R = static_cast<int32_t>((int64_t(D) * (vb + 1)) / n_sm) - n0;
+            const int32_t n0 = static_cast<int32_t>((int64_t(D) * vb) / NGRID);
+            const int32_t R = static_cast<int32_t>((int64_t(D) * (vb + 1)) / NGRID) - n0;
             if (n0 / hw == p.peer_half) {
                 for (int32_t t = tid; t < B * R; t += NT) {
                     const int32_t b = t / R;
@@ -646,8 +647,8 @@ __global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes(
 #pragma unroll 1
     for (int32_t v = 0; v < L; ++v) {
         const int32_t vb = vb0 + v;
-        const int32_t n0 = static_cast<int32_t>((int64_t(D) * vb) / n_sm);
-        const int32_t R = static_cast<int32_t>((int64_t(D) * (vb + 1)) / n_sm) - n0;
+        const int32_t n0 = static_cast<int32_t>((int64_t(D) * vb) / NGRID);
+        const int32_t R = static_cast<int32_t>((int64_t(D) * (vb + 1)) / NGRID) - n0;
         const walk_r walk(a, m, n0, R, tid);
         dn_slot<F> rg[DEPTH] = {};
         walk.prime(rg);
@@ -1536,26 +1537,27 @@ bool down(fmt f, fmt fs, int32_t rows, const down_args & a, void * stream) {
 
 namespace {
 
-template <fmt F, fmt FS, int B, int NB> bool launch_down_lanes(const down_lanes_kargs & a, cudaStream_t st) {
+template <fmt F, fmt FS, int B, int NB, int NGRID = n_sm>
+bool launch_down_lanes(const down_lanes_kargs & a, cudaStream_t st) {
     constexpr int32_t            depth = dn_codec<F>::depth;
     constexpr int32_t smem = static_cast<int32_t>(sizeof(dn_smem<cap_of(B)>));
     static std::atomic<uint32_t> attr_done{0u};
-    if (!detail::smem_attr_once(attr_done, reinterpret_cast<const void *>(down_kernel_lanes<F, FS, B, depth, NB>),
+    if (!detail::smem_attr_once(attr_done, reinterpret_cast<const void *>(down_kernel_lanes<F, FS, B, depth, NB, NGRID>),
                                 smem)) {
         return false;
     }
-    down_kernel_lanes<F, FS, B, depth, NB><<<n_sm, dn_codec<F>::threads, smem, st>>>(a);
+    down_kernel_lanes<F, FS, B, depth, NB, NGRID><<<NGRID, dn_codec<F>::threads, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 template <fmt F, fmt FS, int B> bool down_lanes_b(int32_t lanes, const down_lanes_kargs & a, cudaStream_t st) {
     switch (lanes) {
         case 2:
-            return launch_down_lanes<F, FS, B, n_sm / 2>(a, st);
+            return launch_down_lanes<F, FS, B, n_sm / 2, n_sm>(a, st);
         case 3:
-            return launch_down_lanes<F, FS, B, n_sm / 3>(a, st);
+            return launch_down_lanes<F, FS, B, n_sm_lanes3 / 3, n_sm_lanes3>(a, st);
         case 4:
-            return launch_down_lanes<F, FS, B, n_sm / 4>(a, st);
+            return launch_down_lanes<F, FS, B, n_sm / 4, n_sm>(a, st);
         default:
             return false;
     }

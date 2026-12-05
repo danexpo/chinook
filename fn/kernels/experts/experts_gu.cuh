@@ -1117,6 +1117,7 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel(gate_up_args a) 
 template <bool X, typename FAM, int B, int DEPTH>
 __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel_u(gate_up_args a) {
     constexpr int32_t NB = n_sm;
+    constexpr int32_t NGRID = n_sm;
     const int32_t blk = static_cast<int32_t>(blockIdx.x);
 #include "fn/kernels/experts/experts_gu_u_body.inc"
 }
@@ -1127,16 +1128,17 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel_u(gate_up_args a
 template <bool X, typename FAM, int B, int DEPTH>
 __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel_u_pair(const __grid_constant__ gate_up_pair_args p) {
     constexpr int32_t NB = n_sm / 2;
+    constexpr int32_t NGRID = n_sm;
     const int32_t shard = static_cast<int32_t>(blockIdx.x) / NB;
     const gate_up_args & a = p.s[shard];
     const int32_t blk = static_cast<int32_t>(blockIdx.x) - shard * NB;
 #include "fn/kernels/experts/experts_gu_u_body.inc"
 }
 
-// FMU2 (build item 1, experts.h gate_up_lanes): a joint round's lanes in one 72-block launch: block i runs lane
-// k = i / NB as its block i % NB of NB (the deal over NB blocks, NB = 72 / lanes), on that lane's arguments read in
+// FMU2 (build item 1, experts.h gate_up_lanes): a joint round's lanes in one launch: block i runs lane
+// k = i / NB as its block i % NB of NB (the deal over NB blocks, NB = NGRID / lanes), on that lane's arguments read in
 // place (__grid_constant__); every other part is gate_up_kernel_u's body. X false only (resident weights)
-template <typename FAM, int B, int DEPTH, int NB>
+template <typename FAM, int B, int DEPTH, int NB, int NGRID = n_sm>
 __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel_u_lanes(const __grid_constant__ gate_up_lanes_args p) {
     constexpr bool X = false;
     const int32_t ln = static_cast<int32_t>(blockIdx.x) / NB;
@@ -1675,29 +1677,30 @@ bool gate_up_pair_u(fmt f, dfmt fg, dfmt fu, int32_t rows, const gate_up_pair_ar
 // FMU2 (build item 1): a joint round's lanes' gate/up in one launch (gate_up_lanes) at B rows a lane (FMS13: the
 // round's R; 5 before), NB = 72 / lanes blocks a lane; the caller (experts.cu gate_up_lanes) has checked the lanes, the
 // rows and the triple
-static_assert(gu_list_ok<5, n_sm / 3>() && gu_list_ok<5, n_sm / 4>(), "a lane's units over 24 or 18 blocks: one warp");
+static_assert(gu_list_ok<5, n_sm_lanes3 / 3>() && gu_list_ok<5, n_sm / 4>(), "a lane's units over 24 or 18-20 blocks: one warp");
 
-template <typename FAM, int B, int NB> bool launch_gate_up_lanes(const gate_up_lanes_args & a, cudaStream_t st) {
+template <typename FAM, int B, int NB, int NGRID = n_sm>
+bool launch_gate_up_lanes(const gate_up_lanes_args & a, cudaStream_t st) {
     static_assert(gu_list_ok<cap_of(B), NB>(), "a lane's units over NB blocks: one warp");
     constexpr int32_t smem = gu_u_smem_bytes<B, FAM, NB>();
     static_assert(smem <= 96 * 1024, "one block's shared memory");
     static std::atomic<uint32_t> attr_done{0u};
-    const void *                 k = reinterpret_cast<const void *>(gate_up_kernel_u_lanes<FAM, B, gu_depth, NB>);
+    const void *                 k = reinterpret_cast<const void *>(gate_up_kernel_u_lanes<FAM, B, gu_depth, NB, NGRID>);
     if (!detail::smem_attr_once(attr_done, k, smem)) {
         return false;
     }
-    gate_up_kernel_u_lanes<FAM, B, gu_depth, NB><<<n_sm, gu_threads, smem, st>>>(a);
+    gate_up_kernel_u_lanes<FAM, B, gu_depth, NB, NGRID><<<NGRID, gu_threads, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 template <typename FAM, int B> bool gate_up_lanes_b(int32_t lanes, const gate_up_lanes_args & u, cudaStream_t st) {
     switch (lanes) {
         case 2:
-            return launch_gate_up_lanes<FAM, B, n_sm / 2>(u, st);
+            return launch_gate_up_lanes<FAM, B, n_sm / 2, n_sm>(u, st);
         case 3:
-            return launch_gate_up_lanes<FAM, B, n_sm / 3>(u, st);
+            return launch_gate_up_lanes<FAM, B, n_sm_lanes3 / 3, n_sm_lanes3>(u, st);
         case 4:
-            return launch_gate_up_lanes<FAM, B, n_sm / 4>(u, st);
+            return launch_gate_up_lanes<FAM, B, n_sm / 4, n_sm>(u, st);
         default:
             return false;
     }

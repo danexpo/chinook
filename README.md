@@ -37,14 +37,14 @@ Measured on 2× RX 6900 XT 16GB PCIe (`gfx1030`, ROCm 7.2.4, `HSA_ENABLE_SDMA=0 
 
 | Workload | Stock `llama.cpp` (ROCm) | Initial HIP Port | **Chinook (`-DFNFL_HIP=ON`)** | Speedup vs Stock |
 |---|---:|---:|---:|---:|
-| **Short Code (Fibonacci, greedy)** | 58.8 t/s | — | **207.5 t/s** | **3.53×** *(100% exact parity)* |
-| **256-tok Python Code (LRU Cache)** | ~59.0 t/s | 160.5 t/s | **202.3 t/s** | **3.43×** *(+26% vs port v1)* |
-| **256-tok Code Refactor / Edit** | ~81.0 t/s | 213.0 t/s | **238.0 t/s** | **2.94×** *(+12% vs port v1)* |
-| **Long Context Decode (44.6K ctx)** | ~70.0 t/s *(40K)* | — | **145.0 t/s** | **2.07×** |
-| **4-Way Concurrent (`-np 4 -c 32768`)** | — | — | **146–181 t/s / slot** | Live 2 MiB VMM reclaim |
+| **Short Code (Fibonacci, greedy)** | 58.8 t/s | — | **215.5 t/s** | **3.66×** |
+| **256-tok Python Code (LRU Cache)** | ~59.0 t/s | 160.5 t/s | **198–208 t/s** | **3.36–3.53×** *(12.0 ms verify)* |
+| **256-tok Code Refactor / Edit** | ~81.0 t/s | 213.0 t/s | **222–238 t/s** | **2.75–2.94×** *(100% exact)* |
+| **Long Context Decode (21.4K–44.6K ctx)** | ~70.0 t/s *(40K)* | — | **154.8 t/s** *(21.4K)* / **145.0 t/s** *(44.6K)* | **2.07–2.21×** |
+| **4-Way Concurrent (`-np 4 -c 32768`)** | — | — | **188–219 t/s / slot** | Live 2 MiB VMM reclaim |
 | **Evicted 3.7K Conv TTFT (`--fnfl-pc-evict-only`)** | — | — | **201.3 ms** *(29.2 ms RAM adopt)* | **9.8×** vs cold *(100% exact)* |
 | **CPU Vision (`--mmproj mmproj-BF16.gguf`)** | — | — | **0 GiB VRAM** *(~1.1 GiB host RAM)* | `148.7 t/s` post-encode |
-| **20K-Token Prefill** | 2,380 t/s | 376.6 t/s | **1,884.3 t/s** | **5.00×** vs port v1 *(10.74 s)* |
+| **5K–21.4K Prefill** | 2,380 t/s *(20K)* | 376.6 t/s | **2,909–2,960 t/s** | **1.24×** vs stock *(**7.8×** vs port v1)* |
 
 - **100% VRAM-resident:** ~21.7 GiB weights (~11 GiB/card), zero host-RAM engram offloading; remaining ~5 GiB/card supports `-np 2` / `-np 4` at `-c 32768` (pooled 2 MiB ROCm VMM KV pages) or up to `-c 49152` single-slot.
 - **100% greedy parity:** Verified character-for-character identical to stock `llama.cpp` across arithmetic, Fibonacci, and multi-block code generation.
@@ -82,11 +82,15 @@ flowchart LR
 - **Zero-regression single codebase (`fn/hip_shim/`):** Thin Wave32 (`gfx1030`) compatibility shim keeping NVIDIA V100 CUDA (`-DFNFL_HIP=OFF`) 100% untouched while sharing 97%+ of the engine.
 - **Native `UD-Q4_K_XL` quant pipeline:** Native `IQ4_NL` embeddings, `Q5_K` & `Q6_K` routed experts and output head, load-time `Q5_K → Q8_0` conversion for `blk.40` draft tensors, and bundled MTP loading without a separate `-md` file.
 - **ROCm KFD VMM multi-slot KV pool (`fn/model/kv_pool.cpp`):** Clamps allocation granularity to `≥ 2 MiB` and splits per-cell slices and fixed tails into uniform 2 MiB chunks to satisfy ROCm `hipMemSetAccess`, enabling `-np 2` / `-np 4` with live page reclaim.
-- **RDNA2 prefill optimizations (`5.0×` speedup over initial port):**
-  - Native 2×-rate RDNA2 `v_dot2_f32_f16` (`__builtin_amdgcn_fdot2`) + quad XOR shuffles for Wave32 `mma884` emulation.
-  - Eliminated 12.4 KB/thread (`ep_down_kernel`) and 2.9 KB/thread (`ep_gate_up_kernel`) scratch spills down to **0 B spills** (`ex_dn` 36.6× faster, `ex_gu` 3.6× faster).
-  - Stream-safe `hipBLAS` FP16 GEMM fast paths for dense prefill (`pd_tc`, with FP16 Inf/NaN overflow checking) and HC (`hct_down`/`hct_up`), plus fused HC for small chunks (`≤ 32` rows).
-- **2× GPU P2P ring optimization (`fn/xchg/xchg.cuh`):** Single-instruction `global_load_dwordx4/x2 glc slc dlc + s_waitcnt vmcnt(0)` polling and `global_store_dwordx2 glc slc dlc` writes replace 4× scalar acquire-system loads (eliminating 8× L0/L1 cache flushes per 16 B poll), cutting two-card P2P round latency from `42 µs` to `34 µs`.
+- **RDNA2 prefill optimizations (`7.8×` vs initial port, `1.24×` faster than stock `llama.cpp`):**
+  - Zero-LDS Wave32 DPP (`__builtin_amdgcn_mov_dpp`) + 2×-rate `v_dot2_f32_f16` (`__builtin_amdgcn_fdot2`) emulation for `mma884` & `mma884_rr`, with hoisted A/B fragment permutations across MoE, GDN, and QSA prefill (`ex_gu` 2.31×, `ex_dn` 2.23×, `gdn_recur` 1.28× faster, bit-exact against reference).
+  - Exact head-tile sizing `m_blocks = (NH + 7) / 8` for QSA prompt attention and draft attention (`qsa_attend` 1.62× faster).
+  - Eliminated 12.4 KB/thread (`ep_down_kernel`) and 2.9 KB/thread (`ep_gate_up_kernel`) scratch spills down to **0 B spills**.
+  - Cliff-safe `rocBLAS` Tensile HSH (`HIP_R_16F` output + `HIPBLAS_COMPUTE_32F`) fast paths for dense prefill (`pd_tc`, 2.5–2.7× faster) and HC (`hct_down`/`hct_up`, 1.96× faster) using exact power-of-2 `alpha` scaling to prevent FP16 range overflow, aliased small-row F32 staging, and OOM-safe fallback.
+- **RDNA2 decode & 2× GPU P2P optimizations:**
+  - Direct non-cooperative `hc_sub_kernel` launch (after per-device occupancy verification of 52 co-resident blocks on 80 CUs), eliminating ~20 µs/call of ROCm GWS cooperative dispatch overhead (`hc.sub` 1.48× faster: `4.54 → 3.07 ms` across 80 calls/step).
+  - 80-CU decode grid widening across dense, MoE experts, QSA, and output head (`#ifdef FNFL_HIP`, keeping 3-lane joint grids at 72).
+  - Single-instruction `global_load_dwordx4/x2 glc slc dlc + s_waitcnt vmcnt(0)` polling and `global_store_dwordx2 glc slc dlc` writes in `fn/xchg/xchg.cuh`, cutting two-card P2P round latency from `42 µs` to `34 µs`.
 
 ### Qwen4-35B-A3B Core, Speculation & Multi-Slot Features
 - **Full 40-layer Qwen4 architecture:** `n_layer=40`, `D=2048`, `route_used=8`, `n_qsa=10`, `n_gdn=30`, PLE/engram, and MTP layer 40 (`UD-Q8_K_XL` and `UD-Q4_K_XL`).

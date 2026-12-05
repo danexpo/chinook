@@ -715,6 +715,19 @@ template <int MAX_NT>
 __device__ __forceinline__ void mma_chunk_dyn(float (&acc)[MAX_NT][8], int32_t nt, const uint4 & b, const a_rows & ar,
                                               int32_t q) {
     const uint8_t * ab = (q & 1 ? ar.odd : ar.even) + 16 * q;
+#ifdef FNFL_HIP
+    // Hoist B fragment lane permutations once per chunk instead of repeating 2*nt times across row tiles.
+    const fnfl_hip_mma884_b bp0 = fnfl_hip_mma884_bprep(b.x, b.y);
+    const fnfl_hip_mma884_b bp1 = fnfl_hip_mma884_bprep(b.z, b.w);
+#pragma unroll
+    for (int32_t t = 0; t < MAX_NT; ++t) {
+        if (t < nt) {
+            const uint4 a = *reinterpret_cast<const uint4 *>(ab + 8 * t * 64);
+            fnfl_hip_mma884_with_b(acc[t], a.x, a.y, bp0);
+            fnfl_hip_mma884_with_b(acc[t], a.z, a.w, bp1);
+        }
+    }
+#else
 #pragma unroll
     for (int32_t t = 0; t < MAX_NT; ++t) {
         if (t < nt) {
@@ -723,6 +736,7 @@ __device__ __forceinline__ void mma_chunk_dyn(float (&acc)[MAX_NT][8], int32_t n
             mma884(acc[t], a.z, a.w, b.z, b.w);
         }
     }
+#endif
 }
 #endif
 

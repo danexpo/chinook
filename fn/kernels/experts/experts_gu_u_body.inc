@@ -41,7 +41,7 @@
     const int32_t w = tid >> 5;
     const int32_t j = tid >> 3;
     const int32_t rs = tid & 7;
-    const uint32_t mz = gridDim.x == n_sm ? 0u : ~0u;
+    const uint32_t mz = gridDim.x == NGRID ? 0u : ~0u;
 
     // The grid tables and the rows' activations first, neither depends on the routing: coalesced 16-byte loads through
     // L1 (R3: written before this kernel and read by every SM; EX1's 4-byte L1-bypassing loads cost 7.7x the ideal L2

@@ -723,8 +723,14 @@ __global__ void __launch_bounds__(threads, 2) scan_kernel(const prompt_args a) {
 #pragma unroll 8
             for (int32_t ks = 0; ks < head_dim / 4; ++ks) {
                 const uint2 bm = lds64(mr + 4 * ks), w2 = lds64(wr + 4 * ks), q2 = lds64(qr + 4 * ks);
+#ifdef FNFL_HIP
+                const fnfl_hip_mma884_b bp = fnfl_hip_mma884_bprep(bm.x, bm.y);
+                fnfl_hip_mma884_with_b(aw, w2.x, w2.y, bp);
+                fnfl_hip_mma884_with_b(aq, q2.x, q2.y, bp);
+#else
                 fn::tc::detail::mma884(aw, w2.x, w2.y, bm.x, bm.y);
                 fn::tc::detail::mma884(aq, q2.x, q2.y, bm.x, bm.y);
+#endif
             }
         }
         float vp[8], yq[8];
@@ -823,10 +829,17 @@ __global__ void __launch_bounds__(threads, 2) scan_kernel(const prompt_args a) {
 #pragma unroll
             for (int32_t ks = 0; ks < C / 4; ++ks) {
                 const uint2 a2 = lds64(vr + 4 * ks);
+#ifdef FNFL_HIP
+                const fnfl_hip_mma884_a ap = fnfl_hip_mma884_aprep(a2.x, a2.y);
+#endif
 #pragma unroll
                 for (int32_t ni = 0; ni < 2; ++ni) {
                     const uint2 b2 = lds64(K16T + (32 * wk + 16 * ni + 8 * (qp >> 1) + ra) * sb_ld + 4 * ks);
+#ifdef FNFL_HIP
+                    fnfl_hip_mma884_with_a(am[ni], ap, b2.x, b2.y);
+#else
                     fn::tc::detail::mma884(am[ni], a2.x, a2.y, b2.x, b2.y);
+#endif
                 }
             }
             const float dc = egs[C - 1];

@@ -21,7 +21,8 @@ namespace {
 constexpr int32_t prep_threads = (n_head + 1) * 32; // 12 query warps, then the K/V warp
 constexpr int32_t threads = 256;                    // attend
 constexpr int32_t n_warp = threads / 32;
-constexpr int32_t m_rows = 16;                     // two mma M-blocks of 8: heads 0..11, rows 12..15 zero
+constexpr int32_t m_blocks = (n_head + 7) / 8;      // 1 M-block for Qwen4 (n_head=8), 2 for n_head=12
+constexpr int32_t m_rows = 8 * m_blocks;
 constexpr int32_t q_ld = 272;                      // Q16 row stride (halves): conflict-free A fragments
 constexpr int32_t s_ld = 68;                       // S row stride (floats): conflict-free quadpair-0 stores
 constexpr int32_t p_ld = 72;                       // P row stride (halves): conflict-free A fragments
@@ -33,7 +34,7 @@ static_assert(head_dim == 32 * 8, "a prepare lane holds 8 dims");
 static_assert(tile == 8 * n_warp, "S: a warp takes 8 cells of the tile");
 static_assert(head_dim == 32 * n_warp, "P V: a warp takes 32 dims, a quadpair 8");
 static_assert(tile / 4 == 16 && n_kc == 64, "the k-chunk splits below");
-static_assert(m_rows * tile == 4 * threads, "softmax: 4 scores a thread");
+static_assert(m_rows * tile <= 4 * threads, "softmax: at most 4 scores a thread");
 static_assert(fn::rms_eps == 1e-6f, "the pinned eps (attention.layer_norm_rms_epsilon)");
 
 // ---- prepare ----
@@ -278,9 +279,9 @@ template <bool SP, bool H = false> __global__ void __launch_bounds__(threads, 2)
         sm.m[tid] = -INFINITY;
         sm.l[tid] = 0.0f;
     }
-    float o[2][8];
+    float o[m_blocks][8];
 #pragma unroll
-    for (int32_t mb = 0; mb < 2; ++mb) {
+    for (int32_t mb = 0; mb < m_blocks; ++mb) {
 #pragma unroll
         for (int32_t i = 0; i < 8; ++i) {
             o[mb][i] = 0.0f;
@@ -333,9 +334,9 @@ template <bool SP, bool H = false> __global__ void __launch_bounds__(threads, 2)
                     : make_uint2(0u, 0u);
         }
         // S = Q K^T: quadpair qp sums its 16 k-chunks for both M-blocks, then the quadpairs are added (xor 4, 8)
-        float s[2][8];
+        float s[m_blocks][8];
 #pragma unroll
-        for (int32_t mb = 0; mb < 2; ++mb) {
+        for (int32_t mb = 0; mb < m_blocks; ++mb) {
 #pragma unroll
             for (int32_t i = 0; i < 8; ++i) {
                 s[mb][i] = 0.0f;
@@ -344,13 +345,13 @@ template <bool SP, bool H = false> __global__ void __launch_bounds__(threads, 2)
 #pragma unroll
         for (int32_t j = 0; j < 16; ++j) {
 #pragma unroll
-            for (int32_t mb = 0; mb < 2; ++mb) {
+            for (int32_t mb = 0; mb < m_blocks; ++mb) {
                 const uint2 af = *reinterpret_cast<const uint2 *>(&sm.q[8 * mb + fr][4 * (4 * j + qp)]);
                 mma_rc(s[mb], af, kb[j]);
             }
         }
 #pragma unroll
-        for (int32_t mb = 0; mb < 2; ++mb) {
+        for (int32_t mb = 0; mb < m_blocks; ++mb) {
 #pragma unroll
             for (int32_t i = 0; i < 8; ++i) {
                 s[mb][i] += __shfl_xor_sync(0xffffffffu, s[mb][i], 4);
@@ -359,7 +360,7 @@ template <bool SP, bool H = false> __global__ void __launch_bounds__(threads, 2)
         }
         if (qp == 0) {
 #pragma unroll
-            for (int32_t mb = 0; mb < 2; ++mb) {
+            for (int32_t mb = 0; mb < m_blocks; ++mb) {
 #pragma unroll
                 for (int32_t i = 0; i < 8; ++i) {
                     const int32_t col = 8 * warp + c_col(lane, i);
@@ -372,38 +373,40 @@ template <bool SP, bool H = false> __global__ void __launch_bounds__(threads, 2)
         // reduce by xor 8, 4, 2, 1
         {
             const int32_t r = tid / 16, c0 = 4 * (tid % 16);
-            const float4 sv = *reinterpret_cast<const float4 *>(&sm.s[r][c0]);
-            float mx = fmaxf(fmaxf(sv.x, sv.y), fmaxf(sv.z, sv.w));
+            if (r < m_rows) {
+                const float4 sv = *reinterpret_cast<const float4 *>(&sm.s[r][c0]);
+                float mx = fmaxf(fmaxf(sv.x, sv.y), fmaxf(sv.z, sv.w));
 #pragma unroll
-            for (int32_t off = 8; off > 0; off >>= 1) {
-                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
-            }
-            const float m_old = sm.m[r], l_old = sm.l[r];
-            const float m_new = fmaxf(m_old, mx);
-            const __half h0 = __float2half_rn(expf(sv.x - m_new)), h1 = __float2half_rn(expf(sv.y - m_new));
-            const __half h2 = __float2half_rn(expf(sv.z - m_new)), h3 = __float2half_rn(expf(sv.w - m_new));
-            float sum = __half2float(h0) + __half2float(h1);
-            sum += __half2float(h2);
-            sum += __half2float(h3);
+                for (int32_t off = 8; off > 0; off >>= 1) {
+                    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+                }
+                const float m_old = sm.m[r], l_old = sm.l[r];
+                const float m_new = fmaxf(m_old, mx);
+                const __half h0 = __float2half_rn(expf(sv.x - m_new)), h1 = __float2half_rn(expf(sv.y - m_new));
+                const __half h2 = __float2half_rn(expf(sv.z - m_new)), h3 = __float2half_rn(expf(sv.w - m_new));
+                float sum = __half2float(h0) + __half2float(h1);
+                sum += __half2float(h2);
+                sum += __half2float(h3);
 #pragma unroll
-            for (int32_t off = 8; off > 0; off >>= 1) {
-                sum += __shfl_xor_sync(0xffffffffu, sum, off);
-            }
-            *reinterpret_cast<uint2 *>(&sm.p[r][c0]) = make_uint2(
-                static_cast<uint32_t>(__half_as_ushort(h0)) | static_cast<uint32_t>(__half_as_ushort(h1)) << 16,
-                static_cast<uint32_t>(__half_as_ushort(h2)) | static_cast<uint32_t>(__half_as_ushort(h3)) << 16);
-            __syncwarp(); // every lane of the row has read m and l before lane 0 of the row rewrites them
-            if (tid % 16 == 0) {
-                const float alpha = expf(m_old - m_new); // 0 for the first tile (m_old = -inf)
-                sm.m[r] = m_new;
-                sm.l[r] = fmaf(l_old, alpha, sum);
-                sm.alpha[r] = alpha;
+                for (int32_t off = 8; off > 0; off >>= 1) {
+                    sum += __shfl_xor_sync(0xffffffffu, sum, off);
+                }
+                *reinterpret_cast<uint2 *>(&sm.p[r][c0]) = make_uint2(
+                    static_cast<uint32_t>(__half_as_ushort(h0)) | static_cast<uint32_t>(__half_as_ushort(h1)) << 16,
+                    static_cast<uint32_t>(__half_as_ushort(h2)) | static_cast<uint32_t>(__half_as_ushort(h3)) << 16);
+                __syncwarp(); // every lane of the row has read m and l before lane 0 of the row rewrites them
+                if (tid % 16 == 0) {
+                    const float alpha = expf(m_old - m_new); // 0 for the first tile (m_old = -inf)
+                    sm.m[r] = m_new;
+                    sm.l[r] = fmaf(l_old, alpha, sum);
+                    sm.alpha[r] = alpha;
+                }
             }
         }
         __syncthreads();
         // O = O alpha + P V: warp w's dims 32 w .., quadpair qp's 8 of them, all 16 k-chunks of 4 cells
 #pragma unroll
-        for (int32_t mb = 0; mb < 2; ++mb) {
+        for (int32_t mb = 0; mb < m_blocks; ++mb) {
 #pragma unroll
             for (int32_t i = 0; i < 8; ++i) {
                 o[mb][i] *= sm.alpha[8 * mb + c_row(lane, i)];
@@ -412,7 +415,7 @@ template <bool SP, bool H = false> __global__ void __launch_bounds__(threads, 2)
 #pragma unroll
         for (int32_t kc = 0; kc < 16; ++kc) {
 #pragma unroll
-            for (int32_t mb = 0; mb < 2; ++mb) {
+            for (int32_t mb = 0; mb < m_blocks; ++mb) {
                 const uint2 af = *reinterpret_cast<const uint2 *>(&sm.p[8 * mb + fr][4 * kc]);
                 mma_rr(o[mb], af, vb[kc]);
             }
@@ -423,7 +426,7 @@ template <bool SP, bool H = false> __global__ void __launch_bounds__(threads, 2)
     // the CTA's partial: O of heads 0..11, then m and l (an empty CTA: O = 0, m = -inf, l = 0)
     float * part = a.part + static_cast<int64_t>(cta) * part_floats;
 #pragma unroll
-    for (int32_t mb = 0; mb < 2; ++mb) {
+    for (int32_t mb = 0; mb < m_blocks; ++mb) {
 #pragma unroll
         for (int32_t i = 0; i < 8; ++i) {
             const int32_t r = 8 * mb + c_row(lane, i);

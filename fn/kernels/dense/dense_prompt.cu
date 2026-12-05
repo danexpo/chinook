@@ -1229,9 +1229,35 @@ __global__ void __launch_bounds__(256) pd_check_f16_kernel(const uint16_t * out,
     }
 }
 
+__global__ void __launch_bounds__(256) pd_widen_f16_kernel(const uint16_t * src, float * dst, int32_t tr, int32_t n,
+                                                           int64_t ld, float inv_alpha, const float * col_scale,
+                                                           int32_t col_off, const float * row_scale, int32_t r0,
+                                                           uint32_t * err, uint32_t bit) {
+    const int32_t c  = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int32_t lr = static_cast<int32_t>(blockIdx.y);
+    if (c >= n || lr >= tr) {
+        return;
+    }
+    const uint16_t h = src[int64_t(lr) * n + c];
+    if ((h & 0x7c00u) == 0x7c00u && err != nullptr) {
+        atomicOr(err, bit);
+    }
+    float v = __half2float(__ushort_as_half(h)) * inv_alpha;
+    if (col_scale != nullptr) {
+        v *= __ldg(col_scale + col_off + c);
+    }
+    if (row_scale != nullptr) {
+        v *= __ldg(row_scale + r0 + lr);
+    }
+    dst[int64_t(r0 + lr) * ld + c] = v;
+}
+
+constexpr int32_t hip_dense_tmp_elems = 4 * 1024 * 1024; // 8 MiB FP16 scratch per (dev, stream)
+
 struct hip_dense_blas_ctx {
     std::mutex      mu;
-    hipblasHandle_t handle = nullptr;
+    hipblasHandle_t handle    = nullptr;
+    uint16_t *      out16_tmp = nullptr;
 };
 
 hip_dense_blas_ctx * hip_dense_blas(int dev, void * stream) {
@@ -1245,15 +1271,19 @@ hip_dense_blas_ctx * hip_dense_blas(int dev, void * stream) {
     if (!slot) {
         auto c = std::make_unique<hip_dense_blas_ctx>();
         if (hipblasCreate(&c->handle) != HIPBLAS_STATUS_SUCCESS) {
-            return nullptr;
-        }
-        if (hipblasSetStream(c->handle, static_cast<cudaStream_t>(stream)) != HIPBLAS_STATUS_SUCCESS) {
+            c->handle = nullptr;
+            (void) cudaGetLastError();
+        } else if (hipblasSetStream(c->handle, static_cast<cudaStream_t>(stream)) != HIPBLAS_STATUS_SUCCESS) {
             hipblasDestroy(c->handle);
-            return nullptr;
+            c->handle = nullptr;
+            (void) cudaGetLastError();
+        } else if (cudaMalloc(&c->out16_tmp, size_t(hip_dense_tmp_elems) * sizeof(uint16_t)) != cudaSuccess) {
+            c->out16_tmp = nullptr;
+            (void) cudaGetLastError();
         }
         slot = std::move(c);
     }
-    return slot.get();
+    return slot->handle != nullptr ? slot.get() : nullptr;
 }
 bool hip_blas_prefill_enabled() {
     static const bool on = [] {
@@ -1272,7 +1302,7 @@ bool pd_tc(const pt_args & a, void * stream) {
     }
 #ifdef FNFL_HIP
     if (hip_blas_prefill_enabled() && !a.big_tile && a.rows >= 32 && a.x.k_split == a.k && a.x.shift0 == 0 &&
-        a.col_scale == nullptr && a.row_scale == nullptr) {
+        (a.out16 == nullptr || (a.col_scale == nullptr && a.row_scale == nullptr))) {
         int dev = -1;
         if (cudaGetDevice(&dev) == cudaSuccess) {
             hip_dense_blas_ctx * ctx = hip_dense_blas(dev, stream);
@@ -1293,15 +1323,43 @@ bool pd_tc(const pt_args & a, void * stream) {
                         return true;
                     }
                 } else if (a.out16 == nullptr) {
+                    // When col_scale != nullptr (pd_convert_bf16), weights are range_exp-scaled to [2^14, 2^15).
+                    // Scale down by 2^-15 inside FP32 accumulation so the FP16 staging output never overflows.
+                    const float h_alpha     = a.col_scale != nullptr ? (1.0f / 32768.0f) : 1.0f;
+                    const float h_inv_alpha = a.col_scale != nullptr ? 32768.0f : 1.0f;
                     bool ok = true;
                     int32_t start = 0;
                     for (int32_t i = 0; i < a.n_seg && ok; ++i) {
-                        const int32_t seg_n = a.seg[i].end - start;
-                        ok = hipblasGemmEx(ctx->handle, HIPBLAS_OP_T, HIPBLAS_OP_N, seg_n, a.rows, a.k, &alpha,
-                                           a.w + int64_t(start) * a.k, HIP_R_16F, a.k, a.x.a0, HIP_R_16F,
-                                           static_cast<int>(a.x.ld0), &beta, a.seg[i].out, HIP_R_32F,
-                                           static_cast<int>(a.seg[i].ld), HIPBLAS_COMPUTE_32F,
-                                           HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS;
+                        const int32_t seg_n  = a.seg[i].end - start;
+                        const int32_t tile_r = ctx->out16_tmp != nullptr && seg_n > 0 ?
+                                                   std::min(a.rows, hip_dense_tmp_elems / seg_n) :
+                                                   0;
+                        if (tile_r >= 32) {
+                            // On gfx1030, HIP_R_16F output with HIPBLAS_COMPUTE_32F hits Tensile HSH (3-4.8x faster).
+                            for (int32_t r0 = 0; r0 < a.rows && ok; r0 += tile_r) {
+                                const int32_t tr = std::min(tile_r, a.rows - r0);
+                                ok = hipblasGemmEx(ctx->handle, HIPBLAS_OP_T, HIPBLAS_OP_N, seg_n, tr, a.k, &h_alpha,
+                                                   a.w + int64_t(start) * a.k, HIP_R_16F, a.k,
+                                                   a.x.a0 + int64_t(r0) * a.x.ld0, HIP_R_16F, static_cast<int>(a.x.ld0),
+                                                   &beta, ctx->out16_tmp, HIP_R_16F, seg_n, HIPBLAS_COMPUTE_32F,
+                                                   HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS;
+                                if (ok) {
+                                    pd_widen_f16_kernel<<<dim3((seg_n + 255) / 256, static_cast<uint32_t>(tr)), 256, 0,
+                                                          static_cast<cudaStream_t>(stream)>>>(
+                                        ctx->out16_tmp, a.seg[i].out, tr, seg_n, a.seg[i].ld, h_inv_alpha, a.col_scale,
+                                        start, a.row_scale, r0, a.err, a.err_bit);
+                                    ok = cudaPeekAtLastError() == cudaSuccess;
+                                }
+                            }
+                        } else if (a.col_scale == nullptr && a.row_scale == nullptr) {
+                            ok = hipblasGemmEx(ctx->handle, HIPBLAS_OP_T, HIPBLAS_OP_N, seg_n, a.rows, a.k, &alpha,
+                                               a.w + int64_t(start) * a.k, HIP_R_16F, a.k, a.x.a0, HIP_R_16F,
+                                               static_cast<int>(a.x.ld0), &beta, a.seg[i].out, HIP_R_32F,
+                                               static_cast<int>(a.seg[i].ld), HIPBLAS_COMPUTE_32F,
+                                               HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS;
+                        } else {
+                            ok = false;
+                        }
                         start = a.seg[i].end;
                     }
                     if (ok) {

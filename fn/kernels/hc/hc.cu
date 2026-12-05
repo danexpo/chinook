@@ -2932,6 +2932,31 @@ template <int B, bool H> bool launch_sub(const sub_params & p, int32_t mode, cud
 #ifdef FNFL_HC_TL
     hc_tl_register();
 #endif
+#ifdef FNFL_HIP
+    // hc_sub_kernel never calls grid.sync() — it only relies on co-residency of all n_block (52) blocks.
+    // On RDNA2 (80 CUs), verify co-residency once per device and launch directly to avoid hipLaunchCooperativeKernel's
+    // ~20 us/call GWS cooperative dispatch overhead (80 calls/step = ~1.5 ms).
+    static std::atomic<uint32_t> direct_known{0u};
+    static std::atomic<uint32_t> direct_ok{0u};
+    int dev = -1;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 32) {
+        const uint32_t bit = 1u << dev;
+        if ((direct_known.load(std::memory_order_acquire) & bit) == 0u) {
+            int n_cu = 0, bps = 0;
+            if (cudaDeviceGetAttribute(&n_cu, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, hc_sub_kernel<B, H>, n_thread_up,
+                                                              sub_dyn_bytes<B>()) == cudaSuccess &&
+                bps * n_cu >= n_block) {
+                direct_ok.fetch_or(bit, std::memory_order_relaxed);
+            }
+            direct_known.fetch_or(bit, std::memory_order_release);
+        }
+        if ((direct_ok.load(std::memory_order_acquire) & bit) != 0u) {
+            hc_sub_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), sub_dyn_bytes<B>(), stream>>>(q, m);
+            return cudaPeekAtLastError() == cudaSuccess;
+        }
+    }
+#endif
     void * args[] = {&q, &m};
     return cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(hc_sub_kernel<B, H>), dim3(n_block),
                                        dim3(n_thread_up), args, sub_dyn_bytes<B>(), stream) == cudaSuccess;

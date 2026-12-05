@@ -17,7 +17,13 @@
 namespace fn::experts {
 namespace {
 
-constexpr int32_t n_sm = 72;      // the PG500-216 (GUIDE section 1); both kernels launch one block an SM
+#ifdef FNFL_HIP
+constexpr int32_t n_sm = 80;        // RX 6900 XT (gfx1030): 80 CUs, one block a CU
+constexpr int32_t n_sm_lanes3 = 72; // 3-lane joint rounds divide 72 evenly (24 blocks a lane)
+#else
+constexpr int32_t n_sm = 72;        // the PG500-216 (GUIDE section 1); both kernels launch one block an SM
+constexpr int32_t n_sm_lanes3 = 72;
+#endif
 constexpr int32_t D = fn::n_embd; // 2560
 constexpr int32_t n_used = fn::n_expert_used;
 constexpr int32_t n_expert = fn::n_expert;

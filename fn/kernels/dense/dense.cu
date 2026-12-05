@@ -19,7 +19,7 @@
 namespace fn::dense {
 namespace {
 
-constexpr int32_t n_sm = 72;       // the PG500-216 (GUIDE section 1): one block an SM
+constexpr int32_t n_sm = dense_n_sm; // one block per SM (72 on V100) or CU (80 on RDNA2 HIP)
 constexpr int32_t n_threads = 512; // 16 warps an SM
 constexpr int32_t n_warps = n_threads / 32;
 constexpr int32_t n_grid_warps = n_sm * n_warps;

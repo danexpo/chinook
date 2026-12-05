@@ -738,7 +738,11 @@ __global__ void __launch_bounds__(128) hct_split_kernel(const hcp_args    a,
                                                         const hct_scr     sc,
                                                         const hct_combine cb,
                                                         const hct_weights w) {
+#ifdef FNFL_HIP
+    __shared__ float  vs[4];
+#else
     __shared__ double vs[4];
+#endif
     __shared__ float  ms[4];
     __shared__ float qs[4][n_inject];
     const int32_t     r = static_cast<int32_t>(blockIdx.x), s = static_cast<int32_t>(blockIdx.y);
@@ -755,7 +759,11 @@ __global__ void __launch_bounds__(128) hct_split_kernel(const hcp_args    a,
     constexpr int32_t split_u = D / 512;
     static_assert(split_u * 512 == D, "hct_split_kernel covers D");
     float4      y[split_u];
+#ifdef FNFL_HIP
+    float       v = 0.0f;  // non-negative squares; plain FP32 FMA avoids 1/16-rate RDNA2 FP64 and serial Kahan
+#else
     double      v = 0.0;
+#endif
     float       m = 0.0f;
 #pragma unroll
     for (int32_t u = 0; u < split_u; ++u) {
@@ -775,10 +783,17 @@ __global__ void __launch_bounds__(128) hct_split_kernel(const hcp_args    a,
         }
         const float4  g  = __ldg(reinterpret_cast<const float4 *>(a.w.gamma[h] + s * F + (i - h * F)));
         y[u]             = make_float4(g.x * x.x, g.y * x.y, g.z * x.z, g.w * x.w);
+#ifdef FNFL_HIP
+        v = fmaf(x.x, x.x, v);
+        v = fmaf(x.y, x.y, v);
+        v = fmaf(x.z, x.z, v);
+        v = fmaf(x.w, x.w, v);
+#else
         v                = fma(double(x.x), double(x.x), v);
         v                = fma(double(x.y), double(x.y), v);
         v                = fma(double(x.z), double(x.z), v);
         v                = fma(double(x.w), double(x.w), v);
+#endif
         m = fmaxf(m, fmaxf(fmaxf(fabsf(y[u].x), fabsf(y[u].y)), fmaxf(fabsf(y[u].z), fabsf(y[u].w))));
     }
 #pragma unroll
@@ -798,7 +813,12 @@ __global__ void __launch_bounds__(128) hct_split_kernel(const hcp_args    a,
         a.mom[int64_t(r) * hcp_mom + s] = static_cast<float>((vs[0] + vs[1]) + (vs[2] + vs[3]));
         sc.x_s[int64_t(r) * 4 + s]      = pow2(-e);
     }
+#ifdef FNFL_HIP
+    // Stream-major contiguous [4][rows][D] for fast hipBLAS strided-batched GEMM
+    const int64_t o           = (int64_t(s) * a.rows + r) * D;
+#else
     const int64_t o           = (int64_t(r) * 4 + s) * D;
+#endif
     float q[n_inject] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
     for (int32_t u = 0; u < split_u; ++u) {
@@ -957,8 +977,13 @@ __global__ void __launch_bounds__((fn::tc::shape<64, MI>::threads), MI == 4 ? 3 
     extern __shared__ uint4 dn_sm[];
     const int32_t           s = static_cast<int32_t>(blockIdx.z);
     fn::tc::problem         p;
+#ifdef FNFL_HIP
+    p.a.a0         = sc.x16 + int64_t(s) * a.rows * D;
+    p.a.ld0        = D;
+#else
     p.a.a0         = sc.x16 + int64_t(s) * D;
     p.a.ld0        = 4 * D;
+#endif
     p.a.k_split    = D;
     if constexpr (MODE == 0) {
         p.b = w.down + int64_t(s) * J * D;
@@ -1306,28 +1331,73 @@ bool hct_scales(const hcp_weights & a, const hct_weights & w, void * stream) {
 namespace {
 
 #ifdef FNFL_HIP
-__global__ void __launch_bounds__(256) hct_down_scale_kernel(float * mom, const float * x_s, const float * down_s,
-                                                             int32_t rows) {
-    const int32_t j = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int32_t r = static_cast<int32_t>(blockIdx.y);
-    const int32_t s = static_cast<int32_t>(blockIdx.z);
-    if (j >= n_down || r >= rows) {
+__global__ void __launch_bounds__(256) hct_down_scale_f16_kernel(float * mom, const uint16_t * tmp, const float * x_s,
+                                                                 const float * down_s, int32_t r0, int32_t tr) {
+    const int32_t j  = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int32_t lr = static_cast<int32_t>(blockIdx.y);
+    const int32_t s  = static_cast<int32_t>(blockIdx.z);
+    if (j >= n_down || lr >= tr) {
         return;
     }
-    const float xs = __ldg(x_s + int64_t(r) * 4 + s);
-    const float ds = __ldg(down_s + s * J + j);
-    mom[int64_t(r) * hcp_mom + 4 + n_down * s + j] *= xs * ds;
+    const int32_t r   = r0 + lr;
+    // Undo alpha = 2^-26 used to keep range_exp [2^14, 2^15) dot products (max 2^30 * 2560) inside FP16
+    const float   val = __half2float(__ushort_as_half(tmp[(int64_t(s) * tr + lr) * n_down + j]));
+    const float   xs  = __ldg(x_s + int64_t(r) * 4 + s);
+    const float   ds  = __ldg(down_s + s * J + j);
+    mom[int64_t(r) * hcp_mom + 4 + n_down * s + j] = val * (67108864.0f * xs * ds);
 }
 
 __global__ void __launch_bounds__(256) hct_up_epi_kernel(const hcp_args a, const hct_weights w, const hct_scr sc,
-                                                         const float * tmp, int32_t r0, int32_t tr) {
+                                                         const uint16_t * tmp, int32_t r0, int32_t tr) {
     const int32_t f  = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
     const int32_t lr = static_cast<int32_t>(blockIdx.y);
     if (f >= D || lr >= tr) {
         return;
     }
-    const int32_t row = r0 + lr;
-    const int32_t cb  = 8 * (f / 2) + 2 * (f & 1);
+    const int32_t    row    = r0 + lr;
+    const int32_t    cb     = 8 * (f / 2) + 2 * (f & 1);
+    const int32_t    col[4] = { cb, cb + 1, cb + 4, cb + 5 };
+    // Undo alpha = 2^-23 used to keep range_exp [2^14, 2^15) dot products (max 2^30 * 320) inside FP16
+    const float      ls     = 8388608.0f * sc.l_s[row];
+    const uint16_t * trow   = tmp + int64_t(lr) * NB;
+    float            mixed  = 0.0f;
+#pragma unroll
+    for (int32_t s = 0; s < 4; ++s) {
+        const float g  = __half2float(__ushort_as_half(trow[col[s]])) * ls * __ldg(w.up_s + col[s]);
+        const float ri = a.rinv[int64_t(row) * 4 + s];
+        const float gx = gamma_of<hcp_form::replicated>(a.w, s, f) * a.x[(int64_t(row) * 4 + s) * D + f];
+        mixed          = fmaf(gx * ri, sigm(g), mixed);
+    }
+    mixed = 0.25f * mixed;
+    if (a.mixed != nullptr) {
+        a.mixed[int64_t(row) * a.ld_mixed + f] = mixed;
+    }
+    if (a.mixed16 != nullptr) {
+        if (!(fabsf(mixed) <= 65504.0f) && a.err != nullptr) {
+            atomicOr(a.err, 1u);
+        }
+        a.mixed16[int64_t(row) * a.ld_mixed16 + f] = __half_as_ushort(__float2half_rn(mixed));
+    }
+}
+
+struct hip_hc_blas_ctx {
+    std::mutex      mu;
+    hipblasHandle_t handle = nullptr;
+    uint16_t *      tmp16  = nullptr; // 1024 x 8192 FP16 (16 MiB); aliased as 512 x 8192 F32 for tr <= 512
+};
+
+constexpr int32_t hip_up_tile_rows = 1024;
+constexpr int32_t hip_dn_tile_rows = (hip_up_tile_rows * NB) / (4 * n_down); // 8192 rows
+
+__global__ void __launch_bounds__(256) hct_up_epi_f32_kernel(const hcp_args a, const hct_weights w, const hct_scr sc,
+                                                             const float * tmp, int32_t r0, int32_t tr) {
+    const int32_t f  = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int32_t lr = static_cast<int32_t>(blockIdx.y);
+    if (f >= D || lr >= tr) {
+        return;
+    }
+    const int32_t row    = r0 + lr;
+    const int32_t cb     = 8 * (f / 2) + 2 * (f & 1);
     const int32_t col[4] = { cb, cb + 1, cb + 4, cb + 5 };
     const float   ls     = sc.l_s[row];
     const float * trow   = tmp + int64_t(lr) * NB;
@@ -1351,14 +1421,6 @@ __global__ void __launch_bounds__(256) hct_up_epi_kernel(const hcp_args a, const
     }
 }
 
-struct hip_hc_blas_ctx {
-    std::mutex      mu;
-    hipblasHandle_t handle = nullptr;
-    float *         up_tmp = nullptr;
-};
-
-constexpr int32_t hip_up_tile_rows = 256;
-
 hip_hc_blas_ctx * hip_hc_blas(int dev, cudaStream_t s) {
     static std::mutex                                               map_mu;
     static std::map<std::pair<int, void *>, std::unique_ptr<hip_hc_blas_ctx>> map;
@@ -1370,19 +1432,21 @@ hip_hc_blas_ctx * hip_hc_blas(int dev, cudaStream_t s) {
     if (!slot) {
         auto c = std::make_unique<hip_hc_blas_ctx>();
         if (hipblasCreate(&c->handle) != HIPBLAS_STATUS_SUCCESS) {
-            return nullptr;
-        }
-        if (hipblasSetStream(c->handle, s) != HIPBLAS_STATUS_SUCCESS) {
+            c->handle = nullptr;
+            (void) cudaGetLastError();
+        } else if (hipblasSetStream(c->handle, s) != HIPBLAS_STATUS_SUCCESS) {
             hipblasDestroy(c->handle);
-            return nullptr;
-        }
-        if (cudaMalloc(&c->up_tmp, size_t(hip_up_tile_rows) * NB * sizeof(float)) != cudaSuccess) {
+            c->handle = nullptr;
+            (void) cudaGetLastError();
+        } else if (cudaMalloc(&c->tmp16, size_t(hip_up_tile_rows) * NB * sizeof(uint16_t)) != cudaSuccess) {
             hipblasDestroy(c->handle);
-            return nullptr;
+            c->handle = nullptr;
+            c->tmp16  = nullptr;
+            (void) cudaGetLastError();
         }
         slot = std::move(c);
     }
-    return slot.get();
+    return slot->handle != nullptr ? slot.get() : nullptr;
 }
 
 bool hip_hc_blas_enabled() {
@@ -1404,13 +1468,33 @@ void launch_down(const hcp_args & a, const hct_weights & w, const hct_scr & sc, 
                 hip_hc_blas_ctx * c = hip_hc_blas(dev, s);
                 if (c != nullptr) {
                     std::lock_guard<std::mutex> lk(c->mu);
-                    const float alpha = 1.0f, beta = 0.0f;
-                    if (hipblasGemmStridedBatchedEx(
-                            c->handle, HIPBLAS_OP_T, HIPBLAS_OP_N, n_down, a.rows, D, &alpha, w.down, HIP_R_16F, D,
-                            int64_t(J) * D, sc.x16, HIP_R_16F, 4 * D, D, &beta, a.mom + 4, HIP_R_32F, hcp_mom, n_down,
-                            4, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS) {
-                        hct_down_scale_kernel<<<dim3((n_down + 255) / 256, static_cast<uint32_t>(a.rows), 4), 256, 0,
-                                                s>>>(a.mom, sc.x_s, w.down_s, a.rows);
+                    const float alpha = 1.0f / 67108864.0f, beta = 0.0f;
+                    bool        ok = true;
+                    // On gfx1030, Tensile HSH StridedBatched (M=256, K=2048, batch=4) has cliffs at
+                    // N in (512, 1920) and N~4068, while N<=512 and N in [1920, 2560] hit peak throughput.
+                    // w.down and sc.x16 are range_exp-scaled to [2^14, 2^15), so |alpha * dot| < 40960 < 65504.
+                    int32_t tile_r = a.rows;
+                    if (a.rows > 2560) {
+                        const int32_t n_tiles = (a.rows + 2559) / 2560;
+                        tile_r = (a.rows + n_tiles - 1) / n_tiles;
+                    }
+                    if (tile_r > 512 && tile_r < 1920) {
+                        tile_r = 512;
+                    }
+                    tile_r = std::min(hip_dn_tile_rows, tile_r);
+                    for (int32_t r0 = 0; r0 < a.rows && ok; r0 += tile_r) {
+                        const int32_t tr = a.rows - r0 < tile_r ? a.rows - r0 : tile_r;
+                        ok = hipblasGemmStridedBatchedEx(
+                                 c->handle, HIPBLAS_OP_T, HIPBLAS_OP_N, n_down, tr, D, &alpha, w.down, HIP_R_16F, D,
+                                 int64_t(J) * D, sc.x16 + int64_t(r0) * D, HIP_R_16F, D, int64_t(a.rows) * D, &beta,
+                                 c->tmp16, HIP_R_16F, n_down, int64_t(tr) * n_down, 4, HIPBLAS_COMPUTE_32F,
+                                 HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS;
+                        if (ok) {
+                            hct_down_scale_f16_kernel<<<dim3((n_down + 255) / 256, static_cast<uint32_t>(tr), 4), 256,
+                                                        0, s>>>(a.mom, c->tmp16, sc.x_s, w.down_s, r0, tr);
+                        }
+                    }
+                    if (ok) {
                         return;
                     }
                 }
@@ -1437,17 +1521,33 @@ void launch_up(const hcp_args & a, const hct_weights & w, const hct_scr & sc, cu
                 hip_hc_blas_ctx * c = hip_hc_blas(dev, s);
                 if (c != nullptr) {
                     std::lock_guard<std::mutex> lk(c->mu);
-                    const float alpha = 1.0f, beta = 0.0f;
+                    const float alpha = 1.0f / 8388608.0f, beta = 0.0f;
                     bool        ok    = true;
+                    // On gfx1030, HIP_R_16F output with HIPBLAS_COMPUTE_32F hits Tensile HSH (3.9x faster than HSS)
+                    // for tr > 512 (tr <= 512 hits a slow Tensile entry; use F32 for small chunks/remainder tiles).
+                    // w.up and sc.l16 are range_exp-scaled to [2^14, 2^15), so |alpha * dot| < 40960 < 65504.
                     for (int32_t r0 = 0; r0 < a.rows && ok; r0 += hip_up_tile_rows) {
                         const int32_t tr = a.rows - r0 < hip_up_tile_rows ? a.rows - r0 : hip_up_tile_rows;
-                        ok = hipblasGemmEx(c->handle, HIPBLAS_OP_T, HIPBLAS_OP_N, NB, tr, n_down, &alpha, w.up,
-                                           HIP_R_16F, n_down, sc.l16 + int64_t(r0) * n_down, HIP_R_16F, n_down, &beta,
-                                           c->up_tmp, HIP_R_32F, NB, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) ==
-                             HIPBLAS_STATUS_SUCCESS;
-                        if (ok) {
-                            hct_up_epi_kernel<<<dim3((D + 255) / 256, static_cast<uint32_t>(tr)), 256, 0, s>>>(
-                                a, w, sc, c->up_tmp, r0, tr);
+                        if (tr > 512) {
+                            ok = hipblasGemmEx(c->handle, HIPBLAS_OP_T, HIPBLAS_OP_N, NB, tr, n_down, &alpha, w.up,
+                                               HIP_R_16F, n_down, sc.l16 + int64_t(r0) * n_down, HIP_R_16F, n_down,
+                                               &beta, c->tmp16, HIP_R_16F, NB, HIPBLAS_COMPUTE_32F,
+                                               HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS;
+                            if (ok) {
+                                hct_up_epi_kernel<<<dim3((D + 255) / 256, static_cast<uint32_t>(tr)), 256, 0, s>>>(
+                                    a, w, sc, c->tmp16, r0, tr);
+                            }
+                        } else {
+                            float *     tmp32  = reinterpret_cast<float *>(c->tmp16);
+                            const float alpha1 = 1.0f;
+                            ok = hipblasGemmEx(c->handle, HIPBLAS_OP_T, HIPBLAS_OP_N, NB, tr, n_down, &alpha1, w.up,
+                                               HIP_R_16F, n_down, sc.l16 + int64_t(r0) * n_down, HIP_R_16F, n_down,
+                                               &beta, tmp32, HIP_R_32F, NB, HIPBLAS_COMPUTE_32F,
+                                               HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS;
+                            if (ok) {
+                                hct_up_epi_f32_kernel<<<dim3((D + 255) / 256, static_cast<uint32_t>(tr)), 256, 0,
+                                                        s>>>(a, w, sc, tmp32, r0, tr);
+                            }
                         }
                     }
                     if (ok) {

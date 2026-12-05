@@ -24,7 +24,11 @@ constexpr int32_t in_flight = 4;           // K or V cells a warp has in flight 
 constexpr int32_t chunk_pad = 88;          // chunk rounded up to a multiple of 8 (one column a cell group)
 constexpr int32_t n_task_row = n_head + 1; // a row's prepare tasks: 12 query heads, then its new cell's k and v
 constexpr int32_t n_stamp = 10;            // diagnostic stamps a CTA
+#ifdef FNFL_HIP
+constexpr int32_t n_sm = 80;               // RX 6900 XT (gfx1030): 80 CUs
+#else
 constexpr int32_t n_sm = 72;               // the PG500-216 (GUIDE section 1)
+#endif
 constexpr uint32_t poll_limit = 1u << 22;  // about 0.3 s of 64 ns sleeps: a timeout, never a wait in a valid launch
 
 static_assert(head_dim == 32 * 8, "a lane holds 8 dims of a K, V or q row (16 bytes of BF16, 32 of F32)");
