@@ -606,7 +606,10 @@ struct engine::impl {
             }
             (void) cudaMemcpyAsync(cc.h_argmax_id, cc.d_final_id, static_cast<size_t>(B) * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, st);
-            (void) cudaStreamSynchronize(st);
+            const cudaError_t se = cudaStreamSynchronize(st);
+            if (se != cudaSuccess) {
+                std::fprintf(stderr, "FNFL gemma4: card %d run_step sync error: %s\n", c, cudaGetErrorString(se));
+            }
         });
         std::memcpy(final_ids, cards[0].h_argmax_id, static_cast<size_t>(B) * sizeof(int32_t));
         if (nd > 0) {
@@ -787,7 +790,10 @@ struct engine::impl {
                 kern::argmax_exchange(p2p, cc.d_argmax_id, cc.d_argmax_v, 1, cc.d_final_id, st);
                 (void) cudaMemcpyAsync(cc.h_argmax_id, cc.d_final_id, sizeof(int32_t), cudaMemcpyDeviceToHost, cst);
             }
-            (void) cudaStreamSynchronize(cst);
+            const cudaError_t se = cudaStreamSynchronize(cst);
+            if (se != cudaSuccess) {
+                std::fprintf(stderr, "FNFL gemma4: card %d prefill sync error: %s\n", c, cudaGetErrorString(se));
+            }
         });
     }
 

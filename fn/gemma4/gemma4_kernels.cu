@@ -469,9 +469,10 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
             float         xd[NB];
 #pragma unroll
             for (int b = 0; b < NB; ++b) {
-                const uint4 * xw = reinterpret_cast<const uint4 *>(xq[b][blk].qs);
-                xa[b]            = xw[0];
-                xb[b]            = xw[1];
+                // sizeof(q8a_blk) == 40 and offsetof(qs) == 8, so qs is 8-byte aligned (not 16-byte on CUDA)
+                const uint2 * xw = reinterpret_cast<const uint2 *>(xq[b][blk].qs);
+                xa[b]            = make_uint4(xw[0].x, xw[0].y, xw[1].x, xw[1].y);
+                xb[b]            = make_uint4(xw[2].x, xw[2].y, xw[3].x, xw[3].y);
                 xd[b]            = xq[b][blk].d;
             }
 #pragma unroll
