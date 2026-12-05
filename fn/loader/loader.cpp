@@ -192,9 +192,9 @@ int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t
                         }
                     }
                     uint8_t * db = dst + (sb * 8 + g) * 34;
-                    const float d = amax / 127.0f;
+                    const uint16_t d16 = fn::quant::f32_to_f16(amax / 127.0f);
+                    const float d = fn::quant::f16_to_f32(d16);
                     const float id = d != 0.0f ? 1.0f / d : 0.0f;
-                    const uint16_t d16 = fn::quant::f32_to_f16(d);
                     std::memcpy(db, &d16, 2);
                     for (int32_t i = 0; i < 32; ++i) {
                         int32_t q = static_cast<int32_t>(std::lroundf(v[i] * id));
@@ -268,7 +268,8 @@ bool ex1_fmt(const char * name, experts::fmt & f) {
 
 constexpr int64_t hc_feat = fn::n_embd / 2; // 1,280 own features a stream
 constexpr int32_t hc_streams = fn::n_hc;
-constexpr int64_t hc_low = fn::n_hc_lowrank; // 320
+constexpr int64_t hc_low = fn::n_hc_lowrank; // 256 (Qwen4)
+static_assert(hc_low % 256 == 0, "hc_low must be a multiple of 256 for Q5_K conversion");
 
 // DR1: the draft's HC tensors are Q8_0 (GGUF blocks of 32 values: an FP16 scale, then 32 int8 codes); the HC layouts
 // hold them planar (hc.h): every code of the region, then every scale, each in the BF16 layout's element order
@@ -694,20 +695,32 @@ bool resolve_draft_expert(model::model & m, int32_t t, const fnfl_gguf_tensor & 
     if (strcasecmp(g.type_name.c_str(), "Q8_0") == 0) {
         return true;
     }
-    if (strcasecmp(g.type_name.c_str(), "Q2_0") != 0) {
-        err = "draft tensor '" + g.name + "' is " + g.type_name + ": the draft's routed experts are Q8_0 or Q2_0";
+    experts::fmt f{};
+    const char * res_name = nullptr;
+    int32_t blk_elems = 0, blk_bytes = 0;
+    if (strcasecmp(g.type_name.c_str(), "Q2_0") == 0) {
+        f = experts::fmt::q2_0;
+        res_name = "Q2_0";
+        blk_elems = 64;
+        blk_bytes = 18;
+    } else if (strcasecmp(g.type_name.c_str(), "Q5_K") == 0) {
+        f = experts::fmt::q5_k;
+        res_name = "Q5_K";
+        blk_elems = 256;
+        blk_bytes = 176;
+    } else {
+        err = "draft tensor '" + g.name + "' is " + g.type_name + ": the draft's routed experts are Q8_0, Q2_0, or Q5_K";
         return false;
     }
-    const experts::fmt f = experts::fmt::q2_0;
     const int64_t per = tp.lay == layout::ex1_down ? experts::down_bytes(f) : experts::gate_up_bytes(f) / 2;
     if (per <= 0 || (tp.lay != layout::ex1_down && tp.lay != layout::ex1_gate && tp.lay != layout::ex1_up)) {
-        err = "draft tensor '" + g.name + "': no Q2_0 packing for its layout";
+        err = "draft tensor '" + g.name + "': no " + std::string(res_name) + " packing for its layout";
         return false;
     }
-    tp.format = "Q2_0";
-    tp.block_elems = 64;
-    tp.block_bytes = 18;
-    tp.stored_bytes = tp.ne[0] / 64 * 18 * tp.ne[1] * tp.ne[2];
+    tp.format = res_name;
+    tp.block_elems = blk_elems;
+    tp.block_bytes = blk_bytes;
+    tp.stored_bytes = tp.ne[0] / blk_elems * blk_bytes * tp.ne[1] * tp.ne[2];
     for (int32_t card = 0; card < 2; ++card) {
         const int64_t bytes = fn::n_expert * per;
         m.placed_card_bytes[card] += bytes - tp.card[card].bytes;
@@ -802,6 +815,7 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
             } else if (q8 && placed_bf16) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
             } else if (q5k && placed_q8) {
+                // Qwen4 UD-Q4_K_XL stores blk.40.hc_*_inject as Q5_K (placed Q8_0); converted in layout::hc_down (q8 path).
                 res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::q5_k_q8_0;
             } else if (!q8 && !bf16) {
                 return refuse("an HC inject is BF16, Q8_0 or F32 (as BF16)");
@@ -815,6 +829,12 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                 if (!ex1_fmt(gf, f)) {
                     return refuse("not an EX1 expert format");
                 }
+#ifdef FNFL_HIP
+                if (tp.lay != layout::ex1_down &&
+                    (f == experts::fmt::iq2_xs || f == experts::fmt::iq2_s || f == experts::fmt::iq3_s)) {
+                    return refuse("IQ2_XS/IQ2_S/IQ3_S gate/up experts exceed RDNA2 64 KB LDS");
+                }
+#endif
                 break;
             }
     }
@@ -956,7 +976,6 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     m.placed_card_bytes[0] = model::weight_card_bytes[0];
     m.placed_card_bytes[1] = model::weight_card_bytes[1];
     const std::string draft_prefix = "blk." + std::to_string(fn::n_layer) + ".";
-    std::string draft_formats;
     for (const std::string & path : paths) {
         const bool draft_file = has_separate_draft && (&path == &paths.back());
         fnfl_gguf_dir dir;
@@ -995,7 +1014,6 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
                 if (!resolve_draft_expert(m, it->second, g, err)) {
                     return false;
                 }
-                draft_formats += draft_formats.empty() ? g.type_name : "," + g.type_name;
             } else if (!resolve_format(m, it->second, g, err)) {  // TTTS2: the file's formats
                 return false;
             }
@@ -1024,16 +1042,20 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     }
     // ME7: the draft's routed gate, up and down in one format: Q8_0, Q2_0, or Q5_K (Qwen4 UD-Q4_K_XL); a mix is refused
     {
-        int32_t n_q2 = 0, n_q5k = 0, n_seen = 0;
+        int32_t n_q8 = 0, n_q2 = 0, n_q5k = 0, n_seen = 0;
+        std::string seen_fmts;
         for (int32_t t2 = 0; t2 < model::n_tensors; ++t2) {
             if (draft_expert_tensor(model::tensors[t2].name) && seen[t2]) {
                 ++n_seen;
-                n_q2  += std::strcmp(m.tp(t2).format, "Q2_0") == 0 ? 1 : 0;
-                n_q5k += std::strcmp(m.tp(t2).format, "Q5_K") == 0 ? 1 : 0;
+                const char * tf = m.tp(t2).format;
+                seen_fmts += seen_fmts.empty() ? tf : std::string(",") + tf;
+                n_q8  += std::strcmp(tf, "Q8_0") == 0 ? 1 : 0;
+                n_q2  += std::strcmp(tf, "Q2_0") == 0 ? 1 : 0;
+                n_q5k += std::strcmp(tf, "Q5_K") == 0 ? 1 : 0;
             }
         }
-        if (n_seen == 3 && ((n_q2 != 0 && n_q2 != 3) || (n_q5k != 0 && n_q5k != 3))) {
-            err = "the draft's routed experts mix formats (" + draft_formats + "): gate, up and down must share one format";
+        if (n_seen == 3 && n_q8 != 3 && n_q2 != 3 && n_q5k != 3) {
+            err = "the draft's routed experts (" + seen_fmts + "): gate, up and down must all be Q8_0, Q2_0, or Q5_K";
             return false;
         }
         m.draft_expert_format = n_q2 == 3 ? "Q2_0" : n_q5k == 3 ? "Q5_K" : "Q8_0";

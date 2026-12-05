@@ -270,14 +270,17 @@ inline hipError_t cudaKernelSetAttributeForDevice(cudaKernel_t, hipFuncAttribute
 }
 
 // --- Wave32 Device Intrinsics (gfx1030 native warpSize == 32) ---
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE != 32)
+#error "FNFL HIP requires a Wave32 architecture (e.g. gfx1030)"
+#endif
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC__)
 #define __shfl_sync(mask, ...)      __shfl(__VA_ARGS__)
 #define __shfl_xor_sync(mask, ...)  __shfl_xor(__VA_ARGS__)
 #define __shfl_up_sync(mask, ...)   __shfl_up(__VA_ARGS__)
 #define __shfl_down_sync(mask, ...) __shfl_down(__VA_ARGS__)
 #define __ballot_sync(mask, pred)   (static_cast<unsigned>(__ballot(pred)) & static_cast<unsigned>(mask))
-#define __any_sync(mask, pred)      __any(pred)
-#define __all_sync(mask, pred)      __all(pred)
+#define __any_sync(mask, pred)      ((static_cast<unsigned>(__ballot(pred)) & static_cast<unsigned>(mask)) != 0u)
+#define __all_sync(mask, pred)      ((static_cast<unsigned>(__ballot(pred)) & static_cast<unsigned>(mask)) == static_cast<unsigned>(mask))
 #define __match_any_sync(mask, val) (static_cast<unsigned>(__match_any(val)) & static_cast<unsigned>(mask))
 #ifndef __grid_constant__
 #define __grid_constant__

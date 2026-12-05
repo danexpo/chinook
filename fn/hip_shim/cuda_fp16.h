@@ -15,7 +15,7 @@ __device__ __forceinline__ fnfl_f16x2 fnfl_u32_as_f16x2(uint32_t w) {
 // Drop-in Wave32 RDNA2 HIP implementation of Volta mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32
 // Uses native 2x-rate v_dot2_f32_f16 (__builtin_amdgcn_fdot2) and fast quad XOR shuffles.
 __device__ __forceinline__ void fnfl_hip_mma884(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
-    const int  lane = static_cast<int>(threadIdx.x & 31);
+    const int  lane = static_cast<int>(__lane_id());
     const bool hi_a = (lane & 2) != 0;
     const bool odd  = (lane & 1) != 0;
     const bool hi_h = (lane & 16) != 0;
@@ -73,7 +73,7 @@ __device__ __forceinline__ void fnfl_hip_mma884(float (&d)[8], uint32_t a0, uint
 // Drop-in Wave32 RDNA2 HIP implementation of Volta mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32
 // B row-major: lane holds row k = (lane & 3), cols 0..3 (lane < 16) or cols 4..7 (lane >= 16).
 __device__ __forceinline__ void fnfl_hip_mma884_rr(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
-    const int  lane = static_cast<int>(threadIdx.x & 31);
+    const int  lane = static_cast<int>(__lane_id());
     const int  qp   = lane & 12;
     const bool hi_a = (lane & 2) != 0;
 

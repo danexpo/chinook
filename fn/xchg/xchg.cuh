@@ -227,9 +227,10 @@ __device__ __forceinline__ void put_words(uint32_t * local, uint32_t * peer, int
             const uint32_t w0 = img[i0 + lo];
             const uint32_t w1 = img[i0 + lo + 1];
 #ifdef FNFL_HIP
-            *reinterpret_cast<uint2 *>(peer + g0 + lo) = make_uint2(w0, w1);
+            const uint2 w = make_uint2(w0, w1);
+            asm volatile("global_store_dwordx2 %0, %1, off glc slc dlc" :: "v"(peer + g0 + lo), "v"(w) : "memory");
             if (local != nullptr) {
-                *reinterpret_cast<uint2 *>(local + g0 + lo) = make_uint2(w0, w1);
+                asm volatile("global_store_dwordx2 %0, %1, off glc slc dlc" :: "v"(local + g0 + lo), "v"(w) : "memory");
             }
 #else
             asm volatile("st.global.v2.u32 [%0], {%1, %2};" ::"l"(peer + g0 + lo), "r"(w0), "r"(w1) : "memory");

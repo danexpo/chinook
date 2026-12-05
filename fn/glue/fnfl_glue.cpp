@@ -1069,7 +1069,14 @@ bool fnfl_set_writer_pause(fnfl_engine * engine, int32_t pause_ms) {
 }
 
 void fnfl_set_prompt_graphs(bool on) {
+#ifdef FNFL_HIP
+    if (on) {
+        fprintf(stderr, "FNFL: ignoring prompt_graphs=true on HIP (cross-device prompt graph capture unsupported)\n");
+    }
+    fn::model::prompt_graphs(false);
+#else
     fn::model::prompt_graphs(on);
+#endif
 }
 
 bool fnfl_prompt_graphs() {

@@ -13,13 +13,18 @@ if (FNFL_HIP)
     enable_language(HIP)
     find_package(hip REQUIRED)
     find_package(hipblas REQUIRED)
+    set(FNFL_ROCM_PATH "$ENV{ROCM_PATH}")
+    if (NOT FNFL_ROCM_PATH)
+        set(FNFL_ROCM_PATH "/opt/rocm")
+    endif()
     target_include_directories(fnfl-gpu-rt INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/hip_shim)
     target_compile_definitions(fnfl-gpu-rt INTERFACE FNFL_HIP=1 __HIP_PLATFORM_AMD__=1)
-    target_link_directories(fnfl-gpu-rt INTERFACE /opt/rocm/lib)
+    target_link_directories(fnfl-gpu-rt INTERFACE ${FNFL_ROCM_PATH}/lib)
     target_link_libraries(fnfl-gpu-rt INTERFACE hip::host)
     target_link_libraries(fnfl-gpu-blas INTERFACE roc::hipblas)
     set(FNFL_GPU_STRICT_FLAGS "$<$<COMPILE_LANGUAGE:HIP>:-gline-tables-only>")
-    set(FNFL_GPU_FAST_FLAGS   "$<$<COMPILE_LANGUAGE:HIP>:-gline-tables-only;-ffast-math>")
+    # Mirror nvcc --use_fast_math (FMA + reciprocal + no-errno) without Clang's -ffinite-math-only / -fassociative-math
+    set(FNFL_GPU_FAST_FLAGS   "$<$<COMPILE_LANGUAGE:HIP>:-gline-tables-only;-ffp-contract=fast;-freciprocal-math;-fno-math-errno>")
 else()
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
@@ -49,8 +54,8 @@ function(fnfl_target_flags target)
         target_include_directories(${target} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/hip_shim)
         target_compile_definitions(${target} PUBLIC FNFL_HIP=1 __HIP_PLATFORM_AMD__=1)
         target_compile_options(${target} PRIVATE
-            "$<$<COMPILE_LANGUAGE:CXX>:${FNFL_WARNINGS};-isystem;/opt/rocm/include>"
-            "$<$<COMPILE_LANGUAGE:HIP>:${FNFL_WARNINGS};-Wno-unused-function;--rocm-path=/opt/rocm;-isystem;/opt/rocm/include>")
+            "$<$<COMPILE_LANGUAGE:CXX>:${FNFL_WARNINGS};-isystem;${FNFL_ROCM_PATH}/include>"
+            "$<$<COMPILE_LANGUAGE:HIP>:${FNFL_WARNINGS};-Wno-unused-function;--rocm-path=${FNFL_ROCM_PATH};-isystem;${FNFL_ROCM_PATH}/include>")
         if (FNFL_WERROR)
             target_compile_options(${target} PRIVATE
                 "$<$<COMPILE_LANGUAGE:CXX>:-Werror>"

@@ -482,7 +482,12 @@ std::atomic<bool> graphs_on{ true };   // APF2: the graph switch (the server's p
 }  // namespace
 
 void prompt_graphs(bool on) {
+#ifdef FNFL_HIP
+    (void)on;
+    graphs_on.store(false, std::memory_order_relaxed);
+#else
     graphs_on.store(on, std::memory_order_relaxed);
+#endif
 }
 
 bool prompt_graphs_on() {
@@ -2171,9 +2176,11 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 const fn::model::lad_cfg    cd = lad_route(kd, n, force_.hc), cu = lad_route(ku, n, force_.hc);
 #ifdef FNFL_HIP
                 // On HIP, use fused HC (skipping 13 MiB/layer hct_convert) for small chunks (<= 32 rows),
-                // and hipBLAS-accelerated converted HC for larger chunks.
-                const bool                  hz = (c.rows <= 32) || (!cd.retained() && !cu.retained());
-                const bool hconv = h == 0 && !hz && (lad_retained_any(kd, c, force_.hc) || lad_retained_any(ku, c, force_.hc));
+                // and hipBLAS-accelerated converted HC for larger chunks. Convert whenever any piece of
+                // the chunk takes the retained route (not just piece 0).
+                const bool hz    = (c.rows <= 32) || (!cd.retained() && !cu.retained());
+                const bool hconv = h == 0 && c.rows > 32 &&
+                                   (lad_retained_any(kd, c, force_.hc) || lad_retained_any(ku, c, force_.hc));
 #else
                 const bool                  hz = !cd.retained() && !cu.retained();
                 const bool hconv = h == 0 && (lad_retained_any(kd, c, force_.hc) || lad_retained_any(ku, c, force_.hc));

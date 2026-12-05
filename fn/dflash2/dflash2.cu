@@ -1996,11 +1996,16 @@ bool engine::run_block(int32_t slot, int64_t pos, const float * anchor_embd_f32,
     cudaStream_t s = static_cast<cudaStream_t>(stream);
 
     auto & sk = I.slots[static_cast<size_t>(slot)];
+#ifdef FNFL_HIP
+    // hipBLAS may lazily allocate workspace during first GEMM; avoid capturing it inside a HIP graph.
+    const bool can_graph = false;
+#else
     const bool can_graph = (anchor_embd_f32 == I.d_anchor_embd &&
                             mask_embd_f32   == I.d_mask_embd &&
                             out_hidden_f32  == I.d_draft_hidden &&
                             out_hp_host     == I.h_hp_pinned &&
                             d_want >= 1 && d_want <= max_draft_out);
+#endif
 
     auto enqueue_body = [&](const int64_t * pos_dev_ptr) -> bool {
         // 1. Fill block embeddings [anchor, MASK, ..., MASK]

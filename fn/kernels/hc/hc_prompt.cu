@@ -9,7 +9,10 @@
 #include <cuda_runtime.h>
 #ifdef FNFL_HIP
 #include <cublas_v2.h>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <utility>
 #endif
 
 #include <atomic>
@@ -1349,32 +1352,37 @@ __global__ void __launch_bounds__(256) hct_up_epi_kernel(const hcp_args a, const
 }
 
 struct hip_hc_blas_ctx {
+    std::mutex      mu;
     hipblasHandle_t handle = nullptr;
     float *         up_tmp = nullptr;
 };
 
 constexpr int32_t hip_up_tile_rows = 256;
 
-hip_hc_blas_ctx * hip_hc_blas(int dev) {
-    static std::mutex      mu;
-    static hip_hc_blas_ctx ctx[8];
+hip_hc_blas_ctx * hip_hc_blas(int dev, cudaStream_t s) {
+    static std::mutex                                               map_mu;
+    static std::map<std::pair<int, void *>, std::unique_ptr<hip_hc_blas_ctx>> map;
     if (dev < 0 || dev >= 8) {
         return nullptr;
     }
-    std::lock_guard<std::mutex> lk(mu);
-    if (ctx[dev].handle == nullptr) {
-        if (hipblasCreate(&ctx[dev].handle) != HIPBLAS_STATUS_SUCCESS) {
-            ctx[dev].handle = nullptr;
+    std::lock_guard<std::mutex> lk(map_mu);
+    auto & slot = map[{ dev, static_cast<void *>(s) }];
+    if (!slot) {
+        auto c = std::make_unique<hip_hc_blas_ctx>();
+        if (hipblasCreate(&c->handle) != HIPBLAS_STATUS_SUCCESS) {
             return nullptr;
         }
-    }
-    if (ctx[dev].up_tmp == nullptr) {
-        if (cudaMalloc(&ctx[dev].up_tmp, size_t(hip_up_tile_rows) * NB * sizeof(float)) != cudaSuccess) {
-            ctx[dev].up_tmp = nullptr;
+        if (hipblasSetStream(c->handle, s) != HIPBLAS_STATUS_SUCCESS) {
+            hipblasDestroy(c->handle);
             return nullptr;
         }
+        if (cudaMalloc(&c->up_tmp, size_t(hip_up_tile_rows) * NB * sizeof(float)) != cudaSuccess) {
+            hipblasDestroy(c->handle);
+            return nullptr;
+        }
+        slot = std::move(c);
     }
-    return &ctx[dev];
+    return slot.get();
 }
 
 bool hip_hc_blas_enabled() {
@@ -1393,8 +1401,9 @@ void launch_down(const hcp_args & a, const hct_weights & w, const hct_scr & sc, 
         if (hip_hc_blas_enabled() && a.rows >= 32) {
             int dev = -1;
             if (cudaGetDevice(&dev) == cudaSuccess) {
-                hip_hc_blas_ctx * c = hip_hc_blas(dev);
-                if (c != nullptr && hipblasSetStream(c->handle, s) == HIPBLAS_STATUS_SUCCESS) {
+                hip_hc_blas_ctx * c = hip_hc_blas(dev, s);
+                if (c != nullptr) {
+                    std::lock_guard<std::mutex> lk(c->mu);
                     const float alpha = 1.0f, beta = 0.0f;
                     if (hipblasGemmStridedBatchedEx(
                             c->handle, HIPBLAS_OP_T, HIPBLAS_OP_N, n_down, a.rows, D, &alpha, w.down, HIP_R_16F, D,
@@ -1425,8 +1434,9 @@ void launch_up(const hcp_args & a, const hct_weights & w, const hct_scr & sc, cu
         if (hip_hc_blas_enabled() && a.rows >= 32) {
             int dev = -1;
             if (cudaGetDevice(&dev) == cudaSuccess) {
-                hip_hc_blas_ctx * c = hip_hc_blas(dev);
-                if (c != nullptr && hipblasSetStream(c->handle, s) == HIPBLAS_STATUS_SUCCESS) {
+                hip_hc_blas_ctx * c = hip_hc_blas(dev, s);
+                if (c != nullptr) {
+                    std::lock_guard<std::mutex> lk(c->mu);
                     const float alpha = 1.0f, beta = 0.0f;
                     bool        ok    = true;
                     for (int32_t r0 = 0; r0 < a.rows && ok; r0 += hip_up_tile_rows) {

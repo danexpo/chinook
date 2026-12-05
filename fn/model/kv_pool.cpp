@@ -222,6 +222,7 @@ void kv_pool::release_all() {
                             CUdeviceptr(va_[c][i]) + CUdeviceptr(pc.tail_off[c] + int64_t(j) * g);
                         (void)a.unmap(at, size_t(g));
                         (void)a.release(CUmemGenericAllocationHandle(tail_chunks_[c][i][j]));
+                        (void)hipGetLastError();
                     }
                     tail_chunks_[c][i].clear();
                 }
@@ -526,6 +527,9 @@ bool kv_pool::unmap_page(int32_t slot, int32_t logical, std::string & err) {
                                    CUdeviceptr(s.off + int64_t(logical) * s.stride);
             // a slice of a partly mapped page (a failed map) is not mapped: its unmap fails, harmlessly
             ok = a.unmap(at, size_t(s.bytes)) == CUDA_SUCCESS && ok;
+#ifdef FNFL_HIP
+            (void)hipGetLastError();
+#endif
         }
     }
     if (!ok) {

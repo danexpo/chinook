@@ -89,6 +89,9 @@ template <bool X, fmt F> __global__ void __launch_bounds__(nt_threads, 1) ep_gat
         };
 
 #ifdef FNFL_HIP
+        if (nt > RT) {
+            return;
+        }
         {
             float acc[RT][8];
 #pragma unroll
@@ -448,6 +451,9 @@ template <bool X, fmt F> __global__ void __launch_bounds__(dn_threads, 1) ep_dow
         }
         __syncthreads(); // every step's tile; read-only from here
 #ifdef FNFL_HIP
+        if (nt > max_rt) {
+            return;
+        }
         {
             float acc[max_rt][8];
             const auto step = [&](auto par, int32_t g, int32_t j) {
