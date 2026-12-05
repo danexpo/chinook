@@ -808,13 +808,13 @@ private:
     // reuse itself: the read gets a checkpoint there and the task waits for it. True: the task is held (moved)
     bool pc_try_hold(server_task & task) {
         if (!pc_coalesce_on || pc_blob_off || pc_holds.size() >= pc_holds_max || !task.images.empty() ||
+            !task.params.cache_prompt ||
             (task.type != SERVER_TASK_TYPE_COMPLETION && task.type != SERVER_TASK_TYPE_INFILL)) {
             return false;
         }
         const auto unheld = std::find(pc_unheld.begin(), pc_unheld.end(), task.id);
         if (unheld != pc_unheld.end()) {
-            pc_unheld.erase(unheld);
-            return false; // released from a hold once: it runs now
+            return false; // released from a hold once: stays unheld until launched (launch_slot_with_task)
         }
         const llama_tokens & b = task.tokens.get_tokens();
         if ((int64_t) b.size() < (int64_t) pc_min_tokens + pc_tail) {
@@ -1771,6 +1771,9 @@ private:
         fnfl_pc_adopt(slot);
 
         // PCK1: the task's checkpoints are planned at its admission (and coalesced arrivals add theirs before it)
+        if (const auto unheld = std::find(pc_unheld.begin(), pc_unheld.end(), slot.task->id); unheld != pc_unheld.end()) {
+            pc_unheld.erase(unheld);
+        }
         slot.pc_targets.clear();
         slot.pc_phase_end     = 0;
         slot.pc_phase_np      = 0;
@@ -2492,6 +2495,7 @@ private:
         }
 
         // SV1: the request's sampling and token budget, before its prefill; a seed of -1 draws one per request
+        fnfl_sampling saved_fs;
         {
             const common_params_sampling & sp = slot.task->params.sampling;
             fnfl_sampling fs;
@@ -2506,6 +2510,7 @@ private:
             fs.ignore_eos  = sp.ignore_eos;
             think_sampling(slot, fs);
             slot.stats.think_budget = fs.reasoning_budget;
+            saved_fs = fs;
             std::string err;
             if (fnfl_set_sampling(engine, slot.id, fs, err) != FNFL_OK) {
                 send_error(slot, "FNFL: " + err, ERROR_TYPE_INVALID_REQUEST);
@@ -2563,6 +2568,12 @@ private:
         int32_t np_sum = 0;      // the finished phases' processed tokens
         for (;;) {
             const int32_t n_end = slot.pc_targets.empty() ? slot.task->n_tokens() : slot.pc_targets.front();
+            // Re-seed before the final phase of a phased read so intermediate-phase bootstrap draws (temp > 0)
+            // never shift the RNG stream relative to an unphased read.
+            if (n_from > n_past && n_end >= slot.task->n_tokens()) {
+                std::string serr;
+                (void) fnfl_set_sampling(engine, slot.id, saved_fs, serr);
+            }
             slot.pc_phase_end   = n_end;
             int32_t np          = n_end - n_from;
             // BG1: tasks that only read the server's state (/slots, /metrics) are answered during the prefill; the rest
@@ -2932,6 +2943,14 @@ private:
                 }
             } else {
                 pc_checkpoint(slot, at);
+                // Yield one turn when coalesced followers are waiting on this exact checkpoint so pc_poll_holds
+                // releases them and they can fnfl_pc_adopt while the prefiller is still idle.
+                const bool has_waiter = std::any_of(pc_holds.begin(), pc_holds.end(), [&](const pc_hold & h) {
+                    return h.id_slot == slot.id && h.id_owner == slot.task->id && h.n_shared == at;
+                });
+                if (has_waiter) {
+                    return tu_admit_res::deferred;
+                }
             }
         }
         const tu_kv_check kv = tu_kv_check_slot(slot);

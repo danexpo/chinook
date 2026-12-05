@@ -2782,7 +2782,13 @@ bool engine::select_tokens(int32_t anchor_tok, int32_t d_want, const float * hp_
 
     int32_t pred = anchor_tok;
     for (int32_t i = 0; i < d_want; ++i) {
-        if (pred < 0 || pred >= V) return false;
+        if (pred < 0 || pred >= V) {
+            for (int32_t j = i; j < d_want; ++j) {
+                prop_out[j] = -1;
+                if (probs_out != nullptr) probs_out[j] = 0.0f;
+            }
+            break;
+        }
         const uint16_t * a_row = A + static_cast<size_t>(pred) * R;
         const float * hp = hp_host + static_cast<size_t>(i) * R;
         for (int32_t r = 0; r < R; ++r) {

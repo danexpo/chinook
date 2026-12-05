@@ -853,8 +853,9 @@ struct engine::impl {
         float   probs[fn::dflash2::max_draft_out] = {};
         if (df2_selector) {
             if (!df2->select_tokens(pending, d, df2->hp_pinned_host(), mv, mi, prop, probs)) {
-                err = "qwen35: dflash2 select_tokens failed";
-                return -1;
+                // Anchor out of a smaller drafter vocab (or transient selector miss): skip drafting this step
+                // without permanently disabling DFlash2 for the rest of the process.
+                return 0;
             }
         } else {
             for (int32_t j = 0; j < d; ++j) {
@@ -1338,6 +1339,11 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
             std::fprintf(stderr, "FNFL qwen35: WARNING dflash2 vocab %d != target vocab %d\n",
                          dc.vocab_size, P.hp.n_vocab);
         }
+        if (dc.sliding_window < k_prefill_chunk) {
+            err = "qwen35: dflash2 sliding_window " + std::to_string(dc.sliding_window) + " < prefill chunk " +
+                  std::to_string(k_prefill_chunk);
+            return false;
+        }
         if (dc.mask_token_id < 0 || dc.mask_token_id >= P.hp.n_vocab) {
             err = "qwen35: dflash2 mask_token_id " + std::to_string(dc.mask_token_id) + " outside the target vocab";
             return false;
@@ -1557,10 +1563,14 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
                              (p_->df2->retrieve_chunks() > 0 || done + T > total - p_->df2->cfg().sliding_window);
         std::string perr;
         if (!p_->run_prefill_chunk(full.data() + done, T, done, is_last, n_mtp, df2_tap, perr)) {
-            p_->last_err = perr;
-            std::fprintf(stderr, "FNFL qwen35: %s\n", perr.c_str());
-            p_->reset_state();
-            return FNFL_ERROR;
+            // run_prefill_chunk only returns false on a DFlash2 tap error; target state is intact, so disable
+            // DFlash2 cleanly instead of failing the user's request and wiping the slot.
+            std::fprintf(stderr, "FNFL qwen35: dflash2 disabled after prefill tap error: %s\n", perr.c_str());
+            p_->use_df2 = false;
+            if (p_->df2 != nullptr) {
+                std::string rerr;
+                (void)p_->df2->reset_slot(0, p_->cards[0].stream, rerr);
+            }
         }
         done += T;
         p_->pos = done;
@@ -1569,7 +1579,7 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
         }
         if (!is_last && progress != nullptr && !progress(user, from, done, total)) {
             p_->tokens.assign(full.begin(), full.begin() + done);
-            if (n_processed) *n_processed = done - from;
+            if (n_processed) *n_processed = done;
             return FNFL_CANCELLED;
         }
     }
@@ -1803,7 +1813,8 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     p_->pos += n_out;
 
     // 6. Keep MTP KV cache exact with target's h_nextn[0..accepted-1], and move h_nextn[accepted] -> h_nextn[0]
-    if (p_->use_mtp && !hit_eog) {
+    //    (run even on hit_eog so multi-turn follow-up prefills and --fnfl-pc state dumps always have fresh MTP state)
+    if (p_->use_mtp) {
         const int32_t D = p_->hp.n_embd;
         // Catch up MTP KV for accepted drafts (positions pos_before .. pos_before + accepted - 1) using exact target
         // h_nextn[0..accepted-1], in ONE batched KV-only MTP pass (batch-invariant == accepted single-row fills)

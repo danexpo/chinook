@@ -37,7 +37,7 @@ step() { printf '\n%s==> %s%s\n' "$c_bold" "$*" "$c_off"; }
 info() { printf '    %s\n' "$*"; }
 warn() { printf '%swarning:%s %s\n' "$c_yel" "$c_off" "$*" >&2; }
 die()  { printf '%serror:%s %s\n' "$c_red" "$c_off" "$*" >&2; exit 1; }
-usage() { sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 # run a command, or only print it with --dry-run
 run() {
@@ -278,12 +278,12 @@ else
         warn "CUDA 12.x with gcc $gcc_major and no gcc-14: nvcc may refuse the host compiler (install gcc-14)"
     fi
 fi
-run "${envp[@]}" "${cfg[@]}"
+run ${envp[@]+"${envp[@]}"} "${cfg[@]}"
 
 # ---------------------------------------------------------------------------------------------------------------
 step "Step 4/6: Building llama-server, fnfl-adaptive-test, fnfl-safety"
 
-run "${envp[@]}" cmake --build "$BUILD_DIR" --target llama-server fnfl-adaptive-test fnfl-safety -j "$JOBS"
+run ${envp[@]+"${envp[@]}"} cmake --build "$BUILD_DIR" --target llama-server fnfl-adaptive-test fnfl-safety -j "$JOBS"
 
 # ---------------------------------------------------------------------------------------------------------------
 step "Step 5/6: Self-tests"

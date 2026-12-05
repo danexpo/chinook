@@ -388,7 +388,8 @@ int32_t visible_gpus_before_init() {
 std::string find_gemma4_mtp(const std::filesystem::path & model) {
     std::error_code ec;
     std::vector<std::filesystem::path> found;
-    for (std::filesystem::directory_iterator it(model.parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+    const std::filesystem::path dir = model.parent_path().empty() ? std::filesystem::path(".") : model.parent_path();
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = lower(it->path().filename().string());
         if (it->is_regular_file(ec) && name.rfind("mtp-", 0) == 0 && name.find("gemma") != std::string::npos &&
             name.size() > 5 && name.compare(name.size() - 5, 5, ".gguf") == 0 && it->path() != model) {
@@ -450,7 +451,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         gpus += buf;
     }
 
-    if (auto_on && n_dev == 1 && c.single_card < 0 && !c.cached_tp && c.split_layer == 0) {
+    if (auto_on && core && n_dev == 1 && c.single_card < 0 && !c.cached_tp && c.split_layer == 0) {
         c.single_card = 0;
         why += " single_card=0 (one visible GPU);";
     }
@@ -1433,6 +1434,7 @@ fnfl_status fnfl_step_pipe(fnfl_engine *      engine,
                            fnfl_status *      status,
                            std::string *      errors,
                            bool *             done) {
+    glue_err_reset(engine);
     if (engine == nullptr || engine->split == nullptr || slots == nullptr || results == nullptr || status == nullptr ||
         errors == nullptr || done == nullptr || n < 1 || n > fn::runtime::max_split_slots) {
         return FNFL_BAD_REQUEST;
@@ -1617,6 +1619,7 @@ fnfl_read_status read_step_of(fnfl_engine *                    engine,
 }  // namespace
 
 fnfl_read_status fnfl_read_step(fnfl_engine * engine, int32_t slot, int32_t n_groups, fnfl_read_mode mode) {
+    glue_err_reset(engine);
     if (engine == nullptr) {
         return FNFL_READ_ERROR;
     }
@@ -1671,6 +1674,7 @@ int32_t fnfl_writer_pause(const fnfl_engine * engine) {
 
 fnfl_read_status fnfl_read_step_paced(fnfl_engine * engine, int32_t slot) {
     namespace pace = fn::runtime::pace;
+    glue_err_reset(engine);
     if (engine == nullptr) {
         return FNFL_READ_ERROR;
     }
@@ -1731,6 +1735,7 @@ bool fnfl_read_ready(fnfl_engine * engine, int32_t slot) {
 }
 
 fnfl_read_status fnfl_read_poll(fnfl_engine * engine, int32_t slot) {
+    glue_err_reset(engine);
     if (engine == nullptr || engine->split == nullptr) {
         return FNFL_READ_ERROR;  // only the split's leader returns FRONT_DONE
     }
@@ -1828,6 +1833,7 @@ bool fnfl_read_info(const fnfl_engine * engine, int32_t slot, fnfl_read_report &
 }
 
 bool fnfl_read_prefetch(fnfl_engine * engine, int32_t now_slot, int32_t next_slot) {
+    glue_err_reset(engine);
     return engine != nullptr && engine->q35 == nullptr && engine->g4 == nullptr && engine->rt.read_prefetch(now_slot, next_slot);
 }
 
