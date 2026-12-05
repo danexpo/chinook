@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-sm__70_Volta-5B6E84?style=flat-square&labelColor=171C25&logo=nvidia&logoColor=EDE7DA" alt="NVIDIA CUDA sm_70">
   <img src="https://img.shields.io/badge/AMD_ROCm_HIP-gfx1030_RDNA2-D95B32?style=flat-square&labelColor=171C25&logo=amd&logoColor=EDE7DA" alt="AMD ROCm HIP gfx1030">
-  <img src="https://img.shields.io/badge/Model-Qwen4--35B--A3B-283140?style=flat-square&labelColor=171C25" alt="Qwen4-35B-A3B">
+  <img src="https://img.shields.io/badge/Models-Qwen4_%7C_Flash--Next_%7C_Qwen3.8--27B_%7C_Gemma_4-283140?style=flat-square&labelColor=171C25" alt="Supported Models">
   <img src="https://img.shields.io/badge/Parity-100%25_Greedy_Exact-283140?style=flat-square&labelColor=171C25" alt="100% Greedy Parity">
   <img src="https://img.shields.io/badge/License-MIT-283140?style=flat-square&labelColor=171C25" alt="MIT License">
 </p>
@@ -73,6 +73,32 @@ Measured on 2× RX 6900 XT 16GB PCIe (`gfx1030`, ROCm 7.2.4, `HSA_ENABLE_SDMA=0 
 | **C++20 LRU Cache (512t)** | — | **55.8 t/s** | 62.1% (`283/456`) | Clean C++20 implementation |
 | **Needle-in-Haystack (2K / 13K / 24K)** | **878 / 1,044 / 1,036 t/s** | **60.4 / 65.4 / 67.3 t/s** | **77.3% / 90.3% / 93.3%** | **100% needle recall** (all 3 depths) |
 
+#### Gemma 4 26B-A4B (`general.architecture = "gemma4"`, auto-dispatched)
+
+30-layer Gemma 4 MoE (`D=2816`, 25 SWA-1024 + 5 Global 512-dim layers, 128 experts top-8 + parallel shared MLP, `UD-IQ4_XS`) with optional 4-layer `-md` MTP assistant (`mtp-gemma-4-26B-A4B-it-Q8_0.gguf`) chained inside a single HIP/CUDA verify graph (`6.56 GiB/card` weights, `8.41 GiB/card` free at `-c 32768`, `0.00 ms` host overhead; also fits single-card via `--fnfl-single-card 0` at `12.65 GiB`, `1.66 GiB` free):
+
+| Workload (2× RX 6900 XT, `UD-IQ4_XS`) | Stock `llama.cpp` (ROCm) | Chinook 1× GPU (no MTP) | **Chinook 2× GPU + MTP (`d=3` / `d=4`)** | Speedup vs Stock |
+|---|---:|---:|---:|---:|
+| **Short Code (`fib(20)`, greedy)** | 78.5 t/s | 93.0 t/s | **226.6 / 243.1 t/s** *(94.0% / 91.3% MTP)* | **2.89–3.10×** *(100% exact)* |
+| **Math Step-by-Step (160t, greedy)** | 79.3 t/s | — | **222.8 t/s** *(`d=3`)* | **2.81×** *(100% exact)* |
+| **C++20 LRU Cache (384t, greedy)** | 79.0 t/s | 92.6 t/s | **190.4 / 200.5 t/s** *(80.2% / 77.7% MTP)* | **2.41–2.54×** *(100% exact)* |
+| **Python Refactor (384t, greedy)** | 78.1 t/s | 91.6 t/s | **218.1 / 214.8 t/s** *(83.7% / 79.1% MTP)* | **2.75–2.79×** |
+| **Needle-in-Haystack (2K / 13K / 24K)** | 62.0 t/s *(13K)* | — | **208.6 / 197.5 / 174.5 t/s** *(`1,205 / 907 / 760 t/s` pp)* | **3.19×** *(100% recall, all 3 depths)* |
+
+#### Qwen3.8-27B & Qwen3.5 Dense-Hybrid Family (`general.architecture = "qwen35"`, auto-dispatched)
+
+Dynamic-GGUF dense-hybrid engine (64L `D=5120`, `FFN=17408`, 48 GDN + 16 Full Attn + bundled `blk.64` MTP, supporting `Q4_0 / Q8_0 / Q4_K / Q5_K / Q6_K / IQ4_NL / IQ4_XS / BF16 / F32`) running 100% VRAM-resident on 2× RX 6900 XT (`10.07 GiB/card`, `4.31 / 4.63 GiB` free at `-c 32768`; also scales dynamically to smaller dense models like `Qwen3.5-9B` single-card):
+
+| Workload (2× RX 6900 XT, `UD-Q5_K_XL`) | Stock `llama.cpp` (ROCm) | **Chinook (`d=3` / `d=4`, bundled MTP)** | Speedup vs Stock | Verification |
+|---|---:|---:|---:|---|
+| **Short Code (`fib(20)`, greedy)** | 20.8 t/s | **65.6 / 60.4 t/s** *(92.1% at `d=2`)* | **2.90–3.15×** | **100% exact** (129/129 chars) |
+| **Math Step-by-Step (160t, greedy)** | 20.9 t/s | **63.6 t/s** *(`d=3`)* | **3.05×** | **100% exact** (442/442 chars) |
+| **C++20 LRU Cache (384t, greedy)** | 20.9 t/s | **59.8 / 62.9 t/s** *(80.5% / 77.6% MTP)* | **2.87–3.02×** | **100% exact** (581/581 chars) |
+| **Python Refactor (384t, greedy)** | 20.8 t/s | **61.8 / 64.1 t/s** *(82.8% / 79.1% MTP)* | **2.97–3.08×** | **100% exact** |
+| **22.4 GiB `Q6_K_L` (`orcarouter`)** | — | **64.1 t/s** *(`11.22 GiB/card`, `3.68 GiB` free)* | — | Verified `Q6_K`/`Q4_0`/`Q8_0` |
+| **Needle-in-Haystack (2K / 13K / 24K)** | 19.8 t/s *(13K)* | **47.0 / 32.6 / 24.2 t/s** *(`199 / 125 / 91 t/s` pp)* | **1.65×** *(13K)* | **100% recall** (all 3 depths) |
+| **`Qwen3.5-9B` (`Q4_K_M`, 1× 6900 XT)** | — | **66.8 t/s** *(`--fnfl-single-card 0`, no MTP)* | — | Verified dynamic TP=1 |
+
 ### NVIDIA Volta — 2× Tesla V100 32GB PCIe (`UD-Q8_K_XL`, `-DFNFL_HIP=OFF`)
 
 Measured on 2× V100 32GB PCIe (`sm_70`, CUDA 12.9, `-np 4 -c 1048576`, pooled Q8 KV, sparse draft, `SPEC_D=2`, `--fnfl-adaptive-d 1`, `--fnfl-lookup 6`, `--fnfl-pc-evict-only --fnfl-pc-min-tokens 1024 --cache-ram 8192`):
@@ -117,6 +143,10 @@ flowchart LR
   - 80-CU decode grid widening across dense, MoE experts, QSA, and output head (`#ifdef FNFL_HIP`, keeping 3-lane joint grids at 72).
   - Single-instruction `global_load_dwordx4/x2 glc slc dlc + s_waitcnt vmcnt(0)` polling and `global_store_dwordx2 glc slc dlc` writes in `fn/xchg/xchg.cuh`, cutting two-card P2P round latency from `42 µs` to `34 µs`.
 
+### Additional Auto-Dispatched Model Engines (`fn/gemma4/`, `fn/qwen35/`)
+- **Gemma 4 MoE + MTP Assistant (`fn/gemma4/`):** Automatically handles `general.architecture == "gemma4"` from the same `llama-server` binary on 1 or 2 GPUs (CUDA + ROCm HIP). Combines expert-parallel (`EP=2`) top-8 MoE (`IQ3_S`/`IQ4_XS`/`IQ4_NL`/`Q8_0`) with tensor-parallel shared MLP and fused `2·D` P2P AllReduce, ring-buffered SWA-1024 KV (<80 MiB/card at 32K ctx), proportional global RoPE, logit softcapping, and single-graph chained `-md` `gemma4-assistant` MTP drafting (`0.00 ms` host overhead).
+- **Qwen3.8-27B / Qwen3.5 Dense-Hybrid (`fn/qwen35/`):** Automatically handles `general.architecture == "qwen35"` dynamically across quant formats (`Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `BF16`, `F32`) on 1 or 2 GPUs. Features 16-lane/superblock `uint2` coalesced decode GEMV + fused SwiGLU (475.8 GB/s single-card microbench, 93% of RX 6900 XT peak), modulo-striped lossless TP=2 GDN sharding with exact speculative state rollback, bundled `blk.64` MTP drafting with `--fnfl-draft-subset`, and `--fnfl-lookup`.
+
 ### Qwen4-35B-A3B Core, Speculation & Multi-Slot Features
 - **Full 40-layer Qwen4 architecture:** `n_layer=40`, `D=2048`, `route_used=8`, `n_qsa=10`, `n_gdn=30`, PLE/engram, and MTP layer 40 (`UD-Q8_K_XL` and `UD-Q4_K_XL`).
 - **Pooled-KV Prompt State Cache (`--fnfl-pc` / `--fnfl-pc-evict-only`):** Snapshots evicted slots (`≥ 1024` tokens) to host RAM with 0 ms/turn steady-state overhead and ~123 ms warm restore on re-entry.
@@ -147,10 +177,24 @@ cmake --build build-chinook-hip --target llama-server fnfl-adaptive-test fnfl-sa
 ./build-chinook-hip/bin/fnfl-adaptive-test
 ./build-chinook-hip/bin/fnfl-safety state-blob-test
 
-# Launch (includes mandatory HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0 and --fnfl-pc-evict-only)
+# Launch Qwen4-35B-A3B (includes mandatory HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0 and --fnfl-pc-evict-only)
 MODEL_PATH=/path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
 CHINOOK_MMPROJ=/path/to/mmproj-BF16.gguf \
   ./chinook-hip-run.sh
+
+# Launch Gemma 4 26B-A4B + MTP Assistant (auto-dispatched by the same binary; add --fnfl-single-card 0 for 1 GPU)
+HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0 \
+  ./build-chinook-hip/bin/llama-server \
+  -m /path/to/gemma-4-26B-A4B-it-UD-IQ4_XS.gguf \
+  -md /path/to/mtp-gemma-4-26B-A4B-it-Q8_0.gguf \
+  -np 1 -c 32768 --fnfl-spec-d 4 --host 127.0.0.1 --port 8080
+
+# Launch Qwen3.8-27B with bundled MTP (auto-dispatched by the same binary)
+HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0 \
+  ./build-chinook-hip/bin/llama-server \
+  -m /path/to/Qwen3.8-27B-UD-Q5_K_XL.gguf \
+  --fnfl-draft-subset models/draft-vocab-qwen3.8-flash-next.txt \
+  -np 1 -c 32768 --fnfl-spec-d 3 --host 127.0.0.1 --port 8080
 ```
 
 Useful overrides for `chinook-hip-run.sh`:

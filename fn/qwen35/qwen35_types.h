@@ -1,0 +1,301 @@
+#pragma once
+
+// Internal data types for the Qwen3.5 / Qwen3.8 dense-hybrid engine (fn/qwen35/).
+// No ggml/llama headers included here (complies with fn/tools/check-includes.py).
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace fn::qwen35 {
+
+enum class qfmt : int32_t {
+    unknown = -1,
+    f32     = 0,
+    bf16    = 1,
+    q4_0    = 2,
+    q8_0    = 3,
+    q4_k    = 4,
+    q5_k    = 5,
+    q6_k    = 6,
+    iq4_nl  = 7,
+    iq4_xs  = 8,
+};
+
+inline int32_t qfmt_block_elems(qfmt f) {
+    switch (f) {
+        case qfmt::f32:    return 1;
+        case qfmt::bf16:   return 1;
+        case qfmt::q4_0:   return 32;
+        case qfmt::q8_0:   return 32;
+        case qfmt::iq4_nl: return 32;
+        case qfmt::q4_k:   return 256;
+        case qfmt::q5_k:   return 256;
+        case qfmt::q6_k:   return 256;
+        case qfmt::iq4_xs: return 256;
+        default:           return 0;
+    }
+}
+
+inline int32_t qfmt_block_bytes(qfmt f) {
+    switch (f) {
+        case qfmt::f32:    return 4;
+        case qfmt::bf16:   return 2;
+        case qfmt::q4_0:   return 18;
+        case qfmt::q8_0:   return 34;
+        case qfmt::iq4_nl: return 18;
+        case qfmt::q4_k:   return 144;
+        case qfmt::q5_k:   return 176;
+        case qfmt::q6_k:   return 210;
+        case qfmt::iq4_xs: return 136;
+        default:           return 0;
+    }
+}
+
+inline qfmt qfmt_from_name(const std::string & s) {
+    if (s == "f32"    || s == "F32")    return qfmt::f32;
+    if (s == "bf16"   || s == "BF16")   return qfmt::bf16;
+    if (s == "q4_0"   || s == "Q4_0")   return qfmt::q4_0;
+    if (s == "q8_0"   || s == "Q8_0")   return qfmt::q8_0;
+    if (s == "q4_K"   || s == "q4_k" || s == "Q4_K") return qfmt::q4_k;
+    if (s == "q5_K"   || s == "q5_k" || s == "Q5_K") return qfmt::q5_k;
+    if (s == "q6_K"   || s == "q6_k" || s == "Q6_K") return qfmt::q6_k;
+    if (s == "iq4_nl" || s == "IQ4_NL") return qfmt::iq4_nl;
+    if (s == "iq4_xs" || s == "IQ4_XS") return qfmt::iq4_xs;
+    return qfmt::unknown;
+}
+
+inline const char * qfmt_name(qfmt f) {
+    switch (f) {
+        case qfmt::f32:    return "F32";
+        case qfmt::bf16:   return "BF16";
+        case qfmt::q4_0:   return "Q4_0";
+        case qfmt::q8_0:   return "Q8_0";
+        case qfmt::q4_k:   return "Q4_K";
+        case qfmt::q5_k:   return "Q5_K";
+        case qfmt::q6_k:   return "Q6_K";
+        case qfmt::iq4_nl: return "IQ4_NL";
+        case qfmt::iq4_xs: return "IQ4_XS";
+        default:           return "UNKNOWN";
+    }
+}
+
+inline int64_t qfmt_row_bytes(qfmt f, int64_t k) {
+    const int32_t be = qfmt_block_elems(f);
+    const int32_t bb = qfmt_block_bytes(f);
+    return (k / be) * bb;
+}
+
+// Dynamic hyperparameters loaded from GGUF
+struct hparams {
+    int32_t n_vocab         = 248320;
+    int32_t n_ctx_train     = 262144;
+    int32_t n_layer         = 64;     // target decoder layers (excludes MTP blk.64)
+    int32_t n_nextn         = 0;      // 0 or 1 (bundled MTP block at blk.<n_layer>)
+    int32_t n_embd          = 5120;   // D
+    int32_t n_ff            = 17408;  // dense SwiGLU intermediate dim
+    int32_t n_head          = 24;     // full-attention Q heads
+    int32_t n_head_kv       = 4;      // full-attention KV heads
+    int32_t head_dim        = 256;    // key_length == value_length
+    int32_t n_rot           = 64;     // partial NeoX RoPE dims
+    float   rope_freq_base  = 10000000.0f;
+    float   rms_eps         = 1e-6f;
+    int32_t full_attn_int   = 4;      // full attention every Nth layer (3, 7, 11, ...)
+    // GDN (linear attention) parameters
+    int32_t ssm_d_conv      = 4;
+    int32_t ssm_d_state     = 128;    // head_k_dim == head_v_dim
+    int32_t ssm_n_group     = 16;     // total Q/K heads
+    int32_t ssm_dt_rank     = 48;     // total V heads
+    int32_t ssm_d_inner     = 6144;   // ssm_dt_rank * ssm_d_state
+
+    bool is_full_attn(int32_t il) const {
+        return ((il + 1) % full_attn_int) == 0;
+    }
+    int32_t n_full_layers() const {
+        int32_t c = 0;
+        for (int32_t i = 0; i < n_layer; ++i) if (is_full_attn(i)) ++c;
+        return c;
+    }
+    int32_t n_gdn_layers() const {
+        return n_layer - n_full_layers();
+    }
+};
+
+// Device quantized matrix [rows, cols] stored row-major in native GGUF quant blocks
+struct qmat {
+    const uint8_t * data      = nullptr;
+    qfmt            fmt       = qfmt::unknown;
+    int32_t         rows      = 0;   // output dim M (ne[1] in GGUF)
+    int32_t         cols      = 0;   // input dim K (ne[0] in GGUF)
+    int32_t         row_bytes = 0;   // bytes per row
+};
+
+// Per-layer weights resident on one card (card c of n_cards)
+struct layer_weights {
+    bool is_full = false;
+    int32_t attn_idx = -1; // index into KV cache array (0..n_full-1, or n_full for MTP)
+    int32_t gdn_idx  = -1; // index into GDN state array (0..n_gdn-1)
+
+    const float * attn_norm      = nullptr; // [D]
+    const float * post_attn_norm = nullptr; // [D]
+
+    // Full attention (when is_full == true)
+    qmat          attn_q;                   // [n_head_card * 2 * head_dim, D]
+    qmat          attn_k;                   // [n_kv_card * head_dim, D]
+    qmat          attn_v;                   // [n_kv_card * head_dim, D]
+    qmat          attn_out;                 // [D, n_head_card * head_dim] (row-parallel)
+    const float * attn_q_norm    = nullptr; // [head_dim]
+    const float * attn_k_norm    = nullptr; // [head_dim]
+
+    // GDN linear attention (when is_full == false)
+    qmat          attn_qkv;                 // [conv_ch_card, D] (Q_card | K_card | V_card)
+    qmat          attn_gate;                // [v_dim_card, D]
+    qmat          ssm_alpha;                // [v_head_card, D]
+    qmat          ssm_beta;                 // [v_head_card, D]
+    const float * ssm_a          = nullptr; // [v_head_card]
+    const float * ssm_dt_bias    = nullptr; // [v_head_card]
+    const float * ssm_conv1d     = nullptr; // [conv_ch_card, d_conv] (transposed to [d_conv][conv_ch_card] or [conv_ch_card][4])
+    const float * ssm_norm       = nullptr; // [head_v_dim]
+    qmat          ssm_out;                  // [D, v_dim_card] (row-parallel)
+
+    // Dense SwiGLU FFN (all layers)
+    qmat          ffn_gate;                 // [n_ff_card, D]
+    qmat          ffn_up;                   // [n_ff_card, D]
+    qmat          ffn_down;                 // [D, n_ff_card] (row-parallel)
+};
+
+// Bundled MTP draft layer weights (blk.<n_layer>) on one card
+struct mtp_weights {
+    bool          present          = false;
+    const float * enorm            = nullptr; // [D]
+    const float * hnorm            = nullptr; // [D]
+    qmat          eh_proj;                    // [D, 2*D] (replicated or col-sharded: we split [D_card, 2*D] + allgather or replicate!)
+    const float * shared_head_norm = nullptr; // [D]
+    layer_weights block;                      // full-attention + dense SwiGLU
+};
+
+// Maximum batch size for speculative verify (B = 1 + spec_d, up to spec_d = 4 -> B = 5)
+constexpr int32_t k_max_b = 5;
+constexpr int32_t k_prefill_chunk = 512; // prefill chunk size (rows)
+
+// P2P exchange state between 2 cards (zero-copy direct peer reads/writes)
+struct p2p_card {
+    float *    send_buf    = nullptr; // 2 ping-pong slots [2 * slot_stride]
+    float *    peer_buf    = nullptr; // peer card's send_buf pointer (directly readable over PCIe P2P / NVLink)
+    uint32_t * flag_loc    = nullptr; // local [ready_seq, done_seq] flags (uncached / coherent)
+    uint32_t * flag_rem    = nullptr; // peer card's [ready_seq, done_seq] flags
+    uint32_t * seq_dev     = nullptr; // device-side counter incremented by each exchange (HIP-graph safe!)
+    int32_t    slot_stride = 0;       // floats per ping-pong slot (k_prefill_chunk * D)
+};
+
+// Per-card GPU weights + scratch + KV/GDN state
+struct card_ctx {
+    int32_t device    = 0;
+    int32_t card_idx  = 0;
+    int32_t n_cards   = 1;
+
+    // Single contiguous weight allocation on this card
+    uint8_t * weight_slab  = nullptr;
+    size_t    weight_bytes = 0;
+
+    // Embeddings + final norm + LM head
+    qmat          tok_embd;                   // [n_vocab, D_card] (sharded along D across cards, lossless multiple of 256!)
+    const float * output_norm = nullptr;      // [D]
+    qmat          lm_head;                    // [n_vocab_card, D] (sharded along vocab across cards)
+    int32_t       vocab_off   = 0;            // starting vocab ID on this card
+    int32_t       vocab_n     = 0;            // number of vocab rows on this card
+
+    // Optional fast draft subset LM head (packed subset of lm_head rows for MTP speed)
+    qmat          draft_lm_head;              // [n_subset_card, D]
+    int32_t *     draft_subset_ids = nullptr; // global vocab IDs for this card's subset rows
+    int32_t       draft_subset_n   = 0;
+
+    std::vector<layer_weights> layers;
+    mtp_weights                mtp;
+
+    // KV cache (FP16) for all full-attn layers + optional MTP layer:
+    // layout: [n_kv_layers][n_ctx][n_kv_card][head_dim] (half = uint16_t)
+    uint16_t * k_cache = nullptr;
+    uint16_t * v_cache = nullptr;
+    int32_t    n_ctx   = 0;
+
+    // GDN recurrent state (F32) for all GDN layers:
+    // S: [n_gdn_layers][v_head_card][128][128]
+    // conv: [n_gdn_layers][d_conv - 1][conv_ch_card]
+    float * gdn_state = nullptr;
+    float * gdn_conv  = nullptr;
+
+    // Reversible speculative scratch for GDN (B <= k_max_b):
+    // During speculative verify B, we write rank-1 records & new conv taps here instead of mutating gdn_state/gdn_conv,
+    // then gdn_commit(n_accept) advances gdn_state & gdn_conv by exactly n_accept tokens!
+    // rec_k:     [n_gdn_layers][k_max_b][n_group_card * 128]
+    // rec_v:     [n_gdn_layers][k_max_b][v_head_card * 128] (or delta)
+    // rec_gb:    [n_gdn_layers][k_max_b][v_head_card * 2]   (decay, beta)
+    // rec_conv:  [n_gdn_layers][k_max_b][conv_ch_card]      (raw pre-conv qkv inputs)
+    float * gdn_rec_k    = nullptr;
+    float * gdn_rec_v    = nullptr;
+    float * gdn_rec_gb   = nullptr;
+    float * gdn_rec_conv = nullptr;
+
+    // Decode & prefill activation scratch buffers (F32 / FP16 / Q8_1)
+    float *    x_buf      = nullptr; // [max_rows, D] main hidden state
+    float *    x_norm     = nullptr; // [max_rows, D] normalized hidden state
+    float *    h_nextn    = nullptr; // [k_max_b, D] saved target post-output_norm hidden state for MTP
+    float *    mtp_x      = nullptr; // [k_max_b, D] MTP residual stream
+    float *    mtp_eh     = nullptr; // [k_max_b, 2*D] concatenated [e_norm | h_norm]
+    float *    q_full     = nullptr; // [max_rows, n_head_card * 2 * head_dim]
+    float *    q_buf      = nullptr; // [max_rows, n_head_card * head_dim]
+    float *    gate_buf   = nullptr; // [max_rows, n_head_card * head_dim]
+    float *    k_tmp      = nullptr; // [max_rows, n_kv_card * head_dim]
+    float *    v_tmp      = nullptr; // [max_rows, n_kv_card * head_dim]
+    float *    attn_out   = nullptr; // [max_rows, n_head_card * head_dim]
+    float *    qkv_buf    = nullptr; // [max_rows, conv_ch_card]
+    float *    z_buf      = nullptr; // [max_rows, v_dim_card]
+    float *    ab_buf     = nullptr; // [max_rows, 2 * v_head_card] (alpha, beta)
+    float *    ffn_g      = nullptr; // [max_rows, n_ff_card]
+    float *    ffn_u      = nullptr; // [max_rows, n_ff_card]
+    float *    partial    = nullptr; // [max_rows, D] local partial output before P2P all-reduce
+    float *    logits     = nullptr; // [k_max_b, vocab_n] F32 logits for decode/verify
+    uint8_t *  x_q8       = nullptr; // [k_max_b, max_k_q8_bytes] Q8_1 quantized activations for dp4a decode
+    uint16_t * w_f16      = nullptr; // reusable FP16 dequant buffer for prefill GEMM [max_m * max_k]
+    uint16_t * a_f16      = nullptr; // reusable FP16 activation buffer for prefill GEMM [k_prefill_chunk * max_k]
+    float *    attn_part  = nullptr; // Split-KV FlashDecoding partial outputs [k_max_b * n_head_card * 32 * (head_dim + 2)]
+
+    // Device-side decode step metadata (so decode/verify graphs can be replayed with ZERO graph recaptures!)
+    int32_t * d_tokens    = nullptr; // [k_max_b] input token IDs
+    int32_t * d_pos       = nullptr; // [1] starting position for this decode/verify step
+    int32_t * d_mtp_pos   = nullptr; // [1] starting position for MTP draft step
+    int32_t * d_n_accept  = nullptr; // [1] accepted token count for gdn_commit
+    int32_t * d_argmax_id = nullptr; // [k_max_b] local best token ID per row
+    float *   d_argmax_v  = nullptr; // [k_max_b] local best logit per row
+
+    // Pinned host staging for zero-overhead D2H/H2D
+    int32_t * h_tokens    = nullptr;
+    int32_t * h_argmax_id = nullptr;
+    float *   h_argmax_v  = nullptr;
+
+    p2p_card p2p;
+
+    void * stream   = nullptr; // cudaStream_t / hipStream_t
+    void * blas     = nullptr; // cublasHandle_t / hipblasHandle_t
+    // Captured graphs for target decode/verify B = 1..k_max_b and MTP draft B = 1
+    void * graph_exec[k_max_b + 1] = {};
+    void * mtp_exec                = nullptr;
+};
+
+// Loader entry point (implemented in qwen35_loader.cpp)
+bool load_weights(const std::string & model_path,
+                  const std::string & draft_subset_path,
+                  int32_t n_cards,
+                  const int32_t * devices,
+                  int32_t n_ctx,
+                  hparams & hp,
+                  std::vector<card_ctx> & cards,
+                  uint64_t & total_params,
+                  uint64_t & total_file_bytes,
+                  std::string & err);
+
+void free_card(card_ctx & c);
+
+} // namespace fn::qwen35

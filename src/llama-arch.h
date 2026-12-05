@@ -9,6 +9,9 @@
 
 enum llm_arch {
     LLM_ARCH_QWEN4EXP,
+    LLM_ARCH_QWEN35,
+    LLM_ARCH_GEMMA4,
+    LLM_ARCH_GEMMA4_ASSISTANT,
     LLM_ARCH_UNKNOWN,
 };
 

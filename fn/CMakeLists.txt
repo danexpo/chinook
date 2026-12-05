@@ -597,8 +597,34 @@ add_dependencies(fnfl-stamp fnfl-stamp-gen)
 add_library(fnfl-glue STATIC
     fnfl.h
     glue/fnfl_glue.cpp)
+# Self-contained Qwen3.5 / Qwen3.8 dense-hybrid engine (GDN + GQA + Dense SwiGLU + bundled MTP)
+add_library(fnfl-qwen35 STATIC
+    qwen35/qwen35.h
+    qwen35/qwen35_types.h
+    qwen35/qwen35_kernels.cuh
+    qwen35/qwen35_kernels.cu
+    qwen35/qwen35_loader.cpp
+    qwen35/qwen35_engine.cpp)
+fnfl_target_flags(fnfl-qwen35)
+target_compile_options(fnfl-qwen35 PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-qwen35 PUBLIC fnfl-borrowed fnfl-gpu-rt fnfl-gpu-blas)
+add_dependencies(fnfl-qwen35 fnfl-check-includes)
+# Self-contained Gemma 4 engine (general.architecture "gemma4": iSWA + p-RoPE, shared GEGLU MLP + 128-expert top-8
+# MoE, soft-capped head) with the optional gemma4-assistant MTP drafter (-md); TP=2 or one card
+add_library(fnfl-gemma4 STATIC
+    gemma4/gemma4.h
+    gemma4/gemma4_types.h
+    gemma4/gemma4_kernels.cuh
+    gemma4/gemma4_kernels.cu
+    gemma4/gemma4_loader.cpp
+    gemma4/gemma4_engine.cpp)
+fnfl_target_flags(fnfl-gemma4)
+target_compile_options(fnfl-gemma4 PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-gemma4 PUBLIC fnfl-borrowed fnfl-grids fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
+add_dependencies(fnfl-gemma4 fnfl-check-includes)
+
 fnfl_target_flags(fnfl-glue)
-target_link_libraries(fnfl-glue PUBLIC fnfl-loader fnfl-runtime fnfl-borrowed fnfl-stamp)
+target_link_libraries(fnfl-glue PUBLIC fnfl-loader fnfl-runtime fnfl-qwen35 fnfl-gemma4 fnfl-borrowed fnfl-stamp)
 
 add_dependencies(fnfl-runtime  fnfl-check-includes)
 add_dependencies(fnfl-borrowed fnfl-check-includes)
