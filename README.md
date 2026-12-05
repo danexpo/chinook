@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="media/chinook-hero.png" alt="Chinook — Dual-GPU Speculative LLM Engine for NVIDIA Tesla V100 (CUDA sm_70) and AMD Radeon RX 6900 XT (HIP gfx1030)" width="100%">
+  <img src="media/chinook-hero.png" alt="Chinook — High-Speed Speculative LLM Engine for NVIDIA Tesla V100 (CUDA sm_70) and AMD Radeon RX 6900 XT (HIP gfx1030)" width="100%">
 </p>
 
 <p align="center">
@@ -11,17 +11,29 @@
 </p>
 
 <p align="center">
-  <strong>Heavy-lift dual-GPU speculative LLM inference for older workhorse silicon.</strong><br>
-  One unified C++/CUDA/HIP codebase (<code>-DFNFL_HIP=OFF</code> / <code>-DFNFL_HIP=ON</code>) pushing <strong>3–5.6× stock <code>llama.cpp</code></strong> on both <strong>2× Tesla V100 32GB</strong> and <strong>2× RX 6900 XT 16GB</strong>.
+  <strong>Run Qwen4-35B-A3B at 200–380 tokens/sec on used workhorse GPUs.</strong><br>
+  A drop-in <code>llama-server</code> replacement for standard GGUF models supporting single-GPU (<code>--fnfl-single-card</code>), dual-GPU tensor parallelism, and multi-node split stages — pushing <strong>3–5.6× stock <code>llama.cpp</code></strong> on <strong>NVIDIA Tesla V100</strong> and <strong>AMD RX 6900 XT</strong> with <strong>100% lossless, bit-exact greedy output</strong>.
 </p>
 
 <p align="center">
+  <a href="#why-chinook">Why Chinook?</a> ·
   <a href="#performance">Performance</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#native-cuda-dflash2--hybrid-dual-drafter-2-v100">DFlash2 &amp; Hybrid</a> ·
   <a href="#credits--upstream-lineage">Credits</a>
 </p>
+
+---
+
+## Why Chinook?
+
+Older workhorse GPUs like used **Tesla V100 32GB** and **Radeon RX 6900 XT 16GB** cards still pack serious memory bandwidth, but stock inference engines leave most of it on the table on modern sparse MoE + hybrid-attention models. Chinook replaces the hot path end to end:
+
+- **Drop-in `llama-server` replacement:** Speaks the same OpenAI and Anthropic APIs with Jinja tool calling and multi-slot serving, loading standard Unsloth `UD-Q8_K_XL` and `UD-Q4_K_XL` GGUF files straight off disk with zero model conversion.
+- **3–5.6× lossless speedups on older workhorse silicon:** Hand-tuned CUDA and ROCm HIP kernels paired with built-in speculative decoding scale from single-card (`--fnfl-single-card`) to dual-GPU tensor parallelism — hitting **200–238 t/s** on 2× RX 6900 XT and **286–380 t/s** (plus **6,300+ t/s** prefill) on 2× Tesla V100, verified 100% character-for-character identical to stock `llama.cpp` under greedy decoding.
+- **Built for real multi-user & coding-agent workloads:** Simultaneous multi-slot serving with live 2 MiB VMM KV reclaim, instant host-RAM prompt restore (**~123 ms** on evicted 12K conversations with 0 ms/turn steady-state tax), and 0 GiB VRAM host-CPU vision (`mmproj-BF16.gguf`).
+- **One unified codebase across NVIDIA and AMD:** Over **97% shared** across NVIDIA Volta (`sm_70`) and AMD RDNA2 (`gfx1030`), and pairs naturally with [Tarmac](https://github.com/danexpo/tarmac) when pooling mixed NVIDIA, AMD, and Intel Arc machines behind one local endpoint.
 
 ---
 
