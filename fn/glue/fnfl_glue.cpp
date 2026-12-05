@@ -28,10 +28,14 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <memory>
+#include <string>
+#include <vector>
 
 static_assert(sizeof(fnfl_step_result::tokens) / sizeof(int32_t) == fn::runtime::max_step_tokens,
               "fnfl.h's step result must hold a step");
@@ -326,7 +330,208 @@ static void startup_ledger_one_card(const fn::model::model & m, const fn::runtim
             double(f) / 1073741824.0, double(slot1) / 1048576.0);
 }
 
-fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta, std::string & err) {
+namespace {
+
+// Chinook's zero-flag autoconfig (fnfl_load): fills only what the launch left unset, from the GGUF header and the
+// visible cards, and prints one CHINOOK_PLAN line. CHINOOK_EXPLAIN=1 prints the plan and exits before any load.
+
+bool env_is(const char * name, const char * value) {
+    const char * e = std::getenv(name);
+    return e != nullptr && std::strcmp(e, value) == 0;
+}
+
+std::string lower(std::string v) {
+    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
+    return v;
+}
+
+#ifndef FNFL_HIP
+// the visible NVIDIA cards before CUDA starts (CUDA_VISIBLE_DEVICES, else the driver's list): the expert cache's
+// eager module loading must be set before the first runtime call; -1 when unknown
+int32_t visible_gpus_before_init() {
+    if (const char * v = std::getenv("CUDA_VISIBLE_DEVICES"); v != nullptr) {
+        int32_t n = 0;
+        for (const char * q = v; *q != '\0';) {
+            const char * end = std::strchr(q, ',');
+            const size_t len = end != nullptr ? size_t(end - q) : std::strlen(q);
+            n += len > 0 ? 1 : 0;
+            q += len + (end != nullptr ? 1 : 0);
+        }
+        return n;
+    }
+    std::error_code ec;
+    int32_t n = 0;
+    for (std::filesystem::directory_iterator it("/proc/driver/nvidia/gpus", ec), end; !ec && it != end;
+         it.increment(ec)) {
+        n++;
+    }
+    return ec ? -1 : n;
+}
+#endif
+
+// a sibling MTP draft for Gemma 4: mtp-*gemma*.gguf beside the model, Q8_0 preferred, else the first by name
+std::string find_gemma4_mtp(const std::filesystem::path & model) {
+    std::error_code ec;
+    std::vector<std::filesystem::path> found;
+    for (std::filesystem::directory_iterator it(model.parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = lower(it->path().filename().string());
+        if (it->is_regular_file(ec) && name.rfind("mtp-", 0) == 0 && name.find("gemma") != std::string::npos &&
+            name.size() > 5 && name.compare(name.size() - 5, 5, ".gguf") == 0 && it->path() != model) {
+            found.push_back(it->path());
+        }
+    }
+    std::sort(found.begin(), found.end());
+    for (const auto & f : found) {
+        if (lower(f.filename().string()).find("q8_0") != std::string::npos) {
+            return f.string();
+        }
+    }
+    return found.empty() ? std::string() : found.front().string();
+}
+
+// the plan's adjustments on a copy of the launch parameters; false (err set) only when the GGUF cannot be read
+bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
+    namespace fs = std::filesystem;
+    fnfl_config & c = p.config;
+    const bool auto_on = !c.no_autoconfig && !env_is("CHINOOK_AUTOCONFIG", "0");
+    fnfl_gguf_meta g;
+    if (!fnfl_gguf_read_meta(p.model_path, g, err)) {
+        return false;
+    }
+    const bool core = g.arch == fn::arch;
+    const bool q35  = g.arch == "qwen35";
+    const bool g4   = g.arch == "gemma4";
+    std::string why; // the reasons, for CHINOOK_EXPLAIN
+
+#ifndef FNFL_HIP
+    // ME1 on one card needs eager module loading, set before CUDA starts (arg.cpp does it for an explicit flag)
+    if (auto_on && core && c.single_card < 0 && !c.cached_tp && c.split_layer == 0 &&
+        std::getenv("CUDA_MODULE_LOADING") == nullptr &&
+        visible_gpus_before_init() == 1) {
+        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+    }
+#endif
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        n_dev = 0;
+    }
+    // the cards' names and total memory (properties only: no context is made on a card the launch does not use)
+    std::string gpus;
+    std::vector<uint64_t> total(size_t(std::max(n_dev, 0)), 0);
+    for (int d = 0; d < n_dev; d++) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        total[size_t(d)] = uint64_t(prop.totalGlobalMem);
+        char buf[320];
+        std::snprintf(buf, sizeof(buf), "%s%d:%s %.1fGiB", gpus.empty() ? "" : ",", d, prop.name,
+                      double(prop.totalGlobalMem) / 1073741824.0);
+        gpus += buf;
+    }
+
+    if (auto_on && n_dev == 1 && c.single_card < 0 && !c.cached_tp && c.split_layer == 0) {
+        c.single_card = 0;
+        why += " single_card=0 (one visible GPU);";
+    }
+    bool md_auto = false;
+    if (auto_on && g4 && p.draft_path.empty()) {
+        p.draft_path = find_gemma4_mtp(fs::path(p.model_path));
+        md_auto      = !p.draft_path.empty();
+        if (md_auto) {
+            why += " -md sibling MTP found;";
+        }
+    }
+    // CPU vision (0 GiB VRAM) from a sibling projector: the core engine on resident TP, one box
+    bool mmproj_auto = false;
+    if (auto_on && core && c.mmproj.empty() && !env_is("CHINOOK_NO_AUTO_MMPROJ", "1") && c.split_layer == 0 &&
+        c.single_card < 0 && !c.cached_tp && !c.kv_host) {
+        std::error_code ec;
+        const fs::path mp = fs::path(p.model_path).parent_path() / "mmproj-BF16.gguf";
+        if (fs::is_regular_file(mp, ec)) {
+            c.mmproj      = mp.string();
+            c.vision_host = true;
+            mmproj_auto   = true;
+            why += " mmproj-BF16.gguf sibling, CPU vision;";
+        }
+    }
+    if (auto_on && !c.spec_d_explicit) {
+#ifdef FNFL_HIP
+        const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 4) : q35 ? 3 : core ? 4 : c.spec_d;
+#else
+        const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 3) : q35 ? 4 : c.spec_d;
+#endif
+        if (d != c.spec_d) {
+            c.spec_d = d;
+            why += " spec_d per arch/backend;";
+        }
+    }
+    const bool lookup_env = std::getenv("FNFL_LOOKUP") != nullptr;
+    bool lookup_auto = false;
+    if (auto_on && c.lookup < 0 && !lookup_env && (core || q35 || g4)) {
+        c.lookup    = 6;
+        lookup_auto = true;
+    }
+    // qwen35 on 16 GB cards: the untied token_embd to pinned host RAM when the weights take over 65% of a card
+    bool embd_auto = false;
+    if (auto_on && q35 && !c.host_embd && !env_is("CHINOOK_HOST_EMBD", "0")) {
+        const int32_t n_cards = c.single_card >= 0 ? 1 : std::max(1, std::min(2, n_dev));
+        const uint64_t per_card = g.size / uint64_t(n_cards);
+        uint64_t min_total = 0; // the smallest card the engine uses (0: unknown)
+        for (int32_t k = 0; k < n_cards; k++) {
+            const int32_t d = c.single_card >= 0 ? c.single_card : k;
+            const uint64_t t = d < n_dev ? total[size_t(d)] : 0;
+            min_total = t == 0 ? min_total : min_total == 0 ? t : std::min(min_total, t);
+        }
+        if (env_is("CHINOOK_HOST_EMBD", "1")) {
+            c.host_embd = embd_auto = true;
+            why += " host_embd (CHINOOK_HOST_EMBD=1);";
+        } else if (min_total > 0 && min_total <= (16ull << 30) && double(per_card) > 0.65 * double(min_total)) {
+            c.host_embd = embd_auto = true;
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), " host_embd (%.1f GiB weights/card > 65%% of %.1f GiB: KV headroom);",
+                          double(per_card) / 1073741824.0, double(min_total) / 1073741824.0);
+            why += buf;
+        }
+    }
+
+    const char * engine = q35 ? "qwen35" : g4 ? "gemma4" : !core ? "unsupported" : c.single_card >= 0 ? "core single-card"
+                          : c.cached_tp ? "core cached-TP" : c.split_layer != 0 ? "core split" : "core resident-TP";
+    std::string subset = c.draft_subset;
+    if (g4) {
+        subset = "n/a";
+    } else if (subset == "none") {
+        subset = "off";
+    } else if (subset.empty()) {
+        subset = resolve_default_subset(/*allow_empty=*/!core);
+        subset = subset.empty() ? "off" : subset + " (default)";
+    }
+    std::string lookup_txt = c.lookup >= 0 ? std::to_string(c.lookup) + (lookup_auto ? " (auto)" : " (explicit)")
+                                           : std::string(lookup_env ? "FNFL_LOOKUP" : "engine default");
+    std::fprintf(stderr,
+                 "CHINOOK_PLAN: gpus=%d [%s] arch=%s ftype=%s size=%.1fGiB engine=%s%s spec_d=%d (%s) lookup=%s "
+                 "host_embd=%s md=%s%s mmproj=%s%s draft_subset=%s autoconfig=%s\n",
+                 n_dev, gpus.c_str(), g.arch.c_str(), g.format_name.c_str(), double(g.size) / 1073741824.0, engine,
+                 c.single_card >= 0 ? (" card " + std::to_string(c.single_card)).c_str() : "", c.spec_d,
+                 c.spec_d_explicit ? "explicit" : auto_on ? "auto" : "default", lookup_txt.c_str(),
+                 c.host_embd ? (embd_auto ? "on (auto)" : "on") : "off",
+                 p.draft_path.empty() ? (g4 ? "none" : "bundled/none") : p.draft_path.c_str(), md_auto ? " (auto)" : "",
+                 c.mmproj.empty() ? "none" : c.mmproj.c_str(), mmproj_auto ? " (auto, vision_host)" : "",
+                 subset.c_str(), auto_on ? "on" : "off");
+    if (env_is("CHINOOK_EXPLAIN", "1")) {
+        std::fprintf(stderr, "CHINOOK_EXPLAIN: auto changes:%s\n", why.empty() ? " none" : why.c_str());
+        std::fprintf(stderr, "CHINOOK_EXPLAIN: dry run, exiting before any weight is loaded\n");
+        std::fflush(stderr);
+        std::exit(0);
+    }
+    return true;
+}
+
+} // namespace
+
+static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_meta & meta, std::string & err) {
     // refused before anything is read or loaded. MU1: 2..4 slots on resident TP (Config A); the expert-cached
     // configurations and the host KV serve one slot
     const bool cached_cfg = params.config.single_card >= 0 || params.config.cached_tp || params.config.kv_host;
@@ -695,6 +900,15 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     }
     fflush(stderr);
     return e.release();
+}
+
+// Chinook: the autoconfig's adjustments on a copy (explicit flags win), then the engine for the GGUF's arch
+fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta, std::string & err) {
+    fnfl_load_params p = params;
+    if (!chinook_autoconfig(p, err)) {
+        return nullptr;
+    }
+    return fnfl_load_impl(p, meta, err);
 }
 
 fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sampling & params, std::string & err) {

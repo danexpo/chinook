@@ -33,6 +33,8 @@ TOP_P="${FNFL_TOP_P:-0.95}"
 TOP_K="${FNFL_TOP_K:-20}"
 MIN_P="${FNFL_MIN_P:-0.0}"
 
+# Dual-V100: scaled CUDA launch queues (PXA, +4-10% prefill); an explicit CUDA_SCALE_LAUNCH_QUEUES wins
+export CUDA_SCALE_LAUNCH_QUEUES="${CUDA_SCALE_LAUNCH_QUEUES:-4x}"
 export LD_LIBRARY_PATH="${FNFL_DIR}/build-fnfl-dev/bin:/usr/local/cuda-12.9/lib64:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 DFLASH2_ARGS=()

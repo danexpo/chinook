@@ -4422,7 +4422,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("--fnfl-spec-d is 1..7");
             }
             params.fnfl.spec_d = value;
+            params.fnfl.spec_d_explicit = true; // Chinook's autoconfig keeps an explicit depth
         }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-host-embd"},
+        "Chinook (qwen35): keep the untied token_embd in pinned host RAM instead of VRAM, freeing KV headroom on "
+        "16 GB cards (default: off; autoconfig turns it on when the weights crowd a 16 GB card, CHINOOK_HOST_EMBD=1 "
+        "forces it)",
+        [](common_params & params) { params.fnfl.host_embd = true; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-no-autoconfig"},
+        "Chinook: no zero-flag autoconfig (single-card fallback, sibling -md / mmproj discovery, per-arch spec-d, "
+        "lookup and host-embd defaults); the CHINOOK_PLAN line still prints (also: CHINOOK_AUTOCONFIG=0)",
+        [](common_params & params) { params.fnfl.no_autoconfig = true; }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     // FNFL (MUP1 piece 3): small reads beside writers in one step
     add_opt(

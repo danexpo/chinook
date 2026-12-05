@@ -8,7 +8,8 @@
 
 namespace fn::qwen35::kern {
 
-// Token embedding lookup: tokens[0..B-1] -> out[B, D_card] (F32)
+// Token embedding lookup: tokens[0..B-1] -> out[B, D_card] (F32). Bit-identical to host::dequant_row()
+// (qwen35_host_embd.h), which replaces it when token_embd lives in host RAM.
 void embed_lookup(const qmat & embd, const int32_t * d_tokens, int32_t B, float * out, void * stream);
 
 // All-gather embedding halves [B, D/2] across 2 cards -> [B, D] on both cards
@@ -25,7 +26,7 @@ void add_residual(float * dst, const float * src, int32_t n_elems, void * stream
 // RMSNorm: out[b, i] = x[b, i] * rsqrt(mean(x^2) + eps) * w[i]
 void rms_norm(const float * x, const float * w, float * out, int32_t B, int32_t D, float eps, void * stream);
 
-// RMSNorm + Q8_1 quantization in one fused pass for decode dp4a GEMV (B <= k_max_b); also writes out_f32 if non-null
+// RMSNorm + Q8_1 quantization in one fused pass for decode dp4a GEMV (B <= k_max_verify); also writes out_f32 if non-null
 void rms_norm_q8(const float * x, const float * w, float * out_f32, uint8_t * x_q8,
                  int32_t B, int32_t D, float eps, void * stream);
 
@@ -36,8 +37,8 @@ void quantize_q8(const float * x, uint8_t * x_q8, int32_t B, int32_t K, void * s
 void mtp_norm_concat(const float * embd, const float * h, const float * enorm, const float * hnorm,
                      float * out_f32, uint8_t * out_q8, int32_t B, int32_t D, float eps, void * stream);
 
-// Quantized decode GEMV/small-B GEMM (B = 1..k_max_b): y[B, M] = x[B, K] @ W^T
-// Uses Q8_1 dp4a for quantized formats, F32 for BF16/F32.
+// Quantized decode GEMV/small-B GEMM (B = 1..k_max_verify): y[B, M] = x[B, K] @ W^T
+// Uses Q8_1 dp4a for quantized formats, F32 for BF16/F32. Batch-invariant per row.
 void qgemv_decode(const qmat & w, const float * x_f32, const uint8_t * x_q8,
                   float * y, int32_t B, void * stream);
 
@@ -80,7 +81,7 @@ void attn_prefill(const float * q, const float * gate,
 
 // ---- Gated Delta Net (GDN: 4-tap conv1d + SiLU + L2-norm + DeltaNet + gated RMSNorm) ----
 
-// Decode/Verify GDN for B = 1..k_max_b tokens.
+// Decode/Verify GDN for B = 1..k_max_verify tokens (rec_* hold k_max_verify rows per layer).
 // When speculative == true, does NOT mutate gdn_state / gdn_conv in place; writes records to rec_* for gdn_commit!
 // When speculative == false (B == 1 commit), updates gdn_state & gdn_conv directly.
 void gdn_decode(const float * qkv_in, const float * z_in, const float * alpha_in, const float * beta_in,
@@ -91,7 +92,7 @@ void gdn_decode(const float * qkv_in, const float * z_in, const float * alpha_in
                 int32_t n_group, int32_t n_v_head, int32_t head_dim, int32_t d_conv,
                 float rms_eps, void * stream);
 
-// Commit n_accept (1..k_max_b, read from *d_n_accept) speculative GDN steps across ALL n_gdn layers in one launch!
+// Commit n_accept (1..k_max_verify, read from *d_n_accept) speculative GDN steps across ALL n_gdn layers in one launch!
 void gdn_commit_all(float * gdn_state, float * gdn_conv,
                     const float * rec_k, const float * rec_v, const float * rec_gb, const float * rec_conv,
                     const int32_t * d_n_accept,

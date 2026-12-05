@@ -126,7 +126,9 @@ inline size_t q8a_row_bytes(int32_t k) {
 }
 
 constexpr int32_t k_max_layers  = 128;
-constexpr int32_t k_max_b       = 5;    // decode / verify rows: 1 + spec_d, spec_d <= 4
+constexpr int32_t k_max_b       = 8;    // decode / verify rows: 1 + drafts (fnfl_step_result returns <= 8 tokens)
+constexpr int32_t k_max_embd    = 8192; // embedding_length (the fused all-reduce rows: 256 threads x 8 float4)
+constexpr int32_t k_max_spec_d  = 4;    // the assistant's (MTP) chained drafts; lookup bursts go to k_max_b - 1
 constexpr int32_t k_prefill_chunk = 512; // prefill rows a chunk
 constexpr int32_t k_moe_tb      = 8;    // tokens a MoE tile in prefill
 constexpr int32_t k_top_k_max   = 16;   // routed experts a token (Gemma 4: 8)

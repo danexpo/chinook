@@ -199,6 +199,11 @@ struct blob_header {
 
 } // namespace
 
+// a step returns every verified token at once: the verify rows (1 + drafts) fit fnfl_step_result
+static_assert(k_max_b <= static_cast<int32_t>(sizeof(fnfl_step_result::tokens) / sizeof(int32_t)),
+              "k_max_b: verify rows past fnfl_step_result::tokens");
+static_assert(k_max_spec_d < k_max_b, "k_max_spec_d");
+
 struct engine::impl {
     hparams               hp;
     ahparams              ahp;
@@ -207,6 +212,8 @@ struct engine::impl {
     int32_t               n_ctx     = 0;
     int32_t               spec_d    = 2;
     int32_t               lookup_n  = 0;
+    int32_t               look_max  = k_max_b - 1; // the longest lookup burst (FNFL_G4_LOOKUP_MAX, 1..k_max_b - 1)
+    bool                  look_full = false;       // the last lookup step accepted every draft
     bool                  use_graph = true;
     bool                  use_asst  = false;
     bool                  has_ring  = false;
@@ -247,6 +254,7 @@ struct engine::impl {
     // FNFL_G4_PROFILE=1
     bool    prof         = std::getenv("FNFL_G4_PROFILE") != nullptr && std::atoi(std::getenv("FNFL_G4_PROFILE")) != 0;
     int64_t st_steps     = 0, st_tokens = 0, st_draft_prop = 0, st_draft_acc = 0, st_look_prop = 0, st_look_acc = 0;
+    int64_t st_look_long = 0, st_look_long_acc = 0; // lookup bursts past spec_d: steps, accepted drafts
     double  pr_gpu_ms    = 0.0, pr_host_ms = 0.0;
 
     bool is_eog(int32_t tok) const {
@@ -556,7 +564,9 @@ struct engine::impl {
         pool.run([&](int32_t c) {
             card_ctx & cc = cards[static_cast<size_t>(c)];
             (void) cudaSetDevice(cc.device);
-            for (int32_t B = 1; B <= k_max_b && ok[static_cast<size_t>(c)]; ++B) {
+            // rows past 1 + spec_d only verify lookup bursts (eager launches stand in for a missing graph)
+            const int32_t b_cap = lookup_n > 0 ? k_max_b : std::min(k_max_b, spec_d + 1);
+            for (int32_t B = 1; B <= b_cap && ok[static_cast<size_t>(c)]; ++B) {
                 if (!capture(c, [&]() { enqueue_target(c, B); }, cc.graph_target[B], errs[static_cast<size_t>(c)])) {
                     ok[static_cast<size_t>(c)] = 0;
                 }
@@ -841,6 +851,7 @@ struct engine::impl {
         pending   = -1;
         bootstrap = false;
         tokens.assign(full.begin(), full.begin() + from);
+        look_full = false;
         return FNFL_OK;
     }
 
@@ -874,6 +885,7 @@ struct engine::impl {
         hrow      = 0;
         ring_lo   = 0;
         budget    = 0;
+        look_full = false;
         rj        = read_state{};
     }
 
@@ -934,18 +946,24 @@ struct engine::impl {
         const double s = static_cast<double>(st_steps);
         std::fprintf(stderr,
                      "FNFL gemma4 PROFILE: steps=%lld tokens=%lld (%.2f tok/step) | MTP %lld/%lld (%.1f%%) | lookup "
-                     "%lld/%lld | avg ms/step: gpu=%.2f host=%.2f\n",
+                     "%lld/%lld (long bursts %lld, %lld accepted) | avg ms/step: gpu=%.2f host=%.2f\n",
                      static_cast<long long>(st_steps), static_cast<long long>(st_tokens),
                      static_cast<double>(st_tokens) / s, static_cast<long long>(st_draft_acc),
                      static_cast<long long>(st_draft_prop),
                      st_draft_prop > 0 ? 100.0 * static_cast<double>(st_draft_acc) / static_cast<double>(st_draft_prop)
                                        : 0.0,
-                     static_cast<long long>(st_look_acc), static_cast<long long>(st_look_prop), pr_gpu_ms / s,
+                     static_cast<long long>(st_look_acc), static_cast<long long>(st_look_prop),
+                     static_cast<long long>(st_look_long), static_cast<long long>(st_look_long_acc), pr_gpu_ms / s,
                      pr_host_ms / s);
     }
 
-    // the n-gram lookup drafter (--fnfl-lookup N): the latest earlier match of the last N tokens
-    int32_t try_lookup(int32_t cur, int32_t max_d, int32_t * out) const {
+    // the n-gram lookup drafter (--fnfl-lookup N): the latest earlier match of the last N tokens; ctx (optional): how
+    // many tokens before the match also agree (up to k_lookup_ctx_max), the evidence for a long burst
+    static constexpr int32_t k_lookup_ctx_max = 32;
+    int32_t try_lookup(int32_t cur, int32_t max_d, int32_t * out, int32_t * ctx = nullptr) const {
+        if (ctx != nullptr) {
+            *ctx = 0;
+        }
         if (lookup_n <= 0 || max_d <= 0) {
             return 0;
         }
@@ -965,6 +983,14 @@ struct engine::impl {
                     out[got++] = tokens[static_cast<size_t>(i + lookup_n + k)];
                 }
                 if (got > 0) {
+                    if (ctx != nullptr) {
+                        int32_t c = 0;
+                        while (c < k_lookup_ctx_max && i - 1 - c >= 0 &&
+                               tokens[static_cast<size_t>(i - 1 - c)] == tokens[static_cast<size_t>(len - tail - 1 - c)]) {
+                            ++c;
+                        }
+                        *ctx = c;
+                    }
                     return got;
                 }
             }
@@ -1010,8 +1036,11 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
     impl & p    = *p_;
     p.n_cards   = n_cards;
-    p.spec_d    = std::max(1, std::min(k_max_b - 1, params.config.spec_d));
+    p.spec_d    = std::max(1, std::min(k_max_spec_d, params.config.spec_d));
     p.lookup_n  = params.config.lookup > 0 ? params.config.lookup : 0;
+    if (const char * lm = std::getenv("FNFL_G4_LOOKUP_MAX")) {
+        p.look_max = std::max(1, std::min(k_max_b - 1, std::atoi(lm)));
+    }
     p.eog_ids   = params.eog_ids;
     for (int32_t e : params.config.test_eog) {
         p.eog_ids.push_back(e);
@@ -1091,12 +1120,12 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     std::fprintf(stderr,
                  "FNFL gemma4: loaded %dL (D=%d, %d global + %d SWA [window %d, ring %d cells], %d MoE layers %d x top-%d,"
                  " softcap %.1f) on %d GPU(s) in %.2f s | ctx %d | weights %.2f GiB/card | free %.2f%s GiB | "
-                 "assistant %s (%dL, D=%d) spec_d=%d lookup=%d graphs=%s\n",
+                 "assistant %s (%dL, D=%d) spec_d=%d lookup=%d (bursts <= %d) graphs=%s\n",
                  p.hp.n_layer, p.hp.n_embd, n_glob, p.hp.n_layer - n_glob, p.hp.n_swa, p.lr.swa_cells, n_moe,
                  p.hp.n_expert, p.hp.n_expert_used, static_cast<double>(p.hp.softcap), n_cards, ms_since(t0) / 1000.0,
                  p.n_ctx, static_cast<double>(p.cards[0].weight_bytes) / gib, static_cast<double>(free0) / gib,
                  n_cards == 2 ? (" / " + std::to_string(static_cast<double>(free1) / gib).substr(0, 4)).c_str() : "",
-                 p.use_asst ? "on" : "off", p.ahp.n_layer, p.ahp.n_embd, p.spec_d, p.lookup_n,
+                 p.use_asst ? "on" : "off", p.ahp.n_layer, p.ahp.n_embd, p.spec_d, p.lookup_n, p.look_max,
                  p.use_graph ? "on" : "off");
     return true;
 }
@@ -1206,12 +1235,22 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     }
 
     const auto    t0    = clk::now();
-    const int32_t max_d = std::min({p.spec_d, p.budget - 1, p.n_ctx - 1 - p.pos});
+    const int32_t room  = std::min(p.budget - 1, p.n_ctx - 1 - p.pos);
+    const int32_t max_d = std::min(p.spec_d, room);
     int32_t       drafts[k_max_b] = {};
     int32_t       n_draft         = 0;
     bool          used_lookup     = false;
     if (max_d > 0 && p.lookup_n > 0) {
-        n_draft     = p.try_lookup(p.pending, max_d, drafts);
+        // a lookup burst past spec_d (up to look_max drafts, one verify of <= k_max_b rows) when the match is strong:
+        // k_lookup_long_ctx more tokens before it agree, or the last lookup step took all its drafts (a copy running).
+        // It is verified like the short bursts (the decode kernels' rows, the target's argmax a row, the KV of the
+        // rejected rows rewritten by the next step), not by the prefill GEMMs, whose FP16 sums differ from decode's.
+        constexpr int32_t k_lookup_long_ctx = 8;
+        int32_t           ctx               = 0;
+        n_draft = p.try_lookup(p.pending, std::max(max_d, std::min(p.look_max, room)), drafts, &ctx);
+        if (n_draft > max_d && !(p.look_full || ctx >= k_lookup_long_ctx)) {
+            n_draft = max_d;
+        }
         used_lookup = n_draft > 0;
     }
     int32_t batch[k_max_b] = {};
@@ -1323,6 +1362,13 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     if (n_draft > 0) {
         (used_lookup ? p.st_look_prop : p.st_draft_prop) += n_draft;
         (used_lookup ? p.st_look_acc : p.st_draft_acc) += accepted;
+    }
+    p.look_full = used_lookup && accepted == n_draft;
+    if (used_lookup) {
+        if (n_draft > p.spec_d) {
+            p.st_look_long += 1;
+            p.st_look_long_acc += accepted;
+        }
     }
     p.pr_gpu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
     p.pr_host_ms += ms_since(t1);

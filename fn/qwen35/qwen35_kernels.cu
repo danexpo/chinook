@@ -32,12 +32,6 @@ __device__ __forceinline__ uint16_t ld_u16(const uint8_t * p) {
     return v;
 }
 
-__device__ __forceinline__ uint32_t ld_u32_unaligned(const uint8_t * p) {
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -138,7 +132,10 @@ __device__ __forceinline__ void p2p_store_f4(float4 * p, float4 val) {
 #endif
 }
 
-// ---- Exact single-element decoder for embedding lookup & FP16 dequantization ----
+// ---- Exact single-element decoder for embedding lookup ----
+// Mirrored bit-for-bit on the CPU by fn/qwen35/qwen35_host_embd.h (host-RAM token_embd): keep the two in sync.
+// Products are evaluated left to right; the K-quant "d*sc*q - dmin*m" is an EXPLICIT fmaf so neither nvcc --fmad
+// nor clang -ffp-contract can pick a different fusion than the host's std::fma.
 
 __device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8_t & m) {
     if (j < 4) {
@@ -191,7 +188,7 @@ __device__ __forceinline__ float decode_elem(const uint8_t * row, qfmt f, int32_
             get_scale_min_k4(is, sc, s, m);
             const uint8_t byte = qs[32 * chunk + (off & 31)];
             const int32_t q = (off < 32) ? (byte & 0xF) : (byte >> 4);
-            return d * static_cast<float>(s) * static_cast<float>(q) - dmin * static_cast<float>(m);
+            return fmaf(d * static_cast<float>(s), static_cast<float>(q), -(dmin * static_cast<float>(m)));
         }
         case qfmt::q5_k: {
             const uint8_t * b = row + (col >> 8) * 176;
@@ -211,7 +208,7 @@ __device__ __forceinline__ float decode_elem(const uint8_t * row, qfmt f, int32_
             const int32_t ql = (off < 32) ? (byte & 0xF) : (byte >> 4);
             const int32_t hb = (qh[l] >> is) & 1;
             const int32_t q  = ql | (hb << 4);
-            return d * static_cast<float>(s) * static_cast<float>(q) - dmin * static_cast<float>(m);
+            return fmaf(d * static_cast<float>(s), static_cast<float>(q), -(dmin * static_cast<float>(m)));
         }
         case qfmt::q6_k: {
             const uint8_t * b = row + (col >> 8) * 210;
@@ -929,9 +926,20 @@ __device__ __forceinline__ void multi_row_dot_t(const uint8_t * const (&rows)[R]
     }
 }
 
+// Launch bound of the decode GEMV kernels. HIP: wide copy-burst batches (k_max_b < B <= k_max_verify) take a 128-thread
+// bound, which lifts gfx1030's default 128-VGPR cap so the B-row K-quant accumulators stay in registers (no scratch
+// spills); B <= k_max_b keeps 1024 = the HIP default, so the tuned MTP-verify kernels compile exactly as before.
+// CUDA: no bound (nvcc already allows 255 registers; a 1024 bound would cap it at 64).
+#ifdef FNFL_HIP
+#define FNFL_Q35_GEMV_BOUNDS(B) __launch_bounds__((B) > k_max_b ? 128 : 1024)
+#else
+#define FNFL_Q35_GEMV_BOUNDS(B)
+#endif
+
 template <qfmt F, int B>
-__global__ void qgemv_decode_t_kernel(qmat w, const float * __restrict__ x_f32,
-                                      const q8_1_blk * __restrict__ xq, float * __restrict__ y) {
+__global__ FNFL_Q35_GEMV_BOUNDS(B) void qgemv_decode_t_kernel(qmat w, const float * __restrict__ x_f32,
+                                                               const q8_1_blk * __restrict__ xq,
+                                                               float * __restrict__ y) {
     constexpr int R = 2;
     const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
     const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
@@ -968,8 +976,9 @@ __global__ void qgemv_decode_t_kernel(qmat w, const float * __restrict__ x_f32,
 }
 
 template <qfmt F, int B>
-__global__ void qgemv_swiglu_t_kernel(qmat w_gate, qmat w_up, const float * __restrict__ x_f32,
-                                      const q8_1_blk * __restrict__ xq, float * __restrict__ out_f32) {
+__global__ FNFL_Q35_GEMV_BOUNDS(B) void qgemv_swiglu_t_kernel(qmat w_gate, qmat w_up, const float * __restrict__ x_f32,
+                                                               const q8_1_blk * __restrict__ xq,
+                                                               float * __restrict__ out_f32) {
     const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
     const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
     const int32_t r    = static_cast<int32_t>(blockIdx.x * (blockDim.x >> 5) + warp);
@@ -1032,6 +1041,28 @@ void launch_swiglu_same_b(const qmat & wg, const qmat & wu, const float * x_f32,
         case qfmt::bf16:   qgemv_swiglu_t_kernel<qfmt::bf16,   B><<<blocks, 128, 0, st>>>(wg, wu, x_f32, xq, out_f32); break;
         case qfmt::f32:    qgemv_swiglu_t_kernel<qfmt::f32,    B><<<blocks, 128, 0, st>>>(wg, wu, x_f32, xq, out_f32); break;
         default: break;
+    }
+}
+
+// Runtime B (1..k_max_verify) -> compile-time B. Each row b accumulates in the same lane/element order for every B,
+// so the kernels are batch-invariant: row b of a B-row call is bit-identical to a B=1 call on that row alone.
+template <int B>
+void dispatch_qgemv_b(int32_t b, const qmat & w, const float * x_f32, const q8_1_blk * xq, float * y,
+                      cudaStream_t st) {
+    if (b == B) {
+        launch_qgemv_b<B>(w, x_f32, xq, y, st);
+    } else if constexpr (B < k_max_verify) {
+        dispatch_qgemv_b<B + 1>(b, w, x_f32, xq, y, st);
+    }
+}
+
+template <int B>
+void dispatch_swiglu_same_b(int32_t b, const qmat & wg, const qmat & wu, const float * x_f32, const q8_1_blk * xq,
+                            float * out_f32, cudaStream_t st) {
+    if (b == B) {
+        launch_swiglu_same_b<B>(wg, wu, x_f32, xq, out_f32, st);
+    } else if constexpr (B < k_max_verify) {
+        dispatch_swiglu_same_b<B + 1>(b, wg, wu, x_f32, xq, out_f32, st);
     }
 }
 
@@ -1687,7 +1718,7 @@ __global__ void gdn_gated_norm_kernel(float * out, const float * z, const float 
     out[off] = v * s_w[0] * ssm_norm[d] * silu_f(z[off]);
 }
 
-// Commit n_accept (1..k_max_b) speculative GDN steps across ALL n_gdn layers in one launch!
+// Commit n_accept (1..k_max_verify) speculative GDN steps across ALL n_gdn layers in one launch!
 __global__ void gdn_commit_state_kernel(float * gdn_state, const float * rec_k, const float * rec_v,
                                         const float * rec_gb, const int32_t * d_n_accept,
                                         int32_t n_gdn, int32_t n_group, int32_t n_v_head, int32_t head_dim) {
@@ -1706,9 +1737,9 @@ __global__ void gdn_commit_state_kernel(float * gdn_state, const float * rec_k, 
     const int32_t g     = h % n_group;
 
     const size_t s_layer_stride  = static_cast<size_t>(n_v_head) * head_dim * head_dim;
-    const size_t k_layer_stride  = static_cast<size_t>(k_max_b) * n_group * head_dim;
-    const size_t v_layer_stride  = static_cast<size_t>(k_max_b) * n_v_head * head_dim;
-    const size_t gb_layer_stride = static_cast<size_t>(k_max_b) * n_v_head * 2;
+    const size_t k_layer_stride  = static_cast<size_t>(k_max_verify) * n_group * head_dim;
+    const size_t v_layer_stride  = static_cast<size_t>(k_max_verify) * n_v_head * head_dim;
+    const size_t gb_layer_stride = static_cast<size_t>(k_max_verify) * n_v_head * 2;
 
     float * s_row = gdn_state + layer * s_layer_stride + (static_cast<size_t>(h) * head_dim + j) * head_dim;
     const float * lk  = rec_k  + layer * k_layer_stride;
@@ -1743,7 +1774,7 @@ __global__ void gdn_commit_conv_kernel(float * gdn_conv, const float * rec_conv,
     if (ch >= conv_ch || layer >= n_gdn) return;
 
     float *       lc = gdn_conv + static_cast<size_t>(layer) * (d_conv - 1) * conv_ch;
-    const float * rc = rec_conv + static_cast<size_t>(layer) * k_max_b * conv_ch;
+    const float * rc = rec_conv + static_cast<size_t>(layer) * k_max_verify * conv_ch;
 
     float h0 = lc[0 * conv_ch + ch];
     float h1 = lc[1 * conv_ch + ch];
@@ -1871,16 +1902,7 @@ void mtp_norm_concat(const float * embd, const float * h, const float * enorm, c
 
 void qgemv_decode(const qmat & w, const float * x_f32, const uint8_t * x_q8,
                   float * y, int32_t B, void * stream) {
-    const auto * xq = reinterpret_cast<const q8_1_blk *>(x_q8);
-    const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    switch (B) {
-        case 1: launch_qgemv_b<1>(w, x_f32, xq, y, st); break;
-        case 2: launch_qgemv_b<2>(w, x_f32, xq, y, st); break;
-        case 3: launch_qgemv_b<3>(w, x_f32, xq, y, st); break;
-        case 4: launch_qgemv_b<4>(w, x_f32, xq, y, st); break;
-        case 5: launch_qgemv_b<5>(w, x_f32, xq, y, st); break;
-        default: break;
-    }
+    dispatch_qgemv_b<1>(B, w, x_f32, reinterpret_cast<const q8_1_blk *>(x_q8), y, static_cast<cudaStream_t>(stream));
 }
 
 void qgemv_swiglu_decode(const qmat & w_gate, const qmat & w_up,
@@ -1889,14 +1911,7 @@ void qgemv_swiglu_decode(const qmat & w_gate, const qmat & w_up,
     const auto * xq = reinterpret_cast<const q8_1_blk *>(x_q8);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (w_gate.fmt == w_up.fmt) {
-        switch (B) {
-            case 1: launch_swiglu_same_b<1>(w_gate, w_up, x_f32, xq, out_f32, st); break;
-            case 2: launch_swiglu_same_b<2>(w_gate, w_up, x_f32, xq, out_f32, st); break;
-            case 3: launch_swiglu_same_b<3>(w_gate, w_up, x_f32, xq, out_f32, st); break;
-            case 4: launch_swiglu_same_b<4>(w_gate, w_up, x_f32, xq, out_f32, st); break;
-            case 5: launch_swiglu_same_b<5>(w_gate, w_up, x_f32, xq, out_f32, st); break;
-            default: break;
-        }
+        dispatch_swiglu_same_b<1>(B, w_gate, w_up, x_f32, xq, out_f32, st);
     } else {
         qgemv_decode(w_gate, x_f32, x_q8, out_f32, B, stream);
         qgemv_decode(w_up,   x_f32, x_q8, tmp_u,   B, stream);

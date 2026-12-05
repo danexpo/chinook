@@ -1,6 +1,7 @@
 // Runtime orchestration for Qwen3.5 / Qwen3.8 dense-hybrid engine (TP=2 & TP=1, HIP/CUDA graphs, MTP + lookup).
 
 #include "fn/qwen35/qwen35.h"
+#include "fn/qwen35/qwen35_host_embd.h"
 #include "fn/qwen35/qwen35_kernels.cuh"
 #include "fn/qwen35/qwen35_types.h"
 #include "fn/borrowed/gguf_meta.h"
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -25,6 +27,31 @@ namespace fn::qwen35 {
 namespace {
 
 using clk = std::chrono::steady_clock;
+
+// One step emits at most B = 1 + n_draft tokens, all of which must fit the shell's step result.
+static_assert(k_max_verify <= static_cast<int32_t>(sizeof(fnfl_step_result{}.tokens) / sizeof(int32_t)),
+              "k_max_verify exceeds fnfl_step_result::tokens");
+static_assert(k_max_verify <= static_cast<int32_t>(sizeof(fnfl_step_result{}.think_add) / sizeof(int32_t)) &&
+              k_max_verify <= static_cast<int32_t>(sizeof(fnfl_step_result{}.think_extra) / sizeof(int32_t)) &&
+              k_max_verify <= 32, "k_max_verify exceeds fnfl_step_result think arrays / think_forced bits");
+
+// Default minimum n-gram copy length (draft tokens) that takes a verify wider than spec_d
+constexpr int32_t k_lookup_burst_min_default = 6;
+
+bool env_flag(const char * name) {
+    const char * v = std::getenv(name);
+    if (v == nullptr || *v == '\0') return false;
+    return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0 &&
+           std::strcmp(v, "no") != 0;
+}
+
+int32_t env_int(const char * name, int32_t def) {
+    const char * v = std::getenv(name);
+    if (v == nullptr || *v == '\0') return def;
+    char * end = nullptr;
+    const long r = std::strtol(v, &end, 10);
+    return (end != v) ? static_cast<int32_t>(r) : def;
+}
 
 // Simple 2-thread parallel launcher so TP=2 GPUs launch P2P kernels concurrently
 struct tp_pool {
@@ -182,8 +209,12 @@ struct engine::impl {
     int32_t               n_ctx     = 32768;
     int32_t               spec_d    = 2;
     int32_t               lookup_n  = 0;
+    int32_t               burst_max = 0;     // max n-gram copy drafts per verify (> spec_d: wide bursts; <= k_max_verify - 1)
+    int32_t               burst_min = 0;     // a copy longer than spec_d is verified whole only from this many drafts on
     bool                  use_graph = true;
     bool                  use_mtp   = false;
+    host_embd_table       host_embd;         // active: token_embd in host RAM, rows dequantized on the CPU
+    bool                  use_host_embd = false;
     std::vector<int32_t>  eog_ids;
     std::vector<card_ctx> cards;
     tp_pool               pool;
@@ -229,7 +260,7 @@ struct engine::impl {
         return false;
     }
 
-    // ---- One Target Forward Pass (Decode/Verify B = 1..k_max_b) on card c ----
+    // ---- One Target Forward Pass (Decode/Verify B = 1..k_max_verify) on card c ----
     void enqueue_target_decode(int32_t c, int32_t B, bool speculative) {
         card_ctx & cc = cards[c];
         void *     st = cc.stream;
@@ -242,8 +273,11 @@ struct engine::impl {
         const int32_t v_dim_card  = v_head_card * hp.ssm_d_state;
         const int32_t conv_ch     = (2 * g_card + v_head_card) * hp.ssm_d_state;
 
-        // 1. Embedding lookup
-        if (n_cards == 2) {
+        // 1. Embedding lookup (host_embd: run_target_step already copied the CPU-dequantized rows into x_buf on this
+        //    stream, outside any captured graph, so the graph starts at layer 0)
+        if (use_host_embd) {
+            // nothing to enqueue
+        } else if (n_cards == 2) {
             kern::embed_lookup(cc.tok_embd, cc.d_tokens, B, cc.partial, st);
             kern::p2p_allgather_embed(cc.p2p, c, cc.partial, cc.x_buf, B, D_card, st);
         } else {
@@ -254,10 +288,10 @@ struct engine::impl {
         const size_t kv_layer_stride  = static_cast<size_t>(n_ctx) * n_kv_card * hp.head_dim;
         const size_t gdn_s_stride     = static_cast<size_t>(v_head_card) * hp.ssm_d_state * hp.ssm_d_state;
         const size_t gdn_c_stride     = static_cast<size_t>(hp.ssm_d_conv - 1) * conv_ch;
-        const size_t rec_k_stride     = static_cast<size_t>(k_max_b) * g_card * hp.ssm_d_state;
-        const size_t rec_v_stride     = static_cast<size_t>(k_max_b) * v_dim_card;
-        const size_t rec_gb_stride    = static_cast<size_t>(k_max_b) * v_head_card * 2;
-        const size_t rec_conv_stride  = static_cast<size_t>(k_max_b) * conv_ch;
+        const size_t rec_k_stride     = static_cast<size_t>(k_max_verify) * g_card * hp.ssm_d_state;
+        const size_t rec_v_stride     = static_cast<size_t>(k_max_verify) * v_dim_card;
+        const size_t rec_gb_stride    = static_cast<size_t>(k_max_verify) * v_head_card * 2;
+        const size_t rec_conv_stride  = static_cast<size_t>(k_max_verify) * conv_ch;
         float * alpha_buf = cc.ab_buf;
         float * beta_buf  = cc.ab_buf + static_cast<size_t>(k_prefill_chunk) * v_head_card;
 
@@ -334,10 +368,13 @@ struct engine::impl {
         kern::logits_argmax(cc.logits, B, cc.vocab_n, cc.vocab_off, nullptr, cc.d_argmax_id, cc.d_argmax_v, st);
     }
 
-    // ---- One MTP Draft Step (B = 1) on card c ----
-    // Inputs: cc.d_tokens[0] (next token), cc.mtp_x[0..D-1] (prev h_nextn), *cc.d_mtp_pos (MTP KV position)
-    // Outputs: updated cc.mtp_x[0..D-1] (post shared_head_norm for chaining), and if run_head: cc.d_argmax_id[0]/v[0]
-    void enqueue_mtp_step(int32_t c, bool run_head) {
+    // ---- One MTP Step on card c: B rows at MTP positions *cc.d_mtp_pos + 0..B-1 ----
+    // Inputs: cc.d_tokens[0..B-1] (next tokens), cc.mtp_x[0..B-1] (paired target h_nextn rows), *cc.d_mtp_pos
+    // run_head (B == 1 draft step): runs the whole block + shared head -> cc.mtp_x[0] (post shared_head_norm, for
+    //   chaining) and cc.d_argmax_id[0]/v[0].
+    // !run_head (MTP KV fill / catch-up, any B <= k_max_verify): only the K/V cache writes are observable, so it stops
+    //   after attn_qkv_prep. The per-row kernels are batch-invariant, so B rows == B sequential single-row fills.
+    void enqueue_mtp_step(int32_t c, int32_t B, bool run_head) {
         card_ctx & cc = cards[c];
         void *     st = cc.stream;
         const int32_t D           = hp.n_embd;
@@ -346,32 +383,36 @@ struct engine::impl {
         const int32_t n_kv_card   = hp.n_head_kv / n_cards;
         const size_t  kv_layer_stride = static_cast<size_t>(n_ctx) * n_kv_card * hp.head_dim;
 
-        // 1. Embed token -> cc.x_norm [1, D]
-        if (n_cards == 2) {
-            kern::embed_lookup(cc.tok_embd, cc.d_tokens, 1, cc.partial, st);
-            kern::p2p_allgather_embed(cc.p2p, c, cc.partial, cc.x_norm, 1, D_card, st);
+        // 1. Embed tokens -> cc.x_norm [B, D] (host_embd: run_mtp_rows already copied them in on this stream)
+        if (use_host_embd) {
+            // nothing to enqueue
+        } else if (n_cards == 2) {
+            kern::embed_lookup(cc.tok_embd, cc.d_tokens, B, cc.partial, st);
+            kern::p2p_allgather_embed(cc.p2p, c, cc.partial, cc.x_norm, B, D_card, st);
         } else {
-            kern::embed_lookup(cc.tok_embd, cc.d_tokens, 1, cc.x_norm, st);
+            kern::embed_lookup(cc.tok_embd, cc.d_tokens, B, cc.x_norm, st);
         }
 
-        // 2. concat(rms_norm(embd, enorm), rms_norm(h, hnorm)) -> eh_proj -> cc.mtp_x [1, D]
+        // 2. concat(rms_norm(embd, enorm), rms_norm(h, hnorm)) -> eh_proj -> cc.mtp_x [B, D]
         kern::mtp_norm_concat(cc.x_norm, cc.mtp_x, cc.mtp.enorm, cc.mtp.hnorm,
-                              cc.mtp_eh, cc.x_q8, 1, D, hp.rms_eps, st);
-        kern::qgemv_decode(cc.mtp.eh_proj, cc.mtp_eh, cc.x_q8, cc.mtp_x, 1, st);
+                              cc.mtp_eh, cc.x_q8, B, D, hp.rms_eps, st);
+        kern::qgemv_decode(cc.mtp.eh_proj, cc.mtp_eh, cc.x_q8, cc.mtp_x, B, st);
 
         // 3. Full attention block (blk.<n_layer>)
         const layer_weights & lw = cc.mtp.block;
-        kern::rms_norm_q8(cc.mtp_x, lw.attn_norm, cc.x_norm, cc.x_q8, 1, D, hp.rms_eps, st);
-        kern::qgemv_decode(lw.attn_q, cc.x_norm, cc.x_q8, cc.q_full, 1, st);
-        kern::qgemv_decode(lw.attn_k, cc.x_norm, cc.x_q8, cc.k_tmp,  1, st);
-        kern::qgemv_decode(lw.attn_v, cc.x_norm, cc.x_q8, cc.v_tmp,  1, st);
+        kern::rms_norm_q8(cc.mtp_x, lw.attn_norm, cc.x_norm, cc.x_q8, B, D, hp.rms_eps, st);
+        kern::qgemv_decode(lw.attn_q, cc.x_norm, cc.x_q8, cc.q_full, B, st);
+        kern::qgemv_decode(lw.attn_k, cc.x_norm, cc.x_q8, cc.k_tmp,  B, st);
+        kern::qgemv_decode(lw.attn_v, cc.x_norm, cc.x_q8, cc.v_tmp,  B, st);
 
         uint16_t * kc = cc.k_cache + lw.attn_idx * kv_layer_stride;
         uint16_t * vc = cc.v_cache + lw.attn_idx * kv_layer_stride;
         kern::attn_qkv_prep(cc.q_full, cc.k_tmp, cc.v_tmp, lw.attn_q_norm, lw.attn_k_norm,
                             cc.q_buf, cc.gate_buf, kc, vc, cc.d_mtp_pos, 0, true,
-                            1, n_head_card, n_kv_card, hp.head_dim, hp.n_rot,
+                            B, n_head_card, n_kv_card, hp.head_dim, hp.n_rot,
                             hp.rope_freq_base, hp.rms_eps, st);
+        if (!run_head) return; // KV fill done; the rest of the block only feeds the draft head
+
         kern::attn_decode(cc.q_buf, cc.gate_buf, kc, vc, cc.attn_part, cc.attn_out,
                           cc.d_mtp_pos, 1, n_head_card, n_kv_card, hp.head_dim, st);
         kern::quantize_q8(cc.attn_out, cc.x_q8, 1, n_head_card * hp.head_dim, st);
@@ -398,29 +439,47 @@ struct engine::impl {
         kern::rms_norm_q8(cc.mtp_x, cc.mtp.shared_head_norm, cc.x_norm, cc.x_q8, 1, D, hp.rms_eps, st);
         kern::copy_f32(cc.mtp_x, cc.x_norm, D, st);
 
-        if (run_head) {
-            if (cc.draft_subset_n > 0) {
-                kern::qgemv_decode(cc.draft_lm_head, cc.mtp_x, cc.x_q8, cc.logits, 1, st);
-                kern::logits_argmax(cc.logits, 1, cc.draft_subset_n, 0, cc.draft_subset_ids,
-                                    cc.d_argmax_id, cc.d_argmax_v, st);
-            } else {
-                kern::qgemv_decode(cc.lm_head, cc.mtp_x, cc.x_q8, cc.logits, 1, st);
-                kern::logits_argmax(cc.logits, 1, cc.vocab_n, cc.vocab_off, nullptr,
-                                    cc.d_argmax_id, cc.d_argmax_v, st);
-            }
+        if (cc.draft_subset_n > 0) {
+            kern::qgemv_decode(cc.draft_lm_head, cc.mtp_x, cc.x_q8, cc.logits, 1, st);
+            kern::logits_argmax(cc.logits, 1, cc.draft_subset_n, 0, cc.draft_subset_ids,
+                                cc.d_argmax_id, cc.d_argmax_v, st);
+        } else {
+            kern::qgemv_decode(cc.lm_head, cc.mtp_x, cc.x_q8, cc.logits, 1, st);
+            kern::logits_argmax(cc.logits, 1, cc.vocab_n, cc.vocab_off, nullptr,
+                                cc.d_argmax_id, cc.d_argmax_v, st);
         }
     }
 
-    // ---- Capture HIP/CUDA Graphs for Target B=1..cap_b and MTP B=1 ----
+    // ---- Host-RAM embedding: dequantize rows on the CPU into card c's pinned stage, then H2D into dst ----
+    // Caller contract: the card's stream has been synchronized since the stage's previous upload was enqueued
+    // (every pool.run section that stages ends in cudaStreamSynchronize), so the CPU never overwrites rows that an
+    // in-flight copy still reads.
+    void stage_host_embd(card_ctx & cc, const int32_t * toks, int32_t n) const {
+        host::gather_rows(host_embd, toks, n, cc.h_embd_stage);
+    }
+
+    void upload_host_embd(card_ctx & cc, int32_t row0, int32_t n, float * dst, cudaStream_t st) const {
+        const size_t D = static_cast<size_t>(hp.n_embd);
+        (void)cudaMemcpyAsync(dst, cc.h_embd_stage + static_cast<size_t>(row0) * D,
+                              static_cast<size_t>(n) * D * sizeof(float), cudaMemcpyHostToDevice, st);
+    }
+
+    // Target batch sizes a step can use: 1..spec_d+1 (MTP/short lookup) and burst_min+1..burst_max+1 (copy bursts)
+    bool verify_b_used(int32_t b) const {
+        if (b >= 1 && b <= spec_d + 1) return true;
+        return burst_max > spec_d && b >= burst_min + 1 && b <= burst_max + 1;
+    }
+
+    // ---- Capture HIP/CUDA Graphs for every used target B (<= k_max_verify) and MTP B=1 ----
     bool capture_graphs(std::string & err) {
-        const int32_t cap_b = std::min(k_max_b, spec_d + 1);
         std::atomic<bool> ok{true};
         std::string errs[2];
         pool.run([&](int32_t c) {
             card_ctx & cc = cards[c];
             (void)cudaSetDevice(cc.device);
             const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
-            for (int32_t b = 1; b <= cap_b; ++b) {
+            for (int32_t b = 1; b <= k_max_verify; ++b) {
+                if (!verify_b_used(b)) continue;
                 cudaGraph_t g = nullptr;
                 cudaError_t e = cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed);
                 if (e != cudaSuccess) {
@@ -449,7 +508,7 @@ struct engine::impl {
                 cudaGraph_t g = nullptr;
                 cudaError_t e = cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed);
                 if (e == cudaSuccess) {
-                    enqueue_mtp_step(c, true);
+                    enqueue_mtp_step(c, 1, true);
                     e = cudaStreamEndCapture(st, &g);
                 }
                 if (e == cudaSuccess && g != nullptr) {
@@ -479,6 +538,11 @@ struct engine::impl {
             (void)cudaMemcpyAsync(cc.d_tokens, cc.h_tokens, static_cast<size_t>(B) * sizeof(int32_t),
                             cudaMemcpyHostToDevice, st);
             (void)cudaMemcpyAsync(cc.d_pos, &cur_pos, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+            if (use_host_embd) {
+                // Full-D rows straight into x_buf, ahead of the (embedding-free) captured graph on the same stream
+                stage_host_embd(cc, tokens_in, B);
+                upload_host_embd(cc, 0, B, cc.x_buf, st);
+            }
 
             if (use_graph && cc.graph_exec[B] != nullptr && (speculative == (B > 1))) {
                 (void)cudaGraphLaunch(static_cast<cudaGraphExec_t>(cc.graph_exec[B]), st);
@@ -494,19 +558,24 @@ struct engine::impl {
         });
     }
 
-    // ---- Run MTP Draft Step for token tok at position mpos ----
-    int32_t run_mtp_step(int32_t tok, int32_t mpos, bool run_head) {
+    // ---- Run an MTP step for toks[0..B-1] at MTP positions mpos..mpos+B-1 (run_head requires B == 1) ----
+    int32_t run_mtp_rows(const int32_t * toks, int32_t B, int32_t mpos, bool run_head) {
         pool.run([&](int32_t c) {
             card_ctx & cc = cards[c];
             (void)cudaSetDevice(cc.device);
             const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
-            cc.h_tokens[0] = tok;
-            (void)cudaMemcpyAsync(cc.d_tokens, cc.h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+            std::memcpy(cc.h_tokens, toks, static_cast<size_t>(B) * sizeof(int32_t));
+            (void)cudaMemcpyAsync(cc.d_tokens, cc.h_tokens, static_cast<size_t>(B) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, st);
             (void)cudaMemcpyAsync(cc.d_mtp_pos, &mpos, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+            if (use_host_embd) {
+                stage_host_embd(cc, toks, B);
+                upload_host_embd(cc, 0, B, cc.x_norm, st);
+            }
             if (run_head && use_graph && cc.mtp_exec != nullptr) {
                 (void)cudaGraphLaunch(static_cast<cudaGraphExec_t>(cc.mtp_exec), st);
             } else {
-                enqueue_mtp_step(c, run_head);
+                enqueue_mtp_step(c, B, run_head);
             }
             if (run_head) {
                 (void)cudaMemcpyAsync(cc.h_argmax_id, cc.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
@@ -519,6 +588,10 @@ struct engine::impl {
         return (cards[0].h_argmax_v[0] >= cards[1].h_argmax_v[0])
                    ? cards[0].h_argmax_id[0]
                    : cards[1].h_argmax_id[0];
+    }
+
+    int32_t run_mtp_step(int32_t tok, int32_t mpos, bool run_head) {
+        return run_mtp_rows(&tok, 1, mpos, run_head);
     }
 
     // ---- Commit n_accept speculative GDN steps across all GDN layers ----
@@ -559,8 +632,10 @@ struct engine::impl {
     }
 
     // ---- Prefill one chunk of T tokens (1 <= T <= k_prefill_chunk) starting at start_pos ----
+    // n_mtp: MTP KV rows to fill for this chunk (0 when MTP is off); row r pairs target row r with tok_chunk[r + 1],
+    // so tok_chunk must hold n_mtp + 1 readable tokens (the caller passes a window into the full prompt).
     void run_prefill_chunk(const int32_t * tok_chunk, int32_t T, int32_t start_pos,
-                           bool compute_last_logits, const int32_t * next_toks_for_mtp) {
+                           bool compute_last_logits, int32_t n_mtp) {
         const int32_t D           = hp.n_embd;
         const int32_t D_card      = D / n_cards;
         const int32_t n_head_card = hp.n_head / n_cards;
@@ -572,21 +647,27 @@ struct engine::impl {
         const size_t  gdn_s_stride    = static_cast<size_t>(v_head_card) * hp.ssm_d_state * hp.ssm_d_state;
         const size_t  gdn_c_stride    = static_cast<size_t>(hp.ssm_d_conv - 1) * conv_ch;
 
-        // Upload token chunk to each card (reuse d_tokens if T <= k_max_b, else temp device alloc)
+        // Embed the chunk on each card (host_embd: CPU rows via the pinned stage; else a temp device token buffer)
         pool.run([&](int32_t c) {
             card_ctx & cc = cards[c];
             (void)cudaSetDevice(cc.device);
             const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
 
             int32_t * d_tok = nullptr;
-            (void)cudaMalloc(&d_tok, static_cast<size_t>(T) * sizeof(int32_t));
-            (void)cudaMemcpyAsync(d_tok, tok_chunk, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-
-            if (n_cards == 2) {
-                kern::embed_lookup(cc.tok_embd, d_tok, T, cc.partial, st);
-                kern::p2p_allgather_embed(cc.p2p, c, cc.partial, cc.x_buf, T, D_card, st);
+            if (use_host_embd) {
+                // One CPU pass covers the chunk rows [0, T) and the shifted MTP rows [1, n_mtp + 1)
+                stage_host_embd(cc, tok_chunk, std::max(T, n_mtp > 0 ? n_mtp + 1 : 0));
+                upload_host_embd(cc, 0, T, cc.x_buf, st);
             } else {
-                kern::embed_lookup(cc.tok_embd, d_tok, T, cc.x_buf, st);
+                (void)cudaMalloc(&d_tok, static_cast<size_t>(T + 1) * sizeof(int32_t));
+                (void)cudaMemcpyAsync(d_tok, tok_chunk, static_cast<size_t>(T) * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, st);
+                if (n_cards == 2) {
+                    kern::embed_lookup(cc.tok_embd, d_tok, T, cc.partial, st);
+                    kern::p2p_allgather_embed(cc.p2p, c, cc.partial, cc.x_buf, T, D_card, st);
+                } else {
+                    kern::embed_lookup(cc.tok_embd, d_tok, T, cc.x_buf, st);
+                }
             }
 
             float * alpha_buf = cc.ab_buf;
@@ -650,9 +731,8 @@ struct engine::impl {
             kern::rms_norm(cc.x_buf, cc.output_norm, cc.x_norm, T, D, hp.rms_eps, st);
 
             // Populate MTP KV cache for rows that have a known next prompt token
-            // (next_toks_for_mtp has n_mtp entries = T if not last chunk, else T - 1)
-            const int32_t n_mtp = compute_last_logits ? (T - 1) : T;
-            if (use_mtp && n_mtp > 0 && next_toks_for_mtp != nullptr) {
+            // (n_mtp = T if not last chunk, else T - 1)
+            if (use_mtp && n_mtp > 0) {
                 // Save last row's h_nextn BEFORE overwriting buffers
                 if (compute_last_logits) {
                     kern::copy_f32(cc.h_nextn, cc.x_norm + static_cast<size_t>(T - 1) * D, D, st);
@@ -660,13 +740,18 @@ struct engine::impl {
                 // Copy h_norm inputs [0..n_mtp-1] from cc.x_norm into cc.x_buf so we can embed next_toks into cc.x_norm
                 kern::copy_f32(cc.x_buf, cc.x_norm, n_mtp * D, st);
 
-                (void)cudaMemcpyAsync(d_tok, next_toks_for_mtp, static_cast<size_t>(n_mtp) * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, st);
-                if (n_cards == 2) {
-                    kern::embed_lookup(cc.tok_embd, d_tok, n_mtp, cc.partial, st);
-                    kern::p2p_allgather_embed(cc.p2p, c, cc.partial, cc.x_norm, n_mtp, D_card, st);
+                if (use_host_embd) {
+                    upload_host_embd(cc, 1, n_mtp, cc.x_norm, st);
                 } else {
-                    kern::embed_lookup(cc.tok_embd, d_tok, n_mtp, cc.x_norm, st);
+                    // Same buffer, shifted by one token: d_tok[1..n_mtp] (the copy above only filled [0, T))
+                    (void)cudaMemcpyAsync(d_tok + 1, tok_chunk + 1, static_cast<size_t>(n_mtp) * sizeof(int32_t),
+                                          cudaMemcpyHostToDevice, st);
+                    if (n_cards == 2) {
+                        kern::embed_lookup(cc.tok_embd, d_tok + 1, n_mtp, cc.partial, st);
+                        kern::p2p_allgather_embed(cc.p2p, c, cc.partial, cc.x_norm, n_mtp, D_card, st);
+                    } else {
+                        kern::embed_lookup(cc.tok_embd, d_tok + 1, n_mtp, cc.x_norm, st);
+                    }
                 }
 
                 // eh_proj over n_mtp rows: concat(rms_norm(embd, enorm), rms_norm(h, hnorm)) -> eh_proj
@@ -795,6 +880,17 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     p_->n_ctx     = n_ctx;
     p_->spec_d    = std::max(1, std::min(k_max_b - 1, params.config.spec_d));
     p_->lookup_n  = params.config.lookup > 0 ? params.config.lookup : 0;
+    // Wide n-gram copy bursts (only with --fnfl-lookup): a copy of >= burst_min drafts is verified whole in one
+    // batch-invariant decode pass of up to burst_max + 1 rows (exact GDN rollback via the speculative records).
+    // CHINOOK_LOOKUP_BURST=N caps the drafts (0 = off: copies are cut to spec_d), CHINOOK_LOOKUP_BURST_MIN=N
+    // sets the threshold.
+    if (p_->lookup_n > 0) {
+        const int32_t bmax = env_int("CHINOOK_LOOKUP_BURST", k_max_verify - 1);
+        p_->burst_max = std::max(p_->spec_d, std::min(k_max_verify - 1, bmax));
+        const int32_t bmin = env_int("CHINOOK_LOOKUP_BURST_MIN", k_lookup_burst_min_default);
+        p_->burst_min = std::max(p_->spec_d + 1, std::min(p_->burst_max, bmin));
+    }
+    const bool want_host_embd = params.config.host_embd || env_flag("CHINOOK_HOST_EMBD");
     p_->eog_ids   = params.eog_ids;
     for (int32_t e : params.config.test_eog) p_->eog_ids.push_back(e);
 
@@ -807,10 +903,11 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
 
     uint64_t total_params = 0, total_bytes = 0;
-    if (!load_weights(params.model_path, params.config.draft_subset, n_cards, devices, n_ctx,
-                      p_->hp, p_->cards, total_params, total_bytes, err)) {
+    if (!load_weights(params.model_path, params.config.draft_subset, n_cards, devices, n_ctx, want_host_embd,
+                      p_->hp, p_->host_embd, p_->cards, total_params, total_bytes, err)) {
         return false;
     }
+    p_->use_host_embd = p_->host_embd.active();
     p_->use_mtp = (p_->hp.n_nextn > 0) && p_->cards[0].mtp.present;
     p_->pool.init(n_cards, devices);
 
@@ -849,9 +946,22 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     (void)cudaSetDevice(devices[0]); (void)cudaMemGetInfo(&f0, &tot0);
     if (n_cards == 2) { (void)cudaSetDevice(devices[1]); (void)cudaMemGetInfo(&f1, &tot1); }
 
+    char embd_note[96];
+    if (p_->use_host_embd) {
+        std::snprintf(embd_note, sizeof(embd_note), "host_embd=on (saved %.2f GiB/card, %s)",
+                      static_cast<double>(p_->host_embd.saved_bytes_per_card) / (1024.0 * 1024.0 * 1024.0),
+                      qfmt_name(p_->host_embd.fmt));
+    } else {
+        std::snprintf(embd_note, sizeof(embd_note), "host_embd=off%s", want_host_embd ? " (tied)" : "");
+    }
+    char burst_note[48] = "";
+    if (p_->burst_max > p_->spec_d) {
+        std::snprintf(burst_note, sizeof(burst_note), " burst=%d..%d", p_->burst_min, p_->burst_max);
+    }
     std::fprintf(stderr,
         "FNFL qwen35: loaded %dL (D=%d, FFN=%d, GDN=%dL [%dK/%dV], FullAttn=%dL [%dQ/%dKV], MTP=%s%s) "
-        "on %d GPU(s) in %.2f s at %d cells | weights %.2f GiB/card | free %.2f%s GiB | spec_d=%d lookup=%d graph=%s\n",
+        "on %d GPU(s) in %.2f s at %d cells | weights %.2f GiB/card | free %.2f%s GiB | spec_d=%d lookup=%d%s graph=%s"
+        " | %s\n",
         p_->hp.n_layer, p_->hp.n_embd, p_->hp.n_ff,
         p_->hp.n_gdn_layers(), p_->hp.ssm_n_group, p_->hp.ssm_dt_rank,
         p_->hp.n_full_layers(), p_->hp.n_head, p_->hp.n_head_kv,
@@ -861,7 +971,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         static_cast<double>(p_->cards[0].weight_bytes) / (1024.0 * 1024.0 * 1024.0),
         static_cast<double>(f0) / (1024.0 * 1024.0 * 1024.0),
         n_cards == 2 ? (" / " + std::to_string(static_cast<double>(f1) / (1024.0 * 1024.0 * 1024.0)).substr(0, 4)).c_str() : "",
-        p_->spec_d, p_->lookup_n, p_->use_graph ? "on" : "off");
+        p_->spec_d, p_->lookup_n, burst_note, p_->use_graph ? "on" : "off", embd_note);
     return true;
 }
 
@@ -932,8 +1042,9 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
     while (done < total) {
         const int32_t T       = std::min(k_prefill_chunk, total - done);
         const bool    is_last = (done + T == total);
-        const int32_t * next_toks = (done + 1 < total) ? (full.data() + done + 1) : nullptr;
-        p_->run_prefill_chunk(full.data() + done, T, done, is_last, next_toks);
+        // MTP KV rows pair target row r with full[done + r + 1]: all of them except on the prompt's last token
+        const int32_t n_mtp   = p_->use_mtp ? (is_last ? T - 1 : T) : 0;
+        p_->run_prefill_chunk(full.data() + done, T, done, is_last, n_mtp);
         done += T;
         p_->pos = done;
         if (p_->use_mtp) {
@@ -1004,13 +1115,19 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
 
     // 2. Determine draft proposals (lookup n-gram first, else bundled MTP blk.64)
     const auto tp0 = clk::now();
-    const int32_t max_d = std::min({p_->spec_d, p_->budget - 1, p_->n_ctx - 1 - p_->pos});
-    int32_t drafts[k_max_b] = {};
+    const int32_t room  = std::min(p_->budget - 1, p_->n_ctx - 1 - p_->pos); // drafts that still fit budget + KV
+    const int32_t max_d = std::min(p_->spec_d, room);
+    int32_t drafts[k_max_verify] = {};
     int32_t n_draft = 0;
     bool    used_lookup = false;
 
-    if (max_d > 0 && p_->lookup_n > 0) {
-        n_draft = p_->try_lookup(p_->pending, max_d, drafts);
+    if (room > 0 && p_->lookup_n > 0) {
+        // Wide copy burst: an exact history copy of burst_min..burst_max drafts is verified whole (B <= k_max_verify)
+        // in the same batch-invariant decode pass; a copy only slightly longer than spec_d is cut to spec_d so the
+        // common B <= spec_d + 1 step keeps its graph
+        const int32_t want = std::min(room, std::max(p_->spec_d, p_->burst_max));
+        n_draft = p_->try_lookup(p_->pending, want, drafts);
+        if (n_draft > max_d && n_draft < p_->burst_min) n_draft = max_d;
         if (n_draft > 0) used_lookup = true;
     }
 
@@ -1039,7 +1156,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
 
     // 3. Target Verify Pass for [pending, drafts[0..n_draft-1]] (B = n_draft + 1)
     const auto tp1 = clk::now();
-    int32_t batch_toks[k_max_b];
+    int32_t batch_toks[k_max_verify];
     batch_toks[0] = p_->pending;
     for (int32_t j = 0; j < n_draft; ++j) batch_toks[j + 1] = drafts[j];
     const int32_t B = n_draft + 1;
@@ -1087,7 +1204,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     }
 
     // Check thinking budget forcing along emitted sequence [drafts[0..accepted-1], bonus]
-    int32_t out_toks[k_max_b];
+    int32_t out_toks[k_max_verify];
     int32_t n_out = 0;
     for (int32_t j = 0; j < accepted; ++j) out_toks[n_out++] = drafts[j];
     out_toks[n_out++] = bonus;
@@ -1145,15 +1262,14 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     // 6. Keep MTP KV cache exact with target's h_nextn[0..accepted-1], and move h_nextn[accepted] -> h_nextn[0]
     if (p_->use_mtp && !hit_eog) {
         const int32_t D = p_->hp.n_embd;
-        // Catch up MTP KV for accepted drafts (positions pos_before .. pos_before + accepted - 1) using exact target h_nextn[0..accepted-1]
-        for (int32_t r = 0; r < accepted; ++r) {
+        // Catch up MTP KV for accepted drafts (positions pos_before .. pos_before + accepted - 1) using exact target
+        // h_nextn[0..accepted-1], in ONE batched KV-only MTP pass (batch-invariant == accepted single-row fills)
+        if (accepted > 0) {
             p_->pool.run([&](int32_t c) {
                 (void)cudaSetDevice(p_->cards[c].device);
-                kern::copy_f32(p_->cards[c].mtp_x,
-                               p_->cards[c].h_nextn + static_cast<size_t>(r) * D,
-                               D, p_->cards[c].stream);
+                kern::copy_f32(p_->cards[c].mtp_x, p_->cards[c].h_nextn, accepted * D, p_->cards[c].stream);
             });
-            p_->run_mtp_step(drafts[r], pos_before + r, false);
+            p_->run_mtp_rows(drafts, accepted, pos_before, false);
         }
         // Move target's h_nextn[accepted] into h_nextn[0] for the next step's MTP draft (same stream, no host sync needed)
         if (accepted > 0) {

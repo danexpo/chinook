@@ -391,8 +391,8 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
         }
     }
     const int32_t D = hp.n_embd;
-    if (D % 128 != 0 || D > 4096) {
-        err = "gemma4: embedding_length must be a multiple of 128 and at most 4096";
+    if (D % 128 != 0 || D > k_max_embd) {
+        err = "gemma4: embedding_length must be a multiple of 128 and at most " + std::to_string(k_max_embd);
         return false;
     }
     if (hp.n_rot_full != hp.hd_full || hp.n_rot_swa != hp.hd_swa ||
@@ -458,7 +458,7 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
         ahp.freq_base_swa = af.read_f(b + "rope.freq_base_swa", hp.freq_base_swa);
         ahp.rms_eps       = af.read_f(b + "attention.layer_norm_rms_epsilon", hp.rms_eps);
         if (ahp.n_layer <= 0 || ahp.n_layer > k_max_layers || ahp.n_embd <= 0 || ahp.n_embd % 128 != 0 ||
-            ahp.n_embd > 4096 || ahp.n_embd_out != D || ahp.n_head <= 0 || ahp.n_head % n_cards != 0 ||
+            ahp.n_embd > k_max_embd || ahp.n_embd_out != D || ahp.n_head <= 0 || ahp.n_head % n_cards != 0 ||
             ahp.n_rot_full != ahp.hd_full || ahp.n_rot_swa != ahp.hd_swa) {
             err = "gemma4: the assistant's shape does not fit the target";
             return false;
@@ -678,9 +678,13 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
                 o.has_out_scale   = true;
             }
 
-            // MoE
+            // MoE (dense Gemma 4, expert_count 0: the shared MLP only, no router or expert tensors)
             const tensor_loc * t_gi = tf.get(p + "ffn_gate_inp.weight");
-            lw.is_moe               = t_gi != nullptr && hp.n_expert > 0;
+            if (t_gi != nullptr && hp.n_expert <= 0) {
+                err = "gemma4: layer " + std::to_string(il) + " has a router (ffn_gate_inp) but expert_count is 0";
+                return false;
+            }
+            lw.is_moe = t_gi != nullptr;
             if (lw.is_moe) {
                 if (t_gi->fmt != qfmt::f32 || t_gi->info.ne[0] != D || t_gi->info.ne[1] != hp.n_expert) {
                     err = "gemma4: layer " + std::to_string(il) + ": ffn_gate_inp must be F32 [D, n_expert]";
@@ -751,7 +755,9 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
                 lw.exp_down.row_bytes  = dm.row_bytes;
                 lw.exp_down.exp_stride = static_cast<size_t>(D) * dm.row_bytes;
             }
-            if (!lw.is_moe && tf.get(p + "ffn_gate_up_exps.weight") != nullptr) {
+            if (!lw.is_moe &&
+                (tf.get(p + "ffn_gate_up_exps.weight") != nullptr || tf.get(p + "ffn_gate_exps.weight") != nullptr ||
+                 tf.get(p + "ffn_up_exps.weight") != nullptr || tf.get(p + "ffn_down_exps.weight") != nullptr)) {
                 err = "gemma4: layer " + std::to_string(il) + " has experts but no router";
                 return false;
             }
@@ -985,13 +991,14 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
             nq_max = std::max(nq_max, lw.n_q);
         }
         const int32_t top_k     = std::max(hp.n_expert_used, 1);
-        cc.max_tiles            = hp.n_expert > 0 ? static_cast<int32_t>(mr) * top_k / k_moe_tb + cc.exp_n + 1 : 0;
+        const bool    has_moe   = hp.n_expert > 0;
+        cc.max_tiles            = has_moe ? static_cast<int32_t>(mr) * top_k / k_moe_tb + cc.exp_n + 1 : 0;
         const size_t  q8_d      = q8a_row_bytes(D);
         const int32_t n_split   = k_attn_splits_glob;
         if (!alloc(cc.x, mr * D, "x") || !alloc(cc.xn_a, mr * D, "xn_a") || !alloc(cc.xn_m, mr * D, "xn_m") ||
-            !alloc(cc.r_in, mr * D, "r_in") || !alloc(cc.h_out, mr * D, "h_out") ||
+            !alloc(cc.r_in, has_moe ? mr * D : 0, "r_in") || !alloc(cc.h_out, mr * D, "h_out") ||
             !alloc(cc.q8_a, mr * q8_d, "q8_a") || !alloc(cc.q8_m, mr * q8_d, "q8_m") ||
-            !alloc(cc.q8_e, mr * q8_d, "q8_e") || !alloc(cc.q8_h, mr * q8_d, "q8_h") ||
+            !alloc(cc.q8_e, has_moe ? mr * q8_d : 0, "q8_e") || !alloc(cc.q8_h, mr * q8_d, "q8_h") ||
             !alloc(cc.qkv, mr * qkv_ld, "qkv") || !alloc(cc.q_rope, mr * qo_max, "q_rope") ||
             !alloc(cc.attn_o, mr * qo_max, "attn_o") ||
             !alloc(cc.q8_o, static_cast<size_t>(k_max_b) * q8a_row_bytes(qo_max), "q8_o") ||
@@ -1007,7 +1014,7 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
             !alloc(cc.d_argmax_v, k_max_b, "d_argmax_v") || !alloc(cc.d_final_id, k_max_b, "d_final_id")) {
             return false;
         }
-        if (hp.n_expert > 0) {
+        if (has_moe) {
             if (!alloc(cc.rlogits, mr * hp.n_expert, "rlogits") || !alloc(cc.sel_e, mr * top_k, "sel_e") ||
                 !alloc(cc.sel_w, mr * top_k, "sel_w") ||
                 !alloc(cc.tiles, static_cast<size_t>(cc.max_tiles) * (2 + 2 * k_moe_tb), "tiles") ||

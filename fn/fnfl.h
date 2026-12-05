@@ -123,6 +123,10 @@ struct fnfl_config {
     // load). Its classes are reserved on the box that embeds (the split's front: in the unused other-reader arena);
     // the split's follower then runs with --image-planes (X-HELLO's settings carry it). Empty: text only
     std::string                                      mmproj;
+    // Chinook autoconfig & memory levers
+    bool spec_d_explicit = false; // true when --fnfl-spec-d was explicitly passed on CLI
+    bool host_embd       = false; // --fnfl-host-embd: keep untied token_embd in pinned host RAM (qwen35)
+    bool no_autoconfig   = false; // --fnfl-no-autoconfig (or CHINOOK_AUTOCONFIG=0): disable auto defaults/discovery
 };
 
 // KV8 Amendment 1 (operator, 2026-10-22: q8 the serving default): the target KV's format from c alone (its kv_format

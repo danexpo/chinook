@@ -175,9 +175,30 @@ struct mtp_weights {
     layer_weights block;                      // full-attention + dense SwiGLU
 };
 
-// Maximum batch size for speculative verify (B = 1 + spec_d, up to spec_d = 4 -> B = 5)
+// Maximum batch size for MTP speculative verify (B = 1 + spec_d, up to spec_d = 4 -> B = 5)
 constexpr int32_t k_max_b = 5;
+// Maximum rows of ANY decode/verify step: MTP verify (<= k_max_b) or a wide --fnfl-lookup copy burst
+// (B = 1 + n_draft). Bounded by fnfl_step_result::tokens[8] (one step emits at most B tokens; checked in the engine).
+// Every per-row decode kernel is batch-invariant, so a B-row verify is bit-identical to B sequential B=1 steps.
+constexpr int32_t k_max_verify = 8;
+static_assert(k_max_verify >= k_max_b, "k_max_verify must cover the MTP verify batch");
 constexpr int32_t k_prefill_chunk = 512; // prefill chunk size (rows)
+// Rows of the pinned host-embedding staging buffer: a prefill chunk plus the one-row-shifted MTP KV-fill tokens
+constexpr int32_t k_host_embd_rows = k_prefill_chunk + 1;
+static_assert(k_host_embd_rows >= k_max_verify, "host embedding stage must cover a verify batch");
+
+// Untied token_embd kept in host RAM (--fnfl-host-embd / CHINOOK_HOST_EMBD=1): raw GGUF rows [n_vocab, n_embd]
+// in their native quant format; the CPU dequantizes only the rows a step needs (fn/qwen35/qwen35_host_embd.h).
+struct host_embd_table {
+    std::vector<uint8_t> data;              // [rows * row_bytes] raw quant blocks (empty = embedding stays on GPU)
+    qfmt                 fmt       = qfmt::unknown;
+    int32_t              rows      = 0;     // n_vocab
+    int32_t              cols      = 0;     // n_embd (full D, not sharded)
+    int64_t              row_bytes = 0;
+    uint64_t             saved_bytes_per_card = 0; // VRAM the GPU shard of token_embd would have taken per card
+
+    bool active() const { return !data.empty(); }
+};
 
 // P2P exchange state between 2 cards (zero-copy direct peer reads/writes)
 struct p2p_card {
@@ -201,6 +222,7 @@ struct card_ctx {
 
     // Embeddings + final norm + LM head
     qmat          tok_embd;                   // [n_vocab, D_card] (sharded along D across cards, lossless multiple of 256!)
+                                              // data == nullptr when the engine's host_embd_table is active
     const float * output_norm = nullptr;      // [D]
     qmat          lm_head;                    // [n_vocab_card, D] (sharded along vocab across cards)
     int32_t       vocab_off   = 0;            // starting vocab ID on this card
@@ -226,13 +248,13 @@ struct card_ctx {
     float * gdn_state = nullptr;
     float * gdn_conv  = nullptr;
 
-    // Reversible speculative scratch for GDN (B <= k_max_b):
+    // Reversible speculative scratch for GDN (B <= k_max_verify):
     // During speculative verify B, we write rank-1 records & new conv taps here instead of mutating gdn_state/gdn_conv,
     // then gdn_commit(n_accept) advances gdn_state & gdn_conv by exactly n_accept tokens!
-    // rec_k:     [n_gdn_layers][k_max_b][n_group_card * 128]
-    // rec_v:     [n_gdn_layers][k_max_b][v_head_card * 128] (or delta)
-    // rec_gb:    [n_gdn_layers][k_max_b][v_head_card * 2]   (decay, beta)
-    // rec_conv:  [n_gdn_layers][k_max_b][conv_ch_card]      (raw pre-conv qkv inputs)
+    // rec_k:     [n_gdn_layers][k_max_verify][n_group_card * 128]
+    // rec_v:     [n_gdn_layers][k_max_verify][v_head_card * 128] (or delta)
+    // rec_gb:    [n_gdn_layers][k_max_verify][v_head_card * 2]   (decay, beta)
+    // rec_conv:  [n_gdn_layers][k_max_verify][conv_ch_card]      (raw pre-conv qkv inputs)
     float * gdn_rec_k    = nullptr;
     float * gdn_rec_v    = nullptr;
     float * gdn_rec_gb   = nullptr;
@@ -241,9 +263,9 @@ struct card_ctx {
     // Decode & prefill activation scratch buffers (F32 / FP16 / Q8_1)
     float *    x_buf      = nullptr; // [max_rows, D] main hidden state
     float *    x_norm     = nullptr; // [max_rows, D] normalized hidden state
-    float *    h_nextn    = nullptr; // [k_max_b, D] saved target post-output_norm hidden state for MTP
-    float *    mtp_x      = nullptr; // [k_max_b, D] MTP residual stream
-    float *    mtp_eh     = nullptr; // [k_max_b, 2*D] concatenated [e_norm | h_norm]
+    float *    h_nextn    = nullptr; // [k_max_verify, D] saved target post-output_norm hidden state for MTP
+    float *    mtp_x      = nullptr; // [k_max_verify, D] MTP residual stream (rows > 0 only for batched KV catch-up)
+    float *    mtp_eh     = nullptr; // [k_max_verify, 2*D] concatenated [e_norm | h_norm]
     float *    q_full     = nullptr; // [max_rows, n_head_card * 2 * head_dim]
     float *    q_buf      = nullptr; // [max_rows, n_head_card * head_dim]
     float *    gate_buf   = nullptr; // [max_rows, n_head_card * head_dim]
@@ -256,31 +278,35 @@ struct card_ctx {
     float *    ffn_g      = nullptr; // [max_rows, n_ff_card]
     float *    ffn_u      = nullptr; // [max_rows, n_ff_card]
     float *    partial    = nullptr; // [max_rows, D] local partial output before P2P all-reduce
-    float *    logits     = nullptr; // [k_max_b, vocab_n] F32 logits for decode/verify
-    uint8_t *  x_q8       = nullptr; // [k_max_b, max_k_q8_bytes] Q8_1 quantized activations for dp4a decode
+    float *    logits     = nullptr; // [k_max_verify, vocab_n] F32 logits for decode/verify
+    uint8_t *  x_q8       = nullptr; // [k_max_verify, max_k_q8_bytes] Q8_1 quantized activations for dp4a decode
     uint16_t * w_f16      = nullptr; // reusable FP16 dequant buffer for prefill GEMM [max_m * max_k]
     uint16_t * a_f16      = nullptr; // reusable FP16 activation buffer for prefill GEMM [k_prefill_chunk * max_k]
-    float *    attn_part  = nullptr; // Split-KV FlashDecoding partial outputs [k_max_b * n_head_card * 32 * (head_dim + 2)]
+    float *    attn_part  = nullptr; // Split-KV FlashDecoding partial outputs [k_max_verify * n_head_card * 32 * (head_dim + 2)]
 
     // Device-side decode step metadata (so decode/verify graphs can be replayed with ZERO graph recaptures!)
-    int32_t * d_tokens    = nullptr; // [k_max_b] input token IDs
+    int32_t * d_tokens    = nullptr; // [k_max_verify] input token IDs
     int32_t * d_pos       = nullptr; // [1] starting position for this decode/verify step
     int32_t * d_mtp_pos   = nullptr; // [1] starting position for MTP draft step
     int32_t * d_n_accept  = nullptr; // [1] accepted token count for gdn_commit
-    int32_t * d_argmax_id = nullptr; // [k_max_b] local best token ID per row
-    float *   d_argmax_v  = nullptr; // [k_max_b] local best logit per row
+    int32_t * d_argmax_id = nullptr; // [k_max_verify] local best token ID per row
+    float *   d_argmax_v  = nullptr; // [k_max_verify] local best logit per row
 
     // Pinned host staging for zero-overhead D2H/H2D
-    int32_t * h_tokens    = nullptr;
-    int32_t * h_argmax_id = nullptr;
-    float *   h_argmax_v  = nullptr;
+    int32_t * h_tokens    = nullptr; // [k_max_verify]
+    int32_t * h_argmax_id = nullptr; // [k_max_verify]
+    float *   h_argmax_v  = nullptr; // [k_max_verify]
+    // Host-RAM embedding only: pinned FP32 rows [k_host_embd_rows, D] the CPU dequantizes into, then copies H2D
+    // straight into x_buf / x_norm (full D on every card: TP=2 skips the embed all-gather). Written only after the
+    // card's stream has been synchronized since its previous use.
+    float *   h_embd_stage = nullptr;
 
     p2p_card p2p;
 
     void * stream   = nullptr; // cudaStream_t / hipStream_t
     void * blas     = nullptr; // cublasHandle_t / hipblasHandle_t
-    // Captured graphs for target decode/verify B = 1..k_max_b and MTP draft B = 1
-    void * graph_exec[k_max_b + 1] = {};
+    // Captured graphs for target decode/verify B = 1..k_max_verify and MTP draft B = 1
+    void * graph_exec[k_max_verify + 1] = {};
     void * mtp_exec                = nullptr;
 };
 
@@ -290,7 +316,9 @@ bool load_weights(const std::string & model_path,
                   int32_t n_cards,
                   const int32_t * devices,
                   int32_t n_ctx,
+                  bool host_embd_req,
                   hparams & hp,
+                  host_embd_table & host_embd,
                   std::vector<card_ctx> & cards,
                   uint64_t & total_params,
                   uint64_t & total_file_bytes,

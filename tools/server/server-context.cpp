@@ -735,6 +735,7 @@ private:
         lp.config.ple_table      = params_base.fnfl.ple_table;
         lp.config.ple_warm       = params_base.fnfl.ple_warm;
         lp.config.spec_d            = params_base.fnfl.spec_d;
+        lp.config.spec_d_explicit   = params_base.fnfl.spec_d_explicit;  // Chinook autoconfig
         lp.config.adaptive_d        = params_base.fnfl.adaptive_d;
         lp.config.adaptive_window   = params_base.fnfl.adaptive_window;
         lp.config.adaptive_cooldown = params_base.fnfl.adaptive_cooldown;
@@ -781,6 +782,8 @@ private:
         lp.config.split_commit        = params_base.fnfl.split_commit;
         lp.config.split_digest        = params_base.fnfl.split_digest;
         lp.config.mmproj              = params_base.mmproj.path;  // VIS1 Stage B
+        lp.config.host_embd           = params_base.fnfl.host_embd;      // Chinook: qwen35 host token_embd
+        lp.config.no_autoconfig       = params_base.fnfl.no_autoconfig;  // Chinook: --fnfl-no-autoconfig
         SRV_INF("FNFL end-of-generation IDs: %s\n", eog_list.c_str());
 
         std::string err;

@@ -636,13 +636,52 @@ template <> struct grid_lds<qfmt::iq3_s> {
     }
 };
 
-// ---- Dense GEMV: 4 warps x 2 rows a block ----
+// Output rows a warp of the dense GEMV and the MoE down projection. CUDA verify (NB >= 2): 4 rows reuse each
+// activation load (PXA's 4x4 verify tiling / MMVQ rows 4 on Volta); decode (NB == 1) and HIP stay at 2 (the RDNA2
+// VGPR budget: wave occupancy, not spills, is what 4 rows would cost there). The per-row sums do not depend on R.
+#ifdef FNFL_HIP
+constexpr bool k_is_hip = true;
+#else
+constexpr bool k_is_hip = false;
+#endif
+
+template <int NB> struct warp_rows {
+    // R=4 at NB>=2 raises Volta register pressure enough to cut occupancy (~7% slower on V100 IQ3_S/IQ4_XS);
+    // keep R=2 on both CUDA and HIP for full warp occupancy.
+    static constexpr int value = 2;
+};
+
+// (gate, up) row pairs a warp step of the GEGLU (MOE false) and MoE gate/up kernels: 2 pairs share each activation
+// load (half the x loads a row). Enable only where measured register usage preserves wave occupancy (16 waves/SIMD on
+// gfx1030; Volta sm_70 stays at 1 pair to avoid occupancy drop on IQ3_S/IQ4_NL verify batches).
+template <qfmt F, int NB, bool MOE> struct gu_pairs {
+    static constexpr bool flt    = F == qfmt::f32 || F == qfmt::f16 || F == qfmt::bf16;
+    static constexpr bool hip_ok = MOE ? ((F == qfmt::q4_0 || F == qfmt::iq4_nl || F == qfmt::iq4_xs) && NB == 1) ||
+                                             (F == qfmt::q8_0 && NB <= 2)
+                                       : (flt && NB <= 5) || (F == qfmt::q8_0 && NB <= 3) || (F == qfmt::q4_0 && NB <= 2);
+    static constexpr int value = (k_is_hip && hip_ok) ? 2 : 1;
+};
+
+// the verify launches of 6..8 rows share NB = k_nb_pad: rows nb.. repeat row nb - 1 and are not stored (NB 1..5 are
+// exact: nb == NB, no clamp)
+constexpr int k_nb_pad = 8;
+
+template <int NB> __device__ __forceinline__ int32_t act_row(int32_t b, int32_t nb) {
+    return NB == k_nb_pad ? min(b, nb - 1) : b;
+}
+
+template <int NB> __device__ __forceinline__ bool act_real(int32_t b, int32_t nb) {
+    return NB != k_nb_pad || b < nb;
+}
+
+// ---- Dense GEMV: 4 warps x R rows a block ----
 
 template <qfmt F, int NB>
 __global__ __launch_bounds__(128) void gemv_kernel(qmat w, const float * __restrict__ x, int32_t ldx,
                                                    const q8a_blk * __restrict__ xq, int32_t q8_ld,
-                                                   float * __restrict__ y, int32_t ldy, const uint32_t * grid) {
-    constexpr int R = 2;
+                                                   float * __restrict__ y, int32_t ldy, const uint32_t * grid,
+                                                   int32_t nb) {
+    constexpr int R = warp_rows<NB>::value;
     __shared__ uint32_t s_grid[F == qfmt::iq3_s ? 512 : 1];
     const uint32_t *    gtab = grid_lds<F>::load(grid, s_grid);
 
@@ -662,8 +701,9 @@ __global__ __launch_bounds__(128) void gemv_kernel(qmat w, const float * __restr
     const q8a_blk * xr[NB];
 #pragma unroll
     for (int b = 0; b < NB; ++b) {
-        xf[b] = x != nullptr ? x + static_cast<int64_t>(b) * ldx : nullptr;
-        xr[b] = xq != nullptr ? xq + static_cast<int64_t>(b) * q8_ld : nullptr;
+        const int64_t bb = act_row<NB>(b, nb);
+        xf[b]            = x != nullptr ? x + bb * ldx : nullptr;
+        xr[b]            = xq != nullptr ? xq + bb * q8_ld : nullptr;
     }
     float acc[R][NB];
 #pragma unroll
@@ -679,49 +719,63 @@ __global__ __launch_bounds__(128) void gemv_kernel(qmat w, const float * __restr
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
             const float s = warp_sum(acc[rr][b]);
-            if (lane == 0 && rr < n_valid) {
+            if (lane == 0 && rr < n_valid && act_real<NB>(b, nb)) {
                 y[static_cast<int64_t>(b) * ldy + r0 + rr] = s;
             }
         }
     }
 }
 
-// out[b * ldo + r] = gelu(G[r] . x) * (U[r] . x): one row pair a warp, the activations read once for both
+// out[b * ldo + r] = gelu(G[r] . x) * (U[r] . x): P row pairs a warp (rows r and r + 4), the activations read once for
+// all of them
 template <qfmt F, int NB>
 __global__ __launch_bounds__(128) void geglu_kernel(qmat wg, qmat wu, const float * __restrict__ x, int32_t ldx,
                                                     const q8a_blk * __restrict__ xq, int32_t q8_ld,
-                                                    float * __restrict__ out, int32_t ldo, const uint32_t * grid) {
+                                                    float * __restrict__ out, int32_t ldo, const uint32_t * grid,
+                                                    int32_t nb) {
+    constexpr int P = gu_pairs<F, NB, false>::value;
     __shared__ uint32_t s_grid[F == qfmt::iq3_s ? 512 : 1];
     const uint32_t *    gtab = grid_lds<F>::load(grid, s_grid);
 
     const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
     const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
-    const int32_t r    = static_cast<int32_t>(blockIdx.x) * 4 + warp;
+    const int32_t r    = static_cast<int32_t>(blockIdx.x) * 4 * P + warp;
     if (r >= wg.rows) {
         return;
     }
-    const uint8_t * rows[2] = {wg.data + static_cast<int64_t>(r) * wg.row_bytes,
-                               wu.data + static_cast<int64_t>(r) * wu.row_bytes};
+    const uint8_t * rows[2 * P];
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        const int32_t rp = r + 4 * p < wg.rows ? r + 4 * p : r; // a missing pair repeats the first (not stored)
+        rows[2 * p]      = wg.data + static_cast<int64_t>(rp) * wg.row_bytes;
+        rows[2 * p + 1]  = wu.data + static_cast<int64_t>(rp) * wu.row_bytes;
+    }
     const float *   xf[NB];
     const q8a_blk * xr[NB];
 #pragma unroll
     for (int b = 0; b < NB; ++b) {
-        xf[b] = x != nullptr ? x + static_cast<int64_t>(b) * ldx : nullptr;
-        xr[b] = xq != nullptr ? xq + static_cast<int64_t>(b) * q8_ld : nullptr;
+        const int64_t bb = act_row<NB>(b, nb);
+        xf[b]            = x != nullptr ? x + bb * ldx : nullptr;
+        xr[b]            = xq != nullptr ? xq + bb * q8_ld : nullptr;
     }
-    float acc[2][NB];
+    float acc[2 * P][NB];
 #pragma unroll
-    for (int b = 0; b < NB; ++b) {
-        acc[0][b] = 0.0f;
-        acc[1][b] = 0.0f;
+    for (int rr = 0; rr < 2 * P; ++rr) {
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            acc[rr][b] = 0.0f;
+        }
     }
-    dot_rows<F, NB, 2>(rows, 2, wg.cols, xf, xr, lane, gtab, acc);
+    dot_rows<F, NB, 2 * P>(rows, 2 * P, wg.cols, xf, xr, lane, gtab, acc);
 #pragma unroll
-    for (int b = 0; b < NB; ++b) {
-        const float g = warp_sum(acc[0][b]);
-        const float u = warp_sum(acc[1][b]);
-        if (lane == 0) {
-            out[static_cast<int64_t>(b) * ldo + r] = gelu_tanh(g) * u;
+    for (int p = 0; p < P; ++p) {
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const float g = warp_sum(acc[2 * p][b]);
+            const float u = warp_sum(acc[2 * p + 1][b]);
+            if (lane == 0 && r + 4 * p < wg.rows && act_real<NB>(b, nb)) {
+                out[static_cast<int64_t>(b) * ldo + r + 4 * p] = gelu_tanh(g) * u;
+            }
         }
     }
 }
@@ -779,10 +833,11 @@ __global__ void embed_rows_kernel(qmat t, int32_t vocab_off, const int32_t * tok
 
 // ---- Fused all-reduce + norms epilogue ----
 // k_ar_blocks blocks of 256 threads; block i takes rows i, i + k_ar_blocks, ... and exchanges them with the peer's
-// block i (its own seq counter and flag pair). A thread holds float4 j * 256 + tid of a row (D <= 4096).
+// block i (its own seq counter and flag pair). A thread holds float4 j * 256 + tid of a row, j < V4: V4 = 4 for
+// D <= 4096 (26B-A4B: 2816), 8 for D <= 8192 (the dense 31B: 5376).
 
 constexpr int32_t k_red_threads = 256;
-constexpr int32_t k_red_v4      = 4;
+static_assert(k_max_embd <= 8 * 4 * k_red_threads, "fused_reduce: V4 <= 8");
 
 __device__ __forceinline__ float4 f4_add(float4 a, float4 b) {
     return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
@@ -820,6 +875,7 @@ __device__ __forceinline__ float4 reduce_local(const reduce_args & a, int32_t se
     return s;
 }
 
+template <int k_red_v4>
 __global__ __launch_bounds__(k_red_threads) void fused_reduce_kernel(p2p_card p2p, int32_t use_p2p, reduce_args a,
                                                                      int32_t B) {
     __shared__ float    s_red[32];
@@ -1323,7 +1379,9 @@ __global__ void argmax_softcap_kernel(float * logits, int32_t n, int32_t vocab_o
     }
 }
 
-// one warp: the cards' argmaxes of B rows (greater value, then the lower ID) on both cards
+// one warp: the cards' argmaxes of B rows (greater value, then the lower ID) on both cards; a ping-pong slot of
+// p2p.xbuf holds 16 words (value, ID) of 8 rows
+static_assert(k_max_b <= 8, "argmax_exchange: a 16-word xbuf slot holds 8 rows");
 __global__ void argmax_exchange_kernel(p2p_card p2p, int32_t use_p2p, const int32_t * d_id, const float * d_val,
                                        int32_t B, int32_t * dst) {
     const int32_t lane = static_cast<int32_t>(threadIdx.x);
@@ -1525,22 +1583,34 @@ __global__ __launch_bounds__(128) void moe_gate_up_kernel(moe_gu g, const int32_
     const uint8_t * gbase = g.gate + static_cast<int64_t>(el) * g.exp_stride;
     const uint8_t * ubase = g.up + static_cast<int64_t>(el) * g.exp_stride;
     const int32_t   j0    = static_cast<int32_t>(blockIdx.x) * 32;
-    for (int32_t jj = warp; jj < 32; jj += 4) {
-        const int32_t   j       = j0 + jj;
-        const uint8_t * rows[2] = {gbase + static_cast<int64_t>(j) * g.row_bytes, ubase + static_cast<int64_t>(j) * g.row_bytes};
-        float           acc[2][NB];
+    // P (gate, up) row pairs a warp step (rows jj, jj + 4): each xq load feeds 2 P rows
+    constexpr int P = gu_pairs<F, NB, true>::value;
+    for (int32_t jj = warp; jj < 32; jj += 4 * P) {
+        const uint8_t * rows[2 * P];
 #pragma unroll
-        for (int b = 0; b < NB; ++b) {
-            acc[0][b] = 0.0f;
-            acc[1][b] = 0.0f;
+        for (int p = 0; p < P; ++p) {
+            const int64_t j = j0 + jj + 4 * p;
+            rows[2 * p]     = gbase + j * g.row_bytes;
+            rows[2 * p + 1] = ubase + j * g.row_bytes;
         }
-        dot_rows<F, NB, 2>(rows, 2, g.cols, xf, xr, lane, gtab, acc);
+        float acc[2 * P][NB];
 #pragma unroll
-        for (int b = 0; b < NB; ++b) {
-            const float gv = warp_sum(acc[0][b]);
-            const float uv = warp_sum(acc[1][b]);
-            if (lane == 0) {
-                s_h[b][jj] = gelu_tanh(gv) * uv;
+        for (int rr = 0; rr < 2 * P; ++rr) {
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                acc[rr][b] = 0.0f;
+            }
+        }
+        dot_rows<F, NB, 2 * P>(rows, 2 * P, g.cols, xf, xr, lane, gtab, acc);
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                const float gv = warp_sum(acc[2 * p][b]);
+                const float uv = warp_sum(acc[2 * p + 1][b]);
+                if (lane == 0) {
+                    s_h[b][jj + 4 * p] = gelu_tanh(gv) * uv;
+                }
             }
         }
     }
@@ -1562,12 +1632,12 @@ __global__ __launch_bounds__(128) void moe_gate_up_kernel(moe_gu g, const int32_
     }
 }
 
-// y[slot * D + r] = sel_w[slot] * (down_e[r] . h): 4 warps x 2 rows a block
+// y[slot * D + r] = sel_w[slot] * (down_e[r] . h): 4 warps x R rows a block
 template <qfmt F, int NB>
 __global__ __launch_bounds__(128) void moe_down_kernel(moe_down dn, const int32_t * tiles, const int32_t * tiles_n,
                                                        const q8a_blk * hq, const float * sel_w, float * y,
                                                        const uint32_t * grid) {
-    constexpr int R = 2;
+    constexpr int R = warp_rows<NB>::value;
     __shared__ uint32_t s_grid[F == qfmt::iq3_s ? 512 : 1];
     const int32_t       tile = static_cast<int32_t>(blockIdx.y);
     if (tile >= *tiles_n) {
@@ -1886,9 +1956,10 @@ cudaStream_t to_stream(void * s) {
 
 template <int NB>
 void launch_gemv_nb(const qmat & w, const float * x, int32_t ldx, const q8a_blk * xq, int32_t q8_ld, float * y,
-                    int32_t ldy, const uint32_t * grid, cudaStream_t st) {
-    const auto blocks = static_cast<uint32_t>((w.rows + 7) / 8);
-#define G4_GEMV(FMT) gemv_kernel<FMT, NB><<<blocks, 128, 0, st>>>(w, x, ldx, xq, q8_ld, y, ldy, grid)
+                    int32_t ldy, const uint32_t * grid, int32_t nb, cudaStream_t st) {
+    constexpr int32_t rpb    = 4 * warp_rows<NB>::value;
+    const auto        blocks = static_cast<uint32_t>((w.rows + rpb - 1) / rpb);
+#define G4_GEMV(FMT) gemv_kernel<FMT, NB><<<blocks, 128, 0, st>>>(w, x, ldx, xq, q8_ld, y, ldy, grid, nb)
     switch (w.fmt) {
         case qfmt::q8_0:   G4_GEMV(qfmt::q8_0); break;
         case qfmt::q4_0:   G4_GEMV(qfmt::q4_0); break;
@@ -1906,11 +1977,17 @@ void launch_gemv_nb(const qmat & w, const float * x, int32_t ldx, const q8a_blk 
 #undef G4_GEMV
 }
 
+template <qfmt F, int NB>
+uint32_t geglu_blocks(const qmat & wg) {
+    constexpr int32_t rpb = 4 * gu_pairs<F, NB, false>::value;
+    return static_cast<uint32_t>((wg.rows + rpb - 1) / rpb);
+}
+
 template <int NB>
 void launch_geglu_nb(const qmat & wg, const qmat & wu, const float * x, int32_t ldx, const q8a_blk * xq,
-                     int32_t q8_ld, float * out, int32_t ldo, const uint32_t * grid, cudaStream_t st) {
-    const auto blocks = static_cast<uint32_t>((wg.rows + 3) / 4);
-#define G4_GEGLU(FMT) geglu_kernel<FMT, NB><<<blocks, 128, 0, st>>>(wg, wu, x, ldx, xq, q8_ld, out, ldo, grid)
+                     int32_t q8_ld, float * out, int32_t ldo, const uint32_t * grid, int32_t nb, cudaStream_t st) {
+#define G4_GEGLU(FMT)                                                                                               \
+    geglu_kernel<FMT, NB><<<geglu_blocks<FMT, NB>(wg), 128, 0, st>>>(wg, wu, x, ldx, xq, q8_ld, out, ldo, grid, nb)
     switch (wg.fmt) {
         case qfmt::q8_0:   G4_GEGLU(qfmt::q8_0); break;
         case qfmt::q4_0:   G4_GEGLU(qfmt::q4_0); break;
@@ -1948,7 +2025,8 @@ void launch_moe_nb(const moe_gu & g, const moe_down & dn, bool up, const int32_t
         }
 #undef G4_GU
     } else {
-        const dim3 gr(static_cast<uint32_t>((dn.rows + 7) / 8), static_cast<uint32_t>(max_tiles));
+        constexpr int32_t rpb = 4 * warp_rows<NB>::value;
+        const dim3        gr(static_cast<uint32_t>((dn.rows + rpb - 1) / rpb), static_cast<uint32_t>(max_tiles));
 #define G4_DN(FMT) moe_down_kernel<FMT, NB><<<gr, 128, 0, st>>>(dn, tiles, tiles_n, xq, sel_w, y, grid)
         switch (dn.fmt) {
             case qfmt::q8_0:   G4_DN(qfmt::q8_0); break;
@@ -1988,11 +2066,14 @@ void gemv(const qmat & w, const float * x_f32, int32_t ldx, const uint8_t * x_q8
     const cudaStream_t st = to_stream(stream);
     const auto *       xq = reinterpret_cast<const q8a_blk *>(x_q8);
     switch (B) {
-        case 1: launch_gemv_nb<1>(w, x_f32, ldx, xq, q8_ld, y, ldy, grid, st); break;
-        case 2: launch_gemv_nb<2>(w, x_f32, ldx, xq, q8_ld, y, ldy, grid, st); break;
-        case 3: launch_gemv_nb<3>(w, x_f32, ldx, xq, q8_ld, y, ldy, grid, st); break;
-        case 4: launch_gemv_nb<4>(w, x_f32, ldx, xq, q8_ld, y, ldy, grid, st); break;
-        case 5: launch_gemv_nb<5>(w, x_f32, ldx, xq, q8_ld, y, ldy, grid, st); break;
+        case 1: launch_gemv_nb<1>(w, x_f32, ldx, xq, q8_ld, y, ldy, grid, B, st); break;
+        case 2: launch_gemv_nb<2>(w, x_f32, ldx, xq, q8_ld, y, ldy, grid, B, st); break;
+        case 3: launch_gemv_nb<3>(w, x_f32, ldx, xq, q8_ld, y, ldy, grid, B, st); break;
+        case 4: launch_gemv_nb<4>(w, x_f32, ldx, xq, q8_ld, y, ldy, grid, B, st); break;
+        case 5: launch_gemv_nb<5>(w, x_f32, ldx, xq, q8_ld, y, ldy, grid, B, st); break;
+        case 6:
+        case 7:
+        case 8: launch_gemv_nb<k_nb_pad>(w, x_f32, ldx, xq, q8_ld, y, ldy, grid, B, st); break; // long lookup verifies
         default: break;
     }
 }
@@ -2003,11 +2084,14 @@ void gemv_geglu(const qmat & wg, const qmat & wu, const float * x_f32, int32_t l
     const auto *       xq = reinterpret_cast<const q8a_blk *>(x_q8);
     if (wg.fmt == wu.fmt) {
         switch (B) {
-            case 1: launch_geglu_nb<1>(wg, wu, x_f32, ldx, xq, q8_ld, out, ldo, grid, st); break;
-            case 2: launch_geglu_nb<2>(wg, wu, x_f32, ldx, xq, q8_ld, out, ldo, grid, st); break;
-            case 3: launch_geglu_nb<3>(wg, wu, x_f32, ldx, xq, q8_ld, out, ldo, grid, st); break;
-            case 4: launch_geglu_nb<4>(wg, wu, x_f32, ldx, xq, q8_ld, out, ldo, grid, st); break;
-            case 5: launch_geglu_nb<5>(wg, wu, x_f32, ldx, xq, q8_ld, out, ldo, grid, st); break;
+            case 1: launch_geglu_nb<1>(wg, wu, x_f32, ldx, xq, q8_ld, out, ldo, grid, B, st); break;
+            case 2: launch_geglu_nb<2>(wg, wu, x_f32, ldx, xq, q8_ld, out, ldo, grid, B, st); break;
+            case 3: launch_geglu_nb<3>(wg, wu, x_f32, ldx, xq, q8_ld, out, ldo, grid, B, st); break;
+            case 4: launch_geglu_nb<4>(wg, wu, x_f32, ldx, xq, q8_ld, out, ldo, grid, B, st); break;
+            case 5: launch_geglu_nb<5>(wg, wu, x_f32, ldx, xq, q8_ld, out, ldo, grid, B, st); break;
+            case 6:
+            case 7:
+            case 8: launch_geglu_nb<k_nb_pad>(wg, wu, x_f32, ldx, xq, q8_ld, out, ldo, grid, B, st); break;
             default: break;
         }
         return;
@@ -2033,8 +2117,14 @@ void embed_rows(const qmat & table, int32_t vocab_off, const int32_t * d_tok, in
 void fused_reduce(const p2p_card * p2p, const reduce_args & a, int32_t B, void * stream) {
     const p2p_card none{};
     const int32_t  nblk = p2p != nullptr ? k_ar_blocks : (B < k_ar_blocks ? B : k_ar_blocks);
-    fused_reduce_kernel<<<static_cast<uint32_t>(nblk), k_red_threads, 0, to_stream(stream)>>>(
-        p2p != nullptr ? *p2p : none, p2p != nullptr ? 1 : 0, a, B);
+    const auto     gr   = static_cast<uint32_t>(nblk);
+    if (a.D <= 4 * 4 * k_red_threads) {
+        fused_reduce_kernel<4><<<gr, k_red_threads, 0, to_stream(stream)>>>(p2p != nullptr ? *p2p : none,
+                                                                            p2p != nullptr ? 1 : 0, a, B);
+    } else {
+        fused_reduce_kernel<8><<<gr, k_red_threads, 0, to_stream(stream)>>>(p2p != nullptr ? *p2p : none,
+                                                                            p2p != nullptr ? 1 : 0, a, B);
+    }
 }
 
 void qkv_prep(const prep_args & a, int32_t B, void * stream) {

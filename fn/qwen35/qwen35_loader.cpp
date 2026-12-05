@@ -216,7 +216,7 @@ struct mtp_offs {
 
 void free_card(card_ctx & c) {
     (void)cudaSetDevice(c.device);
-    for (int32_t b = 1; b <= k_max_b; ++b) {
+    for (int32_t b = 1; b <= k_max_verify; ++b) {
         if (c.graph_exec[b]) {
             (void)cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(c.graph_exec[b]));
             c.graph_exec[b] = nullptr;
@@ -280,6 +280,7 @@ void free_card(card_ctx & c) {
     hfree(c.h_tokens);
     hfree(c.h_argmax_id);
     hfree(c.h_argmax_v);
+    hfree(c.h_embd_stage);
 }
 
 bool load_weights(const std::string & model_path,
@@ -287,7 +288,9 @@ bool load_weights(const std::string & model_path,
                   int32_t n_cards,
                   const int32_t * devices,
                   int32_t n_ctx,
+                  bool host_embd_req,
                   hparams & hp,
+                  host_embd_table & host_embd,
                   std::vector<card_ctx> & cards,
                   uint64_t & total_params,
                   uint64_t & total_file_bytes,
@@ -398,6 +401,32 @@ bool load_weights(const std::string & model_path,
     if (!find_t("token_embd.weight", tl_embd)) return false;
     hp.n_vocab = static_cast<int32_t>(tl_embd->info.ne[1]);
 
+    // Host-RAM token_embd: decode reads only 1..k_max_verify rows per step, so an UNTIED embedding (separate
+    // output.weight) can live in host RAM and be dequantized on the CPU. A tied one doubles as the LM head and
+    // must stay on the GPU.
+    host_embd = host_embd_table{};
+    const bool embd_tied = (tmap.find("output.weight") == tmap.end());
+    if (host_embd_req && embd_tied) {
+        std::fprintf(stderr, "FNFL qwen35: host_embd requested but token_embd.weight is tied to the LM head "
+                             "(no output.weight): keeping it on the GPU\n");
+    } else if (host_embd_req) {
+        const int32_t cols = static_cast<int32_t>(tl_embd->info.ne[0]);
+        const int64_t rb   = qfmt_row_bytes(tl_embd->fmt, cols);
+        const size_t  nb   = static_cast<size_t>(hp.n_vocab) * static_cast<size_t>(rb);
+        const mapped_shard & sh = shards[tl_embd->shard];
+        if (cols != hp.n_embd || rb <= 0 || tl_embd->info.offset + nb > sh.size) {
+            err = "qwen35: token_embd.weight has an unexpected shape for host_embd";
+            return false;
+        }
+        host_embd.fmt       = tl_embd->fmt;
+        host_embd.rows      = hp.n_vocab;
+        host_embd.cols      = cols;
+        host_embd.row_bytes = rb;
+        host_embd.saved_bytes_per_card =
+            static_cast<uint64_t>(hp.n_vocab) * static_cast<uint64_t>(qfmt_row_bytes(tl_embd->fmt, cols / n_cards));
+        host_embd.data.assign(sh.base + tl_embd->info.offset, sh.base + tl_embd->info.offset + nb);
+    }
+
     // Check if MTP block blk.<n_layer> is actually present
     const std::string mtp_eh_name = "blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight";
     const bool has_mtp = (hp.n_nextn > 0) && (tmap.find(mtp_eh_name) != tmap.end());
@@ -463,9 +492,11 @@ bool load_weights(const std::string & model_path,
 
         slab_builder sb;
 
-        // token_embd: sharded along D (cols) -> [n_vocab, D_card]
+        // token_embd: sharded along D (cols) -> [n_vocab, D_card] (skipped entirely when it lives in host RAM)
         size_t off_embd = 0;
-        cc.tok_embd = plan_col_stripes(sb, *tl_embd, shards[tl_embd->shard].base, {{c * D_card, D_card}}, off_embd);
+        if (!host_embd.active()) {
+            cc.tok_embd = plan_col_stripes(sb, *tl_embd, shards[tl_embd->shard].base, {{c * D_card, D_card}}, off_embd);
+        }
 
         // output_norm: replicated [D]
         const tensor_loc * tl_onorm = nullptr;
@@ -649,7 +680,7 @@ bool load_weights(const std::string & model_path,
         auto ptr  = [&](size_t off) -> const uint8_t * { return cc.weight_slab + off; };
         auto fptr = [&](size_t off) -> const float *   { return reinterpret_cast<const float *>(cc.weight_slab + off); };
 
-        cc.tok_embd.data = ptr(off_embd);
+        cc.tok_embd.data = host_embd.active() ? nullptr : ptr(off_embd);
         cc.output_norm   = fptr(off_onorm);
         cc.lm_head.data  = ptr(off_head);
         if (cc.draft_subset_n > 0) {
@@ -714,10 +745,11 @@ bool load_weights(const std::string & model_path,
         (void)cudaMemset(cc.gdn_state, 0, gdn_s_elems * sizeof(float));
         (void)cudaMemset(cc.gdn_conv,  0, gdn_c_elems * sizeof(float));
 
-        if (!alloc(cc.gdn_rec_k,    static_cast<size_t>(n_gdn) * k_max_b * g_card * hp.ssm_d_state, "gdn_rec_k") ||
-            !alloc(cc.gdn_rec_v,    static_cast<size_t>(n_gdn) * k_max_b * v_dim_card, "gdn_rec_v") ||
-            !alloc(cc.gdn_rec_gb,   static_cast<size_t>(n_gdn) * k_max_b * v_head_card * 2, "gdn_rec_gb") ||
-            !alloc(cc.gdn_rec_conv, static_cast<size_t>(n_gdn) * k_max_b * conv_ch_card, "gdn_rec_conv")) return false;
+        constexpr size_t vb = static_cast<size_t>(k_max_verify);
+        if (!alloc(cc.gdn_rec_k,    static_cast<size_t>(n_gdn) * vb * g_card * hp.ssm_d_state, "gdn_rec_k") ||
+            !alloc(cc.gdn_rec_v,    static_cast<size_t>(n_gdn) * vb * v_dim_card, "gdn_rec_v") ||
+            !alloc(cc.gdn_rec_gb,   static_cast<size_t>(n_gdn) * vb * v_head_card * 2, "gdn_rec_gb") ||
+            !alloc(cc.gdn_rec_conv, static_cast<size_t>(n_gdn) * vb * conv_ch_card, "gdn_rec_conv")) return false;
 
         const size_t mr = static_cast<size_t>(k_prefill_chunk);
         const size_t max_k = static_cast<size_t>(std::max({2 * D, n_ff_card, n_head_card * hp.head_dim, conv_ch_card}));
@@ -732,9 +764,9 @@ bool load_weights(const std::string & model_path,
 
         if (!alloc(cc.x_buf,     mr * D, "x_buf") ||
             !alloc(cc.x_norm,    mr * D, "x_norm") ||
-            !alloc(cc.h_nextn,   static_cast<size_t>(k_max_b) * D, "h_nextn") ||
-            !alloc(cc.mtp_x,     static_cast<size_t>(k_max_b) * D, "mtp_x") ||
-            !alloc(cc.mtp_eh,    static_cast<size_t>(k_max_b) * 2 * D, "mtp_eh") ||
+            !alloc(cc.h_nextn,   vb * D, "h_nextn") ||
+            !alloc(cc.mtp_x,     vb * D, "mtp_x") ||
+            !alloc(cc.mtp_eh,    vb * 2 * D, "mtp_eh") ||
             !alloc(cc.q_full,    mr * n_head_card * 2 * hp.head_dim, "q_full") ||
             !alloc(cc.q_buf,     mr * n_head_card * hp.head_dim, "q_buf") ||
             !alloc(cc.gate_buf,  mr * n_head_card * hp.head_dim, "gate_buf") ||
@@ -747,23 +779,28 @@ bool load_weights(const std::string & model_path,
             !alloc(cc.ffn_g,     mr * n_ff_card, "ffn_g") ||
             !alloc(cc.ffn_u,     mr * n_ff_card, "ffn_u") ||
             !alloc(cc.partial,   mr * D, "partial") ||
-            !alloc(cc.logits,    static_cast<size_t>(k_max_b) * std::max(vn, 1), "logits") ||
-            !alloc(cc.x_q8,      static_cast<size_t>(k_max_b) * q8_row_bytes, "x_q8") ||
+            !alloc(cc.logits,    vb * std::max(vn, 1), "logits") ||
+            !alloc(cc.x_q8,      vb * q8_row_bytes, "x_q8") ||
             !alloc(cc.w_f16,     max_w_f16, "w_f16") ||
             !alloc(cc.a_f16,     mr * max_k, "a_f16") ||
-            !alloc(cc.attn_part, static_cast<size_t>(k_max_b) * n_head_card * 32 * (hp.head_dim + 2), "attn_part") ||
-            !alloc(cc.d_tokens,    k_max_b, "d_tokens") ||
+            !alloc(cc.attn_part, vb * n_head_card * 32 * (hp.head_dim + 2), "attn_part") ||
+            !alloc(cc.d_tokens,    vb, "d_tokens") ||
             !alloc(cc.d_pos,       1, "d_pos") ||
             !alloc(cc.d_mtp_pos,   1, "d_mtp_pos") ||
             !alloc(cc.d_n_accept,  1, "d_n_accept") ||
-            !alloc(cc.d_argmax_id, k_max_b, "d_argmax_id") ||
-            !alloc(cc.d_argmax_v,  k_max_b, "d_argmax_v")) {
+            !alloc(cc.d_argmax_id, vb, "d_argmax_id") ||
+            !alloc(cc.d_argmax_v,  vb, "d_argmax_v")) {
             return false;
         }
 
-        if (!cuda_ok(cudaMallocHost(&cc.h_tokens,    k_max_b * sizeof(int32_t)), "h_tokens", err) ||
-            !cuda_ok(cudaMallocHost(&cc.h_argmax_id, k_max_b * sizeof(int32_t)), "h_argmax_id", err) ||
-            !cuda_ok(cudaMallocHost(&cc.h_argmax_v,  k_max_b * sizeof(float)),   "h_argmax_v", err)) {
+        if (!cuda_ok(cudaMallocHost(&cc.h_tokens,    vb * sizeof(int32_t)), "h_tokens", err) ||
+            !cuda_ok(cudaMallocHost(&cc.h_argmax_id, vb * sizeof(int32_t)), "h_argmax_id", err) ||
+            !cuda_ok(cudaMallocHost(&cc.h_argmax_v,  vb * sizeof(float)),   "h_argmax_v", err)) {
+            return false;
+        }
+        if (host_embd.active() &&
+            !cuda_ok(cudaMallocHost(&cc.h_embd_stage, static_cast<size_t>(k_host_embd_rows) * D * sizeof(float)),
+                     "h_embd_stage", err)) {
             return false;
         }
 

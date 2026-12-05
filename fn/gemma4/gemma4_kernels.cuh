@@ -9,7 +9,7 @@
 
 namespace fn::gemma4::kern {
 
-// ---- Dense GEMV (decode / verify, B = 1..k_max_b) ----
+// ---- Dense GEMV (decode / verify, B = 1..k_max_b; B 6..8 share one 8-row kernel, rows past B unstored) ----
 // y[b * ldy + r] = W[r] . x[b] for r < W.rows. Quantized W reads x_q8 (q8a rows, q8_ld blocks apart); F32 / F16 /
 // BF16 W reads x_f32 (rows ldx floats apart).
 void gemv(const qmat & w, const float * x_f32, int32_t ldx, const uint8_t * x_q8, int32_t q8_ld,

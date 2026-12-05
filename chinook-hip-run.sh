@@ -34,6 +34,10 @@ MIN_P="${CHINOOK_MIN_P:-0.0}"
 # Mandatory on 2x RX 6900 XT (gfx1030) for reliable PCIe P2P coherent ring exchanges
 export HSA_ENABLE_SDMA=0
 export HSA_USERPTR_FOR_PAGED_MEM=0
+# Chinook autoconfig knobs, passed through only when set (export of an unset name exports nothing):
+# CHINOOK_AUTOCONFIG=0 (off), CHINOOK_HOST_EMBD=1|0 (qwen35 token_embd in host RAM: force|never),
+# CHINOOK_NO_AUTO_MMPROJ=1 (no sibling mmproj-BF16.gguf), CHINOOK_EXPLAIN=1 (print CHINOOK_PLAN and exit)
+export CHINOOK_AUTOCONFIG CHINOOK_HOST_EMBD CHINOOK_NO_AUTO_MMPROJ CHINOOK_EXPLAIN
 export LD_LIBRARY_PATH="$(dirname "$BIN"):${ROCM_PATH:-/opt/rocm}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 TAU_ARGS=()
