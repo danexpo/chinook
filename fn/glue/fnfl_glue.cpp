@@ -16,6 +16,7 @@
 #include "fn/qwen35/qwen35.h"
 #include "fn/gemma4/gemma4.h"
 #include "fn/runtime/expert_cache.h"
+#include "fn/runtime/mem_admission.h"
 #include "fn/runtime/nvtx.h"
 #include "fn/runtime/ple_host.h"
 #include "fn/runtime/runtime.h"
@@ -104,7 +105,21 @@ struct fnfl_engine {
     // APF1: the last paced read step's decision (fnfl_pace_last), and when it was taken (the books' clock)
     fn::runtime::pace::decision      last_pace;
     double                           last_pace_t = -1;
+    // Chinook admission: the loaded engine's context per slot and slot count (fnfl_model_meta's, kept at load), its
+    // name for context_over_budget, and the glue's own last error (a typed refusal or an enriched engine error),
+    // preferred by fnfl_last_error until the next request call (prefill, read_begin, set_sampling, step, truncate)
+    int32_t                          n_ctx_slot = 0;
+    int32_t                          n_slots    = 1;
+    std::string                      name;
+    std::string                      glue_err;
 };
+
+// the glue's last error is the failing call's only: each request call starts without one
+static void glue_err_reset(fnfl_engine * engine) {
+    if (engine != nullptr) {
+        engine->glue_err.clear();
+    }
+}
 
 static fnfl_status to_status(fn::runtime::run_status s) {
     switch (s) {
@@ -137,7 +152,7 @@ const char * fnfl_status_str(fnfl_status status) {
         case FNFL_CANCELLED:
             return "FNFL: prefill cancelled";
         case FNFL_NO_CONTEXT:
-            return "FNFL: the KV pool is full";
+            return "FNFL: no context room (the KV pool or the slot's context)";
     }
     return "FNFL: unknown status";
 }
@@ -402,6 +417,9 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     const bool q35  = g.arch == "qwen35";
     const bool g4   = g.arch == "gemma4";
     std::string why; // the reasons, for CHINOOK_EXPLAIN
+    // host-RAM admission: what the launch asked for itself (explicit features are refused when over budget; the
+    // plan's own additions are skipped instead)
+    const bool vision_host_in = c.vision_host;
 
 #ifndef FNFL_HIP
     // ME1 on one card needs eager module loading, set before CUDA starts (arg.cpp does it for an explicit flag)
@@ -476,6 +494,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     }
     // qwen35 on 16 GB cards: the untied token_embd to pinned host RAM when the weights take over 65% of a card
     bool embd_auto = false;
+    bool embd_env  = false; // CHINOOK_HOST_EMBD=1: an explicit request through the environment
     if (auto_on && q35 && !c.host_embd && !env_is("CHINOOK_HOST_EMBD", "0")) {
         const int32_t n_cards = c.single_card >= 0 ? 1 : std::max(1, std::min(2, n_dev));
         const uint64_t per_card = g.size / uint64_t(n_cards);
@@ -486,7 +505,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
             min_total = t == 0 ? min_total : min_total == 0 ? t : std::min(min_total, t);
         }
         if (env_is("CHINOOK_HOST_EMBD", "1")) {
-            c.host_embd = embd_auto = true;
+            c.host_embd = embd_auto = embd_env = true;
             why += " host_embd (CHINOOK_HOST_EMBD=1);";
         } else if (min_total > 0 && min_total <= (16ull << 30) && double(per_card) > 0.65 * double(min_total)) {
             c.host_embd = embd_auto = true;
@@ -496,6 +515,73 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
             why += buf;
         }
     }
+
+    // Chinook host-RAM admission (fn/runtime/mem_admission.h): the features that pin or hold host RAM against
+    // MemAvailable less the reserve, so a tight host refuses them here instead of the OOM killer taking the server
+    // mid-load. Explicit requests over budget fail the load with the numbers; the plan's own additions are skipped
+    namespace adm = fn::admission;
+    const int64_t host_avail   = adm::read_host_mem_available_mib();
+    const int64_t host_reserve = adm::host_reserve_mib();
+    const bool    host_admit   = adm::host_admit_enabled();
+    const auto    file_mib     = [](const std::string & path, int64_t fallback) {
+        std::error_code ec;
+        const auto      n = path.empty() ? std::uintmax_t(0) : fs::file_size(fs::path(path), ec);
+        return ec || n == 0 ? fallback : int64_t((n + (1u << 20) - 1) >> 20);
+    };
+    constexpr int64_t need_staging = 256;  // the pinned staging buffers
+    constexpr int64_t need_embd    = 1229; // --fnfl-host-embd: the untied token_embd (~1.2 GiB)
+    constexpr int64_t need_dflash2 = 260;  // --fnfl-dflash2: the selector's host side
+    const int64_t     need_mmproj  = file_mib(c.mmproj, 1229); // CPU vision: the projector (mmproj-BF16 ~1.2 GiB)
+    int64_t           host_need    = need_staging;
+    std::string       host_what    = "pinned staging " + std::to_string(need_staging) + " MiB";
+    const auto        add_need     = [&](int64_t mib, const char * what) {
+        host_need += mib;
+        host_what += std::string(" + ") + what + " " + std::to_string(mib) + " MiB";
+    };
+    if (q35 && c.host_embd && (!embd_auto || embd_env)) {
+        add_need(need_embd, embd_env ? "host_embd (CHINOOK_HOST_EMBD=1)" : "--fnfl-host-embd");
+    }
+    if (!mmproj_auto && !c.mmproj.empty() && c.vision_host) {
+        add_need(need_mmproj, "CPU vision (--mmproj, --fnfl-vision-host)");
+    }
+    if (!c.dflash2_path.empty()) {
+        add_need(need_dflash2, "--fnfl-dflash2 selector");
+    }
+    {
+        std::string amsg;
+        if (!adm::check_host_budget_with(host_avail, host_need, host_what.c_str(), amsg)) {
+            err = "Chinook host-RAM admission refused the launch: " + amsg +
+                  "; drop an explicit host-RAM feature, free host memory, or set CHINOOK_HOST_ADMIT=0";
+            return false;
+        }
+    }
+    // the plan's own additions, the token table first (it is what makes the weights fit), then CPU vision
+    const auto auto_fits = [&](int64_t mib, const char * what) {
+        if (!host_admit || host_avail < 0 || host_avail - host_reserve - host_need >= mib) {
+            host_need += mib;
+            return true;
+        }
+        std::fprintf(stderr,
+                     "CHINOOK_ADMIT: warning: auto %s skipped: needs %lld MiB, host has %lld MiB available - %lld MiB "
+                     "reserve - %lld MiB already planned = %lld MiB (enable it explicitly, or set "
+                     "CHINOOK_HOST_RESERVE_MIB / CHINOOK_HOST_ADMIT=0)\n",
+                     what, (long long) mib, (long long) host_avail, (long long) host_reserve, (long long) host_need,
+                     (long long) (host_avail - host_reserve - host_need));
+        why += std::string(" auto ") + what + " skipped (host RAM);";
+        return false;
+    };
+    if (embd_auto && !embd_env && !auto_fits(need_embd, "host_embd")) {
+        c.host_embd = false;
+        embd_auto   = false;
+    }
+    if (mmproj_auto && c.vision_host && !auto_fits(need_mmproj, "mmproj (CPU vision)")) {
+        c.mmproj.clear();
+        c.vision_host = vision_host_in;
+        mmproj_auto   = false;
+    }
+    std::string host_txt = host_avail >= 0 ? std::to_string(host_avail) + "MiB" : std::string("unknown");
+    host_txt += " host_need=" + std::to_string(host_need) + "MiB host_reserve=" + std::to_string(host_reserve) +
+                "MiB" + (host_admit ? "" : " host_admit=off");
 
     const char * engine = q35 ? "qwen35" : g4 ? "gemma4" : !core ? "unsupported" : c.single_card >= 0 ? "core single-card"
                           : c.cached_tp ? "core cached-TP" : c.split_layer != 0 ? "core split" : "core resident-TP";
@@ -512,14 +598,14 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
                                            : std::string(lookup_env ? "FNFL_LOOKUP" : "engine default");
     std::fprintf(stderr,
                  "CHINOOK_PLAN: gpus=%d [%s] arch=%s ftype=%s size=%.1fGiB engine=%s%s spec_d=%d (%s) lookup=%s "
-                 "host_embd=%s md=%s%s mmproj=%s%s draft_subset=%s autoconfig=%s\n",
+                 "host_embd=%s md=%s%s mmproj=%s%s draft_subset=%s host_avail=%s autoconfig=%s\n",
                  n_dev, gpus.c_str(), g.arch.c_str(), g.format_name.c_str(), double(g.size) / 1073741824.0, engine,
                  c.single_card >= 0 ? (" card " + std::to_string(c.single_card)).c_str() : "", c.spec_d,
                  c.spec_d_explicit ? "explicit" : auto_on ? "auto" : "default", lookup_txt.c_str(),
                  c.host_embd ? (embd_auto ? "on (auto)" : "on") : "off",
                  p.draft_path.empty() ? (g4 ? "none" : "bundled/none") : p.draft_path.c_str(), md_auto ? " (auto)" : "",
                  c.mmproj.empty() ? "none" : c.mmproj.c_str(), mmproj_auto ? " (auto, vision_host)" : "",
-                 subset.c_str(), auto_on ? "on" : "off");
+                 subset.c_str(), host_txt.c_str(), auto_on ? "on" : "off");
     if (env_is("CHINOOK_EXPLAIN", "1")) {
         std::fprintf(stderr, "CHINOOK_EXPLAIN: auto changes:%s\n", why.empty() ? " none" : why.c_str());
         std::fprintf(stderr, "CHINOOK_EXPLAIN: dry run, exiting before any weight is loaded\n");
@@ -908,10 +994,23 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     if (!chinook_autoconfig(p, err)) {
         return nullptr;
     }
-    return fnfl_load_impl(p, meta, err);
+    fnfl_engine * e = fnfl_load_impl(p, meta, err);
+    if (e != nullptr) {
+        // the context_over_budget check's numbers (each engine's loader fills its meta)
+        e->n_ctx_slot = meta.n_ctx_slot > 0 ? meta.n_ctx_slot : e->q35 == nullptr && e->g4 == nullptr ?
+                                                                  e->rt.config().n_ctx_slot :
+                                                                  0;
+        e->n_slots    = std::max(1, meta.n_slots);
+        e->name       = e->q35 != nullptr ? "qwen35" : e->g4 != nullptr ? "gemma4" : meta.arch;
+        if (e->split != nullptr) {
+            e->name += "-split";
+        }
+    }
+    return e;
 }
 
 fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sampling & params, std::string & err) {
+    glue_err_reset(engine);
     if (engine == nullptr) {
         err = "no engine";
         return FNFL_BAD_REQUEST;
@@ -1022,6 +1121,44 @@ bool prompt_images(const fnfl_prompt_image * images, int32_t n_images, std::vect
 
 }  // namespace
 
+// Chinook context_over_budget: the slot's whole prompt (the reused prefix and the new tokens) against the loaded
+// engine's context per slot (fnfl_model_meta::n_ctx_slot; 0: unknown, not checked). Over it: the typed error kept as
+// the glue's last error, true. active_slots is the engine's slot count (MU1's shared pool: every slot's logical
+// context is the whole pool)
+static bool context_over(fnfl_engine * engine, int32_t n_tokens, int32_t n_reuse) {
+    const int64_t total = int64_t(std::max(n_reuse, 0)) + int64_t(std::max(n_tokens, 0));
+    if (engine->n_ctx_slot <= 0 || total <= engine->n_ctx_slot) {
+        return false;
+    }
+    engine->glue_err = fn::admission::format_context_over_budget(int32_t(std::min<int64_t>(total, INT32_MAX)),
+                                                                 engine->n_ctx_slot, engine->n_slots,
+                                                                 engine->name.c_str());
+    return true;
+}
+
+// an engine's own FNFL_NO_CONTEXT (the pool or the slot's room): the typed numbers first, the engine's reason after
+static void enrich_no_context(fnfl_engine * engine, int32_t n_tokens, int32_t n_reuse) {
+    const std::string why = fnfl_last_error(engine);
+    if (fn::admission::is_context_over_budget(why)) {
+        return;
+    }
+    const int64_t total = int64_t(std::max(n_reuse, 0)) + int64_t(std::max(n_tokens, 0));
+    engine->glue_err = fn::admission::format_context_over_budget(int32_t(std::min<int64_t>(total, INT32_MAX)),
+                                                                 engine->n_ctx_slot, engine->n_slots,
+                                                                 engine->name.c_str()) +
+                       (why.empty() ? std::string() : "; engine: " + why);
+}
+
+static fnfl_status prefill_core(fnfl_engine *                                  engine,
+                                int32_t                                        slot,
+                                const int32_t *                                tokens,
+                                int32_t                                        n_tokens,
+                                int32_t                                        n_reuse,
+                                const std::vector<fn::runtime::prompt_image> & im,
+                                int32_t *                                      n_processed,
+                                fnfl_progress                                  progress,
+                                void *                                         user);
+
 fnfl_status fnfl_prefill(fnfl_engine * engine, int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
                          int32_t * n_processed, fnfl_progress progress, void * user) {
     return fnfl_prefill_images(engine, slot, tokens, n_tokens, n_reuse, nullptr, 0, n_processed, progress, user);
@@ -1037,16 +1174,40 @@ fnfl_status fnfl_prefill_images(fnfl_engine *             engine,
                                 int32_t *                 n_processed,
                                 fnfl_progress             progress,
                                 void *                    user) {
+    glue_err_reset(engine);
     std::vector<fn::runtime::prompt_image> im;
     if (engine == nullptr || !prompt_images(images, n_images, im)) {
         return FNFL_BAD_REQUEST;
     }
+    // Chinook: a prompt over the slot's context is refused before any engine work, with the typed numbers (the server
+    // maps FNFL_NO_CONTEXT to its exceed-context error); the engine's own FNFL_NO_CONTEXT gets them too
+    if (context_over(engine, n_tokens, n_reuse)) {
+        return FNFL_NO_CONTEXT;
+    }
+    fnfl_status st = FNFL_OK;
     if (engine->g4 != nullptr) {
-        return engine->g4->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
+        st = engine->g4->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
+    } else if (engine->q35 != nullptr) {
+        st = engine->q35->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
+    } else {
+        st = prefill_core(engine, slot, tokens, n_tokens, n_reuse, im, n_processed, progress, user);
     }
-    if (engine->q35 != nullptr) {
-        return engine->q35->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
+    if (st == FNFL_NO_CONTEXT) {
+        enrich_no_context(engine, n_tokens, n_reuse);
     }
+    return st;
+}
+
+// the core engine's prefill (resident TP, cached, or the split's leader)
+static fnfl_status prefill_core(fnfl_engine *                                  engine,
+                                int32_t                                        slot,
+                                const int32_t *                                tokens,
+                                int32_t                                        n_tokens,
+                                int32_t                                        n_reuse,
+                                const std::vector<fn::runtime::prompt_image> & im,
+                                int32_t *                                      n_processed,
+                                fnfl_progress                                  progress,
+                                void *                                         user) {
     const std::vector<fn::runtime::prompt_image> * imp = im.empty() ? nullptr : &im;
     int32_t n = 0;
     fn::runtime::prefill_progress on_chunk;
@@ -1145,6 +1306,7 @@ fnfl_status fnfl_state_adopt(fnfl_engine * engine, int32_t slot, const void * sr
 }
 
 fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & result) {
+    glue_err_reset(engine);
     result = fnfl_step_result();
     if (engine == nullptr) {
         return FNFL_BAD_REQUEST;
@@ -1178,6 +1340,7 @@ fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & res
 
 fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t n, fnfl_step_result * results,
                             fnfl_status * status, std::string * errors) {
+    glue_err_reset(engine);
     if (engine == nullptr || slots == nullptr || results == nullptr || status == nullptr || errors == nullptr ||
         n < 1 || n > 4) {
         return FNFL_BAD_REQUEST;
@@ -1276,6 +1439,7 @@ fnfl_status fnfl_step_pipe(fnfl_engine *      engine,
 }
 
 fnfl_status fnfl_truncate(fnfl_engine * engine, int32_t slot, int32_t n_keep) {
+    glue_err_reset(engine);
     if (engine == nullptr) {
         return FNFL_BAD_REQUEST;
     }
@@ -1292,6 +1456,9 @@ fnfl_status fnfl_truncate(fnfl_engine * engine, int32_t slot, int32_t n_keep) {
 }
 
 std::string fnfl_last_error(const fnfl_engine * engine) {
+    if (engine != nullptr && !engine->glue_err.empty()) {
+        return engine->glue_err;
+    }
     if (engine != nullptr && engine->g4 != nullptr) {
         return engine->g4->last_error();
     }
@@ -1329,6 +1496,14 @@ void fnfl_release(fnfl_engine * engine) {
 
 // ---- MU1 ----
 
+static int32_t read_begin_any(fnfl_engine *                                  engine,
+                              int32_t                                        slot,
+                              const int32_t *                                tokens,
+                              int32_t                                        n_tokens,
+                              int32_t                                        n_reuse,
+                              const std::vector<fn::runtime::prompt_image> & im,
+                              int32_t *                                      n_processed);
+
 int32_t fnfl_read_begin(fnfl_engine * engine, int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
                         int32_t * n_processed) {
     return fnfl_read_begin_images(engine, slot, tokens, n_tokens, n_reuse, nullptr, 0, n_processed);
@@ -1342,10 +1517,27 @@ int32_t fnfl_read_begin_images(fnfl_engine *             engine,
                                const fnfl_prompt_image * images,
                                int32_t                   n_images,
                                int32_t *                 n_processed) {
+    glue_err_reset(engine);
     std::vector<fn::runtime::prompt_image> im;
     if (engine == nullptr || !prompt_images(images, n_images, im)) {
         return -1;
     }
+    // Chinook: 1 (no room) for a prompt over the slot's context carries the typed context_over_budget numbers in the
+    // last error (a busy pool's 1, which the server may wait out, keeps the engine's own reason)
+    const int32_t r = read_begin_any(engine, slot, tokens, n_tokens, n_reuse, im, n_processed);
+    if (r == 1) {
+        (void) context_over(engine, n_tokens, n_reuse);
+    }
+    return r;
+}
+
+static int32_t read_begin_any(fnfl_engine *                                  engine,
+                              int32_t                                        slot,
+                              const int32_t *                                tokens,
+                              int32_t                                        n_tokens,
+                              int32_t                                        n_reuse,
+                              const std::vector<fn::runtime::prompt_image> & im,
+                              int32_t *                                      n_processed) {
     if (engine->g4 != nullptr) {
         std::string err;
         const fnfl_status st = engine->g4->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err);

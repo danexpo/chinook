@@ -22,6 +22,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <exception>
 #include <memory>
 #include <filesystem>
@@ -114,6 +117,18 @@ struct server_slot {
     bool    tu_kv_wait           = false;
     int32_t tu_kv_wait_min_avail = 0;
 
+    // PCK1 (CHINOOK_PREFIX_CHECKPOINTS / CHINOOK_PREFIX_COALESCE): the task's shared-prefix checkpoints still to save
+    // (ascending absolute token counts). A read with targets runs in phases, each ending at the next target, where the
+    // state goes into the --fnfl-pc cache before the next phase continues from it
+    std::vector<int32_t> pc_targets;
+    int32_t pc_phase_end = 0;     // the current phase's end (absolute; 0: the read is not phased)
+    int32_t pc_phase_np  = 0;     // TU: the current phase's n_processed
+    int32_t pc_np_acc    = 0;     // TU: the finished phases' n_processed
+    int32_t pc_dump_at   = 0;     // TU: a checkpoint waiting for the prefiller to be idle (0: none)
+    int64_t pc_dump_until_us = 0; // TU: ... at most until then (skipped after)
+    bool    pc_cont      = false; // TU: STARTED again for the read's next phase (sampling, headers, stats kept)
+    bool    pc_retarget  = false; // TU: the read was cancelled to stop at pc_targets.front() (a coalesced arrival)
+
     server_slot_stats stats;
 
     // J11-M (draft telemetry): accepted count at each proposal position (merged into metrics on reset)
@@ -163,6 +178,15 @@ struct server_slot {
         n_predict_max        = -1;
         tu_kv_wait           = false;
         tu_kv_wait_min_avail = 0;
+
+        pc_targets.clear();
+        pc_phase_end     = 0;
+        pc_phase_np      = 0;
+        pc_np_acc        = 0;
+        pc_dump_at       = 0;
+        pc_dump_until_us = 0;
+        pc_cont          = false;
+        pc_retarget      = false;
     }
 
     // returns -1 if the generation is limitless
@@ -458,29 +482,34 @@ private:
 
     // the slot's live engine state into a cache entry keyed by the slot's prompt; quiet no-op when the
     // slot is empty, not held (fnfl_slot_held is the engine's own liveness), images, busy, or split
-    void fnfl_pc_dump(const server_slot & slot, const char * why) {
+    // returns true when the state is in the cache afterwards (kept, or an entry of the same prompt replaced); *st_out
+    // (optional) gets the dump's status (FNFL_NOT_BUILT: this engine has no blobs), FNFL_ERROR when it was not tried
+    bool fnfl_pc_dump(const server_slot & slot, const char * why, fnfl_status * st_out = nullptr) {
+        if (st_out != nullptr) {
+            *st_out = FNFL_ERROR;
+        }
         if (!params_base.fnfl.prompt_cache || engine == nullptr) {
-            return;
+            return false;
         }
         if (params_base.fnfl.prompt_cache_evict_only && why != nullptr && std::strcmp(why, "release") == 0) {
-            return;
+            return false;
         }
         const llama_tokens & tokens = slot.prompt.tokens.get_tokens();
         const int32_t        held   = fnfl_slot_held(engine, slot.id);
         if (held <= 0 || held < params_base.fnfl.prompt_cache_min_tokens || (int32_t) tokens.size() < held) {
-            return;
+            return false;
         }
         std::string       err;
         const int64_t     bytes = fnfl_state_bytes(engine, slot.id, err);
         if (bytes < 0) {
             SRV_INF("fnfl-pc (%s, slot %d): no blob (%s)\n", why, slot.id, err.c_str());
-            return;
+            return false;
         }
         const int64_t budget = fnfl_pc_budget();
         if (budget >= 0 && bytes > budget) {
             SRV_INF("fnfl-pc (%s, slot %d): %lld MiB alone exceeds the budget, not kept\n", why, slot.id,
                     (long long) (bytes / (1024 * 1024)));
-            return;
+            return false;
         }
         fnfl_pc_entry e;
         e.blob.resize((size_t) bytes);
@@ -490,10 +519,14 @@ private:
         // eos, the other at the token cap), and that is how a transfer cost I had no right to claim
         // got written down and taken back again (record 9d305ed). So the dump reports its own time,
         // beside the byte count that produced it.
-        const int64_t t_dump0 = ggml_time_us();
-        if (fnfl_state_dump(engine, slot.id, e.blob.data(), bytes, err) != FNFL_OK) {
+        const int64_t     t_dump0 = ggml_time_us();
+        const fnfl_status st_dump = fnfl_state_dump(engine, slot.id, e.blob.data(), bytes, err);
+        if (st_out != nullptr) {
+            *st_out = st_dump;
+        }
+        if (st_dump != FNFL_OK) {
             SRV_INF("fnfl-pc (%s, slot %d): dump failed (%s)\n", why, slot.id, err.c_str());
-            return;
+            return false;
         }
         e.tokens.assign(tokens.begin(), tokens.begin() + (size_t) held);
         e.t_last = ggml_time_us();
@@ -504,7 +537,7 @@ private:
                 fnfl_pc_bytes += int64_t(x.blob.size());
                 x.t_last     = e.t_last;
                 fnfl_pc_evict(why);
-                return;
+                return true;
             }
         }
         const size_t n_kept = e.tokens.size();
@@ -514,6 +547,7 @@ private:
                 why, slot.id, n_kept, (long long) bytes, fnfl_pc.size(),
                 (long long) (fnfl_pc_bytes / (1024 * 1024)), (ggml_time_us() - t_dump0) / 1000.0);
         fnfl_pc_evict(why);
+        return true;
     }
 
     // the deepest cached state whose tokens are a strict prefix of the task's, and the slot does not
@@ -578,6 +612,389 @@ private:
         SRV_INF("fnfl-pc (slot %d): adopted %zu of %zu task tokens in %.1f ms (%lld MiB uploaded); "
                 "the engine resumes from there\n", slot.id, fnfl_pc[pick].tokens.size(), task_tokens.size(),
                 (ggml_time_us() - t_adopt0) / 1000.0, (long long) (fnfl_pc[pick].blob.size() / (1024 * 1024)));
+    }
+
+    // PCK1: shared-prefix checkpoints (CHINOOK_PREFIX_CHECKPOINTS) and in-flight shared-prefix coalescing
+    // (CHINOOK_PREFIX_COALESCE), both over --fnfl-pc. A hybrid model's state at n tokens serves only prompts that
+    // carry all n, so the cache's per-conversation entries never serve a second conversation with the same system
+    // prompt and tools. A read whose prompt shares a long prefix with a recent prompt, a cache entry or another slot's
+    // task, beyond what it reuses itself, runs in phases: up to that prefix, a dump into the cache, then the rest.
+    // An arrival that shares a long prefix with a read in progress waits (held here, not queued) until that read has
+    // saved the prefix, then adopts it and reads only its own suffix. Every decision is on the task thread.
+    bool    pc_ckpt_on     = false; // CHINOOK_PREFIX_CHECKPOINTS (default on with --fnfl-pc)
+    bool    pc_coalesce_on = false; // CHINOOK_PREFIX_COALESCE (default on with --fnfl-pc and more than one slot)
+    bool    pc_blob_off    = false; // the engine has no state blobs (FNFL_NOT_BUILT): both stay off
+    int32_t pc_min_tokens  = 1024;  // CHINOOK_COALESCE_MIN_TOKENS, else max(--fnfl-pc-min-tokens, 1024)
+
+    static constexpr int32_t pc_tail        = 16;  // a checkpoint leaves at least this many tokens to the next phase
+    static constexpr int32_t pc_cluster     = 512; // divergence points this close share one checkpoint (the lowest)
+    static constexpr size_t  pc_max_targets = 3;
+    static constexpr size_t  pc_recent_max  = 8;
+    static constexpr size_t  pc_holds_max   = 16;
+    static constexpr int64_t pc_hold_cap_us = 30ll * 1000 * 1000; // a held task never waits longer
+    static constexpr int64_t pc_dump_wait_us = 2ll * 1000 * 1000; // TU: a phase's dump waits this long for the prefiller
+
+    std::deque<llama_tokens> pc_recent; // the latest task prompts: divergence sources
+
+    struct pc_hold {
+        server_task task;
+        int         id_slot    = -1; // the slot whose read saves the shared prefix
+        int         id_owner   = -1; // that read's task
+        int32_t     n_shared   = 0;
+        int64_t     t_start_us = 0;
+    };
+    std::vector<pc_hold> pc_holds;
+    std::deque<int>      pc_unheld; // tasks released from a hold: never held again (bounded)
+
+    void pc_init() {
+        const auto env_on = [](const char * name) {
+            const char * v = getenv(name);
+            return v == nullptr || (std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 && std::strcmp(v, "false") != 0);
+        };
+        const bool base = params_base.fnfl.prompt_cache && engine != nullptr && fnfl_pc_budget() != 0 &&
+                          !fnfl_is_split(engine);
+        pc_ckpt_on     = base && env_on("CHINOOK_PREFIX_CHECKPOINTS");
+        pc_coalesce_on = base && params_base.n_parallel > 1 && env_on("CHINOOK_PREFIX_COALESCE");
+        pc_min_tokens  = std::max<int32_t>(params_base.fnfl.prompt_cache_min_tokens, 1024);
+        if (const char * v = getenv("CHINOOK_COALESCE_MIN_TOKENS"); v != nullptr && atoi(v) > 0) {
+            // never below the cache's own floor: fnfl_pc_dump would refuse the dump
+            pc_min_tokens = std::max<int32_t>(atoi(v), std::max<int32_t>(params_base.fnfl.prompt_cache_min_tokens, 1));
+        }
+        if (!pc_ckpt_on && !pc_coalesce_on) {
+            return;
+        }
+        // the engine's blob support, without state: a slot that holds nothing refuses the dump before it writes, and
+        // an engine without blobs says FNFL_NOT_BUILT (the dump of one byte never writes more than that byte)
+        uint8_t     probe[64] = {};
+        std::string err;
+        if (fnfl_state_dump(engine, 0, probe, 1, err) == FNFL_NOT_BUILT) {
+            pc_blob_off = true;
+            SRV_INF("fnfl_pc: shared-prefix checkpoints and coalescing off: no state blobs (%s)\n", err.c_str());
+            return;
+        }
+        SRV_INF("fnfl_pc: shared-prefix checkpoints %s, in-flight coalescing %s, from %d shared tokens\n",
+                pc_ckpt_on ? "on" : "off", pc_coalesce_on ? "on" : "off", pc_min_tokens);
+    }
+
+    // the cache's entry for exactly t's first n tokens
+    const fnfl_pc_entry * pc_entry_at(const llama_tokens & t, size_t n) const {
+        for (const fnfl_pc_entry & e : fnfl_pc) {
+            if (e.tokens.size() == n && n <= t.size() && std::equal(e.tokens.begin(), e.tokens.end(), t.begin())) {
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+
+    // the deepest cache entry a prompt can adopt (a strict prefix of it); 0: none
+    size_t pc_cached_depth(const llama_tokens & t) const {
+        size_t best = 0;
+        for (const fnfl_pc_entry & e : fnfl_pc) {
+            if (!e.tokens.empty() && e.tokens.size() < t.size() && e.tokens.size() > best &&
+                server_common_prefix(e.tokens, t) == e.tokens.size()) {
+                best = e.tokens.size();
+            }
+        }
+        return best;
+    }
+
+    // a checkpoint at `at` for a read of t from n_from: past the read's start, long enough, a real phase after it,
+    // and not cached already
+    bool pc_target_ok(const llama_tokens & t, int32_t n_from, int32_t at) const {
+        return at > n_from && at >= pc_min_tokens && (int64_t) at + pc_tail < (int64_t) t.size() &&
+               pc_entry_at(t, (size_t) at) == nullptr;
+    }
+
+    static std::string pc_targets_str(const std::vector<int32_t> & v) {
+        std::string s;
+        for (const int32_t x : v) {
+            s += (s.empty() ? "" : ", ") + std::to_string(x);
+        }
+        return s;
+    }
+
+    // the read's checkpoints, at its first admission (n_from: the tokens it reuses): the coalesced arrivals' targets
+    // registered on it (still valid), then the deepest divergence points against the recent prompts, the cache's
+    // entries and the other slots' tasks. A prefix that no other prompt has left (the conversation's own previous turn
+    // extends into this one) is no divergence, so a lone conversation's turns never phase (0 ms a turn)
+    void pc_plan(server_slot & slot, int32_t n_from) {
+        const llama_tokens & t = slot.task->tokens.get_tokens();
+        if (pc_blob_off || (!pc_ckpt_on && !pc_coalesce_on) || !slot.task->images.empty()) {
+            slot.pc_targets.clear(); // text-only blobs (v1): a prompt with images is never phased
+            return;
+        }
+        std::vector<int32_t> keep;
+        for (const int32_t at : slot.pc_targets) {
+            if (pc_target_ok(t, n_from, at) && std::find(keep.begin(), keep.end(), at) == keep.end()) {
+                keep.push_back(at);
+            }
+        }
+        if (pc_ckpt_on) {
+            std::vector<int32_t> div;
+            const auto consider = [&](const llama_tokens & src) {
+                const size_t l = server_common_prefix(src, t);
+                if (l < src.size() && l <= (size_t) INT32_MAX && pc_target_ok(t, n_from, (int32_t) l)) {
+                    div.push_back((int32_t) l);
+                }
+            };
+            for (const fnfl_pc_entry & e : fnfl_pc) {
+                consider(e.tokens);
+            }
+            for (const llama_tokens & r : pc_recent) {
+                consider(r);
+            }
+            for (const server_slot & o : slots) {
+                if (&o != &slot && o.task) {
+                    consider(o.task->tokens.get_tokens());
+                }
+            }
+            std::sort(div.begin(), div.end());
+            std::vector<int32_t> lowest; // each cluster's lowest point serves every prompt of the cluster
+            for (const int32_t at : div) {
+                if (lowest.empty() || at - lowest.back() >= pc_cluster) {
+                    lowest.push_back(at);
+                }
+            }
+            for (auto it = lowest.rbegin(); it != lowest.rend() && keep.size() < pc_max_targets; ++it) {
+                const bool near = std::any_of(keep.begin(), keep.end(),
+                                              [&](int32_t k) { return std::abs(k - *it) < pc_cluster; });
+                if (!near) {
+                    keep.push_back(*it);
+                }
+            }
+        }
+        std::sort(keep.begin(), keep.end());
+        slot.pc_targets = std::move(keep);
+        if (!slot.pc_targets.empty()) {
+            SLT_INF(slot, "fnfl_pc: the read of %zu tokens (from %d) runs in %zu phases, checkpoints at [%s]\n", t.size(),
+                    n_from, slot.pc_targets.size() + 1, pc_targets_str(slot.pc_targets).c_str());
+        }
+    }
+
+    // the state at `at` (the engine holds exactly that, the slot's tokens cover it) into the cache; the targets up to
+    // `at` are resolved either way
+    void pc_checkpoint(server_slot & slot, int32_t at) {
+        while (!slot.pc_targets.empty() && slot.pc_targets.front() <= at) {
+            slot.pc_targets.erase(slot.pc_targets.begin());
+        }
+        if (pc_blob_off || engine == nullptr || !slot.task) {
+            return;
+        }
+        const llama_tokens & t    = slot.task->tokens.get_tokens();
+        const int32_t        held = fnfl_slot_held(engine, slot.id);
+        if (held != at || (int32_t) slot.prompt.tokens.size() < at) {
+            SLT_INF(slot, "fnfl_pc: no checkpoint at %d tokens (the engine holds %d, the slot %zu)\n", at, held,
+                    slot.prompt.tokens.size());
+            return;
+        }
+        if (pc_entry_at(t, (size_t) at) != nullptr) {
+            return; // saved meanwhile (another read of the same prefix)
+        }
+        const int64_t t0 = ggml_time_us();
+        fnfl_status   st = FNFL_ERROR;
+        const bool    ok = fnfl_pc_dump(slot, "checkpoint", &st);
+        if (st == FNFL_NOT_BUILT) {
+            pc_blob_off = true;
+            SRV_INF("%s", "fnfl_pc: shared-prefix checkpoints and coalescing off: the engine has no state blobs\n");
+        }
+        const fnfl_pc_entry * e = ok ? pc_entry_at(t, (size_t) at) : nullptr;
+        if (e != nullptr) {
+            SRV_INF("fnfl_pc: shared-prefix checkpoint at %zu tokens (slot %d, %.1f ms, %lld MiB)\n", (size_t) at,
+                    slot.id, (ggml_time_us() - t0) / 1000.0, (long long) (e->blob.size() / (1024 * 1024)));
+        }
+    }
+
+    // a new task whose prompt shares a longer prefix with a read in progress (or about to begin) than anything it could
+    // reuse itself: the read gets a checkpoint there and the task waits for it. True: the task is held (moved)
+    bool pc_try_hold(server_task & task) {
+        if (!pc_coalesce_on || pc_blob_off || pc_holds.size() >= pc_holds_max || !task.images.empty() ||
+            (task.type != SERVER_TASK_TYPE_COMPLETION && task.type != SERVER_TASK_TYPE_INFILL)) {
+            return false;
+        }
+        const auto unheld = std::find(pc_unheld.begin(), pc_unheld.end(), task.id);
+        if (unheld != pc_unheld.end()) {
+            pc_unheld.erase(unheld);
+            return false; // released from a hold once: it runs now
+        }
+        const llama_tokens & b = task.tokens.get_tokens();
+        if ((int64_t) b.size() < (int64_t) pc_min_tokens + pc_tail) {
+            return false;
+        }
+        // what the task reuses without waiting: the cache, or an idle slot's tokens in place
+        size_t have = pc_cached_depth(b);
+        for (const server_slot & s : slots) {
+            if (!s.is_processing() && !s.prompt.tokens.empty()) {
+                have = std::max(have, s.prompt.tokens.get_common_prefix(task.tokens));
+            }
+        }
+        server_slot * owner = nullptr;
+        int32_t       l_best = 0;
+        for (server_slot & a : slots) {
+            if (!a.task || !tu_eligible(a) || a.tu_cancel || a.tu_finishing || !a.task->images.empty() ||
+                (a.state != SLOT_STATE_STARTED && a.state != SLOT_STATE_PROCESSING_PROMPT)) {
+                continue;
+            }
+            const llama_tokens & ta = a.task->tokens.get_tokens();
+            const size_t         l  = server_common_prefix(ta, b);
+            if (l <= have || l < (size_t) pc_min_tokens || l + pc_tail >= b.size() || l + pc_tail >= ta.size() ||
+                l > (size_t) INT32_MAX) {
+                continue;
+            }
+            const bool has = std::find(a.pc_targets.begin(), a.pc_targets.end(), (int32_t) l) != a.pc_targets.end() ||
+                             a.pc_dump_at == (int32_t) l;
+            if (!has && a.pc_targets.size() >= pc_max_targets) {
+                continue;
+            }
+            // where a's read is (or begins), and where it can stop at the earliest (a cancel waits for the chunk in
+            // progress): a read that would pass the shared prefix before it could stop is skipped
+            int32_t pos = 0, stop = 0;
+            if (a.state == SLOT_STATE_STARTED) {
+                pos = a.pc_cont ? (int32_t) a.prompt.tokens.size()
+                                : (a.task->params.cache_prompt ? (int32_t) a.prompt.tokens.get_common_prefix(a.task->tokens) : 0);
+                stop = pos;
+            } else {
+                fnfl_read_report r;
+                if (!fnfl_read_info(engine, a.id, r) || !r.live || (r.cancel && !a.pc_retarget)) {
+                    continue; // not a live read, or the client's cancel pending
+                }
+                pos  = r.committed;
+                stop = r.in_chunk ? r.committed + r.next_rows : r.committed;
+                if (!has && a.pc_phase_end > (int32_t) l && stop > (int32_t) l) {
+                    continue;
+                }
+            }
+            if (pos >= (int32_t) l) {
+                continue; // a's read is past the shared prefix already
+            }
+            if ((int32_t) l > l_best) {
+                owner  = &a;
+                l_best = (int32_t) l;
+            }
+        }
+        if (owner == nullptr) {
+            return false;
+        }
+        server_slot & a = *owner;
+        if (std::find(a.pc_targets.begin(), a.pc_targets.end(), l_best) == a.pc_targets.end() && a.pc_dump_at != l_best) {
+            a.pc_targets.insert(std::upper_bound(a.pc_targets.begin(), a.pc_targets.end(), l_best), l_best);
+            // a read begun to a later end stops at its chunk's end and resumes in phases (pc_tu_resume)
+            if (a.state == SLOT_STATE_PROCESSING_PROMPT && a.pc_phase_end > l_best && !a.pc_retarget) {
+                fnfl_read_cancel(engine, a.id);
+                a.pc_retarget = true;
+            }
+        }
+        const int id_task = task.id;
+        pc_holds.push_back(pc_hold{ std::move(task), a.id, a.task->id, l_best, ggml_time_us() });
+        SRV_INF("fnfl_pc: coalesced task %d onto slot %d shared prefix (%zu tokens)\n", id_task, a.id, (size_t) l_best);
+        return true;
+    }
+
+    // each turn: a held task goes back to the queue once its owner's read has resolved the shared prefix (saved,
+    // skipped or passed), the read ended (done, cancelled, failed, released), or the cap passed. Never blocks
+    void pc_poll_holds() {
+        if (pc_holds.empty()) {
+            return;
+        }
+        const int64_t            now = ggml_time_us();
+        std::vector<pc_hold>     keep;
+        std::vector<server_task> out;
+        for (pc_hold & h : pc_holds) {
+            const server_slot * a = get_slot_by_id(h.id_slot);
+            const bool waiting = a != nullptr && a->task && a->task->id == h.id_owner &&
+                                 (a->state == SLOT_STATE_STARTED || a->state == SLOT_STATE_PROCESSING_PROMPT) &&
+                                 (std::find(a->pc_targets.begin(), a->pc_targets.end(), h.n_shared) != a->pc_targets.end() ||
+                                  a->pc_dump_at == h.n_shared);
+            const bool late = now - h.t_start_us > pc_hold_cap_us;
+            if (waiting && !late) {
+                keep.push_back(std::move(h));
+                continue;
+            }
+            if (pc_entry_at(h.task.tokens.get_tokens(), (size_t) h.n_shared) != nullptr) {
+                SRV_INF("fnfl_pc: coalesced task %d released -> adopting %zu tokens\n", h.task.id, (size_t) h.n_shared);
+            } else {
+                SRV_INF("fnfl_pc: coalesced task %d released without a checkpoint at %zu tokens (%s, %.1f s held)\n",
+                        h.task.id, (size_t) h.n_shared, late ? "the hold's cap" : "the shared read did not save it",
+                        (now - h.t_start_us) / 1e6);
+            }
+            pc_unheld.push_back(h.task.id);
+            while (pc_unheld.size() > 64) {
+                pc_unheld.pop_front();
+            }
+            out.push_back(std::move(h.task));
+        }
+        pc_holds = std::move(keep);
+        if (!out.empty()) {
+            std::reverse(out.begin(), out.end()); // each goes to the front: the arrival order is kept
+            queue_tasks.post(std::move(out), true);
+        }
+    }
+
+    // a held task the client left: dropped (as the queue drops a deferred one)
+    bool pc_drop_held(int id_task) {
+        for (auto it = pc_holds.begin(); it != pc_holds.end(); ++it) {
+            if (it->task.id == id_task) {
+                SRV_INF("fnfl_pc: coalesced task %d cancelled while held\n", id_task);
+                std::vector<pc_hold> keep;
+                for (pc_hold & h : pc_holds) {
+                    if (h.task.id != id_task) {
+                        keep.push_back(std::move(h));
+                    }
+                }
+                pc_holds = std::move(keep);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // TU: a phase's read is done short of the prompt: the slot takes the phase's tokens, its checkpoint waits for an
+    // idle prefiller (tu_admit), and the slot is admitted again for the next phase. False: the read is whole (finish)
+    bool pc_tu_phase_done(server_slot & slot) {
+        slot.pc_retarget = false;
+        const int32_t n   = slot.task->n_tokens();
+        const int32_t end = slot.pc_phase_end;
+        if (end <= 0 || end >= n || end <= slot.tu_n_past) {
+            return false;
+        }
+        const llama_tokens & all = slot.task->tokens.get_tokens();
+        slot.prompt.tokens.insert(llama_tokens(all.begin() + slot.tu_n_past, all.begin() + end));
+        slot.pc_np_acc       += slot.pc_phase_np;
+        slot.tu_n_processed   = slot.pc_np_acc;
+        slot.pc_dump_at       = end;
+        slot.pc_dump_until_us = ggml_time_us() + pc_dump_wait_us;
+        slot.pc_cont          = true;
+        slot.tu_prefix        = end;
+        slot.state            = SLOT_STATE_STARTED;
+        return true;
+    }
+
+    // TU: the read was cancelled to stop at a coalesced arrival's shared prefix (its chunk in progress finished first):
+    // the slot keeps what the engine committed and is admitted again in phases; a target it passed is missed
+    void pc_tu_resume(server_slot & slot) {
+        slot.pc_retarget         = false;
+        const llama_tokens & all = slot.task->tokens.get_tokens();
+        const int32_t        kept = std::min(fnfl_slot_held(engine, slot.id), slot.task->n_tokens());
+        if (kept <= slot.tu_n_past) {
+            prompt_keep_first(slot, kept);
+        } else {
+            slot.prompt.tokens.insert(llama_tokens(all.begin() + slot.tu_n_past, all.begin() + kept));
+        }
+        slot.pc_np_acc     += std::max<int32_t>(0, slot.pc_phase_np - std::max<int32_t>(0, slot.pc_phase_end - kept));
+        slot.tu_n_processed = slot.pc_np_acc;
+        while (!slot.pc_targets.empty() && slot.pc_targets.front() < kept) {
+            SLT_INF(slot, "fnfl_pc: the read passed %d tokens before it stopped (at %d): no checkpoint there\n",
+                    slot.pc_targets.front(), kept);
+            slot.pc_targets.erase(slot.pc_targets.begin());
+        }
+        if (!slot.pc_targets.empty() && slot.pc_targets.front() == kept) {
+            slot.pc_dump_at       = kept;
+            slot.pc_dump_until_us = ggml_time_us() + pc_dump_wait_us;
+        }
+        slot.pc_cont   = true;
+        slot.tu_prefix = kept;
+        slot.state     = SLOT_STATE_STARTED;
+        SLT_INF(slot, "fnfl_pc: the read stopped at %d tokens for a coalesced shared prefix; it resumes in phases [%s]\n",
+                kept, pc_targets_str(slot.pc_targets).c_str());
     }
 
     mutable std::mutex tu_props_mutex;
@@ -872,6 +1289,8 @@ private:
                 fnfl_lane_rows(engine, 0), fnfl_lane_rows(engine, 1), (long long) model_meta.pool_cells,
                 model_meta.pool_page_cells, n_ctx_slot(), tu_policy.writer_pause_ms);
         }
+
+        pc_init(); // PCK1: shared-prefix checkpoints and coalescing over --fnfl-pc
 
         {
             const char * LLAMA_SERVER_SLOTS_DEBUG = getenv("LLAMA_SERVER_SLOTS_DEBUG");
@@ -1351,6 +1770,22 @@ private:
         // PC1: deepest first; the engine resumes from the blob's n, no server-side reuse plumbing
         fnfl_pc_adopt(slot);
 
+        // PCK1: the task's checkpoints are planned at its admission (and coalesced arrivals add theirs before it)
+        slot.pc_targets.clear();
+        slot.pc_phase_end     = 0;
+        slot.pc_phase_np      = 0;
+        slot.pc_np_acc        = 0;
+        slot.pc_dump_at       = 0;
+        slot.pc_dump_until_us = 0;
+        slot.pc_cont          = false;
+        slot.pc_retarget      = false;
+        if ((pc_ckpt_on || pc_coalesce_on) && !pc_blob_off && slot.task->n_tokens() >= pc_min_tokens) {
+            pc_recent.push_back(slot.task->tokens.get_tokens());
+            while (pc_recent.size() > pc_recent_max) {
+                pc_recent.pop_front();
+            }
+        }
+
         SLT_INF(slot, "%s", "processing task\n");
         return true;
     }
@@ -1811,6 +2246,11 @@ private:
                 {
                     const int id_task = task.id;
 
+                    // PCK1: a task that shares a long prefix with a read in progress waits for that read's checkpoint
+                    if (pc_try_hold(task)) {
+                        break;
+                    }
+
                     server_slot * slot = get_available_slot(task);
 
                     //
@@ -1848,6 +2288,9 @@ private:
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
+                    if (pc_drop_held(task.id_target)) {
+                        break; // PCK1: a held task holds no slot
+                    }
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
@@ -2113,22 +2556,51 @@ private:
         int32_t n_processed = n_new;
         fnfl_status st = FNFL_OK;
         prefill_watch watch = { this, &slot };
-        // BG1: tasks that only read the server's state (/slots, /metrics) are answered during the prefill; the rest wait
-        queue_tasks.yield_to_queue([&]() {
-            const std::vector<fnfl_prompt_image> im = prompt_images(slot);  // VIS1 Stage B
-            st = fnfl_prefill_images(engine, slot.id, all.data() + n_past, n_new, n_past, im.data(), int32_t(im.size()),
-                                     &n_processed, &on_prefill_chunk, &watch);
-        });
+        // PCK1: the read in phases, each ending at a shared-prefix checkpoint whose state goes into the cache before the
+        // next phase continues from it (no checkpoint: one phase, the read as it always was)
+        pc_plan(slot, n_past);
+        int32_t n_from = n_past; // the current phase's start: the slot's tokens end there
+        int32_t np_sum = 0;      // the finished phases' processed tokens
+        for (;;) {
+            const int32_t n_end = slot.pc_targets.empty() ? slot.task->n_tokens() : slot.pc_targets.front();
+            slot.pc_phase_end   = n_end;
+            int32_t np          = n_end - n_from;
+            // BG1: tasks that only read the server's state (/slots, /metrics) are answered during the prefill; the rest
+            // wait
+            queue_tasks.yield_to_queue([&]() {
+                const std::vector<fnfl_prompt_image> im = prompt_images(slot);  // VIS1 Stage B
+                st = fnfl_prefill_images(engine, slot.id, all.data() + n_from, n_end - n_from, n_from, im.data(),
+                                         int32_t(im.size()), &np, &on_prefill_chunk, &watch);
+            });
+            if (st != FNFL_OK) {
+                n_processed = np; // FNFL_CANCELLED: the prompt tokens the slot keeps
+                break;
+            }
+            if (n_end >= slot.task->n_tokens()) {
+                n_processed = np_sum + np;
+                break;
+            }
+            np_sum += np;
+            slot.prompt.tokens.insert(llama_tokens(all.begin() + n_from, all.begin() + n_end));
+            n_from = n_end;
+            pc_checkpoint(slot, n_end);
+            if (queue_tasks.has_cancel(slot.task->id)) {
+                st          = FNFL_CANCELLED; // the client left during the dump: the slot keeps the phase's tokens
+                n_processed = n_end;
+                break;
+            }
+        }
+        slot.pc_targets.clear();
         // one slot: the read has run by now, so the line follows it
         log_admission(slot, n_past, st == FNFL_OK ? slot.task->n_tokens() - n_processed : -1,
                       st == FNFL_OK ? n_processed : 0, all.data() + n_past, n_new);
         if (st == FNFL_CANCELLED) {
             // the client left during the prefill: the slot keeps the prompt's tokens the engine kept (n_processed)
             const int32_t kept = std::min(n_processed, slot.task->n_tokens());
-            if (kept <= n_past) {
+            if (kept <= n_from) {
                 prompt_keep_first(slot, kept);
             } else {
-                slot.prompt.tokens.insert(llama_tokens(all.begin() + n_past, all.begin() + kept));
+                slot.prompt.tokens.insert(llama_tokens(all.begin() + n_from, all.begin() + kept));
             }
             SLT_INF(slot, "prefill cancelled by the client; the slot keeps %d of the prompt's %d tokens\n", kept,
                     slot.task->n_tokens());
@@ -2148,7 +2620,7 @@ private:
         }
         metrics.add_prompt_cached(slot.stats.n_prompt_cached);
 
-        slot.prompt.tokens.insert(llama_tokens(all.begin() + n_past, all.end()));
+        slot.prompt.tokens.insert(llama_tokens(all.begin() + n_from, all.end()));
         if (!fnfl_check_state(slot, "prefill")) {
             send_error(slot, "FNFL state check: mismatch after prefill", ERROR_TYPE_SERVER);
             prompt_clear(slot);
@@ -2444,6 +2916,24 @@ private:
             slot.release();
             return tu_admit_res::finished;
         }
+        // PCK1: a phase's checkpoint first, once the prefiller is idle (a dump refuses while any chunk is in progress);
+        // past the wait it is skipped, and the read goes on either way
+        if (slot.pc_cont && slot.pc_dump_at > 0) {
+            const bool busy_pf = tu_job[0].active || tu_job[1].active;
+            if (busy_pf && ggml_time_us() < slot.pc_dump_until_us) {
+                return tu_admit_res::deferred;
+            }
+            const int32_t at = slot.pc_dump_at;
+            slot.pc_dump_at  = 0;
+            if (busy_pf) {
+                SLT_INF(slot, "fnfl_pc: no checkpoint at %d tokens (the prefiller stayed busy)\n", at);
+                while (!slot.pc_targets.empty() && slot.pc_targets.front() <= at) {
+                    slot.pc_targets.erase(slot.pc_targets.begin());
+                }
+            } else {
+                pc_checkpoint(slot, at);
+            }
+        }
         const tu_kv_check kv = tu_kv_check_slot(slot);
         if (kv.decision == tu_kv_decision::wait) {
             if (!slot.tu_kv_wait) {
@@ -2461,8 +2951,9 @@ private:
             slot.tu_kv_wait           = false;
             slot.tu_kv_wait_min_avail = 0;
         }
-        slot.stats.update_prompt_start();
-        {
+        const bool cont = slot.pc_cont; // PCK1: the read's next phase: its sampling, headers and stats stand
+        if (!cont) {
+            slot.stats.update_prompt_start();
             const common_params_sampling & sp = slot.task->params.sampling;
             fnfl_sampling fs;
             fs.seed        = sp.seed == LLAMA_DEFAULT_SEED ? (uint64_t(std::random_device{}()) << 32) | std::random_device{}()
@@ -2491,7 +2982,7 @@ private:
             prompt_keep_first(slot, held);
             slot.answers.clear();
         }
-        int32_t n_past = slot.task->params.cache_prompt ? (int32_t) slot.prompt.tokens.get_common_prefix(input_tokens) : 0;
+        int32_t n_past = slot.task->params.cache_prompt || cont ? (int32_t) slot.prompt.tokens.get_common_prefix(input_tokens) : 0;
         if (n_past == slot.task->n_tokens()) {
             n_past--;
         }
@@ -2507,10 +2998,19 @@ private:
             slot.release();
             return tu_admit_res::finished;
         }
-        slot.stats.n_prompt_cached    = n_past;
-        slot.stats.n_prompt_processed = 0;
+        if (!cont) {
+            slot.stats.n_prompt_cached    = n_past;
+            slot.stats.n_prompt_processed = 0;
+            pc_plan(slot, n_past); // PCK1: the read's checkpoints (none: one phase)
+        } else {
+            while (!slot.pc_targets.empty() && !pc_target_ok(input_tokens.get_tokens(), n_past, slot.pc_targets.front())) {
+                slot.pc_targets.erase(slot.pc_targets.begin()); // passed or saved meanwhile
+            }
+        }
         const llama_tokens & all = input_tokens.get_tokens();
-        const int32_t n_new = slot.task->n_tokens() - n_past;
+        // PCK1: this phase ends at the next checkpoint, else at the prompt's end
+        const int32_t n_end = slot.pc_targets.empty() ? slot.task->n_tokens() : slot.pc_targets.front();
+        const int32_t n_new = n_end - n_past;
         int32_t n_processed = n_new;
         const std::vector<fnfl_prompt_image> im          = prompt_images(slot);  // VIS1 Stage B
         const int32_t r = fnfl_read_begin_images(engine, slot.id, all.data() + n_past, n_new, n_past, im.data(),
@@ -2535,20 +3035,27 @@ private:
             engine_failed(slot, FNFL_ERROR);
             return tu_admit_res::finished;
         }
-        if (slot.task->params.stream) {
+        if (slot.task->params.stream && !cont) {
             if (slot.task->params.return_progress) {
                 send_progress(slot, n_past, n_past);
             } else {
                 send_partial_response(slot, {}, false, true);
             }
         }
-        slot.tu_n_past      = n_past;
-        slot.tu_n_new       = n_new;
-        slot.tu_n_processed = n_processed;
-        slot.tu_t_start     = ggml_time_us();
+        if (!cont) {
+            slot.tu_n_new   = slot.task->n_tokens() - n_past; // the whole read's new tokens, over its phases
+            slot.tu_t_start = ggml_time_us();
+            slot.pc_np_acc  = 0;
+        }
+        slot.tu_n_past      = n_past; // the phase's start: the slot's tokens end there
+        slot.pc_phase_end   = n_end;
+        slot.pc_phase_np    = n_processed;
+        slot.tu_n_processed = slot.pc_np_acc + n_processed;
+        slot.pc_cont        = false;
         slot.state          = SLOT_STATE_PROCESSING_PROMPT;
-        SLT_INF(slot, "read job begun: %d tokens kept, %d new, %d to process\n", n_past, n_new, n_processed);
-        log_admission(slot, n_past, slot.task->n_tokens() - n_processed, n_processed, all.data() + n_past, n_new);
+        SLT_INF(slot, "read job begun: %d tokens kept, %d new, %d to process%s\n", n_past, n_new, n_processed,
+                n_end < slot.task->n_tokens() ? " (a phase, to a shared-prefix checkpoint)" : "");
+        log_admission(slot, n_past, n_end - n_processed, n_processed, all.data() + n_past, n_new);
         return tu_admit_res::admitted;
     }
 
@@ -2738,7 +3245,9 @@ private:
                 tu_turn_end(k, "read");
                 // PRD1 item 14: a cancel the client asked for during the read is honoured at its end too
                 if (tu_read_end(tu_read_out::done, slot.tu_cancel) == tu_end::generate) {
-                    tu_finish(slot);
+                    if (!pc_tu_phase_done(slot)) { // PCK1: a phase short of the prompt continues after its checkpoint
+                        tu_finish(slot);
+                    }
                 } else {
                     tu_cancelled(slot);
                 }
@@ -2751,6 +3260,10 @@ private:
             case FNFL_READ_CANCELLED:
                 {
                     tu_turn_end(k, "cancelled");
+                    if (slot.pc_retarget && !slot.tu_cancel) {
+                        pc_tu_resume(slot); // PCK1: stopped for a coalesced arrival's shared prefix, not by the client
+                        break;
+                    }
                     LOG_WRN("TU job: slot %d cancelled at its chunk's end\n", slot.id);
                     tu_cancelled(slot);
                 } break;
@@ -3021,13 +3534,15 @@ private:
         }
         // a cancelled read with no chunk in progress stops now (BG1: no chunk started for it)
         for (auto & slot : slots) {
-            if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.tu_cancel && !slot.tu_finishing &&
+            if (slot.state == SLOT_STATE_PROCESSING_PROMPT && (slot.tu_cancel || slot.pc_retarget) && !slot.tu_finishing &&
                 !(tu_job[0].active && tu_job[0].slot == &slot) && !(tu_job[1].active && tu_job[1].slot == &slot)) {
                 fnfl_read_report r;
-                if (fnfl_read_info(engine, slot.id, r) && !r.in_chunk) {
+                if (fnfl_read_info(engine, slot.id, r) && !r.in_chunk && (slot.tu_cancel || r.cancel)) {
                     fnfl_read_status st = FNFL_READ_ERROR;
                     tu_timed(tp_cancel, [&]() { st = fnfl_read_step(engine, slot.id, 1); });
-                    if (st == FNFL_READ_CANCELLED) {
+                    if (st == FNFL_READ_CANCELLED && slot.pc_retarget && !slot.tu_cancel) {
+                        pc_tu_resume(slot); // PCK1: stopped for a coalesced arrival's shared prefix
+                    } else if (st == FNFL_READ_CANCELLED) {
                         tu_cancelled(slot);
                     } else if (st == FNFL_READ_FRONT_DONE) {
                         slot.tu_finishing =
@@ -3136,6 +3651,8 @@ private:
 
     void update_slots_turn() {
         fnfl_range_scope nvtx_turn("server.update_slots"); // TTTS7: the shell's turn in an nsys capture
+        // PCK1: held tasks whose shared read has resolved (or ended, or passed the cap) go back to the queue first
+        pc_poll_holds();
         // check if all slots are idle
         {
             bool all_idle = true;

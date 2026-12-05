@@ -1,6 +1,8 @@
-// Runtime orchestration for Qwen3.5 / Qwen3.8 dense-hybrid engine (TP=2 & TP=1, HIP/CUDA graphs, MTP + lookup).
+// Runtime orchestration for Qwen3.5 / Qwen3.8 dense-hybrid engine (TP=2 & TP=1, HIP/CUDA graphs, MTP + lookup +
+// DFlash2 parallel block drafts via fn/dflash2/).
 
 #include "fn/qwen35/qwen35.h"
+#include "fn/dflash2/dflash2.h"
 #include "fn/qwen35/qwen35_host_embd.h"
 #include "fn/qwen35/qwen35_kernels.cuh"
 #include "fn/qwen35/qwen35_types.h"
@@ -213,6 +215,19 @@ struct engine::impl {
     int32_t               burst_min = 0;     // a copy longer than spec_d is verified whole only from this many drafts on
     bool                  use_graph = true;
     bool                  use_mtp   = false;
+
+    // DFlash2 drafter (--fnfl-dflash2 <dir>): 5-layer block drafter on card 0 fed by target hidden-state taps.
+    // Taps: cc.x_buf on card 0 (full D after every layer's FFN all-reduce) after target layer df2_rec_layer[i]
+    // (-1 = the embeddings). Prefill rows ingest per chunk; decode/verify rows are copied inside the target graph and
+    // the n_out committed rows are injected after acceptance. Draft hidden rows go through this engine's own lm_head.
+    std::unique_ptr<fn::dflash2::engine> df2;
+    bool                  use_df2      = false;
+    bool                  df2_selector = true;   // candidate selector re-rank of the lm_head top-16 (CHINOOK_DFLASH2_SELECTOR=0: top-1)
+    bool                  df2_subset   = false;  // CHINOOK_DFLASH2_SUBSET=1: project drafts through the draft subset lm_head
+    float                 df2_tau      = 0.0f;   // > 0: stop drafting at the first selector prob < tau
+    int32_t               df2_ntaps    = 0;
+    int32_t               df2_rec_layer[fn::dflash2::max_taps] = {};
+    std::vector<int32_t>  df2_subset_ids[2];     // host copy of each card's draft subset ids (CHINOOK_DFLASH2_SUBSET)
     host_embd_table       host_embd;         // active: token_embd in host RAM, rows dequantized on the CPU
     bool                  use_host_embd = false;
     std::vector<int32_t>  eog_ids;
@@ -249,6 +264,10 @@ struct engine::impl {
     int64_t stat_draft_acc   = 0;
     int64_t stat_lookup_prop = 0;
     int64_t stat_lookup_acc  = 0;
+    int64_t stat_df2_steps   = 0;
+    int64_t stat_df2_prop    = 0;
+    int64_t stat_df2_acc     = 0;
+    double  prof_df2_ms      = 0.0;
     double  prof_draft_ms    = 0.0;
     double  prof_target_ms   = 0.0;
     double  prof_commit_ms   = 0.0;
@@ -283,6 +302,21 @@ struct engine::impl {
         } else {
             kern::embed_lookup(cc.tok_embd, cc.d_tokens, B, cc.x_buf, st);
         }
+
+        // DFlash2 decode/verify taps (card 0 only): one kernel copy per tap into the drafter's per-slot landing rows,
+        // recorded into the captured graph (fixed pointers)
+        const bool df2_taps = use_df2 && c == 0;
+        auto df2_tap = [&](int32_t il) {
+            for (int32_t i = 0; i < df2_ntaps; ++i) {
+                if (df2_rec_layer[i] == il) {
+                    std::string terr;
+                    if (!df2->decode_tap_f32(0, i, 0, B, cc.x_buf, st, terr)) {
+                        std::fprintf(stderr, "FNFL qwen35: dflash2 decode tap: %s\n", terr.c_str());
+                    }
+                }
+            }
+        };
+        if (df2_taps) df2_tap(-1);
 
         // 2. 64 Transformer layers
         const size_t kv_layer_stride  = static_cast<size_t>(n_ctx) * n_kv_card * hp.head_dim;
@@ -358,6 +392,7 @@ struct engine::impl {
             } else {
                 kern::add_residual(cc.x_buf, cc.partial, B * D, st);
             }
+            if (df2_taps) df2_tap(il);
         }
 
         // 3. Final output_norm -> h_nextn [B, D] & x_q8
@@ -631,11 +666,169 @@ struct engine::impl {
                    : cards[1].h_argmax_id[b];
     }
 
+    // ---- DFlash2: full-D F32 embedding of one token into dst_dev0 (card 0), enqueued on card 0's stream ----
+    // host_embd: CPU row -> card 0's pinned stage -> H2D. Else each card looks up its D/n_cards column slice; card 1's
+    // half goes peer-to-peer into dst_dev0 + D/2 and card 0's stream waits for it (ev_c1). Caller contract: every card's
+    // stream has been synchronized since its pinned staging (h_tokens / h_embd_stage) was last used.
+    bool df2_embed_full(int32_t tok, float * dst_dev0, std::string & err) {
+        const int32_t D = hp.n_embd;
+        if (tok < 0 || tok >= hp.n_vocab) {
+            err = "qwen35: dflash2 embed token out of range: " + std::to_string(tok);
+            return false;
+        }
+        if (use_host_embd) {
+            card_ctx & c0 = cards[0];
+            stage_host_embd(c0, &tok, 1);
+            (void)cudaSetDevice(c0.device);
+            upload_host_embd(c0, 0, 1, dst_dev0, static_cast<cudaStream_t>(c0.stream));
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                err = std::string("qwen35: dflash2 embed H2D: ") + cudaGetErrorString(e);
+                return false;
+            }
+            return true;
+        }
+        const int32_t D_card = D / n_cards;
+        for (int32_t c = n_cards - 1; c >= 0; --c) {
+            card_ctx & cc = cards[c];
+            const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
+            (void)cudaSetDevice(cc.device);
+            cc.h_tokens[0] = tok;
+            (void)cudaMemcpyAsync(cc.d_tokens, cc.h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+            if (n_cards == 1) {
+                kern::embed_lookup(cc.tok_embd, cc.d_tokens, 1, dst_dev0, st);
+            } else if (c == 1) {
+                kern::embed_lookup(cc.tok_embd, cc.d_tokens, 1, cc.partial, st);
+                (void)cudaMemcpyPeerAsync(dst_dev0 + D_card, cards[0].device, cc.partial, cc.device,
+                                          static_cast<size_t>(D_card) * sizeof(float), st);
+                (void)cudaEventRecord(static_cast<cudaEvent_t>(df2->sync_event_c1()), st);
+            } else {
+                kern::embed_lookup(cc.tok_embd, cc.d_tokens, 1, cc.partial, st);
+                (void)cudaMemcpyAsync(dst_dev0, cc.partial, static_cast<size_t>(D_card) * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, st);
+                (void)cudaStreamWaitEvent(st, static_cast<cudaEvent_t>(df2->sync_event_c1()), 0);
+            }
+        }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("qwen35: dflash2 embed: ") + cudaGetErrorString(e);
+            return false;
+        }
+        return true;
+    }
+
+    // ---- DFlash2 draft: up to max_d (<= block_size - 1) proposals for the anchor `pending` at position `pos` ----
+    // 1. anchor embedding -> drafter's anchor buffer; 2. 5-layer non-causal block on card 0 -> [d][D] hidden (after the
+    // drafter's own final norm) + selector projection; 3. this engine's lm_head (vocab-sharded across cards, any quant;
+    // or the draft subset head) -> per-card top-16 -> merged top-16; 4. host candidate selector (or plain top-1).
+    // Every proposal is verified by the exact target pass, so drafts never change outputs (greedy or sampled).
+    int32_t df2_draft(int32_t max_d, int32_t * out, std::string & err) {
+        const auto & dc = df2->cfg();
+        const int32_t D = hp.n_embd;
+        const int32_t K = dc.selector_top_k;
+        const int32_t d = std::min(max_d, std::min(dc.block_size - 1, fn::dflash2::max_draft_out));
+        if (d < 1) return 0;
+        card_ctx & c0 = cards[0];
+        const cudaStream_t s0 = static_cast<cudaStream_t>(c0.stream);
+
+        if (!df2_embed_full(pending, df2->anchor_embd_dev(), err)) return -1;
+        if (!df2->draft_block_hidden(0, pos, d, c0.stream, err)) return -1;
+
+        // Card 1 needs the d hidden rows for its vocab half: P2P into its x_norm scratch (rewritten by the verify)
+        float * hid[2] = { df2->draft_hidden_dev(), nullptr };
+        if (n_cards == 2) {
+            hid[1] = cards[1].x_norm;
+            (void)cudaSetDevice(c0.device);
+            (void)cudaMemcpyPeerAsync(hid[1], cards[1].device, hid[0], c0.device,
+                                      static_cast<size_t>(d) * D * sizeof(float), s0);
+            (void)cudaEventRecord(static_cast<cudaEvent_t>(df2->sync_event_c0()), s0);
+        }
+
+        float   h_v[2][fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+        int32_t h_i[2][fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+        for (int32_t c = 0; c < n_cards; ++c) {
+            card_ctx & cc = cards[c];
+            const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
+            (void)cudaSetDevice(cc.device);
+            if (c == 1) {
+                (void)cudaStreamWaitEvent(st, static_cast<cudaEvent_t>(df2->sync_event_c0()), 0);
+            }
+            const bool sub = df2_subset && cc.draft_subset_n >= K;
+            const qmat & head = sub ? cc.draft_lm_head : cc.lm_head;
+            const int32_t n_cols = sub ? cc.draft_subset_n : cc.vocab_n;
+            kern::quantize_q8(hid[c], cc.x_q8, d, D, st);
+            kern::qgemv_decode(head, hid[c], cc.x_q8, cc.logits, d, st);
+            if (!fn::dflash2::engine::top16_reduce(cc.logits, d, n_cols, sub ? 0 : cc.vocab_off,
+                                                   df2->lm_top16_v(c), df2->lm_top16_id(c), st, err)) {
+                return -1;
+            }
+            (void)cudaMemcpyAsync(h_v[c], df2->lm_top16_v(c), static_cast<size_t>(d) * K * sizeof(float),
+                                  cudaMemcpyDeviceToHost, st);
+            (void)cudaMemcpyAsync(h_i[c], df2->lm_top16_id(c), static_cast<size_t>(d) * K * sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost, st);
+        }
+        for (int32_t c = 0; c < n_cards; ++c) {
+            (void)cudaSetDevice(cards[c].device);
+            (void)cudaStreamSynchronize(static_cast<cudaStream_t>(cards[c].stream));
+        }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("qwen35: dflash2 draft: ") + cudaGetErrorString(e);
+            return -1;
+        }
+        // Subset head: column index -> global vocab id
+        for (int32_t c = 0; c < n_cards; ++c) {
+            if (df2_subset && cards[c].draft_subset_n >= K) {
+                const std::vector<int32_t> & ids = df2_subset_ids[c];
+                for (int32_t j = 0; j < d * K; ++j) {
+                    const int32_t col = h_i[c][j];
+                    h_i[c][j] = (col >= 0 && col < static_cast<int32_t>(ids.size())) ? ids[static_cast<size_t>(col)] : 0;
+                }
+            }
+        }
+
+        float   mv[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+        int32_t mi[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+        if (n_cards == 2) {
+            fn::dflash2::engine::merge_top_k(d, K, h_v[0], h_i[0], h_v[1], h_i[1], mv, mi);
+        } else {
+            std::memcpy(mv, h_v[0], static_cast<size_t>(d) * K * sizeof(float));
+            std::memcpy(mi, h_i[0], static_cast<size_t>(d) * K * sizeof(int32_t));
+        }
+
+        int32_t prop[fn::dflash2::max_draft_out]  = {};
+        float   probs[fn::dflash2::max_draft_out] = {};
+        if (df2_selector) {
+            if (!df2->select_tokens(pending, d, df2->hp_pinned_host(), mv, mi, prop, probs)) {
+                err = "qwen35: dflash2 select_tokens failed";
+                return -1;
+            }
+        } else {
+            for (int32_t j = 0; j < d; ++j) {
+                prop[j]  = mi[j * K];
+                probs[j] = 1.0f;
+            }
+        }
+
+        int32_t n = 0;
+        for (int32_t j = 0; j < d; ++j) {
+            if (j > 0 && df2_tau > 0.0f && probs[j] < df2_tau) break;
+            const int32_t t = prop[j];
+            if (t < 0 || t >= hp.n_vocab) break;
+            out[n++] = t;
+            if (!samp.ignore_eos && is_eog(t)) break;
+        }
+        return n;
+    }
+
     // ---- Prefill one chunk of T tokens (1 <= T <= k_prefill_chunk) starting at start_pos ----
     // n_mtp: MTP KV rows to fill for this chunk (0 when MTP is off); row r pairs target row r with tok_chunk[r + 1],
     // so tok_chunk must hold n_mtp + 1 readable tokens (the caller passes a window into the full prompt).
-    void run_prefill_chunk(const int32_t * tok_chunk, int32_t T, int32_t start_pos,
-                           bool compute_last_logits, int32_t n_mtp) {
+    // df2_tap: capture the chunk's DFlash2 taps on card 0 and inject rows [start_pos, start_pos + T) into its KV ring.
+    // Returns false (with err) only on a DFlash2 tap failure.
+    bool run_prefill_chunk(const int32_t * tok_chunk, int32_t T, int32_t start_pos,
+                           bool compute_last_logits, int32_t n_mtp, bool df2_tap, std::string & err) {
+        std::string df2_err;
         const int32_t D           = hp.n_embd;
         const int32_t D_card      = D / n_cards;
         const int32_t n_head_card = hp.n_head / n_cards;
@@ -668,6 +861,21 @@ struct engine::impl {
                 } else {
                     kern::embed_lookup(cc.tok_embd, d_tok, T, cc.x_buf, st);
                 }
+            }
+
+            // DFlash2 prompt taps (card 0 holds the full reduced D after every layer)
+            const bool df2_on_card = df2_tap && c == 0;
+            auto df2_ptap = [&](int32_t il) {
+                for (int32_t i = 0; i < df2_ntaps; ++i) {
+                    if (df2_rec_layer[i] == il && df2_err.empty()) {
+                        std::string terr;
+                        if (!df2->prompt_tap_f32(0, i, 0, T, cc.x_buf, st, terr)) df2_err = terr;
+                    }
+                }
+            };
+            if (df2_on_card) {
+                df2->prompt_tap_begin(0, T);
+                df2_ptap(-1);
             }
 
             float * alpha_buf = cc.ab_buf;
@@ -725,6 +933,13 @@ struct engine::impl {
                 } else {
                     kern::add_residual(cc.x_buf, cc.partial, T * D, st);
                 }
+                if (df2_on_card) df2_ptap(il);
+            }
+
+            // Ingest the chunk's taps into the DFlash2 KV ring (same stream: after the last tap, before x_buf reuse)
+            if (df2_on_card && df2_err.empty()) {
+                std::string terr;
+                if (!df2->prompt_tap_finish(0, 0, start_pos, T, st, terr)) df2_err = terr;
             }
 
             // Final output_norm over all T rows -> cc.x_norm [T, D] (needed for MTP KV fill and last-row logits!)
@@ -793,6 +1008,11 @@ struct engine::impl {
             (void)cudaStreamSynchronize(st);
             (void)cudaFree(d_tok);
         });
+        if (!df2_err.empty()) {
+            err = "qwen35: dflash2 prefill tap: " + df2_err;
+            return false;
+        }
+        return true;
     }
 
     // ---- N-gram lookup drafter (--fnfl-lookup N) ----
@@ -831,6 +1051,13 @@ struct engine::impl {
             (void)cudaMemsetAsync(cards[c].gdn_conv,  0, c_bytes, static_cast<cudaStream_t>(cards[c].stream));
             (void)cudaStreamSynchronize(static_cast<cudaStream_t>(cards[c].stream));
         });
+        if (use_df2) {
+            std::string derr;
+            if (!df2->reset_slot(0, cards[0].stream, derr) ||
+                cudaStreamSynchronize(static_cast<cudaStream_t>(cards[0].stream)) != cudaSuccess) {
+                std::fprintf(stderr, "FNFL qwen35: dflash2 reset: %s\n", derr.c_str());
+            }
+        }
         pos       = 0;
         mtp_pos   = 0;
         pending   = -1;
@@ -878,18 +1105,32 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     int32_t n_ctx = params.n_ctx > 0 ? params.n_ctx : 32768;
     p_->n_cards   = n_cards;
     p_->n_ctx     = n_ctx;
-    p_->spec_d    = std::max(1, std::min(k_max_b - 1, params.config.spec_d));
+    const bool want_df2 = !params.config.dflash2_path.empty();
+    if (want_df2) {
+        // DFlash2 drafts a whole block per step: d = 7 (B = 8 verify) by default; an explicit --fnfl-spec-d is
+        // honored within 1..7 (and later within the drafter's block_size - 1)
+        p_->spec_d = params.config.spec_d_explicit
+                         ? std::max(1, std::min(k_max_verify - 1, params.config.spec_d))
+                         : k_max_verify - 1;
+    } else {
+        p_->spec_d = std::max(1, std::min(k_max_b - 1, params.config.spec_d));
+    }
     p_->lookup_n  = params.config.lookup > 0 ? params.config.lookup : 0;
     // Wide n-gram copy bursts (only with --fnfl-lookup): a copy of >= burst_min drafts is verified whole in one
     // batch-invariant decode pass of up to burst_max + 1 rows (exact GDN rollback via the speculative records).
     // CHINOOK_LOOKUP_BURST=N caps the drafts (0 = off: copies are cut to spec_d), CHINOOK_LOOKUP_BURST_MIN=N
-    // sets the threshold.
-    if (p_->lookup_n > 0) {
-        const int32_t bmax = env_int("CHINOOK_LOOKUP_BURST", k_max_verify - 1);
-        p_->burst_max = std::max(p_->spec_d, std::min(k_max_verify - 1, bmax));
-        const int32_t bmin = env_int("CHINOOK_LOOKUP_BURST_MIN", k_lookup_burst_min_default);
-        p_->burst_min = std::max(p_->spec_d + 1, std::min(p_->burst_max, bmin));
-    }
+    // sets the threshold. Recomputed after load when DFlash2 lowers spec_d.
+    auto set_burst = [&]() {
+        p_->burst_max = 0;
+        p_->burst_min = 0;
+        if (p_->lookup_n > 0) {
+            const int32_t bmax = env_int("CHINOOK_LOOKUP_BURST", k_max_verify - 1);
+            p_->burst_max = std::max(p_->spec_d, std::min(k_max_verify - 1, bmax));
+            const int32_t bmin = env_int("CHINOOK_LOOKUP_BURST_MIN", k_lookup_burst_min_default);
+            p_->burst_min = std::max(p_->spec_d + 1, std::min(p_->burst_max, bmin));
+        }
+    };
+    set_burst();
     const bool want_host_embd = params.config.host_embd || env_flag("CHINOOK_HOST_EMBD");
     p_->eog_ids   = params.eog_ids;
     for (int32_t e : params.config.test_eog) p_->eog_ids.push_back(e);
@@ -910,6 +1151,87 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     p_->use_host_embd = p_->host_embd.active();
     p_->use_mtp = (p_->hp.n_nextn > 0) && p_->cards[0].mtp.present;
     p_->pool.init(n_cards, devices);
+
+    // DFlash2 drafter (before graph capture: the target decode graphs record its tap copies)
+    if (want_df2) {
+        auto & P = *p_;
+        P.df2 = std::make_unique<fn::dflash2::engine>();
+        const int32_t dev0 = P.cards[0].device;
+        const int32_t dev1 = n_cards > 1 ? P.cards[1].device : dev0;
+        std::string derr;
+        if (!P.df2->init(params.config.dflash2_path, 1, dev0, params.config.dflash2_tap_pre, derr, dev1,
+                         params.config.dflash2_retrieve, 1)) {
+            err = "qwen35: dflash2 init (" + params.config.dflash2_path + "): " + derr;
+            return false;
+        }
+        const auto & dc = P.df2->cfg();
+        if (dc.hidden_size != P.hp.n_embd) {
+            err = "qwen35: dflash2 hidden_size " + std::to_string(dc.hidden_size) + " != target n_embd " +
+                  std::to_string(P.hp.n_embd) + " (wrong drafter for this model)";
+            return false;
+        }
+        if (dc.num_target_layers > 0 && dc.num_target_layers != P.hp.n_layer) {
+            std::fprintf(stderr, "FNFL qwen35: WARNING dflash2 was trained on %d target layers, model has %d\n",
+                         dc.num_target_layers, P.hp.n_layer);
+        }
+        if (dc.vocab_size != P.hp.n_vocab) {
+            std::fprintf(stderr, "FNFL qwen35: WARNING dflash2 vocab %d != target vocab %d\n",
+                         dc.vocab_size, P.hp.n_vocab);
+        }
+        if (dc.mask_token_id < 0 || dc.mask_token_id >= P.hp.n_vocab) {
+            err = "qwen35: dflash2 mask_token_id " + std::to_string(dc.mask_token_id) + " outside the target vocab";
+            return false;
+        }
+        P.df2_ntaps = P.df2->n_taps();
+        for (int32_t i = 0; i < P.df2_ntaps; ++i) {
+            // tap i = output of target layer tap_record_layer(i) (target_layer_ids[i]; minus 1 with tap_pre)
+            const int32_t rl = P.df2->tap_record_layer(i);
+            if (rl < -1 || rl >= P.hp.n_layer) {
+                err = "qwen35: dflash2 tap layer " + std::to_string(rl) + " outside the target's " +
+                      std::to_string(P.hp.n_layer) + " layers";
+                return false;
+            }
+            P.df2_rec_layer[i] = rl;
+        }
+        P.df2_tau      = params.config.dflash2_tau > 0.0f ? params.config.dflash2_tau : 0.0f;
+        P.df2_selector = !(std::getenv("CHINOOK_DFLASH2_SELECTOR") != nullptr &&
+                           !env_flag("CHINOOK_DFLASH2_SELECTOR"));
+        P.df2_subset   = env_flag("CHINOOK_DFLASH2_SUBSET");
+        if (P.df2_subset) {
+            for (int32_t c = 0; c < n_cards; ++c) {
+                card_ctx & cc = P.cards[c];
+                if (cc.draft_subset_n <= 0 || cc.draft_subset_ids == nullptr) continue;
+                P.df2_subset_ids[c].resize(static_cast<size_t>(cc.draft_subset_n));
+                (void)cudaSetDevice(cc.device);
+                if (cudaMemcpy(P.df2_subset_ids[c].data(), cc.draft_subset_ids,
+                               static_cast<size_t>(cc.draft_subset_n) * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = "qwen35: dflash2 subset ids D2H failed";
+                    return false;
+                }
+            }
+        }
+        P.spec_d = std::max(1, std::min(P.spec_d, dc.block_size - 1));
+        set_burst();
+        // DFlash2 replaces the bundled MTP drafter (no MTP KV fill during prefill / decode)
+        P.use_mtp = false;
+        P.use_df2 = true;
+        // The mask token's embedding feeds block rows 1..block_size-1 every step: compute it once
+        if (!P.df2_embed_full(dc.mask_token_id, P.df2->mask_embd_dev(), derr)) {
+            err = derr;
+            return false;
+        }
+        for (int32_t c = 0; c < n_cards; ++c) {
+            (void)cudaSetDevice(P.cards[c].device);
+            (void)cudaStreamSynchronize(static_cast<cudaStream_t>(P.cards[c].stream));
+        }
+        if (!P.df2->reset_slot(0, P.cards[0].stream, derr)) {
+            err = derr;
+            return false;
+        }
+        (void)cudaSetDevice(dev0);
+        (void)cudaStreamSynchronize(static_cast<cudaStream_t>(P.cards[0].stream));
+    }
 
     // Capture HIP/CUDA graphs
     if (p_->use_graph) {
@@ -958,20 +1280,41 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     if (p_->burst_max > p_->spec_d) {
         std::snprintf(burst_note, sizeof(burst_note), " burst=%d..%d", p_->burst_min, p_->burst_max);
     }
+    std::string df2_note = "dflash2=off";
+    if (p_->use_df2) {
+        const auto & dc = p_->df2->cfg();
+        std::string taps;
+        for (int32_t i = 0; i < p_->df2_ntaps; ++i) {
+            taps += (i ? "," : "") + std::to_string(p_->df2_rec_layer[i]);
+        }
+        char buf[320];
+        std::snprintf(buf, sizeof(buf),
+                      "dflash2=on (%dL D=%d FFN=%d %dQ/%dKV W=%d block=%d d=%d, taps after layers [%s]%s, %s weights "
+                      "%.2f GiB + %.2f GiB ws on GPU%d, selector=%s%s%s, retrieve=%d)",
+                      dc.n_layers, dc.hidden_size, dc.intermediate, dc.n_q_heads, dc.n_kv_heads, dc.sliding_window,
+                      dc.block_size, p_->spec_d, taps.c_str(), dc.tap_pre ? " pre" : "",
+                      dc.q8_weights ? "Q8" : "FP16",
+                      static_cast<double>(p_->df2->weight_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                      static_cast<double>(p_->df2->workspace_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                      p_->cards[0].device, p_->df2_selector ? "on" : "off", p_->df2_subset ? " subset-head" : "",
+                      p_->df2_tau > 0.0f ? (" tau=" + std::to_string(p_->df2_tau).substr(0, 4)).c_str() : "",
+                      p_->df2->retrieve_chunks());
+        df2_note = buf;
+    }
     std::fprintf(stderr,
         "FNFL qwen35: loaded %dL (D=%d, FFN=%d, GDN=%dL [%dK/%dV], FullAttn=%dL [%dQ/%dKV], MTP=%s%s) "
         "on %d GPU(s) in %.2f s at %d cells | weights %.2f GiB/card | free %.2f%s GiB | spec_d=%d lookup=%d%s graph=%s"
-        " | %s\n",
+        " | %s | %s\n",
         p_->hp.n_layer, p_->hp.n_embd, p_->hp.n_ff,
         p_->hp.n_gdn_layers(), p_->hp.ssm_n_group, p_->hp.ssm_dt_rank,
         p_->hp.n_full_layers(), p_->hp.n_head, p_->hp.n_head_kv,
-        p_->use_mtp ? "on" : "off",
+        p_->use_mtp ? "on" : (p_->use_df2 && p_->hp.n_nextn > 0 ? "off (dflash2)" : "off"),
         (p_->use_mtp && p_->cards[0].draft_subset_n > 0) ? " (subset)" : "",
         n_cards, dt_s, n_ctx,
         static_cast<double>(p_->cards[0].weight_bytes) / (1024.0 * 1024.0 * 1024.0),
         static_cast<double>(f0) / (1024.0 * 1024.0 * 1024.0),
         n_cards == 2 ? (" / " + std::to_string(static_cast<double>(f1) / (1024.0 * 1024.0 * 1024.0)).substr(0, 4)).c_str() : "",
-        p_->spec_d, p_->lookup_n, burst_note, p_->use_graph ? "on" : "off", embd_note);
+        p_->spec_d, p_->lookup_n, burst_note, p_->use_graph ? "on" : "off", embd_note, df2_note.c_str());
     return true;
 }
 
@@ -1044,7 +1387,16 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
         const bool    is_last = (done + T == total);
         // MTP KV rows pair target row r with full[done + r + 1]: all of them except on the prompt's last token
         const int32_t n_mtp   = p_->use_mtp ? (is_last ? T - 1 : T) : 0;
-        p_->run_prefill_chunk(full.data() + done, T, done, is_last, n_mtp);
+        // DFlash2 needs only the last sliding_window prompt rows (all rows when far-chunk retrieval is on)
+        const bool df2_tap = p_->use_df2 &&
+                             (p_->df2->retrieve_chunks() > 0 || done + T > total - p_->df2->cfg().sliding_window);
+        std::string perr;
+        if (!p_->run_prefill_chunk(full.data() + done, T, done, is_last, n_mtp, df2_tap, perr)) {
+            p_->last_err = perr;
+            std::fprintf(stderr, "FNFL qwen35: %s\n", perr.c_str());
+            p_->reset_state();
+            return FNFL_ERROR;
+        }
         done += T;
         p_->pos = done;
         if (p_->use_mtp) {
@@ -1120,6 +1472,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     int32_t drafts[k_max_verify] = {};
     int32_t n_draft = 0;
     bool    used_lookup = false;
+    bool    used_df2 = false;
 
     if (room > 0 && p_->lookup_n > 0) {
         // Wide copy burst: an exact history copy of burst_min..burst_max drafts is verified whole (B <= k_max_verify)
@@ -1131,7 +1484,22 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         if (n_draft > 0) used_lookup = true;
     }
 
-    if (n_draft == 0 && max_d > 0 && p_->use_mtp) {
+    if (n_draft == 0 && max_d > 0 && p_->use_df2) {
+        // DFlash2 block draft (lookup copies take precedence)
+        const auto td0 = clk::now();
+        std::string derr;
+        const int32_t got = p_->df2_draft(max_d, drafts, derr);
+        if (got < 0) {
+            // Drafting failure never corrupts the target (proposals are verified); stop drafting for this process
+            std::fprintf(stderr, "FNFL qwen35: dflash2 disabled after error: %s\n", derr.c_str());
+            p_->use_df2 = false;
+            n_draft = 0;
+        } else {
+            n_draft  = got;
+            used_df2 = got > 0;
+        }
+        p_->prof_df2_ms += std::chrono::duration<double, std::milli>(clk::now() - td0).count();
+    } else if (n_draft == 0 && max_d > 0 && p_->use_mtp) {
         // Copy target's h_nextn[0] -> mtp_x (same stream as run_mtp_step, no intermediate host sync needed)
         p_->pool.run([&](int32_t c) {
             (void)cudaSetDevice(p_->cards[c].device);
@@ -1254,6 +1622,16 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     }
     const auto tp4 = clk::now();
 
+    // DFlash2: the n_out committed verify rows (inputs pending, drafts[0..accepted-1]) join its KV ring at
+    // positions pos_before .. pos_before + n_out - 1 (same card-0 stream as the next draft and verify)
+    if (p_->use_df2) {
+        std::string derr;
+        if (!p_->df2->commit_decode_taps(0, pos_before, n_out, p_->cards[0].stream, derr)) {
+            std::fprintf(stderr, "FNFL qwen35: dflash2 disabled after commit error: %s\n", derr.c_str());
+            p_->use_df2 = false;
+        }
+    }
+
     // Commit token history & advance pos
     p_->tokens.push_back(p_->pending);
     for (int32_t j = 0; j < accepted; ++j) p_->tokens.push_back(drafts[j]);
@@ -1307,6 +1685,10 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         if (used_lookup) {
             p_->stat_lookup_prop += n_draft;
             p_->stat_lookup_acc  += accepted;
+        } else if (used_df2) {
+            p_->stat_df2_steps += 1;
+            p_->stat_df2_prop  += n_draft;
+            p_->stat_df2_acc   += accepted;
         } else {
             p_->stat_draft_prop += n_draft;
             p_->stat_draft_acc  += accepted;
@@ -1315,9 +1697,20 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     if (result.end && p_->prof_enabled && p_->stat_steps > 0) {
         const double st = static_cast<double>(p_->stat_steps);
         const double tot = p_->prof_draft_ms + p_->prof_target_ms + p_->prof_commit_ms + p_->prof_catchup_ms;
+        char df2_prof[160] = "";
+        if (p_->df2 != nullptr) {
+            const double ds = static_cast<double>(std::max<int64_t>(1, p_->stat_df2_steps));
+            std::snprintf(df2_prof, sizeof(df2_prof),
+                          "DFlash2 %lld/%lld (%.1f%%, avg_len %.2f +1, %.2f ms/draft) | ",
+                          static_cast<long long>(p_->stat_df2_acc),
+                          static_cast<long long>(p_->stat_df2_prop),
+                          p_->stat_df2_prop > 0 ? 100.0 * p_->stat_df2_acc / p_->stat_df2_prop : 0.0,
+                          static_cast<double>(p_->stat_df2_acc) / ds, p_->prof_df2_ms / ds);
+        }
         std::fprintf(stderr,
             "FNFL qwen35 PROFILE: steps=%lld tok=%lld (%.2f tok/step) | "
-            "MTP %lld/%lld (%.1f%%) | "
+            "MTP %lld/%lld (%.1f%%) | %s"
+            "lookup %lld/%lld | "
             "avg ms/step: total=%.2f (draft=%.2f target=%.2f commit=%.2f catchup=%.2f)\n",
             static_cast<long long>(p_->stat_steps),
             static_cast<long long>(p_->stat_tokens),
@@ -1325,6 +1718,9 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
             static_cast<long long>(p_->stat_draft_acc),
             static_cast<long long>(p_->stat_draft_prop),
             p_->stat_draft_prop > 0 ? 100.0 * p_->stat_draft_acc / p_->stat_draft_prop : 0.0,
+            df2_prof,
+            static_cast<long long>(p_->stat_lookup_acc),
+            static_cast<long long>(p_->stat_lookup_prop),
             tot / st, p_->prof_draft_ms / st, p_->prof_target_ms / st,
             p_->prof_commit_ms / st, p_->prof_catchup_ms / st);
     }

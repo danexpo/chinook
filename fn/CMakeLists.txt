@@ -607,7 +607,7 @@ add_library(fnfl-qwen35 STATIC
     qwen35/qwen35_engine.cpp)
 fnfl_target_flags(fnfl-qwen35)
 target_compile_options(fnfl-qwen35 PRIVATE ${FNFL_GPU_STRICT_FLAGS})
-target_link_libraries(fnfl-qwen35 PUBLIC fnfl-borrowed fnfl-gpu-rt fnfl-gpu-blas)
+target_link_libraries(fnfl-qwen35 PUBLIC fnfl-borrowed fnfl-dflash2 fnfl-gpu-rt fnfl-gpu-blas)
 add_dependencies(fnfl-qwen35 fnfl-check-includes)
 # Self-contained Gemma 4 engine (general.architecture "gemma4": iSWA + p-RoPE, shared GEGLU MLP + 128-expert top-8
 # MoE, soft-capped head) with the optional gemma4-assistant MTP drafter (-md); TP=2 or one card

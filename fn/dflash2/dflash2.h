@@ -1,6 +1,8 @@
 #pragma once
 
-// Native CUDA DFlash2 parallel speculative drafter for FNFL (Qwen4-35B-A3B-Dflash2).
+// Native CUDA/HIP DFlash2 parallel speculative drafter for FNFL.
+// Targets: Qwen4-35B-A3B-Dflash2 (hidden 2048, 4-stream HC taps via fn/runtime/) and dense targets such as
+// z-lab/Qwen3.8-27B-DFlash2 (hidden 5120, single-stream taps via fn/qwen35/). Every size comes from config.json.
 // Pure C++ public header (no CUDA includes) so runtime.h / target.h can reference it cleanly.
 
 #include <cstddef>
@@ -42,7 +44,9 @@ struct config {
     bool    tap_pre         = false; // false = block-input at target_layer_ids[i]+1 (output of target_layer_ids[i]); true = input of target_layer_ids[i]
     int32_t retrieve_chunks = 0;     // 0 = disabled; 1..32 = top-K 16-token far chunks retrieved per layer
     int32_t far_capacity    = k_far_capacity;
-    std::vector<int32_t> target_layer_ids; // from config.json: [19, 23, 27, 31, 35]
+    int32_t num_target_layers = 0;   // config.json "num_target_layers" (0 = not given)
+    bool    q8_weights      = false; // true: q/k/v/o/gate/up/down + fc stored as Q8 (int8 + per-32 FP16 scales)
+    std::vector<int32_t> target_layer_ids; // from config.json: [19, 23, 27, 31, 35] (Qwen4) / [5, 19, 33, 47, 61] (Qwen3.8-27B)
     std::vector<int32_t> tap_layers;       // prompt input layers: [20, 24, 28, 32, 36] (or [19..35] if tap_pre)
     std::vector<int32_t> record_layers;    // decode records_after layers: tap_layers[i] - 1 ([19..35], or [18..34] if tap_pre)
 };
@@ -58,8 +62,11 @@ public:
     // Weights and per-slot W=2048 sliding-window KV rings live on `dev0` (Card 0);
     // tiny tap-landing + lm_head scratch buffers also live on `dev1` (Card 1; may equal dev0 in single-card mode).
     // Candidate selector codebooks stay in host RAM (~254 MiB BF16, 0 MiB GPU VRAM).
+    // prompt_lanes: prefill tap staging lanes (2 = Qwen4 runtime's double-buffered reads; 1 = single-lane callers).
+    // Weight format: FP16 by default. Q8 (int8 rows + per-32 FP16 scales, ~half the VRAM) when CHINOOK_DFLASH2_Q8=1,
+    // or automatically when hidden_size >= 4096 and Card 0 has <= 17 GiB total VRAM (CHINOOK_DFLASH2_Q8=0 forbids it).
     bool init(const std::string & model_path, int32_t n_slots, int32_t dev0, bool tap_pre, std::string & err,
-              int32_t dev1 = -1, int32_t retrieve_chunks = 0);
+              int32_t dev1 = -1, int32_t retrieve_chunks = 0, int32_t prompt_lanes = 2);
     void destroy();
 
     bool           ready() const;
@@ -70,6 +77,9 @@ public:
     int32_t        tap_record_layer(int32_t idx) const; // decode/verify records_after layer index (tap_layer - 1)
     int32_t        retrieve_chunks() const;
     int32_t        far_capacity() const;
+    bool           q8_weights() const;
+    size_t         weight_bytes() const;     // device bytes of the draft weights on Card 0
+    size_t         workspace_bytes() const;  // all other device bytes (KV rings, taps, workspaces) on Card 0
 
     // Per-slot, per-card decode/verify record landing buffers for pass_record_layer:
     //   x:      [max_rec_rows=5][4][1024] F32
@@ -96,6 +106,21 @@ public:
     bool prompt_tap_mixed_f16(int32_t lane, int32_t tap_idx, int32_t dst_row, int32_t n_rows, const uint16_t * mixed16,
                               void * stream0, std::string & err);
 
+    // ---- Dense single-stream targets (no 4-stream HC averaging), e.g. fn/qwen35/ ----
+    // Tap semantics: tap idx i is the hidden state AFTER target layer tap_record_layer(i) (its residual output, before
+    // any final norm); tap_record_layer(i) = target_layer_ids[i] by default, target_layer_ids[i] - 1 with tap_pre
+    // (-1 = the token embeddings).
+    // Prefill: convert [n_rows][hidden_size] F32 rows on Card 0 to FP16 into prompt_tap_buf(tap_idx, lane) + dst_row * D
+    // (or the pinned host staging when prompt_tap_begin chose it). Call between prompt_tap_begin / prompt_tap_finish.
+    bool prompt_tap_f32(int32_t lane, int32_t tap_idx, int32_t dst_row, int32_t n_rows, const float * x_f32,
+                        void * stream0, std::string & err);
+    // Decode/verify: copy [n_rows][hidden_size] F32 rows on Card 0 into slot_mixed_tap(slot, tap_idx) + row0 * D.
+    // One kernel launch on stream0 and no device switch, so it may be recorded into a CUDA/HIP graph.
+    bool decode_tap_f32(int32_t slot, int32_t tap_idx, int32_t row0, int32_t n_rows, const float * x_f32,
+                        void * stream0, std::string & err);
+    // Commit: inject the first n_rows rows of every slot_mixed_tap(slot, *) as positions [pos0, pos0 + n_rows).
+    bool commit_decode_taps(int32_t slot, int64_t pos0, int32_t n_rows, void * stream0, std::string & err);
+
     // Reset or truncate a slot's W=2048 sliding-window KV ring on Card 0.
     bool reset_slot(int32_t slot, void * stream0, std::string & err);
     bool truncate_slot(int32_t slot, int64_t n_keep, void * stream0, std::string & err);
@@ -117,6 +142,19 @@ public:
     //   out_hp_host:    [d_want][selector_rank] F32 on host (out_hidden @ hidden_projection.T)
     bool run_block(int32_t slot, int64_t pos, const float * anchor_embd_f32, const float * mask_embd_f32,
                    int32_t d_want, float * out_hidden_f32, float * out_hp_host, void * stream0, std::string & err);
+
+    // Same block forward from a caller-built block input: block_in_f32 = [block_size][hidden_size] F32 on Card 0
+    // (row 0 = anchor token embedding, rows 1.. = mask token embedding, all from the TARGET's token_embd).
+    bool run_block_rows(int32_t slot, int64_t pos, const float * block_in_f32, int32_t d_want,
+                        float * out_hidden_f32, float * out_hp_host, void * stream0, std::string & err);
+
+    // Decoupled draft API for targets that own their embedding + lm_head (fn/qwen35/): the caller writes the anchor
+    // token's full [hidden_size] F32 embedding to anchor_embd_dev() (and once, the mask token's to mask_embd_dev()),
+    // then this runs the block at anchor position `pos` and returns:
+    //   draft_hidden_dev(): [d_want][hidden_size] F32 on Card 0, after DFlash2's own final norm (feed the target's
+    //                       lm_head directly; NOT the target's output_norm)
+    //   hp_pinned_host():   [d_want][selector_rank] F32 for select_tokens (valid after stream0 is synchronized)
+    bool draft_block_hidden(int32_t slot, int64_t pos, int32_t d_want, void * stream0, std::string & err);
 
     // Host-side candidate selector (greedy argmax chain).
     bool select_tokens(int32_t anchor_tok, int32_t d_want, const float * hp_host,
@@ -143,21 +181,21 @@ public:
     static bool embed_gather_q8(const uint8_t * table_q8, int32_t tok, int32_t n_own, float * dst_f32,
                                 void * stream, std::string & err);
 
-    // Gather 1 full token embedding [2048] F32 onto Card 0 dst_dev from Card 0 & Card 1 Q8_0 token_embd halves.
+    // Qwen4 only: gather 1 full token embedding [2048] F32 onto Card 0 dst_dev from Card 0 & Card 1 Q8_0 halves.
     bool gather_full_embd_q8(const uint8_t * embd0, const uint8_t * embd1, int32_t tok, float * dst_dev0,
                              void * stream0, void * stream1, std::string & err);
 
     // Pre-allocated Card 0 / Card 1 scratch buffers for target::dflash2_step (no per-step cudaMalloc).
     float *   mask_embd_dev() const;
     float *   anchor_embd_dev() const;
-    float *   draft_hidden_dev() const;        // [max_draft_out][2048] F32 on Card 0
-    int8_t *  lm_x_codes(int32_t card) const;  // [max_draft_out][2048] I8 on card
+    float *   draft_hidden_dev() const;        // [max_draft_out][hidden_size] F32 on Card 0
+    int8_t *  lm_x_codes(int32_t card) const;  // [max_draft_out][hidden_size] I8 on card
     float *   lm_x_scales(int32_t card) const; // [max_draft_out][64][2] F32 on card
     float *   lm_top16_v(int32_t card) const;  // [max_draft_out][16] F32 on card
     int32_t * lm_top16_id(int32_t card) const; // [max_draft_out][16] I32 on card
     void *    sync_event_c0() const;           // cudaEvent_t on dev0
     void *    sync_event_c1() const;           // cudaEvent_t on dev1
-    float *   hp_pinned_host() const;          // [max_draft_out][256] pinned host buffer
+    float *   hp_pinned_host() const;          // [max_draft_out][selector_rank] pinned host buffer
 
 private:
     struct impl;
