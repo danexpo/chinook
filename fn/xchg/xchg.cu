@@ -257,8 +257,18 @@ joint_rings::joint_rings(int32_t dev0, int32_t dev1) {
     bool ok = true;
     for (int32_t c = 0; c < 2 && ok; ++c) {
         device_scope ds(dev_[c]);
+#ifdef FNFL_HIP
+        ok = ds.ok &&
+             cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&buf_[c]),
+                                           size_t(joint_card_words) * sizeof(float), hipDeviceMallocUncached),
+                     "hipExtMalloc joint") &&
+             cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&err_[c]),
+                                           size_t(joint_err_words) * sizeof(uint32_t), hipDeviceMallocUncached),
+                     "hipExtMalloc joint err");
+#else
         ok = ds.ok && cuda_ok(cudaMalloc(&buf_[c], size_t(joint_card_words) * sizeof(float)), "cudaMalloc joint") &&
              cuda_ok(cudaMalloc(&err_[c], size_t(joint_err_words) * sizeof(uint32_t)), "cudaMalloc joint err");
+#endif
         // --fnfl-hmix-route host: the joint X-A and X-F slots in pinned host memory too (slot() hands them out), so
         // the lanes' destination halves (2 .. 20 rows) stay off the collapsing peer link
         if (ok && dev_[0] != dev_[1] && hmix_host_enabled()) {

@@ -24,9 +24,7 @@ constexpr int32_t in_flight = 4;           // K or V cells a warp has in flight 
 constexpr int32_t chunk_pad = 88;          // chunk rounded up to a multiple of 8 (one column a cell group)
 constexpr int32_t n_task_row = n_head + 1; // a row's prepare tasks: 12 query heads, then its new cell's k and v
 constexpr int32_t n_stamp = 10;            // diagnostic stamps a CTA
-#ifdef FNFL_HIP
-constexpr int32_t n_sm = 80;               // RX 6900 XT (gfx1030): 80 CUs
-#else
+#ifndef FNFL_HIP
 constexpr int32_t n_sm = 72;               // the PG500-216 (GUIDE section 1)
 #endif
 constexpr uint32_t poll_limit = 1u << 22;  // about 0.3 s of 64 ns sleeps: a timeout, never a wait in a valid launch
@@ -823,6 +821,28 @@ int32_t ctas_per_sm(int32_t device, int32_t variant = 0) {
     return cache[variant][device];
 }
 
+int32_t coop_sms(int32_t device) {
+#ifdef FNFL_HIP
+    // ROCm reports WGP count (40 on gfx1030), matching hipOccupancyMaxActiveBlocksPerMultiprocessor's unit.
+    // Using a hardcoded SM count > WGP count oversubscribes hipLaunchCooperativeKernel and deadlocks grid.sync().
+    static int32_t cache[16] = {};
+    if (device < 0 || device >= 16) {
+        return 0;
+    }
+    if (cache[device] == 0) {
+        int v = 0;
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || v <= 0) {
+            return 0;
+        }
+        cache[device] = v;
+    }
+    return cache[device];
+#else
+    (void) device;
+    return n_sm;
+#endif
+}
+
 } // namespace
 
 size_t workspace_bytes() {
@@ -862,7 +882,7 @@ int32_t units(int32_t rows, int32_t depth) {
 }
 
 int32_t grid(int32_t rows, int32_t device) {
-    const int32_t n = 2 * max_chunks * rows, cap = ctas_per_sm(device) * n_sm; // the units of the deepest rows
+    const int32_t n = 2 * max_chunks * rows, cap = ctas_per_sm(device) * coop_sms(device); // the units of the deepest rows
     return n < cap ? n : cap;
 }
 
@@ -870,7 +890,7 @@ namespace {
 
 // ME3, KV8: an instantiation's grid, from its own residency (a unit's result does not depend on its CTA)
 int32_t grid_of(int32_t rows, int32_t device, int32_t variant) {
-    const int32_t n = 2 * max_chunks * rows, cap = ctas_per_sm(device, variant) * n_sm;
+    const int32_t n = 2 * max_chunks * rows, cap = ctas_per_sm(device, variant) * coop_sms(device);
     return n < cap ? n : cap;
 }
 
@@ -940,7 +960,7 @@ int32_t lanes_ctas_per_sm(int32_t device, bool q8) {
 }
 
 int32_t lanes_grid(int32_t rows, int32_t lanes, int32_t device, bool q8) {
-    const int32_t n = 2 * max_chunks * rows * lanes, cap = lanes_ctas_per_sm(device, q8) * n_sm;
+    const int32_t n = 2 * max_chunks * rows * lanes, cap = lanes_ctas_per_sm(device, q8) * coop_sms(device);
     return n < cap ? n : cap;
 }
 

@@ -37,10 +37,11 @@ Measured on 2× RX 6900 XT 16GB PCIe (`gfx1030`, ROCm 7.2.4, `HSA_ENABLE_SDMA=0 
 
 | Workload | Stock `llama.cpp` (ROCm) | Initial HIP Port | **Chinook (`-DFNFL_HIP=ON`)** | Speedup vs Stock |
 |---|---:|---:|---:|---:|
-| **Short Code (Fibonacci, greedy)** | 58.8 t/s | — | **215.5 t/s** | **3.66×** |
-| **256-tok Python Code (LRU Cache)** | ~59.0 t/s | 160.5 t/s | **198–208 t/s** | **3.36–3.53×** *(12.0 ms verify)* |
-| **256-tok Code Refactor / Edit** | ~81.0 t/s | 213.0 t/s | **222–238 t/s** | **2.75–2.94×** *(100% exact)* |
+| **Short Code (Fibonacci, greedy)** | 58.8 t/s | — | **224.1 t/s** | **3.81×** |
+| **256-tok Python Code (LRU Cache)** | ~59.0 t/s | 160.5 t/s | **204.0 t/s** | **3.46×** *(12.0 ms verify)* |
+| **256-tok Code Refactor / Edit** | ~81.0 t/s | 213.0 t/s | **228–238 t/s** | **2.82–2.94×** *(100% exact)* |
 | **Long Context Decode (21.4K–44.6K ctx)** | ~70.0 t/s *(40K)* | — | **154.8 t/s** *(21.4K)* / **145.0 t/s** *(44.6K)* | **2.07–2.21×** |
+| **2-Way Simultaneous Joint Decode (`-np 2 -c 49152`)** | — | — | **232.3 t/s agg** *(143–145/slot)* | Joint MTP graph & eager |
 | **4-Way Concurrent (`-np 4 -c 32768`)** | — | — | **188–219 t/s / slot** | Live 2 MiB VMM reclaim |
 | **Evicted 3.7K Conv TTFT (`--fnfl-pc-evict-only`)** | — | — | **201.3 ms** *(29.2 ms RAM adopt)* | **9.8×** vs cold *(100% exact)* |
 | **CPU Vision (`--mmproj mmproj-BF16.gguf`)** | — | — | **0 GiB VRAM** *(~1.1 GiB host RAM)* | `148.7 t/s` post-encode |
@@ -87,8 +88,9 @@ flowchart LR
   - Exact head-tile sizing `m_blocks = (NH + 7) / 8` for QSA prompt attention and draft attention (`qsa_attend` 1.62× faster).
   - Eliminated 12.4 KB/thread (`ep_down_kernel`) and 2.9 KB/thread (`ep_gate_up_kernel`) scratch spills down to **0 B spills**.
   - Cliff-safe `rocBLAS` Tensile HSH (`HIP_R_16F` output + `HIPBLAS_COMPUTE_32F`) fast paths for dense prefill (`pd_tc`, 2.5–2.7× faster) and HC (`hct_down`/`hct_up`, 1.96× faster) using exact power-of-2 `alpha` scaling to prevent FP16 range overflow, aliased small-row F32 staging, and OOM-safe fallback.
-- **RDNA2 decode & 2× GPU P2P optimizations:**
-  - Direct non-cooperative `hc_sub_kernel` launch (after per-device occupancy verification of 52 co-resident blocks on 80 CUs), eliminating ~20 µs/call of ROCm GWS cooperative dispatch overhead (`hc.sub` 1.48× faster: `4.54 → 3.07 ms` across 80 calls/step).
+- **RDNA2 decode, joint multi-user & 2× GPU P2P optimizations:**
+  - Direct non-cooperative `hc_sub_kernel` launch (`B ≥ 3` dynamic LDS union keeps `B = 1..6` under 32 KiB so all 52 blocks fit co-resident on 40 WGPs), eliminating ~20 µs/call of ROCm GWS cooperative dispatch overhead (`hc.sub` 1.48× faster: `4.54 → 3.07 ms` across 80 calls/step).
+  - Full RDNA2 simultaneous multi-slot joint decode (`-np 2 -c 49152` → `232.3 t/s` aggregate, graph & eager): uncached `hipDeviceMallocUncached` allocation for `joint_rings` (`fn/xchg/xchg.cu`), WGP-aware cooperative grid capping in `attend.cu`, and non-cooperative split `down_wide`/`up_wide` launch for `hc_sub_joint` when LDS exceeds 32 KiB (`bps = 1`).
   - 80-CU decode grid widening across dense, MoE experts, QSA, and output head (`#ifdef FNFL_HIP`, keeping 3-lane joint grids at 72).
   - Single-instruction `global_load_dwordx4/x2 glc slc dlc + s_waitcnt vmcnt(0)` polling and `global_store_dwordx2 glc slc dlc` writes in `fn/xchg/xchg.cuh`, cutting two-card P2P round latency from `42 µs` to `34 µs`.
 

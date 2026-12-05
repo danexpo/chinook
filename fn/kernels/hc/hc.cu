@@ -343,7 +343,11 @@ __device__ __forceinline__ void down_phase(const typename down_param<X, Q>::type
     // SP2: the fused launch at B = 5 takes act from the dynamic region (sub_dyn_bytes), which the up phase reuses:
     // both phases' static arrays would pass 48 KB. act's last read precedes the down phase's last barrier, and the up
     // phase writes its arrays only after its first barrier.
+#ifdef FNFL_HIP
+    constexpr bool dyn = FUSED && (B >= 3 || U);
+#else
     constexpr bool dyn = FUSED && (B > 4 || U);
+#endif
     __shared__ float4 act_st[dyn ? 1 : B][n_col][64];
     extern __shared__ float4 sub_dyn[];
     float4(*act)[n_col][64] = dyn ? reinterpret_cast<float4(*)[n_col][64]>(sub_dyn) : act_st;
@@ -1260,7 +1264,11 @@ template <int B> struct up_dyn {
 template <int B> constexpr int32_t sub_dyn_bytes() {
     constexpr int32_t act = static_cast<int32_t>(sizeof(float4)) * B * n_col * 64;
     constexpr int32_t up = static_cast<int32_t>(sizeof(up_dyn<B>));
+#ifdef FNFL_HIP
+    return B >= 3 ? (act > up ? act : up) : 0;
+#else
     return B > 4 ? (act > up ? act : up) : 0;
+#endif
 }
 static_assert(sub_dyn_bytes<max_rows>() <= 48 * 1024 && sizeof(up_dyn<max_rows>) <= 48 * 1024, "DF2: the B = 8 region fits 48 KB");
 
@@ -1285,7 +1293,11 @@ __device__ __forceinline__ void up_phase(const up2_args & a, const float * hres,
 
     // SP2: the fused launch at B = 5 takes these from the dynamic region, over the down phase's act (down_phase)
     static_assert(FUSED || !COMMON, "the common intermediate is the paired launch's");
+#ifdef FNFL_HIP
+    constexpr bool dyn = FUSED && (B >= 3 || COMMON);
+#else
     constexpr bool dyn = FUSED && (B > 4 || COMMON);
+#endif
     constexpr int32_t bs = dyn ? 1 : B; // the static arrays' rows
     __shared__ float4 lows_st[bs][n_oct][16];
     // feature innermost, stride 33: the dot product's stores (lanes s, b) and the finish's reads are conflict-free
@@ -2955,6 +2967,21 @@ template <int B, bool H> bool launch_sub(const sub_params & p, int32_t mode, cud
             hc_sub_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), sub_dyn_bytes<B>(), stream>>>(q, m);
             return cudaPeekAtLastError() == cudaSuccess;
         }
+        if ((q.u.hc_packed & 6) == 0) {
+            if ((m & 1) != 0) {
+                hc_sub_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), sub_dyn_bytes<B>(), stream>>>(q, 1);
+                if (cudaPeekAtLastError() != cudaSuccess) {
+                    return false;
+                }
+            }
+            if ((m & 2) != 0) {
+                hc_sub_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), sub_dyn_bytes<B>(), stream>>>(q, 2);
+                if (cudaPeekAtLastError() != cudaSuccess) {
+                    return false;
+                }
+            }
+            return true;
+        }
     }
 #endif
     void * args[] = {&q, &m};
@@ -3647,6 +3674,45 @@ bool launch_sub_joint_ur(int32_t mode, const sub_args * a, cudaStream_t stream) 
         }
         attr_done.fetch_or(bit);
     }
+#ifdef FNFL_HIP
+    // hc_sub_joint{,_q8}_kernel never calls grid.sync(). On RDNA2 (40 WGPs, 64 KiB LDS/block),
+    // wide_dyn_bytes<U, LR>() is 44-57 KiB (> 32 KiB), so only 1 block/WGP (40 < n_block=52) fits
+    // co-resident and fused mode=3 would deadlock waiting for unscheduled blocks' moments.
+    // When all 52 blocks fit co-resident, launch directly; otherwise (peer route) split mode=3 into
+    // two non-cooperative launches: down_wide (mode=1, sends only) then up_wide (mode=2, polls only).
+    static std::atomic<uint32_t> direct_known{0u};
+    static std::atomic<uint32_t> direct_ok{0u};
+    if ((direct_known.load(std::memory_order_acquire) & bit) == 0u) {
+        int n_cu = 0, bps = 0;
+        if (cudaDeviceGetAttribute(&n_cu, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, kern, n_thread_up, wide_dyn_bytes<U, LR>()) ==
+                cudaSuccess &&
+            bps * n_cu >= n_block) {
+            direct_ok.fetch_or(bit, std::memory_order_relaxed);
+        }
+        direct_known.fetch_or(bit, std::memory_order_release);
+    }
+    const auto launch_direct = [&](int32_t sub_mode, size_t smem) -> bool {
+        if constexpr (Q) {
+            hc_sub_joint_q8_kernel<U, LR><<<dim3(n_block), dim3(n_thread_up), smem, stream>>>(q, sub_mode);
+        } else {
+            hc_sub_joint_kernel<U, LR, H><<<dim3(n_block), dim3(n_thread_up), smem, stream>>>(q, sub_mode);
+        }
+        return cudaPeekAtLastError() == cudaSuccess;
+    };
+    if ((direct_ok.load(std::memory_order_acquire) & bit) != 0u) {
+        return launch_direct(m, wide_dyn_bytes<U, LR>());
+    }
+    if (!host) {
+        if ((m & 1) != 0 && !launch_direct(1, sizeof(wide_down<U>))) {
+            return false;
+        }
+        if ((m & 2) != 0 && !launch_direct(2, sizeof(wide_up<U, LR>))) {
+            return false;
+        }
+        return true;
+    }
+#endif
     return cudaLaunchCooperativeKernel(kern, dim3(n_block), dim3(n_thread_up), args, wide_dyn_bytes<U, LR>(), stream) ==
            cudaSuccess;
 }
