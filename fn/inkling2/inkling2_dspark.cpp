@@ -471,6 +471,12 @@ bool parse(const std::string & path, int32_t n_embd, int32_t n_vocab_out, int32_
         err = "dspark: " + std::to_string(in.n_layer) + " layers (1.." + std::to_string(k_dspark_max_layer) + ")";
         return false;
     }
+    for (int32_t l = 0; l < in.n_layer; ++l) {
+        if (in.is_swa[static_cast<size_t>(l)] && in.n_swa <= 0) {
+            err = "dspark: sliding-window layer " + std::to_string(l) + " requires n_swa > 0";
+            return false;
+        }
+    }
     if (hd != 128 || H <= 0 || KV <= 0 || H % KV != 0 || H * hd <= 0 || C % 32 != 0 || F % 32 != 0) {
         err = "dspark: unsupported attention shape (head_dim " + std::to_string(hd) + ", heads " + std::to_string(H) +
               "/" + std::to_string(KV) + ")";

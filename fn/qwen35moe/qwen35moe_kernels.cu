@@ -157,6 +157,9 @@ __device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t * q, uint8
 
 __device__ __forceinline__ void p2p_wait_ge(const uint32_t * f, uint32_t target) {
     while (static_cast<int32_t>(p2p_load_u32(f) - target) < 0) {}
+#ifndef FNFL_HIP
+    __threadfence_system();
+#endif
 }
 
 __global__ void p2p_allgather_embed_kernel(p2p_card p2p, int32_t card_idx, const float * local_half,
@@ -2277,18 +2280,18 @@ void launch_moe_mm_f(const qexp & w, const int32_t * tiles, const int32_t * tile
         if (moe_q_ok<F>(w.cols, nb)) {
             const dim3 grid(static_cast<uint32_t>((w.rows + 7) / 8), static_cast<uint32_t>(max_tiles));
             switch (nb) {
-                case 1: moe_q_kernel<F, 1, MODE, XSLOT><<<grid, 128, 0, st>>>(w, tiles, tiles_n, xq, out, out_ld); break;
-                case 2: moe_q_kernel<F, 2, MODE, XSLOT><<<grid, 128, 0, st>>>(w, tiles, tiles_n, xq, out, out_ld); break;
-                case 4: moe_q_kernel<F, 4, MODE, XSLOT><<<grid, 128, 0, st>>>(w, tiles, tiles_n, xq, out, out_ld); break;
+                case 1: moe_q_kernel<F, 1, MODE, XSLOT><<<grid, 128, 0, st>>>(w, tiles, tiles_n, xq, out, out_ld); return;
+                case 2: moe_q_kernel<F, 2, MODE, XSLOT><<<grid, 128, 0, st>>>(w, tiles, tiles_n, xq, out, out_ld); return;
+                case 4: moe_q_kernel<F, 4, MODE, XSLOT><<<grid, 128, 0, st>>>(w, tiles, tiles_n, xq, out, out_ld); return;
                 default:
                     // only Q8_0 / IQ take the coalesced kernel for prefill tiles (moe_q_ok), so no dead K-quant
-                    // 8-token instantiations
+                    // 8-token instantiations; unexpected nb falls through to moe_mm_kernel below
                     if constexpr (F == qfmt::q8_0 || is_iq_quarter_fmt<F>()) {
                         moe_q_kernel<F, k_moe_nb, MODE, XSLOT><<<grid, 128, 0, st>>>(w, tiles, tiles_n, xq, out, out_ld);
+                        return;
                     }
                     break;
             }
-            return;
         }
     }
     const int32_t L   = gen_lanes(w.cols);

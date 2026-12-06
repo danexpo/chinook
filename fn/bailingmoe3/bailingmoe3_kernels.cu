@@ -1197,6 +1197,9 @@ __global__ __launch_bounds__(k_red_threads) void fused_reduce_kernel(p2p_card p2
             p2p_store_u32(p2p.flag_loc + blk * k_flag_stride, seq);
             while (static_cast<int32_t>(p2p_load_u32(p2p.flag_rem + blk * k_flag_stride) - seq) < 0) {
             }
+#ifndef FNFL_HIP
+            __threadfence_system();
+#endif
         }
         __syncthreads();
     }

@@ -522,9 +522,10 @@ struct load_options {
     int32_t cpu_experts  = 0;     // 0: off (default: GPU-mapped host experts + graphs), 1: on, -1: auto (on when experts overflow)
                                   // experts are placed whole (device or host) so the CPU path can run it
     // the LRU device cache of host experts (FNFL_INK_EXP_CACHE_MIB), MiB a card taken from the expert budget when the
-    // experts overflow the cards (experts_host: an explicit size only); -1: auto (k_exp_cache_auto_mib, at most half
-    // the expert budget), 0: off. Never used with the CPU host-expert path or when every expert fits on the cards.
-    int32_t exp_cache_mib = -1;
+    // experts overflow the cards (experts_host: an explicit size only); 0: off (default: keeps decode graphs on),
+    // -1: auto (k_exp_cache_auto_mib, at most half the expert budget). Never used with the CPU host-expert path or when
+    // every expert fits on the cards.
+    int32_t exp_cache_mib = 0;
 };
 
 constexpr int32_t k_exp_cache_auto_mib = 2048;

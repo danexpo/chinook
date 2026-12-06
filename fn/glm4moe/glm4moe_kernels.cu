@@ -376,6 +376,9 @@ __device__ __forceinline__ void wait_flag(const uint32_t * f, uint32_t target) {
     while (static_cast<int32_t>(p2p_load_u32(f) - target) < 0) {
         fnfl_nanosleep(32);
     }
+#ifndef FNFL_HIP
+    __threadfence_system();
+#endif
 }
 
 // ---- One element of a row (embedding lookup) ----

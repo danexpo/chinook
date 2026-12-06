@@ -1164,6 +1164,9 @@ struct engine::impl {
     void free_dspark() {
         if (!cards.empty()) {
             (void) cudaSetDevice(cards[0].device);
+            if (cards[0].stream != nullptr) {
+                (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cards[0].stream));
+            }
         }
         for (int32_t i = 0; i < k_dspark_max_taps; ++i) {
             if (d_taps[i] != nullptr) {

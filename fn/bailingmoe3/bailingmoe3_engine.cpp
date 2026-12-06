@@ -1557,10 +1557,13 @@ fnfl_status engine::state_load(int32_t slot, const void * src, int64_t bytes, co
     const size_t rows = static_cast<size_t>(h.pos) * k_mla_row * 2;
     size_t       off  = sizeof(h);
     bool         ok   = true;
+    for (const card_ctx & cc : p.cards) {
+        (void) cudaSetDevice(cc.device);
+        (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cc.stream));
+    }
     for (size_t i = 0; i < static_cast<size_t>(h.n_mla) && ok; ++i) {
         for (const card_ctx & cc : p.cards) {
             (void) cudaSetDevice(cc.device);
-            (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cc.stream));
             ok = ok && cudaMemcpy(cc.mla_cache[i], in + off, rows, cudaMemcpyHostToDevice) == cudaSuccess;
         }
         off += rows;
