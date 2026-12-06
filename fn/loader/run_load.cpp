@@ -164,8 +164,9 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
         err = "reserve: " + std::to_string(n_slots) + " slots (1 .. " + std::to_string(max_slots) + ")";
         return false;
     }
-    if (sp_in.kv_q8 && (m.single || m.kv_host)) {
-        err = "reserve: the 8-bit KV (KV8) is resident TP on two devices only";
+    // KV8-1: one device with the experts resident (SR1) is resident TP too; the expert cache and the host KV keep BF16
+    if (sp_in.kv_q8 && (m.kv_host || m.expert_cache)) {
+        err = "reserve: the 8-bit KV (KV8) is resident TP only (two devices, or one with the experts resident)";
         return false;
     }
     model::state_params sp = sp_in;

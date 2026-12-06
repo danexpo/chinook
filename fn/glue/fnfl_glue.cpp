@@ -287,9 +287,11 @@ bool fnfl_kv_format(const fnfl_config & c, fnfl_kv_choice & out, std::string & e
         err = "--fnfl-kv-format is bf16 or q8, not '" + f + "'";
         return false;
     }
-    // the configurations without q8 (one card and the expert-cached ones), named as given
+    // the configurations without q8 (the expert-cached ones and the host KV), named as given. KV8-1: one card with the
+    // experts resident (SR1) is resident TP on one device and takes q8 like two cards, its default too
     std::string other;
-    for (const auto & [on, name] : {std::pair<bool, const char *>{c.single_card >= 0, "--fnfl-single-card"},
+    for (const auto & [on, name] : {std::pair<bool, const char *>{c.single_card >= 0 && c.single_resident != 1,
+                                                                  "--fnfl-single-card (expert cache)"},
                                     {c.cached_tp, "--fnfl-cached-tp"},
                                     {c.kv_host, "--fnfl-kv-host"}}) {
         if (on) {
@@ -297,8 +299,8 @@ bool fnfl_kv_format(const fnfl_config & c, fnfl_kv_choice & out, std::string & e
         }
     }
     if (f == "q8" && !other.empty()) {
-        err = "--fnfl-kv-format q8 serves resident TP on two cards (Config A) only: not with --fnfl-single-card, "
-              "--fnfl-cached-tp or --fnfl-kv-host";
+        err = "--fnfl-kv-format q8 serves resident TP (two cards, or one with --fnfl-single-resident on): not with "
+              "the expert cache (--fnfl-single-card without --fnfl-single-resident, --fnfl-cached-tp) or --fnfl-kv-host";
         return false;
     }
     out.q8 = f == "q8" || (f.empty() && other.empty());
@@ -485,6 +487,36 @@ int64_t sr1_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g
     return bytes + n_ctx * cell + sr1_work_bytes;
 }
 
+// ADM2: the host bytes the expert cache holds for the core engine (fn/runtime/cache_residency.cpp): the pinned
+// backing of every routed expert in the cache's formats (a down the CPU products do not take is held Q8_0, 34 bytes
+// a 32 values) and the native views' file pages, held resident for the CPU experts. -1 (err set) when a GGUF cannot
+// be read
+int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t & native, std::string & err) {
+    backing = native = 0;
+    std::vector<std::string> shards;
+    if (!fnfl_gguf_shard_paths(p.model_path, shards, err)) {
+        return -1;
+    }
+    for (const std::string & path : shards) {
+        fnfl_gguf_dir dir;
+        if (!fnfl_gguf_read_dir(path, dir, err)) {
+            return -1;
+        }
+        for (const fnfl_gguf_tensor & t : dir.tensors) {
+            if (t.name.rfind("blk.", 0) != 0 || t.name.find("_exps.") == std::string::npos) {
+                continue;
+            }
+            native += int64_t(t.bytes);
+            const bool down = t.name.find("ffn_down_exps") != std::string::npos;
+            const bool cpu_down = t.type_name == "q8_0" || t.type_name == "q5_1" || t.type_name == "iq4_nl" ||
+                                  t.type_name == "q2_0";
+            const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
+            backing += down && !cpu_down ? n / 32 * 34 : int64_t(t.bytes);
+        }
+    }
+    return backing + native;
+}
+
 // the plan's adjustments on a copy of the launch parameters; false (err set) only when the GGUF cannot be read
 bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     namespace fs = std::filesystem;
@@ -545,7 +577,9 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     // + the KV and state at the context + the engine's workspace, against the card's total less a margin
     std::string sr1_txt = "n/a";
     if (core && c.single_card >= 0) {
-        const int64_t est = sr1_device_estimate(p, g, /*kv_q8=*/false, err);
+        // the KV resident would run (KV8-1: q8 unless bf16 is named; the host KV is never resident)
+        const bool    q8  = c.kv_format == "q8" || (c.kv_format.empty() && !c.kv_host);
+        const int64_t est = sr1_device_estimate(p, g, q8, err);
         if (est < 0) {
             return false;
         }
@@ -682,6 +716,15 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     if (!c.dflash2_path.empty()) {
         add_need(need_dflash2, "--fnfl-dflash2 selector");
     }
+    // ADM2: the expert cache's pinned backing and held native pages (the core engine's single card and cached TP)
+    if (core && ((c.single_card >= 0 && c.single_resident != 1) || c.cached_tp)) {
+        int64_t backing = 0, native = 0;
+        if (cache_host_bytes(p, backing, native, err) < 0) {
+            return false;
+        }
+        add_need((backing + (1 << 20) - 1) >> 20, "expert cache backing (pinned)");
+        add_need((native + (1 << 20) - 1) >> 20, "expert native pages (held)");
+    }
     {
         std::string amsg;
         if (!adm::check_host_budget_with(host_avail, host_need, host_what.c_str(), amsg)) {
@@ -806,8 +849,8 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         }
     }
     // Bundled MTP (e.g., Qwen4 UD-Q4_K_XL) carries blk.40.* in the main shards; if absent, open_model refuses missing draft tensors.
-    // KV8: the 8-bit KV, resident TP on two cards only (Config A), and its default there (Amendment 1); one card and
-    // the expert-cached configurations keep BF16
+    // KV8: the 8-bit KV on resident TP (Config A, and KV8-1: one card with the experts resident), and its default
+    // there (Amendment 1); the expert-cached configurations and the host KV keep BF16
     fnfl_kv_choice kvc;
     if (!fnfl_kv_format(params.config, kvc, err)) {
         return nullptr;
