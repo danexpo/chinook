@@ -1089,10 +1089,12 @@ __global__ __launch_bounds__(k_red_threads) void fused_reduce_kernel(p2p_card p2
                 if (use_p2p && seg == 0) {
                     peer_row_load<k_red_v4, 1, 1>(peer_send + b * slot_rows, D, tid, pv0, pv1);
                 }
-            } else {
+            } else if constexpr (k_nseg == 2) {
+                if (use_p2p) {
 #pragma unroll
-                for (int j = 0; j < k_red_v4; ++j) {
-                    pv0[j] = pv1[j]; // the next segment's peer values (register moves: constant indices only)
+                    for (int j = 0; j < k_red_v4; ++j) {
+                        pv0[j] = pv1[j]; // the next segment's peer values (register moves: constant indices only)
+                    }
                 }
             }
         }

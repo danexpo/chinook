@@ -2118,6 +2118,9 @@ fnfl_status engine::state_adopt(int32_t slot, const void * src, int64_t bytes, c
     p.bootstrap = false;
     p.budget    = 0;
     p.gen_count = 0;
+    p.hpick.reset();
+    p.adapt_df2.reset();
+    p.adapt_mtp.reset();
     return FNFL_OK;
 }
 

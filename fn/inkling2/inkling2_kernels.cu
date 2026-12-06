@@ -1207,7 +1207,6 @@ __device__ __forceinline__ void gq_quarter(const uint8_t * wr, int32_t sb, int32
     int32_t        q0, q1;
     float          dw, mw;
     dec8_i8<F>(wr, sb, t, q0, q1, dw, mw);
-    const float mq = -0.25f * mw; // a quarter of the sub-block's min term (x's d * sum(q) is the whole block's)
 #pragma unroll
     for (int b = 0; b < NB; ++b) {
         if (b >= n) {
@@ -1218,9 +1217,11 @@ __device__ __forceinline__ void gq_quarter(const uint8_t * wr, int32_t sb, int32
         const int32_t   x0  = static_cast<int32_t>(ld32a4(xb + 4 + 8 * t));
         const int32_t   x1  = static_cast<int32_t>(ld32a4(xb + 8 + 8 * t));
         const int32_t   dot = __dp4a(q1, x1, __dp4a(q0, x0, 0));
-        float           s   = (dw * half_to_f32(static_cast<uint16_t>(ds & 0xffffu))) * static_cast<float>(dot);
+        const float     dx  = half_to_f32(static_cast<uint16_t>(ds & 0xffffu));
+        float           s   = (dw * dx) * static_cast<float>(dot);
         if constexpr (has_min) {
-            s = fmaf(mq, half_to_f32(static_cast<uint16_t>(ds >> 16)), s);
+            const int32_t sq = __dp4a(x1, 0x01010101, __dp4a(x0, 0x01010101, 0));
+            s                = fmaf(-mw * dx, static_cast<float>(sq), s);
         }
         acc[b] += s;
     }

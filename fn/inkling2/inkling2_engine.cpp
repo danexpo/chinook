@@ -1636,7 +1636,7 @@ struct engine::impl {
         ma.y         = cc.moe_y;
         ma.sel_w     = cc.sel_w;
         ma.n_pairs   = T * top_k;
-        if (decode) {
+        if (decode || T <= k_max_b) {
             ma.q8 = q8_of(cc);
         }
         kern::moe_experts(ma, decode ? nb_for(dec_tb) : k_moe_tb, cc.grids, st);
@@ -2613,9 +2613,10 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     p.build_schedule();
     p.pool.init(n_cards, devices);
 
-    // the dp4a decode / verify GEMVs' Q8_1 activation scratch, a card (FNFL_INK_DP4A=0: none, the exact F32 GEMVs);
-    // fixed device memory before any graph capture, overwritten only on the card's stream
+    // the dp4a decode / verify GEMVs' Q8_1 activation scratch, all-or-nothing across cards so TP=2 cards never diverge
+    // on router logits (FNFL_INK_DP4A=0: none, exact F32 GEMVs); fixed device memory before graph capture
     if (env_switch("FNFL_INK_DP4A") != 0) {
+        bool all_ok = true;
         for (auto & cc : p.cards) {
             const int64_t bytes = q8_scratch_bytes(p.hp, cc);
             void *        q     = nullptr;
@@ -2626,8 +2627,23 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
                 cc.xq8_bytes = bytes;
             } else {
                 (void) cudaGetLastError();
-                std::fprintf(stderr, "FNFL inkling2: card %d: no Q8_1 scratch (%lld bytes); F32 GEMVs\n", cc.card_idx,
-                             static_cast<long long>(bytes));
+                std::fprintf(stderr, "FNFL inkling2: card %d: no Q8_1 scratch (%lld bytes); disabling dp4a on all cards\n",
+                             cc.card_idx, static_cast<long long>(bytes));
+                all_ok = false;
+                break;
+            }
+        }
+        if (!all_ok) {
+            for (auto & cc : p.cards) {
+                if (cc.xq8 != nullptr) {
+                    (void) cudaSetDevice(cc.device);
+                    if (!cc.dev_allocs.empty() && cc.dev_allocs.back() == cc.xq8) {
+                        cc.dev_allocs.pop_back();
+                    }
+                    (void) cudaFree(cc.xq8);
+                    cc.xq8       = nullptr;
+                    cc.xq8_bytes = 0;
+                }
             }
         }
     }

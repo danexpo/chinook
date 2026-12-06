@@ -2175,10 +2175,14 @@ bool engine::impl::run_block_any(int32_t slot, int64_t pos, const float * anchor
     static const bool hip_graph_env = [] {
         const char * e = std::getenv("CHINOOK_DFLASH2_HIP_GRAPH");
         if (e == nullptr || *e == '\0') return true;
-        return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0 ||
-                 std::strcmp(e, "no") == 0);
+        std::string v(e);
+        for (char & ch : v) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        return !(v == "0" || v == "off" || v == "false" || v == "no");
     }();
-    const bool blas_free = B <= 8 && (D % 8) == 0 && (QD % 8) == 0 && (FFN % 8) == 0;
+    const bool q8_fit    = !I.cfg.q8_weights || (D <= I.k_max && QD <= I.k_max && FFN <= I.k_max);
+    const bool blas_free = B <= 8 && (D % 8) == 0 && (QD % 8) == 0 && (FFN % 8) == 0 && q8_fit;
     const bool can_graph = hip_graph_env && blas_free && own_bufs && !I.graph_off;
 #else
     const bool can_graph = own_bufs && !I.graph_off;
