@@ -435,15 +435,18 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     const int32_t n = m_->n_slots;
     // MU1: 2..4 slots on resident TP; MXMU1: two on one card with the expert cache and the host-backed KV
     const bool one_card = m_->single && m_->kv_host && c_.experts != nullptr;
+    // MS1: 2..4 slots on one device with the experts resident and the shared KV pool
+    const bool one_dev_pool = m_->single && !m_->kv_host && c_.experts == nullptr && m_->pool != nullptr;
     // TTTS1: a split stage serves up to 8 slots (resident TP on its window); one box up to 4
     const int32_t max_n    = c_.stage != 0 ? max_split_slots : 4;
     if (c_.stage != 0 && (int32_t(c_.stage_buf.size()) < n || c_.experts != nullptr || m_->single || m_->kv_host)) {
         return fail(err, "engine: a split stage needs every slot's boundary buffers, resident TP, no expert cache");
     }
-    if (n < 1 || n > max_n || (n > 1 && !one_card && (c_.experts != nullptr || m_->single || m_->kv_host)) ||
+    if (n < 1 || n > max_n ||
+        (n > 1 && !one_card && !one_dev_pool && (c_.experts != nullptr || m_->single || m_->kv_host)) ||
         (one_card && n > 2)) {
         return fail(err, "engine: " + std::to_string(n) +
-                             " slots (1 .. 4 on resident TP, MU1; 1 .. 2 on one card with the host-backed KV, MXMU1)");
+                             " slots (1 .. 4 on resident TP, MU1 and MS1; 1 .. 2 on one card with the host-backed KV, MXMU1)");
     }
     target_options o;
     o.model_path = c_.model_path;
@@ -571,7 +574,8 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     const model::reserved_class * vwork = m_->state_class("vision work (VIS1)");
     const model::reserved_class * arena = m_->state_class("other-reader arena (MU1)");
     const bool lent = vwork != nullptr && arena != nullptr && vwork->buf[0].data() == arena->buf[0].data();
-    if (n > 1 && m_->pool != nullptr && !lent && !pf_->init_lane(*t0, err)) {  // MXMU1: one card has no lane
+    // MXMU1 and MS1: one card has no lane
+    if (n > 1 && m_->pool != nullptr && !m_->single && !lent && !pf_->init_lane(*t0, err)) {
         return false;
     }
     if (!c_.mmproj.empty() || c_.test_image_rows || c_.image_planes) {
