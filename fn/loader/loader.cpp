@@ -1,5 +1,6 @@
 #include "fn/loader/loader.h"
 
+#include "fn/borrowed/ggml/bridge.h"
 #include "fn/borrowed/gguf_tensors.h"
 #include "fn/kernels/experts/experts.h"
 #include "fn/model/shapes.h"
@@ -15,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -196,6 +198,13 @@ int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t
             const int64_t nb = len / 144;
             fn::quant::widen_q4_k_q5_k(src, nb, dst);
             return nb * 176;
+        }
+        case model::src_conv::q8_0_q5_k: {
+            // HR3 (PR E): 8 Q8_0 blocks (272 bytes) a 256-value Q5_K super-block (176), ggml's reference quantizer
+            if (len % 272 != 0) {
+                return -1;
+            }
+            return fng_q8_0_to_q5_k(src, len / 34 * 32, dst);
         }
         case model::src_conv::f32_bf16:
             if (len % 4 != 0) {
@@ -897,19 +906,39 @@ bool draft_expert_tensor(const std::string & name) {
            name == pre + "ffn_down_exps.weight";
 }
 
+// HR3 (PR E): FNFL_DRAFT_EXPERTS_Q5K=1, read once
+static bool draft_q5k() {
+    static const bool on = [] {
+        const char * v = std::getenv("FNFL_DRAFT_EXPERTS_Q5K");
+        return v != nullptr && std::string(v) == "1";
+    }();
+    return on;
+}
+
 // ME7: a draft routed expert tensor's entry for this load. Q8_0: placement.h's, unchanged. Q2_0 (the opt-in Q2 draft:
 // work/ME7's splice): GGUF's Q2_0 geometry, and each card's packed bytes (512 experts of the card's half: gate and up
 // each half of gate_up_bytes, down down_bytes), with the cards' totals moved by the difference. Any other format is
 // refused by name.
 bool resolve_draft_expert(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std::string & err) {
     model::tensor_place & tp = m.place[size_t(t)];
-    if (strcasecmp(g.type_name.c_str(), "Q8_0") == 0) {
+    const bool q8_file = strcasecmp(g.type_name.c_str(), "Q8_0") == 0;
+    // HR3 (PR E, headroom lever, off by default): FNFL_DRAFT_EXPERTS_Q5K=1 holds the draft file's Q8_0 routed gate, up
+    // and down as Q5_K, requantized per expert at fill (convert_run q8_0_q5_k; lossy, proposals only: verify keeps
+    // the outputs)
+    const bool hr3 = q8_file && draft_q5k() && tp.ne[0] % 256 == 0;
+    if (q8_file && !hr3) {
         return true;
     }
     experts::fmt f{};
     const char * res_name = nullptr;
     int32_t blk_elems = 0, blk_bytes = 0;
-    if (strcasecmp(g.type_name.c_str(), "Q2_0") == 0) {
+    if (hr3) {
+        f = experts::fmt::q5_k;
+        res_name = "Q5_K";
+        blk_elems = 256;
+        blk_bytes = 176;
+        m.sources[size_t(t)].conv = model::src_conv::q8_0_q5_k;
+    } else if (strcasecmp(g.type_name.c_str(), "Q2_0") == 0) {
         f = experts::fmt::q2_0;
         res_name = "Q2_0";
         blk_elems = 64;
@@ -931,7 +960,7 @@ bool resolve_draft_expert(model::model & m, int32_t t, const fnfl_gguf_tensor & 
     tp.format = res_name;
     tp.block_elems = blk_elems;
     tp.block_bytes = blk_bytes;
-    tp.stored_bytes = tp.ne[0] / blk_elems * blk_bytes * tp.ne[1] * tp.ne[2];
+    tp.stored_bytes = hr3 ? (int64_t) g.bytes : tp.ne[0] / blk_elems * blk_bytes * tp.ne[1] * tp.ne[2];
     for (int32_t card = 0; card < 2; ++card) {
         const int64_t bytes = tp.ne[2] * per;
         m.placed_card_bytes[card] += bytes - tp.card[card].bytes;
@@ -963,6 +992,7 @@ const char * format_name(const std::string & g) {
 // BF16 in the GGUF layout (PLE key and value) is held as F32 rows. The HC layouts take Q8_0 or BF16 (an HC inject F32
 // as BF16), EX1's its formats; the host table no change. Each card's bytes follow from the ranges and the resident
 // format (EX1: 512 packed experts), the cards' totals moved by the difference.
+
 bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std::string & err) {
     model::tensor_place &  tp  = m.place[size_t(t)];
     model::tensor_source & src = m.sources[size_t(t)];
@@ -970,7 +1000,11 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
     src.src_bb                 = g.block_bytes;
     src.conv                   = model::src_conv::none;
     const char * gf            = format_name(g.type_name);
-    if (gf != nullptr && std::strcmp(gf, tp.format) == 0) {
+    // HR3: a draft Q8_0 routed expert tensor placed Q8_0 goes on to the EX1 case (held Q5_K) when the lever is on
+    const bool hr3 = gf != nullptr && draft_q5k() && std::strcmp(gf, "Q8_0") == 0 &&
+                     (tp.lay == layout::ex1_gate || tp.lay == layout::ex1_up || tp.lay == layout::ex1_down) &&
+                     g.name.rfind("blk." + std::to_string(fn::n_layer) + ".", 0) == 0;
+    if (gf != nullptr && std::strcmp(gf, tp.format) == 0 && !hr3) {
         return true;
     }
     const auto refuse = [&](const char * why) {
@@ -1158,6 +1192,12 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                     // GSQ-RCO's in-file MTP draft is Q4_K throughout: its Q4_K routed down is held Q8_0 (above), so
                     // its gate/up are too (the draft's routed experts are one format: Q8_0, Q2_0 or Q5_K)
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
+                    break;
+                }
+                if (is_draft && q8 && draft_q5k() && tp.ne[0] % 256 == 0) {
+                    // HR3 (PR E, headroom lever, off by default): the draft's Q8_0 routed gate, up and down held Q5_K
+                    // (the UD-Q4_K_XL draft codec), requantized at fill (lossy: proposals only; verify keeps outputs)
+                    res = "Q5_K", rblk = 256, rbb = 176, src.conv = model::src_conv::q8_0_q5_k;
                     break;
                 }
                 experts::fmt f{};

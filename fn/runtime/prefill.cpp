@@ -266,7 +266,8 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
             }
             // the staging part is pf_chunk_rows x 2,560 F32, 256-byte aligned (state.cpp)
             dev_[s][c] = reinterpret_cast<float *>(st->part_ptr(s, c));
-            if (dev_[s][c] == nullptr || st->plan.parts[s].bytes[c] < int64_t(pf_chunk_rows) * E * 4) {
+            if (dev_[s][c] == nullptr ||
+                st->plan.parts[s].bytes[c] < int64_t(model::one_card_prompt_rows(m.single)) * E * 4) {  // HR1
                 return fail(err, "prefill: staging slot " + std::to_string(s) + " is not reserved");
             }
         }
@@ -310,6 +311,13 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
     const model::expert_service * x = t.card(0).c.ex_service;
     if (x != nullptr && x->helper_cpus() != nullptr) {
         helper_cpus_ = *x->helper_cpus();
+    }
+    // HR1 (PR E): one device's chunk (FNFL_SINGLE_CHUNK), the arena carved for it
+    const int32_t rows = model::one_card_prompt_rows(m.single);
+    if (rows != pf_chunk_rows) {
+        chunk_rows_ = rows;
+        fprintf(stderr, "FNFL HR1: one-card prompt chunk %d rows (FNFL_SINGLE_CHUNK)\n", rows);
+        return pp_->init(m, pc, dc, err, "prefill arena (PB1)", rows, rows / 2);
     }
     return pp_->init(m, pc, dc, err);
 }

@@ -501,3 +501,28 @@ const char * fng_version(void) {
 #endif
 static_assert(FNG_GGML_GELU_OP == GGML_UNARY_OP_GELU || FNG_GGML_GELU_OP == GGML_UNARY_OP_GELU_QUICK ||
               FNG_GGML_GELU_OP == GGML_UNARY_OP_GELU_ERF, "not a gelu op");
+
+// HR3 (PR E): Q8_0 -> F32 (ggml's dequantize_row_q8_0: d F16 then 32 int8) -> Q5_K (ggml_quantize_chunk)
+extern "C" int64_t fng_q8_0_to_q5_k(const uint8_t * src, int64_t n_values, uint8_t * dst) {
+    if (src == nullptr || dst == nullptr || n_values <= 0 || n_values % 256 != 0) {
+        return -1;
+    }
+    static_assert(sizeof(ggml_fp16_t) == 2, "Q8_0's scale is F16");
+    float buf[256];
+    for (int64_t sb = 0; sb < n_values / 256; ++sb) {
+        for (int32_t b = 0; b < 8; ++b) {
+            const uint8_t * blk = src + (sb * 8 + b) * 34;
+            ggml_fp16_t h;
+            std::memcpy(&h, blk, 2);
+            const float d = ggml_fp16_to_fp32(h);
+            for (int32_t i = 0; i < 32; ++i) {
+                buf[b * 32 + i] = d * float(static_cast<int8_t>(blk[2 + i]));
+            }
+        }
+        const size_t w = ggml_quantize_chunk(GGML_TYPE_Q5_K, buf, dst + sb * 176, 0, 1, 256, nullptr);
+        if (w != 176) {
+            return -1;
+        }
+    }
+    return n_values / 256 * 176;
+}

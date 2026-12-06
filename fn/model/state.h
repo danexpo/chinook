@@ -12,6 +12,7 @@
 #include "fn/model/shapes.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -40,8 +41,15 @@ constexpr int32_t prefill_stage_rows = 2048;
 constexpr int32_t prefill_stage_rows = 8192;
 #endif
 // BG3: a slot's checkpoints (FC-ST1): every multiple of 8,192 within its context and one prompt-end checkpoint
+// HR4 (PR E, host-RAM measurement lever, off by default): FNFL_CKPT_PER_SLOT=N (1 .. the default) caps the book; a
+// full book replaces the slot's oldest entry (checkpoint_book), so fewer entries trade prefix reuse for pinned RAM
 inline int32_t prefill_checkpoints_per_slot(int32_t n_cells) {
-    return (n_cells > 0 ? n_cells / 8192 : 0) + 1;
+    const int32_t full = (n_cells > 0 ? n_cells / 8192 : 0) + 1;
+    static const int32_t cap = [] {
+        const char * v = std::getenv("FNFL_CKPT_PER_SLOT");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    return cap >= 1 && cap < full ? cap : full;
 }
 
 // TTTS1: the layers and extras one box holds (the split's stage). The whole model by default. The split's front holds
