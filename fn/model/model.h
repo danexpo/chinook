@@ -134,6 +134,7 @@ struct reserved_class {
 // GSQ-RCO (ISTA-DASLab Qwen4-35B-A3B-GSQ-RCO): iq1_s_q8_0 and iq1_m_q8_0 (routed gate/up and down: no IQ1 codec),
 // iq2_xxs_q8_0 .. iq3_s_q8_0 (routed down: no IQ down codec), each 256-value block decoded (fn/quant/decode) and
 // requantized to 8 Q8_0 blocks; bf16_q8_0 also takes a BF16 PLE host table (ngram-BF16.gguf)
+// q4_k_q5_k (exact): a Q4_K super-block as Q5_K, the same d, dmin, scales and low nibbles with zero fifth bits
 enum class src_conv : uint8_t {
     none,
     f32_bf16,
@@ -156,6 +157,7 @@ enum class src_conv : uint8_t {
     iq2_s_q8_0,
     iq3_xxs_q8_0,
     iq3_s_q8_0,
+    q4_k_q5_k,  // ggml-org Q4_K_M's Q4_K routed down for EX1 (no Q4_K down codec): exact, Q5_K with zero fifth bits
 };
 
 // Where one tensor's bytes come from: its file mapping and data offset (set by the loader at open).

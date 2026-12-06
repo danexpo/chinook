@@ -105,13 +105,13 @@ bool read_ple_params(const std::string & first_shard, ple_params & p, std::strin
                     wf = fn::quant::wfmt::iq4_nl;
                     rb = ple_head_dim / 32 * 18;
                 } else if (t.type_name == "q5_0" || t.type_name == "q5_1") {
-                    // ggml-org Q4_K_M / Q5_K_M: the loader holds the table as Q8_0 rows in host memory
-                    // (fn/loader open_model, model::ple_owned), so the gathers read Q8_0
-                    wf = fn::quant::wfmt::q8_0;
-                    rb = ple_head_dim / 32 * 34;
-                    file_rb = ple_head_dim / 32 * (t.type_name == "q5_0" ? 22 : 24);
+                    // ggml-org Q4_K_M (Q5_0) / Q5_K_M (Q5_1): read in place from the file mapping and decoded per
+                    // row like Q8_0 and IQ4_NL (no host copy: the table's pages stay file-backed and evictable)
+                    const bool q50 = t.type_name == "q5_0";
+                    wf = q50 ? fn::quant::wfmt::q5_0 : fn::quant::wfmt::q5_1;
+                    rb = ple_head_dim / 32 * (q50 ? 22 : 24);
                 } else if (t.type_name == "bf16") {
-                    // GSQ-RCO ngram-BF16.gguf: held as Q8_0 rows in the owned host table as Q5_0 / Q5_1 (above)
+                    // GSQ-RCO ngram-BF16.gguf: held as Q8_0 rows in the loader's owned host table (model::ple_owned)
                     wf = fn::quant::wfmt::q8_0;
                     rb = ple_head_dim / 32 * 34;
                     file_rb = ple_head_dim * 2;

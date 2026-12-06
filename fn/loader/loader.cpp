@@ -186,6 +186,17 @@ int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t
         case model::src_conv::none:
             std::memcpy(dst, src, size_t(len));
             return len;
+        case model::src_conv::q4_k_q5_k: {
+            // exact (ggml-common.h block_q4_K / block_q5_K, dequantize_row_q4_K / _q5_K): Q5_K is Q4_K's super-block
+            // (d, dmin, the 12 packed 6-bit scales and mins, then the 128 low-nibble bytes in the same order) with
+            // 32 bytes of fifth bits between them; every Q4_K code is below 16, so those bits are all zero
+            if (len % 144 != 0) {
+                return -1;
+            }
+            const int64_t nb = len / 144;
+            fn::quant::widen_q4_k_q5_k(src, nb, dst);
+            return nb * 176;
+        }
         case model::src_conv::f32_bf16:
             if (len % 4 != 0) {
                 return -1;
@@ -934,7 +945,7 @@ const char * format_name(const std::string & g) {
     static const char * const names[] = {
         "F32",    "F16",    "BF16",  "Q8_0",    "Q4_K",    "Q5_K",   "Q6_K",  "Q5_1",
         "IQ4_NL", "IQ4_XS", "IQ3_S", "IQ3_XXS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_0",
-        "Q5_0",  // ggml-org Q4_K_M's fallback for rows not a multiple of 256 (the PLE table), converted at load
+        "Q5_0",  // ggml-org Q4_K_M: the PLE table (read in place) and the PLE key / value (converted to Q8_0)
         "IQ1_S", "IQ1_M"  // GSQ-RCO's 1-bit routed experts, converted to Q8_0 at load (no IQ1 codec)
     };
     for (const char * n : names) {
@@ -1016,13 +1027,12 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
     switch (tp.lay) {
         case layout::host:
             if (q50 || q51) {
-                // ggml-org Q4_K_M (Q5_0) / Q5_K_M (Q5_1): held as Q8_0 in an owned host table, converted at open
-                // (open_model; Q5_0 exactly). fn/runtime/ple_host.cpp read_ple_params reads such a file's table as
-                // Q8_0 rows to match
-                res = "Q8_0", rblk = 32, rbb = 34;
-                src.conv = q50 ? model::src_conv::q5_0_q8_0 : model::src_conv::q5_1_q8_0;
+                // ggml-org Q4_K_M (Q5_0) / Q5_K_M (Q5_1): read in place from the mapping, as stored, and decoded
+                // per row on the host (fn/runtime/ple_host.cpp read_ple_params, fn::quant decode_q5_0 /
+                // decode_q5_1). Converting it to an owned Q8_0 table cost ~20 GiB of anonymous host memory for
+                // Qwen4-35B-A3B (swappable, and not counted by the host-RAM admission)
             } else if (bf16) {
-                // GSQ-RCO's ngram-BF16.gguf: held as Q8_0 in the owned host table as Q5_0 / Q5_1 (open_model);
+                // GSQ-RCO's ngram-BF16.gguf: held as Q8_0 in the owned host table (open_model own_host_table);
                 // read_ple_params reads such a file's table as Q8_0 rows to match
                 res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
             } else if (!q8 && !iq4nl) {
@@ -1120,6 +1130,14 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                     // IQ4_XS (Flash-Next Coder L47) and Q6_K (ggml-org Q6_K) routed gate/up: no gate/up codec, held
                     // Q8_0
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
+                    break;
+                }
+                if (tp.lay == layout::ex1_down && q4k && !m.expert_cache) {
+                    // ggml-org Q4_K_M's Q4_K routed down, resident (no expert cache): held Q5_K, an exact widening
+                    // (convert_run q4_k_q5_k) at 176/144 of the bytes, which the Q5_K down codec reads
+                    // (codec_down.cuh, experts_prompt_dn_q5_k.cu). The expert cache keeps Q8_0 below: its CPU products'
+                    // down takes Q2_0, IQ4_NL, Q5_1 or Q8_0
+                    res = "Q5_K", rblk = 256, rbb = 176, src.conv = model::src_conv::q4_k_q5_k;
                     break;
                 }
                 if (tp.lay == layout::ex1_down && (q4k || iq4xs) && placed_q8) {
