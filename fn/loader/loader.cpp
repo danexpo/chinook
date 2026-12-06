@@ -855,6 +855,9 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                 // ggml-org GGUFs store the PLE conv taps BF16: held F32 (exact), the TTTS2 F32-taps path reads them;
                 // left BF16 they were read as F16 bits (the kernels take F16 or F32 only)
                 res = "F32", rblk = 1, rbb = 4, src.conv = model::src_conv::bf16_f32;
+            } else if (std::strcmp(tp.format, "F16") == 0 && !f32) {
+                // the readers of an F16-placed tensor take F16 bits or (ple_conv32_of) F32 only: refuse, not misread
+                return refuse("an F16-placed tensor is read as F16 or F32");
             } else if (q8 && placed_bf16 && (ends_with(".ssm_alpha.weight") || ends_with(".ssm_beta.weight"))) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
             }  // TTTS3: Q8_0 placed BF16 (PLE key and value) stays Q8_0 as stored

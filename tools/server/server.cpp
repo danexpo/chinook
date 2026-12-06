@@ -492,6 +492,9 @@ int llama_server(common_params & params, int argc, char ** argv) {
         sigint_action.sa_flags = 0;
         sigaction(SIGINT, &sigint_action, NULL);
         sigaction(SIGTERM, &sigint_action, NULL);
+        // SIGHUP too: libucs (UCX, linked for the split link) installs a SIGHUP debug handler at load
+        // (UCX_DEBUG_SIGNO), so a closed terminal or `tmux kill-session` left the server running on the GPUs
+        sigaction(SIGHUP, &sigint_action, NULL);
 #elif defined (_WIN32)
         auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
             return (ctrl_type == CTRL_C_EVENT) ? (signal_handler(SIGINT), true) : false;
