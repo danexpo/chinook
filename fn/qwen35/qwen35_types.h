@@ -21,71 +21,151 @@ enum class qfmt : int32_t {
     q6_k    = 6,
     iq4_nl  = 7,
     iq4_xs  = 8,
+    // Formats decoded through the generic 32-value sub-block path (qwen35_kernels.cu gen::decode_sub32 and the
+    // host mirror in qwen35_host_embd.h): every GGUF type a Qwen3.5 / Qwen3.8 quant mix uses (llama-quant picks
+    // Q2_K / Q3_K / IQ2_XS / IQ3_S for some tensors of the IQ2 / IQ3 mixes; Ternary-Bonsai is Q2_0)
+    f16     = 9,
+    q5_0    = 10,
+    q2_0    = 11,
+    q4_1    = 12,
+    q5_1    = 13,
+    q2_k    = 14,
+    q3_k    = 15,
+    iq2_xxs = 16,
+    iq2_xs  = 17,
+    iq2_s   = 18,
+    iq3_xxs = 19,
+    iq3_s   = 20,
 };
 
 inline int32_t qfmt_block_elems(qfmt f) {
     switch (f) {
-        case qfmt::f32:    return 1;
-        case qfmt::bf16:   return 1;
-        case qfmt::q4_0:   return 32;
-        case qfmt::q8_0:   return 32;
-        case qfmt::iq4_nl: return 32;
-        case qfmt::q4_k:   return 256;
-        case qfmt::q5_k:   return 256;
-        case qfmt::q6_k:   return 256;
-        case qfmt::iq4_xs: return 256;
-        default:           return 0;
+        case qfmt::f32:     return 1;
+        case qfmt::bf16:    return 1;
+        case qfmt::f16:     return 1;
+        case qfmt::q4_0:    return 32;
+        case qfmt::q8_0:    return 32;
+        case qfmt::iq4_nl:  return 32;
+        case qfmt::q5_0:    return 32;
+        case qfmt::q4_1:    return 32;
+        case qfmt::q5_1:    return 32;
+        case qfmt::q2_0:    return 64;
+        case qfmt::q4_k:    return 256;
+        case qfmt::q5_k:    return 256;
+        case qfmt::q6_k:    return 256;
+        case qfmt::iq4_xs:  return 256;
+        case qfmt::q2_k:    return 256;
+        case qfmt::q3_k:    return 256;
+        case qfmt::iq2_xxs: return 256;
+        case qfmt::iq2_xs:  return 256;
+        case qfmt::iq2_s:   return 256;
+        case qfmt::iq3_xxs: return 256;
+        case qfmt::iq3_s:   return 256;
+        default:            return 0;
     }
 }
 
 inline int32_t qfmt_block_bytes(qfmt f) {
     switch (f) {
-        case qfmt::f32:    return 4;
-        case qfmt::bf16:   return 2;
-        case qfmt::q4_0:   return 18;
-        case qfmt::q8_0:   return 34;
-        case qfmt::iq4_nl: return 18;
-        case qfmt::q4_k:   return 144;
-        case qfmt::q5_k:   return 176;
-        case qfmt::q6_k:   return 210;
-        case qfmt::iq4_xs: return 136;
-        default:           return 0;
+        case qfmt::f32:     return 4;
+        case qfmt::bf16:    return 2;
+        case qfmt::f16:     return 2;
+        case qfmt::q4_0:    return 18;
+        case qfmt::q8_0:    return 34;
+        case qfmt::iq4_nl:  return 18;
+        case qfmt::q5_0:    return 22;
+        case qfmt::q4_1:    return 20;
+        case qfmt::q5_1:    return 24;
+        case qfmt::q2_0:    return 18;
+        case qfmt::q4_k:    return 144;
+        case qfmt::q5_k:    return 176;
+        case qfmt::q6_k:    return 210;
+        case qfmt::iq4_xs:  return 136;
+        case qfmt::q2_k:    return 84;
+        case qfmt::q3_k:    return 110;
+        case qfmt::iq2_xxs: return 66;
+        case qfmt::iq2_xs:  return 74;
+        case qfmt::iq2_s:   return 82;
+        case qfmt::iq3_xxs: return 98;
+        case qfmt::iq3_s:   return 110;
+        default:            return 0;
     }
 }
 
+// ggml_type_name() spellings (lower case, "_K" for the K-quants) plus the upper-case GGUF spellings
 inline qfmt qfmt_from_name(const std::string & s) {
-    if (s == "f32"    || s == "F32")    return qfmt::f32;
-    if (s == "bf16"   || s == "BF16")   return qfmt::bf16;
-    if (s == "q4_0"   || s == "Q4_0")   return qfmt::q4_0;
-    if (s == "q8_0"   || s == "Q8_0")   return qfmt::q8_0;
-    if (s == "q4_K"   || s == "q4_k" || s == "Q4_K") return qfmt::q4_k;
-    if (s == "q5_K"   || s == "q5_k" || s == "Q5_K") return qfmt::q5_k;
-    if (s == "q6_K"   || s == "q6_k" || s == "Q6_K") return qfmt::q6_k;
-    if (s == "iq4_nl" || s == "IQ4_NL") return qfmt::iq4_nl;
-    if (s == "iq4_xs" || s == "IQ4_XS") return qfmt::iq4_xs;
+    if (s == "f32"     || s == "F32")     return qfmt::f32;
+    if (s == "bf16"    || s == "BF16")    return qfmt::bf16;
+    if (s == "f16"     || s == "F16")     return qfmt::f16;
+    if (s == "q4_0"    || s == "Q4_0")    return qfmt::q4_0;
+    if (s == "q4_1"    || s == "Q4_1")    return qfmt::q4_1;
+    if (s == "q5_0"    || s == "Q5_0")    return qfmt::q5_0;
+    if (s == "q5_1"    || s == "Q5_1")    return qfmt::q5_1;
+    if (s == "q8_0"    || s == "Q8_0")    return qfmt::q8_0;
+    if (s == "q2_0"    || s == "Q2_0")    return qfmt::q2_0;
+    if (s == "q2_K"    || s == "q2_k" || s == "Q2_K") return qfmt::q2_k;
+    if (s == "q3_K"    || s == "q3_k" || s == "Q3_K") return qfmt::q3_k;
+    if (s == "q4_K"    || s == "q4_k" || s == "Q4_K") return qfmt::q4_k;
+    if (s == "q5_K"    || s == "q5_k" || s == "Q5_K") return qfmt::q5_k;
+    if (s == "q6_K"    || s == "q6_k" || s == "Q6_K") return qfmt::q6_k;
+    if (s == "iq4_nl"  || s == "IQ4_NL")  return qfmt::iq4_nl;
+    if (s == "iq4_xs"  || s == "IQ4_XS")  return qfmt::iq4_xs;
+    if (s == "iq2_xxs" || s == "IQ2_XXS") return qfmt::iq2_xxs;
+    if (s == "iq2_xs"  || s == "IQ2_XS")  return qfmt::iq2_xs;
+    if (s == "iq2_s"   || s == "IQ2_S")   return qfmt::iq2_s;
+    if (s == "iq3_xxs" || s == "IQ3_XXS") return qfmt::iq3_xxs;
+    if (s == "iq3_s"   || s == "IQ3_S")   return qfmt::iq3_s;
     return qfmt::unknown;
 }
 
 inline const char * qfmt_name(qfmt f) {
     switch (f) {
-        case qfmt::f32:    return "F32";
-        case qfmt::bf16:   return "BF16";
-        case qfmt::q4_0:   return "Q4_0";
-        case qfmt::q8_0:   return "Q8_0";
-        case qfmt::q4_k:   return "Q4_K";
-        case qfmt::q5_k:   return "Q5_K";
-        case qfmt::q6_k:   return "Q6_K";
-        case qfmt::iq4_nl: return "IQ4_NL";
-        case qfmt::iq4_xs: return "IQ4_XS";
-        default:           return "UNKNOWN";
+        case qfmt::f32:     return "F32";
+        case qfmt::bf16:    return "BF16";
+        case qfmt::f16:     return "F16";
+        case qfmt::q4_0:    return "Q4_0";
+        case qfmt::q4_1:    return "Q4_1";
+        case qfmt::q5_0:    return "Q5_0";
+        case qfmt::q5_1:    return "Q5_1";
+        case qfmt::q8_0:    return "Q8_0";
+        case qfmt::q2_0:    return "Q2_0";
+        case qfmt::q2_k:    return "Q2_K";
+        case qfmt::q3_k:    return "Q3_K";
+        case qfmt::q4_k:    return "Q4_K";
+        case qfmt::q5_k:    return "Q5_K";
+        case qfmt::q6_k:    return "Q6_K";
+        case qfmt::iq4_nl:  return "IQ4_NL";
+        case qfmt::iq4_xs:  return "IQ4_XS";
+        case qfmt::iq2_xxs: return "IQ2_XXS";
+        case qfmt::iq2_xs:  return "IQ2_XS";
+        case qfmt::iq2_s:   return "IQ2_S";
+        case qfmt::iq3_xxs: return "IQ3_XXS";
+        case qfmt::iq3_s:   return "IQ3_S";
+        default:            return "UNKNOWN";
     }
 }
 
+// Formats whose 32-value sub-block decode reads the IQ grid tables (qmat::aux)
+inline bool qfmt_uses_grid(qfmt f) {
+    return f == qfmt::iq2_xxs || f == qfmt::iq2_xs || f == qfmt::iq2_s || f == qfmt::iq3_xxs || f == qfmt::iq3_s;
+}
+
+// Bytes of k values; 0 when k is not a positive multiple of the format's block (callers treat 0 as an error)
 inline int64_t qfmt_row_bytes(qfmt f, int64_t k) {
     const int32_t be = qfmt_block_elems(f);
     const int32_t bb = qfmt_block_bytes(f);
+    if (be <= 0 || k <= 0 || k % be != 0) return 0;
     return (k / be) * bb;
 }
+
+// IQ grid tables packed into one device buffer (each card's weight slab, qmat::aux), byte offsets. Filled from
+// fn::experts' grids (fn/kernels/experts/grids.h, the GGUF definition) by the loader.
+constexpr int32_t k_grid_iq2xxs = 0;                              // 256 x uint64
+constexpr int32_t k_grid_iq2xs  = k_grid_iq2xxs + 256 * 8;        // 512 x uint64
+constexpr int32_t k_grid_iq2s   = k_grid_iq2xs + 512 * 8;         // 1024 x uint64
+constexpr int32_t k_grid_iq3xxs = k_grid_iq2s + 1024 * 8;         // 256 x uint32
+constexpr int32_t k_grid_iq3s   = k_grid_iq3xxs + 256 * 4;        // 512 x uint32
+constexpr int32_t k_grid_bytes  = k_grid_iq3s + 512 * 4;          // 17,408
 
 // Dynamic hyperparameters loaded from GGUF
 struct hparams {
@@ -109,8 +189,13 @@ struct hparams {
     int32_t ssm_dt_rank     = 48;     // total V heads
     int32_t ssm_d_inner     = 6144;   // ssm_dt_rank * ssm_d_state
 
+    // Per-layer full-attention flags from qwen35.attention.recurrent_layers (when the GGUF has it; empty = use
+    // full_attn_int, as llama.cpp's qwen35 loader does)
+    std::vector<uint8_t> full_mask;
+
     bool is_full_attn(int32_t il) const {
-        return ((il + 1) % full_attn_int) == 0;
+        if (il >= 0 && static_cast<size_t>(il) < full_mask.size()) return full_mask[static_cast<size_t>(il)] != 0;
+        return full_attn_int > 0 && ((il + 1) % full_attn_int) == 0;
     }
     int32_t n_full_layers() const {
         int32_t c = 0;
@@ -129,6 +214,7 @@ struct qmat {
     int32_t         rows      = 0;   // output dim M (ne[1] in GGUF)
     int32_t         cols      = 0;   // input dim K (ne[0] in GGUF)
     int32_t         row_bytes = 0;   // bytes per row
+    const uint8_t * aux       = nullptr; // this card's IQ grid buffer (k_grid_bytes); set on every bound qmat
 };
 
 // Per-layer weights resident on one card (card c of n_cards)
@@ -221,8 +307,9 @@ struct card_ctx {
     size_t    weight_bytes = 0;
 
     // Embeddings + final norm + LM head
-    qmat          tok_embd;                   // [n_vocab, D_card] (sharded along D across cards, lossless multiple of 256!)
-                                              // data == nullptr when the engine's host_embd_table is active
+    qmat          tok_embd;                   // [n_vocab, D_card] (sharded along D across cards on a block boundary)
+                                              // data == nullptr when the engine's host_embd_table is active;
+                                              // one card + tied output: aliases lm_head (same rows, same bytes)
     const float * output_norm = nullptr;      // [D]
     qmat          lm_head;                    // [n_vocab_card, D] (sharded along vocab across cards)
     int32_t       vocab_off   = 0;            // starting vocab ID on this card

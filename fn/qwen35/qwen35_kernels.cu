@@ -132,6 +132,240 @@ __device__ __forceinline__ void p2p_store_f4(float4 * p, float4 val) {
 #endif
 }
 
+// ---- Generic 32-value sub-block decode (F16 aside, every format without a tuned path) ----
+// Q5_0, Q2_0, Q4_1, Q5_1, Q2_K, Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S. A sub-block (32 values, one q8_1 x block)
+// decodes to 8 words of packed int8 codes (word k = values 4k .. 4k + 3), a scale per 16-value half and, for the
+// formats with a min term (Q4_1, Q5_1, Q2_K), an offset per half: value = s * code (one product) or
+// fmaf(s, code, o). qwen35_host_embd.h's decode_sub32 is the CPU mirror (host_embd must stay bit-identical to
+// embed_lookup). IQ grids come from the card's grid buffer (qmat::aux, qwen35_types.h k_grid_*). Every block size
+// is even and every multi-byte field sits at an even offset, so 2-byte aligned loads cover all of them.
+namespace gen {
+
+template <qfmt F>
+constexpr bool is_gen = F == qfmt::q5_0 || F == qfmt::q2_0 || F == qfmt::q4_1 || F == qfmt::q5_1 ||
+                        F == qfmt::q2_k || F == qfmt::q3_k || F == qfmt::iq2_xxs || F == qfmt::iq2_xs ||
+                        F == qfmt::iq2_s || F == qfmt::iq3_xxs || F == qfmt::iq3_s;
+template <qfmt F>
+constexpr bool has_min = F == qfmt::q4_1 || F == qfmt::q5_1 || F == qfmt::q2_k;
+
+struct sub32 {
+    uint32_t q[8];
+    float    s0, s1, o0, o1;
+};
+
+__device__ __forceinline__ uint32_t ld32(const uint8_t * p) { // 2-byte aligned
+    const uint16_t * h = reinterpret_cast<const uint16_t *>(p);
+    return static_cast<uint32_t>(h[0]) | (static_cast<uint32_t>(h[1]) << 16);
+}
+// bytes v - k (each byte of v in [0, 127], k <= 128), as int8
+__device__ __forceinline__ uint32_t sub_bias(uint32_t v, uint32_t k) {
+    return ((v | 0x80808080u) - k * 0x01010101u) ^ 0x80808080u;
+}
+// the four 2-bit fields of a byte, one a byte
+__device__ __forceinline__ uint32_t spread2(uint32_t v) {
+    return (v & 3u) | ((v & 0xCu) << 6) | ((v & 0x30u) << 12) | ((v & 0xC0u) << 18);
+}
+// bits 0..3 of x to bit 4 of bytes 0..3
+__device__ __forceinline__ uint32_t spread4(uint32_t x) {
+    return ((x & 1u) << 4) | ((x & 2u) << 11) | ((x & 4u) << 18) | ((x & 8u) << 25);
+}
+// 0xFF in byte i where bit i (lo) / bit 4 + i (hi) of the sign byte is set
+__device__ __forceinline__ uint32_t msb_ff(uint32_t x) { return ((x & 0x80808080u) >> 7) * 0xFFu; }
+__device__ __forceinline__ uint32_t sign_lo(uint32_t sg) { return msb_ff((sg & 0x0Fu) * 0x10204080u); }
+__device__ __forceinline__ uint32_t sign_hi(uint32_t sg) { return msb_ff((sg & 0xF0u) * 0x01020408u); }
+// negate the bytes under mask m (grid bytes are 1..127, never 0, so ~v + 1 never carries into the next byte)
+__device__ __forceinline__ uint32_t apply_sign(uint32_t v, uint32_t m) { return (v ^ m) + (m & 0x01010101u); }
+// ksigns_iq2xs[i]: the 7 sign bits plus their parity as bit 7
+__device__ __forceinline__ uint32_t ksigns(uint32_t i) { return i | ((static_cast<uint32_t>(__popc(i)) & 1u) << 7); }
+
+__device__ __forceinline__ int32_t q3k_scale(const uint8_t * sc, int32_t is) {
+    const int32_t lo = is < 8 ? (sc[is] & 0xF) : (sc[is - 8] >> 4);
+    const int32_t hi = (sc[8 + (is & 3)] >> (2 * (is >> 2))) & 3;
+    return (lo | (hi << 4)) - 32;
+}
+
+template <qfmt F>
+__device__ __forceinline__ void decode_sub32(const uint8_t * __restrict__ row, int32_t sbi,
+                                             const uint8_t * __restrict__ aux, sub32 & o) {
+    const int32_t ib = sbi & 7; // sub-block of a 256-value superblock
+    (void)ib;
+    (void)aux;
+    o.o0 = 0.0f;
+    o.o1 = 0.0f;
+    if constexpr (F == qfmt::q5_0) {
+        const uint8_t * b  = row + static_cast<int64_t>(sbi) * 22;
+        const float     d  = half_to_f32(ld_u16(b));
+        const uint32_t  qh = ld32(b + 2);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t w = ld32(b + 6 + 4 * k);
+            o.q[k]     = sub_bias((w & 0x0f0f0f0fu) | spread4((qh >> (4 * k)) & 0xFu), 16);
+            o.q[k + 4] = sub_bias(((w >> 4) & 0x0f0f0f0fu) | spread4((qh >> (16 + 4 * k)) & 0xFu), 16);
+        }
+        o.s0 = d;
+        o.s1 = d;
+    } else if constexpr (F == qfmt::q4_1 || F == qfmt::q5_1) {
+        constexpr bool  q5 = F == qfmt::q5_1;
+        const uint8_t * b  = row + static_cast<int64_t>(sbi) * (q5 ? 24 : 20);
+        const float     d  = half_to_f32(ld_u16(b));
+        const float     m  = half_to_f32(ld_u16(b + 2));
+        const uint32_t  qh = q5 ? ld32(b + 4) : 0u;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t w = ld32(b + (q5 ? 8 : 4) + 4 * k);
+            o.q[k]     = (w & 0x0f0f0f0fu) | spread4((qh >> (4 * k)) & 0xFu);
+            o.q[k + 4] = ((w >> 4) & 0x0f0f0f0fu) | spread4((qh >> (16 + 4 * k)) & 0xFu);
+        }
+        o.s0 = d;
+        o.s1 = d;
+        o.o0 = m;
+        o.o1 = m;
+    } else if constexpr (F == qfmt::q2_0) {
+        const uint8_t * b  = row + static_cast<int64_t>(sbi >> 1) * 18;
+        const float     d  = half_to_f32(ld_u16(b));
+        const uint8_t * qs = b + 2 + 8 * (sbi & 1);
+        const uint32_t  w0 = ld32(qs), w1 = ld32(qs + 4);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t byte = ((k < 4 ? w0 : w1) >> (8 * (k & 3))) & 0xFFu;
+            o.q[k] = sub_bias(spread2(byte), 1);
+        }
+        o.s0 = d;
+        o.s1 = d;
+    } else if constexpr (F == qfmt::q2_k) {
+        const uint8_t * b    = row + static_cast<int64_t>(sbi >> 3) * 84;
+        const float     d    = half_to_f32(ld_u16(b + 80));
+        const float     dmin = half_to_f32(ld_u16(b + 82));
+        const int32_t   n = ib >> 2, j = ib & 3;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) o.q[k] = (ld32(b + 16 + 32 * n + 4 * k) >> (2 * j)) & 0x03030303u;
+        const uint32_t sc0 = b[8 * n + 2 * j], sc1 = b[8 * n + 2 * j + 1];
+        o.s0 = d * static_cast<float>(sc0 & 0xFu);
+        o.s1 = d * static_cast<float>(sc1 & 0xFu);
+        o.o0 = -(dmin * static_cast<float>(sc0 >> 4));
+        o.o1 = -(dmin * static_cast<float>(sc1 >> 4));
+    } else if constexpr (F == qfmt::q3_k) {
+        const uint8_t * b = row + static_cast<int64_t>(sbi >> 3) * 110;
+        const float     d = half_to_f32(ld_u16(b + 108));
+        const int32_t   n = ib >> 2, j = ib & 3;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t qw = (ld32(b + 32 + 32 * n + 4 * k) >> (2 * j)) & 0x03030303u;
+            const uint32_t hw = (ld32(b + 4 * k) >> (4 * n + j)) & 0x01010101u;
+            o.q[k] = sub_bias(qw | (hw << 2), 4);
+        }
+        o.s0 = d * static_cast<float>(q3k_scale(b + 96, 8 * n + 2 * j));
+        o.s1 = d * static_cast<float>(q3k_scale(b + 96, 8 * n + 2 * j + 1));
+    } else if constexpr (F == qfmt::iq2_xxs) {
+        const uint64_t * grid = reinterpret_cast<const uint64_t *>(aux + k_grid_iq2xxs);
+        const uint8_t *  b    = row + static_cast<int64_t>(sbi >> 3) * 66;
+        const float      d    = half_to_f32(ld_u16(b));
+        const uint32_t   aux0 = ld32(b + 2 + 8 * ib);
+        const uint32_t   aux1 = ld32(b + 6 + 8 * ib);
+        const float      db   = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g  = grid[(aux0 >> (8 * l)) & 0xFFu];
+            const uint32_t sg = ksigns((aux1 >> (7 * l)) & 127u);
+            o.q[2 * l]     = apply_sign(static_cast<uint32_t>(g), sign_lo(sg));
+            o.q[2 * l + 1] = apply_sign(static_cast<uint32_t>(g >> 32), sign_hi(sg));
+        }
+        o.s0 = db;
+        o.s1 = db;
+    } else if constexpr (F == qfmt::iq2_xs) {
+        const uint64_t * grid = reinterpret_cast<const uint64_t *>(aux + k_grid_iq2xs);
+        const uint8_t *  b    = row + static_cast<int64_t>(sbi >> 3) * 74;
+        const float      d    = half_to_f32(ld_u16(b));
+        const uint32_t   sc   = b[66 + ib];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t q16 = ld_u16(b + 2 + 2 * (4 * ib + l));
+            const uint64_t g   = grid[q16 & 511u];
+            const uint32_t sg  = ksigns(q16 >> 9);
+            o.q[2 * l]     = apply_sign(static_cast<uint32_t>(g), sign_lo(sg));
+            o.q[2 * l + 1] = apply_sign(static_cast<uint32_t>(g >> 32), sign_hi(sg));
+        }
+        o.s0 = d * (0.5f + static_cast<float>(sc & 0xFu)) * 0.25f;
+        o.s1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+    } else if constexpr (F == qfmt::iq2_s) {
+        const uint64_t * grid = reinterpret_cast<const uint64_t *>(aux + k_grid_iq2s);
+        const uint8_t *  b    = row + static_cast<int64_t>(sbi >> 3) * 82;
+        const float      d    = half_to_f32(ld_u16(b));
+        const uint32_t   qh   = b[66 + ib];
+        const uint32_t   sc   = b[74 + ib];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = b[2 + 4 * ib + l] | ((qh << (8 - 2 * l)) & 0x300u);
+            const uint64_t g   = grid[idx];
+            const uint32_t sg  = b[34 + 4 * ib + l];
+            o.q[2 * l]     = apply_sign(static_cast<uint32_t>(g), sign_lo(sg));
+            o.q[2 * l + 1] = apply_sign(static_cast<uint32_t>(g >> 32), sign_hi(sg));
+        }
+        o.s0 = d * (0.5f + static_cast<float>(sc & 0xFu)) * 0.25f;
+        o.s1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+    } else if constexpr (F == qfmt::iq3_xxs) {
+        const uint32_t * grid = reinterpret_cast<const uint32_t *>(aux + k_grid_iq3xxs);
+        const uint8_t *  b    = row + static_cast<int64_t>(sbi >> 3) * 98;
+        const float      d    = half_to_f32(ld_u16(b));
+        const uint32_t   a32  = ld32(b + 66 + 4 * ib);
+        const float      db   = d * (0.5f + static_cast<float>(a32 >> 28)) * 0.5f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t sg = ksigns((a32 >> (7 * l)) & 127u);
+            o.q[2 * l]     = apply_sign(grid[b[2 + 8 * ib + 2 * l]], sign_lo(sg));
+            o.q[2 * l + 1] = apply_sign(grid[b[2 + 8 * ib + 2 * l + 1]], sign_hi(sg));
+        }
+        o.s0 = db;
+        o.s1 = db;
+    } else if constexpr (F == qfmt::iq3_s) {
+        const uint32_t * grid = reinterpret_cast<const uint32_t *>(aux + k_grid_iq3s);
+        const uint8_t *  b    = row + static_cast<int64_t>(sbi >> 3) * 110;
+        const float      d    = half_to_f32(ld_u16(b));
+        const uint32_t   qhb  = b[66 + ib];
+        const int32_t    nib  = (b[106 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t g1 = grid[b[2 + 8 * ib + 2 * l] | ((qhb << (8 - 2 * l)) & 256u)];
+            const uint32_t g2 = grid[b[2 + 8 * ib + 2 * l + 1] | ((qhb << (7 - 2 * l)) & 256u)];
+            const uint32_t sg = b[74 + 4 * ib + l];
+            o.q[2 * l]     = apply_sign(g1, sign_lo(sg));
+            o.q[2 * l + 1] = apply_sign(g2, sign_hi(sg));
+        }
+        o.s0 = d * static_cast<float>(1 + 2 * nib);
+        o.s1 = o.s0;
+    }
+}
+
+// value j of a decoded sub-block (the formula the host mirror uses)
+template <qfmt F>
+__device__ __forceinline__ float value(const sub32 & w, int32_t j) {
+    // callers pass compile-time j (unrolled loops): a runtime w.q[j >> 2] would move the array to scratch / LDS
+    const float q = static_cast<float>(static_cast<int8_t>((w.q[j >> 2] >> (8 * (j & 3))) & 0xFFu));
+    const float s = j < 16 ? w.s0 : w.s1;
+    if constexpr (has_min<F>) {
+        return fmaf(s, q, j < 16 ? w.o0 : w.o1);
+    } else {
+        return s * q;
+    }
+}
+
+// Token rows of a generic-format embedding: one thread a 32-value sub-block of one row (grid: (sub-blocks, B))
+template <qfmt F>
+__global__ void embed_lookup_kernel(const uint8_t * data, int32_t row_bytes, int32_t D_card, const uint8_t * aux,
+                                    const int32_t * tokens, int32_t B, float * out) {
+    const int32_t b   = static_cast<int32_t>(blockIdx.y);
+    const int32_t sbi = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (b >= B || sbi >= (D_card >> 5)) return;
+    const uint8_t * row = data + static_cast<int64_t>(tokens[b]) * row_bytes;
+    sub32 w;
+    decode_sub32<F>(row, sbi, aux, w);
+    float * o = out + static_cast<int64_t>(b) * D_card + (static_cast<int64_t>(sbi) << 5);
+#pragma unroll
+    for (int j = 0; j < 32; ++j) o[j] = value<F>(w, j);
+}
+
+} // namespace gen
+
 // ---- Exact single-element decoder for embedding lookup ----
 // Mirrored bit-for-bit on the CPU by fn/qwen35/qwen35_host_embd.h (host-RAM token_embd): keep the two in sync.
 // Products are evaluated left to right; the K-quant "d*sc*q - dmin*m" is an EXPLICIT fmaf so neither nvcc --fmad
@@ -147,12 +381,15 @@ __device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t * q, uint8
     }
 }
 
+// (the generic formats take gen::embed_lookup_kernel<F> instead: embed_lookup dispatches on the format)
 __device__ __forceinline__ float decode_elem(const uint8_t * row, qfmt f, int32_t col) {
     switch (f) {
         case qfmt::f32:
             return reinterpret_cast<const float *>(row)[col];
         case qfmt::bf16:
             return bf16_to_f32(reinterpret_cast<const uint16_t *>(row)[col]);
+        case qfmt::f16:
+            return half_to_f32(reinterpret_cast<const uint16_t *>(row)[col]);
         case qfmt::q8_0: {
             const uint8_t * b = row + (col >> 5) * 34;
             const float d = half_to_f32(ld_u16(b));
@@ -591,8 +828,9 @@ template <qfmt F, int B, int R>
 __device__ __forceinline__ void multi_row_dot_t(const uint8_t * const (&rows)[R], int32_t n_valid,
                                                 int32_t K, const float * __restrict__ x_f32,
                                                 const q8_1_blk * __restrict__ xq, int32_t lane,
-                                                float (&acc)[R][B]) {
+                                                float (&acc)[R][B], const uint8_t * __restrict__ aux) {
     const int32_t nblk = K >> 5;
+    (void)aux;
 
     if constexpr (F == qfmt::q5_k) {
         // 16 lanes per 256-elem superblock (2 superblocks/warp step), 8B uint2 coalesced qs loads
@@ -923,6 +1161,64 @@ __device__ __forceinline__ void multi_row_dot_t(const uint8_t * const (&rows)[R]
                 }
             }
         }
+    } else if constexpr (F == qfmt::f16) {
+        const int32_t k4 = K >> 2;
+        for (int32_t idx = lane; idx < k4; idx += 32) {
+            float4 xv[B];
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                xv[b] = reinterpret_cast<const float4 *>(x_f32 + static_cast<int64_t>(b) * K)[idx];
+            }
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr) {
+                if (rr >= n_valid) break;
+                const uint2 w = reinterpret_cast<const uint2 *>(rows[rr])[idx];
+                const float w0 = half_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu));
+                const float w1 = half_to_f32(static_cast<uint16_t>(w.x >> 16));
+                const float w2 = half_to_f32(static_cast<uint16_t>(w.y & 0xFFFFu));
+                const float w3 = half_to_f32(static_cast<uint16_t>(w.y >> 16));
+#pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    acc[rr][b] = fmaf(w0, xv[b].x, fmaf(w1, xv[b].y, fmaf(w2, xv[b].z, fmaf(w3, xv[b].w, acc[rr][b]))));
+                }
+            }
+        }
+    } else if constexpr (gen::is_gen<F>) {
+        // One lane a 32-value sub-block (one q8_1 x block): decode the R rows' sub-blocks once, then every x-row.
+        // Per-row accumulation order is independent of B (batch-invariant like the tuned paths).
+        for (int32_t sbi = lane; sbi < nblk; sbi += 32) {
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr) {
+                if (rr >= n_valid) break;
+                gen::sub32 w;
+                gen::decode_sub32<F>(rows[rr], sbi, aux, w);
+#pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    const q8_1_blk & xb = xq[b * nblk + sbi];
+                    const int32_t * xw = reinterpret_cast<const int32_t *>(xb.qs);
+                    const int32_t dp0 = __dp4a(static_cast<int32_t>(w.q[0]), xw[0],
+                                        __dp4a(static_cast<int32_t>(w.q[1]), xw[1],
+                                        __dp4a(static_cast<int32_t>(w.q[2]), xw[2],
+                                        __dp4a(static_cast<int32_t>(w.q[3]), xw[3], 0))));
+                    const int32_t dp1 = __dp4a(static_cast<int32_t>(w.q[4]), xw[4],
+                                        __dp4a(static_cast<int32_t>(w.q[5]), xw[5],
+                                        __dp4a(static_cast<int32_t>(w.q[6]), xw[6],
+                                        __dp4a(static_cast<int32_t>(w.q[7]), xw[7], 0))));
+                    const float xd = half_to_f32(xb.d);
+                    float a = acc[rr][b];
+                    a = fmaf(w.s0 * xd, static_cast<float>(dp0), a);
+                    a = fmaf(w.s1 * xd, static_cast<float>(dp1), a);
+                    if constexpr (gen::has_min<F>) {
+                        constexpr int32_t ones = 0x01010101;
+                        const int32_t sx0 = __dp4a(ones, xw[0], __dp4a(ones, xw[1], __dp4a(ones, xw[2], __dp4a(ones, xw[3], 0))));
+                        const int32_t sx1 = __dp4a(ones, xw[4], __dp4a(ones, xw[5], __dp4a(ones, xw[6], __dp4a(ones, xw[7], 0))));
+                        a = fmaf(w.o0 * xd, static_cast<float>(sx0), a);
+                        a = fmaf(w.o1 * xd, static_cast<float>(sx1), a);
+                    }
+                    acc[rr][b] = a;
+                }
+            }
+        }
     }
 }
 
@@ -960,7 +1256,7 @@ __global__ FNFL_Q35_GEMV_BOUNDS(B) void qgemv_decode_t_kernel(qmat w, const floa
         for (int b = 0; b < B; ++b) acc[rr][b] = 0.0f;
     }
 
-    multi_row_dot_t<F, B, R>(rows, n_valid, w.cols, x_f32, xq, lane, acc);
+    multi_row_dot_t<F, B, R>(rows, n_valid, w.cols, x_f32, xq, lane, acc, w.aux);
 
 #pragma unroll
     for (int rr = 0; rr < R; ++rr) {
@@ -993,7 +1289,7 @@ __global__ FNFL_Q35_GEMV_BOUNDS(B) void qgemv_swiglu_t_kernel(qmat w_gate, qmat 
 #pragma unroll
     for (int b = 0; b < B; ++b) { acc[0][b] = 0.0f; acc[1][b] = 0.0f; }
 
-    multi_row_dot_t<F, B, 2>(rows, 2, w_gate.cols, x_f32, xq, lane, acc);
+    multi_row_dot_t<F, B, 2>(rows, 2, w_gate.cols, x_f32, xq, lane, acc, w_gate.aux);
 
 #pragma unroll
     for (int b = 0; b < B; ++b) {
@@ -1464,6 +1760,18 @@ void launch_qgemv_b(const qmat & w, const float * x_f32, const q8_1_blk * xq, fl
         case qfmt::iq4_xs: launch_qgemv_fmt<qfmt::iq4_xs, B>(w, x_f32, xq, y, st); break;
         case qfmt::bf16:   launch_qgemv_fmt<qfmt::bf16,   B>(w, x_f32, xq, y, st); break;
         case qfmt::f32:    launch_qgemv_fmt<qfmt::f32,    B>(w, x_f32, xq, y, st); break;
+        case qfmt::f16:     launch_qgemv_fmt<qfmt::f16,     B>(w, x_f32, xq, y, st); break;
+        case qfmt::q5_0:    launch_qgemv_fmt<qfmt::q5_0,    B>(w, x_f32, xq, y, st); break;
+        case qfmt::q4_1:    launch_qgemv_fmt<qfmt::q4_1,    B>(w, x_f32, xq, y, st); break;
+        case qfmt::q5_1:    launch_qgemv_fmt<qfmt::q5_1,    B>(w, x_f32, xq, y, st); break;
+        case qfmt::q2_0:    launch_qgemv_fmt<qfmt::q2_0,    B>(w, x_f32, xq, y, st); break;
+        case qfmt::q2_k:    launch_qgemv_fmt<qfmt::q2_k,    B>(w, x_f32, xq, y, st); break;
+        case qfmt::q3_k:    launch_qgemv_fmt<qfmt::q3_k,    B>(w, x_f32, xq, y, st); break;
+        case qfmt::iq2_xxs: launch_qgemv_fmt<qfmt::iq2_xxs, B>(w, x_f32, xq, y, st); break;
+        case qfmt::iq2_xs:  launch_qgemv_fmt<qfmt::iq2_xs,  B>(w, x_f32, xq, y, st); break;
+        case qfmt::iq2_s:   launch_qgemv_fmt<qfmt::iq2_s,   B>(w, x_f32, xq, y, st); break;
+        case qfmt::iq3_xxs: launch_qgemv_fmt<qfmt::iq3_xxs, B>(w, x_f32, xq, y, st); break;
+        case qfmt::iq3_s:   launch_qgemv_fmt<qfmt::iq3_s,   B>(w, x_f32, xq, y, st); break;
         default: break;
     }
 }
@@ -1481,6 +1789,18 @@ void launch_swiglu_same_b(const qmat & wg, const qmat & wu, const float * x_f32,
         case qfmt::iq4_xs: launch_swiglu_fmt<qfmt::iq4_xs, B>(wg, wu, x_f32, xq, out_f32, st); break;
         case qfmt::bf16:   launch_swiglu_fmt<qfmt::bf16,   B>(wg, wu, x_f32, xq, out_f32, st); break;
         case qfmt::f32:    launch_swiglu_fmt<qfmt::f32,    B>(wg, wu, x_f32, xq, out_f32, st); break;
+        case qfmt::f16:     launch_swiglu_fmt<qfmt::f16,     B>(wg, wu, x_f32, xq, out_f32, st); break;
+        case qfmt::q5_0:    launch_swiglu_fmt<qfmt::q5_0,    B>(wg, wu, x_f32, xq, out_f32, st); break;
+        case qfmt::q4_1:    launch_swiglu_fmt<qfmt::q4_1,    B>(wg, wu, x_f32, xq, out_f32, st); break;
+        case qfmt::q5_1:    launch_swiglu_fmt<qfmt::q5_1,    B>(wg, wu, x_f32, xq, out_f32, st); break;
+        case qfmt::q2_0:    launch_swiglu_fmt<qfmt::q2_0,    B>(wg, wu, x_f32, xq, out_f32, st); break;
+        case qfmt::q2_k:    launch_swiglu_fmt<qfmt::q2_k,    B>(wg, wu, x_f32, xq, out_f32, st); break;
+        case qfmt::q3_k:    launch_swiglu_fmt<qfmt::q3_k,    B>(wg, wu, x_f32, xq, out_f32, st); break;
+        case qfmt::iq2_xxs: launch_swiglu_fmt<qfmt::iq2_xxs, B>(wg, wu, x_f32, xq, out_f32, st); break;
+        case qfmt::iq2_xs:  launch_swiglu_fmt<qfmt::iq2_xs,  B>(wg, wu, x_f32, xq, out_f32, st); break;
+        case qfmt::iq2_s:   launch_swiglu_fmt<qfmt::iq2_s,   B>(wg, wu, x_f32, xq, out_f32, st); break;
+        case qfmt::iq3_xxs: launch_swiglu_fmt<qfmt::iq3_xxs, B>(wg, wu, x_f32, xq, out_f32, st); break;
+        case qfmt::iq3_s:   launch_swiglu_fmt<qfmt::iq3_s,   B>(wg, wu, x_f32, xq, out_f32, st); break;
         default: break;
     }
 }
@@ -1707,7 +2027,34 @@ __global__ void dequant_to_f16_dense4_kernel(qmat w, uint16_t * __restrict__ dst
     } else if constexpr (F == qfmt::f32) {
         const float4 v = reinterpret_cast<const float4 *>(w.data)[idx4];
         reinterpret_cast<uint2 *>(dst)[idx4] = pack4_f16(v.x, v.y, v.z, v.w);
+    } else if constexpr (F == qfmt::f16) {
+        reinterpret_cast<uint2 *>(dst)[idx4] = reinterpret_cast<const uint2 *>(w.data)[idx4];
     }
+}
+
+// Generic formats: one thread a 32-value sub-block (gen::value: the embed / host formula)
+template <qfmt F>
+__global__ void dequant_to_f16_gen_kernel(qmat w, uint16_t * __restrict__ dst) {
+    const int64_t id     = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t nsub_r = w.cols >> 5;
+    const int64_t tot    = static_cast<int64_t>(w.rows) * nsub_r;
+    if (id >= tot) return;
+    const int32_t r   = static_cast<int32_t>(id / nsub_r);
+    const int32_t sbi = static_cast<int32_t>(id - static_cast<int64_t>(r) * nsub_r);
+    gen::sub32 sb;
+    gen::decode_sub32<F>(w.data + static_cast<int64_t>(r) * w.row_bytes, sbi, w.aux, sb);
+    uint2 * out = reinterpret_cast<uint2 *>(dst + static_cast<int64_t>(r) * w.cols + (static_cast<int64_t>(sbi) << 5));
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        out[k] = pack4_f16(gen::value<F>(sb, 4 * k), gen::value<F>(sb, 4 * k + 1),
+                           gen::value<F>(sb, 4 * k + 2), gen::value<F>(sb, 4 * k + 3));
+    }
+}
+
+template <qfmt F>
+void launch_dequant_gen(const qmat & w, uint16_t * dst, cudaStream_t st) {
+    const int64_t n = static_cast<int64_t>(w.rows) * (w.cols >> 5);
+    dequant_to_f16_gen_kernel<F><<<static_cast<uint32_t>((n + 127) / 128), 128, 0, st>>>(w, dst);
 }
 
 __global__ void f32_to_f16_vec4_kernel(const float * __restrict__ src, uint16_t * __restrict__ dst, int64_t n4) {
@@ -1764,6 +2111,22 @@ void launch_dequant_f16(const qmat & w, uint16_t * dst, cudaStream_t st) {
             dequant_to_f16_dense4_kernel<qfmt::f32><<<static_cast<uint32_t>((n4 + 255) / 256), 256, 0, st>>>(w, dst);
             break;
         }
+        case qfmt::f16: {
+            const int64_t n4 = (static_cast<int64_t>(w.rows) * w.cols) >> 2;
+            dequant_to_f16_dense4_kernel<qfmt::f16><<<static_cast<uint32_t>((n4 + 255) / 256), 256, 0, st>>>(w, dst);
+            break;
+        }
+        case qfmt::q5_0:    launch_dequant_gen<qfmt::q5_0>(w, dst, st); break;
+        case qfmt::q4_1:    launch_dequant_gen<qfmt::q4_1>(w, dst, st); break;
+        case qfmt::q5_1:    launch_dequant_gen<qfmt::q5_1>(w, dst, st); break;
+        case qfmt::q2_0:    launch_dequant_gen<qfmt::q2_0>(w, dst, st); break;
+        case qfmt::q2_k:    launch_dequant_gen<qfmt::q2_k>(w, dst, st); break;
+        case qfmt::q3_k:    launch_dequant_gen<qfmt::q3_k>(w, dst, st); break;
+        case qfmt::iq2_xxs: launch_dequant_gen<qfmt::iq2_xxs>(w, dst, st); break;
+        case qfmt::iq2_xs:  launch_dequant_gen<qfmt::iq2_xs>(w, dst, st); break;
+        case qfmt::iq2_s:   launch_dequant_gen<qfmt::iq2_s>(w, dst, st); break;
+        case qfmt::iq3_xxs: launch_dequant_gen<qfmt::iq3_xxs>(w, dst, st); break;
+        case qfmt::iq3_s:   launch_dequant_gen<qfmt::iq3_s>(w, dst, st); break;
         default: break;
     }
 }
@@ -2293,10 +2656,30 @@ __global__ void copy_f32_kernel(float * dst, const float * src, int32_t n) {
 
 // ---- Public Host Launchers ----
 
+template <qfmt F>
+void launch_embed_gen(const qmat & embd, const int32_t * d_tokens, int32_t B, float * out, cudaStream_t st) {
+    const dim3 grid(static_cast<uint32_t>(((embd.cols >> 5) + 63) / 64), static_cast<uint32_t>(B));
+    gen::embed_lookup_kernel<F><<<grid, 64, 0, st>>>(embd.data, embd.row_bytes, embd.cols, embd.aux, d_tokens, B, out);
+}
+
 void embed_lookup(const qmat & embd, const int32_t * d_tokens, int32_t B, float * out, void * stream) {
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    switch (embd.fmt) {
+        case qfmt::q5_0:    launch_embed_gen<qfmt::q5_0>(embd, d_tokens, B, out, st); return;
+        case qfmt::q4_1:    launch_embed_gen<qfmt::q4_1>(embd, d_tokens, B, out, st); return;
+        case qfmt::q5_1:    launch_embed_gen<qfmt::q5_1>(embd, d_tokens, B, out, st); return;
+        case qfmt::q2_0:    launch_embed_gen<qfmt::q2_0>(embd, d_tokens, B, out, st); return;
+        case qfmt::q2_k:    launch_embed_gen<qfmt::q2_k>(embd, d_tokens, B, out, st); return;
+        case qfmt::q3_k:    launch_embed_gen<qfmt::q3_k>(embd, d_tokens, B, out, st); return;
+        case qfmt::iq2_xxs: launch_embed_gen<qfmt::iq2_xxs>(embd, d_tokens, B, out, st); return;
+        case qfmt::iq2_xs:  launch_embed_gen<qfmt::iq2_xs>(embd, d_tokens, B, out, st); return;
+        case qfmt::iq2_s:   launch_embed_gen<qfmt::iq2_s>(embd, d_tokens, B, out, st); return;
+        case qfmt::iq3_xxs: launch_embed_gen<qfmt::iq3_xxs>(embd, d_tokens, B, out, st); return;
+        case qfmt::iq3_s:   launch_embed_gen<qfmt::iq3_s>(embd, d_tokens, B, out, st); return;
+        default: break;
+    }
     const dim3 grid((embd.cols + 255) / 256, static_cast<uint32_t>(B));
-    embed_lookup_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        embd.data, embd.fmt, embd.row_bytes, embd.cols, d_tokens, B, out);
+    embed_lookup_kernel<<<grid, 256, 0, st>>>(embd.data, embd.fmt, embd.row_bytes, embd.cols, d_tokens, B, out);
 }
 
 void p2p_allgather_embed(const p2p_card & p2p, int32_t card_idx, const float * local_half,

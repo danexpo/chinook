@@ -97,17 +97,24 @@ bool read_ple_params(const std::string & first_shard, ple_params & p, std::strin
         for (const fnfl_gguf_tensor & t : dir.tensors) {
             if (t.name == "per_layer_token_embd.weight") {
                 fn::quant::wfmt wf = fn::quant::wfmt::q8_0;
-                int32_t rb = 0;
+                int32_t rb = 0, file_rb = 0;
                 if (t.type_name == "q8_0") {
                     wf = fn::quant::wfmt::q8_0;
                     rb = ple_head_dim / 32 * 34;
                 } else if (t.type_name == "iq4_nl") {
                     wf = fn::quant::wfmt::iq4_nl;
                     rb = ple_head_dim / 32 * 18;
+                } else if (t.type_name == "q5_0" || t.type_name == "q5_1") {
+                    // ggml-org Q4_K_M / Q5_K_M: the loader holds the table as Q8_0 rows in host memory
+                    // (fn/loader open_model, model::ple_owned), so the gathers read Q8_0
+                    wf = fn::quant::wfmt::q8_0;
+                    rb = ple_head_dim / 32 * 34;
+                    file_rb = ple_head_dim / 32 * (t.type_name == "q5_0" ? 22 : 24);
                 }
                 if (rb == 0 || t.ne[0] != ple_head_dim || t.ne[2] != 1 ||
-                    t.bytes != uint64_t(t.ne[1]) * uint64_t(rb)) {
-                    err = "per_layer_token_embd.weight is not Q8_0 or IQ4_NL with " + std::to_string(ple_head_dim) + " values a row";
+                    t.bytes != uint64_t(t.ne[1]) * uint64_t(file_rb > 0 ? file_rb : rb)) {
+                    err = "per_layer_token_embd.weight is not Q8_0, IQ4_NL, Q5_0 or Q5_1 with " +
+                          std::to_string(ple_head_dim) + " values a row";
                     return false;
                 }
                 p.wfmt = wf;

@@ -52,6 +52,27 @@ class device_buffer {
     bool owned_ = true;
 };
 
+// An owned, page-aligned anonymous host allocation (mmap; transparent huge pages asked for): the PLE table when the
+// loader converts it at load (a Q5_0 or Q5_1 table held as Q8_0), so the pin and the warm see whole pages of their own
+class host_table {
+  public:
+    host_table() = default;
+    ~host_table();
+    host_table(const host_table &) = delete;
+    host_table & operator=(const host_table &) = delete;
+
+    // false (and err set) when the mapping fails; the table stays empty
+    bool allocate(uint64_t bytes, std::string & err);
+    void release();
+    uint8_t * data() const { return p_; }
+    uint64_t size() const { return n_; }
+
+  private:
+    uint8_t * p_ = nullptr;
+    uint64_t n_ = 0;  // the bytes asked for
+    uint64_t map_ = 0; // the mapping's bytes (page-rounded)
+};
+
 // A read-only mapping of a whole file (the GGUF shards and the draft file).
 class mapped_file {
   public:
@@ -107,7 +128,25 @@ struct reserved_class {
 // repack); f32_bf16, an F32 tensor whose every value is a BF16 value, held as BF16 (each value's high 16 bits, refused
 // when a low half is not zero). TTTS3: TTTS2's q8_f32 (the PLE key and value widened to F32 rows) is gone; they stay
 // Q8_0
-enum class src_conv : uint8_t { none, f32_bf16, bf16_q8_0, q8_bf16, q5_k_q8_0, q4_k_q8_0, q6_k_q8_0, iq4_xs_q8_0, bf16_f32 };
+// ggml-org Q4_K_M: q5_0_q8_0 (exact: Q5_0's scale and its codes - 16) and q5_1_q8_0 (requantized) for the PLE host
+// table and the PLE key/value; q4_k_bf16, q5_k_bf16 and q6_k_bf16 (decoded, rounded to BF16) for the BF16-read
+// tensors (GDN alpha and beta, the indexer projections)
+enum class src_conv : uint8_t {
+    none,
+    f32_bf16,
+    bf16_q8_0,
+    q8_bf16,
+    q5_k_q8_0,
+    q4_k_q8_0,
+    q6_k_q8_0,
+    iq4_xs_q8_0,
+    bf16_f32,
+    q5_0_q8_0,
+    q5_1_q8_0,
+    q4_k_bf16,
+    q5_k_bf16,
+    q6_k_bf16,
+};
 
 // Where one tensor's bytes come from: its file mapping and data offset (set by the loader at open).
 struct tensor_source {
@@ -169,7 +208,10 @@ class model {
     int64_t weight_alloc[2] = {0, 0};     // the allocation, with them
     device_buffer weights[2];
 
-    // the PLE table, left in its mapping (host)
+    // ggml-org Q4_K_M: the PLE table converted at load (a Q5_0 or Q5_1 file table held as Q8_0), empty when the table
+    // stays in its mapping. Declared before ple_pin and ple_warm, so it is unmapped after both let go of it
+    host_table ple_owned;
+    // the PLE table (host): in its mapping, or ple_owned's bytes
     const uint8_t * ple_table = nullptr;
     uint64_t ple_bytes = 0;
     // PN1: its pin (fn/runtime/ple_host.h ple_pin) when the residency is full, null when lazy. Held type-erased because

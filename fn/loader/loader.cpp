@@ -103,6 +103,56 @@ inline uint16_t f32_to_bf16_rn(float v) {
     return static_cast<uint16_t>(u >> 16);
 }
 
+// 32 F32 values to one Q8_0 block at db (the K-quant conversions' rounding: the FP16 scale first, codes against it)
+inline void q8_block_of(const float * v, uint8_t * db) {
+    float amax = 0.0f;
+    for (int32_t i = 0; i < 32; ++i) {
+        const float av = std::fabs(v[i]);
+        if (av > amax) {
+            amax = av;
+        }
+    }
+    const uint16_t d16 = fn::quant::f32_to_f16(amax / 127.0f);
+    const float    d   = fn::quant::f16_to_f32(d16);
+    const float    id  = d != 0.0f ? 1.0f / d : 0.0f;
+    std::memcpy(db, &d16, 2);
+    for (int32_t i = 0; i < 32; ++i) {
+        int32_t q = static_cast<int32_t>(std::lroundf(v[i] * id));
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        db[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(q));
+    }
+}
+
+// ggml-org Q4_K_M: one Q5_0 block (22 bytes: FP16 d, 32 high bits, 16 bytes of low nibbles; ggml-common.h block_q5_0,
+// dequantize_row_q5_0) to a Q8_0 block (34 bytes), exactly: the same d, codes (q - 16) in [-16, 15]
+inline void q5_0_block_q8_0(const uint8_t * sb, uint8_t * db) {
+    std::memcpy(db, sb, 2);
+    uint32_t qh;
+    std::memcpy(&qh, sb + 2, 4);
+    const uint8_t * qs = sb + 6;
+    for (int32_t j = 0; j < 16; ++j) {
+        const int32_t x0 = int32_t((qs[j] & 0x0f) | (((qh >> j) << 4) & 0x10)) - 16;
+        const int32_t x1 = int32_t((qs[j] >> 4) | ((qh >> (j + 12)) & 0x10)) - 16;
+        db[2 + j]      = static_cast<uint8_t>(static_cast<int8_t>(x0));
+        db[2 + j + 16] = static_cast<uint8_t>(static_cast<int8_t>(x1));
+    }
+}
+
+// the K-quant (and IQ4_XS) conversions' source format and super-block bytes
+inline bool kq_src(model::src_conv c, fn::quant::wfmt & wf, int64_t & sbb) {
+    switch (c) {
+        case model::src_conv::q5_k_q8_0:
+        case model::src_conv::q5_k_bf16: wf = fn::quant::wfmt::q5_k, sbb = 176; return true;
+        case model::src_conv::q4_k_q8_0:
+        case model::src_conv::q4_k_bf16: wf = fn::quant::wfmt::q4_k, sbb = 144; return true;
+        case model::src_conv::q6_k_q8_0:
+        case model::src_conv::q6_k_bf16: wf = fn::quant::wfmt::q6_k, sbb = 210; return true;
+        case model::src_conv::iq4_xs_q8_0: wf = fn::quant::wfmt::iq4_xs, sbb = 136; return true;
+        default: return false;
+    }
+}
+
 int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t * dst) {
     switch (c) {
         case model::src_conv::none:
@@ -190,14 +240,9 @@ int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t
         case model::src_conv::q4_k_q8_0:
         case model::src_conv::q6_k_q8_0:
         case model::src_conv::iq4_xs_q8_0: {
-            const fn::quant::wfmt wf = c == model::src_conv::q5_k_q8_0 ? fn::quant::wfmt::q5_k
-                                     : c == model::src_conv::q4_k_q8_0 ? fn::quant::wfmt::q4_k
-                                     : c == model::src_conv::q6_k_q8_0 ? fn::quant::wfmt::q6_k
-                                                                       : fn::quant::wfmt::iq4_xs;
-            const int64_t sbb = c == model::src_conv::q5_k_q8_0 ? 176
-                              : c == model::src_conv::q4_k_q8_0 ? 144
-                              : c == model::src_conv::q6_k_q8_0 ? 210
-                                                                : 136;
+            fn::quant::wfmt wf{};
+            int64_t         sbb = 0;
+            kq_src(c, wf, sbb);
             if (len % sbb != 0) {
                 return -1;
             }
@@ -206,28 +251,52 @@ int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t
                 float vals[256];
                 fn::quant::decode_block(wf, src + sb * sbb, vals);
                 for (int32_t g = 0; g < 8; ++g) {
-                    const float * v = vals + g * 32;
-                    float amax = 0.0f;
-                    for (int32_t i = 0; i < 32; ++i) {
-                        const float av = std::fabs(v[i]);
-                        if (av > amax) {
-                            amax = av;
-                        }
-                    }
-                    uint8_t * db = dst + (sb * 8 + g) * 34;
-                    const uint16_t d16 = fn::quant::f32_to_f16(amax / 127.0f);
-                    const float d = fn::quant::f16_to_f32(d16);
-                    const float id = d != 0.0f ? 1.0f / d : 0.0f;
-                    std::memcpy(db, &d16, 2);
-                    for (int32_t i = 0; i < 32; ++i) {
-                        int32_t q = static_cast<int32_t>(std::lroundf(v[i] * id));
-                        if (q > 127) q = 127;
-                        if (q < -127) q = -127;
-                        db[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(q));
-                    }
+                    q8_block_of(vals + g * 32, dst + (sb * 8 + g) * 34);
                 }
             }
             return nsb * 272;
+        }
+        case model::src_conv::q4_k_bf16:
+        case model::src_conv::q5_k_bf16:
+        case model::src_conv::q6_k_bf16: {
+            fn::quant::wfmt wf{};
+            int64_t         sbb = 0;
+            kq_src(c, wf, sbb);
+            if (len % sbb != 0) {
+                return -1;
+            }
+            const int64_t nsb = len / sbb;
+            for (int64_t sb = 0; sb < nsb; ++sb) {
+                float vals[256];
+                fn::quant::decode_block(wf, src + sb * sbb, vals);
+                for (int32_t i = 0; i < 256; ++i) {
+                    const uint16_t b16 = f32_to_bf16_rn(vals[i]);
+                    std::memcpy(dst + (sb * 256 + i) * 2, &b16, 2);
+                }
+            }
+            return nsb * 512;
+        }
+        case model::src_conv::q5_0_q8_0: {
+            if (len % 22 != 0) {
+                return -1;
+            }
+            const int64_t nb = len / 22;
+            for (int64_t b = 0; b < nb; ++b) {
+                q5_0_block_q8_0(src + b * 22, dst + b * 34);
+            }
+            return nb * 34;
+        }
+        case model::src_conv::q5_1_q8_0: {
+            if (len % 24 != 0) {
+                return -1;
+            }
+            const int64_t nb = len / 24;
+            for (int64_t b = 0; b < nb; ++b) {
+                float vals[32];
+                fn::quant::decode_block(fn::quant::wfmt::q5_1, src + b * 24, vals);
+                q8_block_of(vals, dst + b * 34);
+            }
+            return nb * 34;
         }
     }
     return -1;
@@ -318,19 +387,35 @@ int64_t hc_rows(const model::model & m, const model::region_place & rg) {
     return rg.members[1] >= 0 && !hc_mixed(m, rg) ? hc_low + 4 : hc_low;
 }
 
+// the file bytes of n values converted into an HC layout's BF16 rows: a copy, f32_bf16's F32 values, q8_bf16's Q8_0
+// blocks, or (ggml-org Q4_K_M) a K-quant's super-blocks decoded to BF16
+int64_t hc_bf16_src_len(model::src_conv c, int64_t n) {
+    switch (c) {
+        case model::src_conv::f32_bf16: return n * 4;
+        case model::src_conv::q8_bf16: return (n / 32) * 34;
+        case model::src_conv::q4_k_bf16: return (n / 256) * 144;
+        case model::src_conv::q5_k_bf16: return (n / 256) * 176;
+        case model::src_conv::q6_k_bf16: return (n / 256) * 210;
+        default: return n * 2;
+    }
+}
+
 // row j of an HC slice's column range c (one stream's 1,280 features, or an up row's 320) to its resident BF16
 // bytes at dst (n values): a copy, or (f32_bf16) the exact narrowing
 bool hc_row_bf16(const slice_info & s, int64_t j, int32_t c, int64_t n, uint8_t * dst) {
-    const int64_t src_len = s.conv == model::src_conv::f32_bf16 ? n * 4
-                          : s.conv == model::src_conv::q8_bf16  ? (n / 32) * 34
-                                                                : n * 2;
-    return convert_run(s.conv, s.at(0, j, c), src_len, dst) == n * 2;
+    return convert_run(s.conv, s.at(0, j, c), hc_bf16_src_len(s.conv, n), dst) == n * 2;
 }
 
 // the file bytes of n values converted into an HC layout's Q8_0 planes (q5_k_q8_0: Q5_K super-blocks; bf16_q8_0:
 // BF16 values; -1 for a conversion the HC Q8_0 fill does not take)
 int64_t hc_q8_src_len(model::src_conv c, int64_t n) {
-    return c == model::src_conv::q5_k_q8_0 ? (n / 256) * 176 : c == model::src_conv::bf16_q8_0 ? n * 2 : -1;
+    switch (c) {
+        case model::src_conv::q4_k_q8_0: return (n / 256) * 144;  // ggml-org Q4_K_M / Q6_K HC modules
+        case model::src_conv::q5_k_q8_0: return (n / 256) * 176;
+        case model::src_conv::q6_k_q8_0: return (n / 256) * 210;
+        case model::src_conv::bf16_q8_0: return n * 2;
+        default: return -1;
+    }
 }
 
 // one row of n Q8_0 blocks (GGUF bytes at src) to the planar codes at q and scales at d
@@ -488,10 +573,8 @@ bool fill_unit(const model::model & m, int32_t card, const unit & u, uint8_t * h
                                      h + n_codes + row * (hc_low / q8_block) * 2);
                         }
                     } else {
-                        const int64_t src_len = s.conv == model::src_conv::f32_bf16 ? hc_low * 4
-                                              : s.conv == model::src_conv::q8_bf16  ? (hc_low / 32) * 34
-                                                                                    : hc_low * 2;
-                        if (convert_run(s.conv, src, src_len, h + row * hc_low * 2) != hc_low * 2) {
+                        if (convert_run(s.conv, src, hc_bf16_src_len(s.conv, hc_low), h + row * hc_low * 2) !=
+                            hc_low * 2) {
                             return false;
                         }
                     }
@@ -535,6 +618,23 @@ bool fill_unit(const model::model & m, int32_t card, const unit & u, uint8_t * h
             const slice_info s = info_of(m, rg.members[0], card);
             const int64_t pe = experts::down_bytes(f);
             repack = true;
+            if (s.conv != model::src_conv::none) {
+                // ggml-org Q4_K_M: each expert's rows (the card's column range) converted, then packed as Q8_0
+                const int64_t n_rows  = s.rows[0].count;
+                const int64_t src_len = s.cols[0].count / s.blk * s.bb;
+                std::vector<uint8_t> dt(size_t(n_rows * s.row_out));
+                for (int64_t e = u.a; e < u.b; ++e) {
+                    for (int64_t r = 0; r < n_rows; ++r) {
+                        if (convert_run(s.conv, s.at(e, s.rows[0].first + r, 0), src_len, dt.data() + r * s.row_out) != s.row_out) {
+                            return false;
+                        }
+                    }
+                    if (!experts::pack_down(f, dt.data(), (size_t)s.row_out, h + (e - u.a) * pe)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
             for (int64_t e = u.a; e < u.b; ++e) {
                 if (!experts::pack_down(f, s.base + e * s.matrix_bytes + s.cols[0].first / s.blk * s.bb,
                                         (size_t)s.row_bytes, h + (e - u.a) * pe)) {
@@ -783,7 +883,8 @@ bool resolve_draft_expert(model::model & m, int32_t t, const fnfl_gguf_tensor & 
 const char * format_name(const std::string & g) {
     static const char * const names[] = {
         "F32",    "F16",    "BF16",  "Q8_0",    "Q4_K",    "Q5_K",   "Q6_K",  "Q5_1",
-        "IQ4_NL", "IQ4_XS", "IQ3_S", "IQ3_XXS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_0"
+        "IQ4_NL", "IQ4_XS", "IQ3_S", "IQ3_XXS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_0",
+        "Q5_0"  // ggml-org Q4_K_M's fallback for rows not a multiple of 256 (the PLE table), converted at load
     };
     for (const char * n : names) {
         if (strcasecmp(n, g.c_str()) == 0) {
@@ -822,7 +923,19 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
     const bool   f32 = std::strcmp(gf, "F32") == 0, q8 = std::strcmp(gf, "Q8_0") == 0,
                  bf16 = std::strcmp(gf, "BF16") == 0, iq4nl = std::strcmp(gf, "IQ4_NL") == 0,
                  q4k = std::strcmp(gf, "Q4_K") == 0, q5k = std::strcmp(gf, "Q5_K") == 0,
-                 q6k = std::strcmp(gf, "Q6_K") == 0, iq4xs = std::strcmp(gf, "IQ4_XS") == 0;
+                 q6k = std::strcmp(gf, "Q6_K") == 0, iq4xs = std::strcmp(gf, "IQ4_XS") == 0,
+                 q50 = std::strcmp(gf, "Q5_0") == 0, q51 = std::strcmp(gf, "Q5_1") == 0;
+    const bool   kq          = q4k || q5k || q6k;  // a K-quant (256-value super-blocks)
+    // the K-quant (or IQ4_XS) conversion to Q8_0 and to BF16 of this file's format
+    const model::src_conv kq_q8   = q5k   ? model::src_conv::q5_k_q8_0
+                                  : q4k   ? model::src_conv::q4_k_q8_0
+                                  : q6k   ? model::src_conv::q6_k_q8_0
+                                  : iq4xs ? model::src_conv::iq4_xs_q8_0
+                                          : model::src_conv::none;
+    const model::src_conv kq_bf16 = q5k ? model::src_conv::q5_k_bf16
+                                  : q4k ? model::src_conv::q4_k_bf16
+                                  : q6k ? model::src_conv::q6_k_bf16
+                                        : model::src_conv::none;
     const bool   placed_bf16 = std::strcmp(tp.format, "BF16") == 0,
                  placed_q8   = std::strcmp(tp.format, "Q8_0") == 0;
     const std::string draft_pfx = "blk." + std::to_string(fn::n_layer) + ".";
@@ -832,12 +945,23 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
         return g.name.size() >= sl && g.name.compare(g.name.size() - sl, sl, suf) == 0;
     };
     const bool   is_shexp_gu = ends_with(".ffn_gate_shexp.weight") || ends_with(".ffn_up_shexp.weight");
+    // ggml-org Q4_K_M: the shared down's EX2 profiles all take a Q8_0 shared down (fn/kernels/experts/profiles.h)
+    const bool   is_shexp_dn = ends_with(".ffn_down_shexp.weight");
+    const bool   is_embd     = g.name == "token_embd.weight";
+    const bool   is_output   = g.name == "output.weight";
+    const bool   is_ple_kv   = ends_with(".ple_key.weight") || ends_with(".ple_value.weight");
     const char * res         = gf;
     int32_t      rblk = g.block_elems, rbb = g.block_bytes;
     switch (tp.lay) {
         case layout::host:
-            if (!q8 && !iq4nl) {
-                return refuse("the host table takes Q8_0 or IQ4_NL");
+            if (q50 || q51) {
+                // ggml-org Q4_K_M (Q5_0) / Q5_K_M (Q5_1): held as Q8_0 in an owned host table, converted at open
+                // (open_model; Q5_0 exactly). fn/runtime/ple_host.cpp read_ple_params reads such a file's table as
+                // Q8_0 rows to match
+                res = "Q8_0", rblk = 32, rbb = 34;
+                src.conv = q50 ? model::src_conv::q5_0_q8_0 : model::src_conv::q5_1_q8_0;
+            } else if (!q8 && !iq4nl) {
+                return refuse("the host table takes Q8_0, IQ4_NL, or Q5_0 / Q5_1 (as Q8_0)");
             }
             break;
         case layout::gguf:
@@ -845,12 +969,22 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::f32_bf16;
             } else if (bf16 && placed_q8) {
                 res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
-            } else if (placed_q8 && (is_draft || is_shexp_gu) && (q5k || q4k || q6k || iq4xs)) {
+            } else if (placed_q8 && (is_draft || is_shexp_gu || is_shexp_dn) && (kq || iq4xs)) {
+                res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
+            } else if (is_embd && kq) {
+                // ggml-org Q4_K_M: the embedding readers (FC-EMB1, the prompt and draft embeds, vision, DFlash2) take
+                // Q8_0, IQ4_NL or IQ4_XS: a K-quant table is held as Q8_0 (the placement's own format and size)
+                res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
+            } else if (is_output && (q4k || iq4xs)) {
+                // the head reads Q8_0, Q6_K or Q5_K (pass_card out_q8 / out_q6_k, else Q5_K): another K-quant would
+                // be read as Q5_K, so it is held as Q8_0
+                res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
+            } else if (is_output && !q8 && !q6k && !q5k) {
+                return refuse("the head reads Q8_0, Q6_K, Q5_K, or Q4_K / IQ4_XS (as Q8_0)");
+            } else if (is_ple_kv && placed_bf16 && (kq || iq4xs || q50 || q51)) {
+                // ggml-org Q4_K_M: the PLE key and value held Q8_0, as TTTS3's Q8_0 file key and value (ple_kv_of)
                 res = "Q8_0", rblk = 32, rbb = 34;
-                src.conv = q5k ? model::src_conv::q5_k_q8_0
-                         : q4k ? model::src_conv::q4_k_q8_0
-                         : q6k ? model::src_conv::q6_k_q8_0
-                               : model::src_conv::iq4_xs_q8_0;
+                src.conv = q50 ? model::src_conv::q5_0_q8_0 : q51 ? model::src_conv::q5_1_q8_0 : kq_q8;
             } else if (bf16 && std::strcmp(tp.format, "F16") == 0 && ends_with(".ple_conv1d.weight")) {
                 // ggml-org GGUFs store the PLE conv taps BF16: held F32 (exact), the TTTS2 F32-taps path reads them;
                 // left BF16 they were read as F16 bits (the kernels take F16 or F32 only)
@@ -860,14 +994,26 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                 return refuse("an F16-placed tensor is read as F16 or F32");
             } else if (q8 && placed_bf16 && (ends_with(".ssm_alpha.weight") || ends_with(".ssm_beta.weight"))) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
+            } else if (kq && placed_bf16 && !is_ple_kv) {
+                // ggml-org Q4_K_M: a K-quant tensor placed BF16 (GDN alpha and beta, the indexer projections) is read
+                // as BF16 bits: decoded and rounded to BF16
+                res = "BF16", rblk = 1, rbb = 2, src.conv = kq_bf16;
+            } else if (placed_bf16 && !q8 && !bf16 && !f32) {
+                // the readers of a BF16-placed GGUF tensor take BF16 bits (TTTS3: the PLE key and value Q8_0 too)
+                return refuse("a BF16-placed tensor is read as BF16 (a Q8_0, F32 or K-quant file tensor is converted)");
             }  // TTTS3: Q8_0 placed BF16 (PLE key and value) stays Q8_0 as stored
             break;
         case layout::hc_down:
         case layout::hc_up:
             if (q8 && placed_bf16) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
-            } else if (q5k && placed_q8) {
-                res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::q5_k_q8_0;
+            } else if (kq && placed_q8) {
+                // UD-Q4_K_XL's Q5_K draft modules, ggml-org Q4_K_M / Q6_K's K-quant ones: hc.h's Q8_0 layout
+                res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
+            } else if (kq && placed_bf16) {
+                // ggml-org Q4_K_M / Q6_K target modules: the BF16 layout, as a Q8_0 file's (q8_bf16), so down, inject
+                // and up stay alike whatever K-quant each is (open_model check_hc_formats)
+                res = "BF16", rblk = 1, rbb = 2, src.conv = kq_bf16;
             } else if (bf16 && placed_q8 && is_draft) {
                 // ggml-org MTP GGUFs keep the draft's HC modules BF16; the draft binds only hc.h's Q8_0 layout
                 res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
@@ -880,9 +1026,11 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::f32_bf16;
             } else if (q8 && placed_bf16) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
-            } else if (q5k && placed_q8) {
+            } else if (kq && placed_q8) {
                 // Qwen4 UD-Q4_K_XL stores blk.40.hc_*_inject as Q5_K (placed Q8_0); converted in layout::hc_down (q8 path).
-                res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::q5_k_q8_0;
+                res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
+            } else if (kq && placed_bf16) {
+                res = "BF16", rblk = 1, rbb = 2, src.conv = kq_bf16;  // ggml-org Q4_K_M: as the down (above)
             } else if (bf16 && placed_q8 && is_draft) {
                 res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;  // as the down (above)
             } else if (!q8 && !bf16) {
@@ -893,8 +1041,16 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
         case layout::ex1_up:
         case layout::ex1_down:
             {
-                if (tp.lay != layout::ex1_down && iq4xs && placed_q8) {
-                    res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::iq4_xs_q8_0;
+                if (tp.lay != layout::ex1_down && (iq4xs || q6k) && placed_q8) {
+                    // IQ4_XS (Flash-Next Coder L47) and Q6_K (ggml-org Q6_K) routed gate/up: no gate/up codec, held
+                    // Q8_0
+                    res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
+                    break;
+                }
+                if (tp.lay == layout::ex1_down && (q4k || iq4xs) && placed_q8) {
+                    // ggml-org Q4_K_M's Q4_K routed down (the layers llama.cpp does not raise to Q6_K): no down codec
+                    // (codec_down.cuh), held Q8_0 (the UD-Q4_K_XL profile's Q8_0 down); fill_unit converts each expert
+                    res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
                     break;
                 }
                 experts::fmt f{};
@@ -938,6 +1094,104 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
         }
         m.placed_card_bytes[card] += bytes - cp.bytes;
         cp.bytes = bytes;
+    }
+    return true;
+}
+
+// ggml-org Q4_K_M: a Q5_0 / Q5_1 PLE table converted to Q8_0 rows into the model's owned host table (m.ple_owned),
+// on up to 32 threads (the file pages read once, in order); m.ple_table and m.ple_bytes then point there. The table
+// stays correct for the lazy residency (already resident), the pin (populate and register the owned pages) and the
+// warm (populate is a no-op; the lock follows its margin rule). No-op when the table needs no conversion
+bool own_host_table(model::model & m, std::string & err) {
+    int32_t t = -1;
+    for (int32_t i = 0; i < model::n_tensors; ++i) {
+        if (m.tp(i).lay == layout::host) {
+            t = i;
+            break;
+        }
+    }
+    if (t < 0 || m.sources[size_t(t)].conv == model::src_conv::none) {
+        return true;
+    }
+    const model::tensor_source & src = m.sources[size_t(t)];
+    const model::tensor_place &  tp  = m.tp(t);
+    const int64_t n_blocks = tp.ne[0] / 32 * tp.ne[1] * tp.ne[2];
+    if (src.file == nullptr || src.src_bb <= 0 || src.src_blk != 32 ||
+        int64_t(src.offset) + n_blocks * src.src_bb > int64_t(src.file->size())) {
+        err = std::string(tp.name) + ": the host table's file bytes are not whole 32-value blocks inside its mapping";
+        return false;
+    }
+    const auto t0 = clock_type::now();
+    if (!m.ple_owned.allocate(uint64_t(n_blocks) * 34, err)) {
+        err = std::string(tp.name) + ": " + err;
+        return false;
+    }
+    const uint8_t *  in  = src.file->data() + src.offset;
+    uint8_t *        out = m.ple_owned.data();
+    const int64_t    sbb = src.src_bb;
+    const int32_t    n_threads =
+        int32_t(std::clamp<unsigned>(std::thread::hardware_concurrency(), 1u, 32u));
+    constexpr int64_t chunk = int64_t(1) << 16;  // blocks a claim (2.1 MiB out)
+    std::atomic<int64_t> next{0};
+    std::atomic<bool>    ok{true};
+    const auto worker = [&]() {
+        for (int64_t b0; ok.load(std::memory_order_relaxed) && (b0 = next.fetch_add(chunk)) < n_blocks;) {
+            const int64_t nb = std::min(chunk, n_blocks - b0);
+            if (convert_run(src.conv, in + b0 * sbb, nb * sbb, out + b0 * 34) != nb * 34) {
+                ok.store(false);
+            }
+        }
+    };
+    std::vector<std::thread> ts;
+    for (int32_t i = 1; i < n_threads; ++i) {
+        ts.emplace_back(worker);
+    }
+    worker();
+    for (std::thread & th : ts) {
+        th.join();
+    }
+    if (!ok.load()) {
+        m.ple_owned.release();
+        err = std::string(tp.name) + ": the host table's conversion to Q8_0 failed";
+        return false;
+    }
+    m.ple_table = m.ple_owned.data();
+    m.ple_bytes = m.ple_owned.size();
+    fprintf(stderr, "FNFL: PLE table: %s %.2f GiB converted to Q8_0 %.2f GiB in owned host memory, %.1f s, %d threads\n",
+            src.conv == model::src_conv::q5_0_q8_0 ? "Q5_0 (exact)" : "Q5_1", double(n_blocks * sbb) / 1073741824.0,
+            double(m.ple_bytes) / 1073741824.0, seconds_since(t0), n_threads);
+    fflush(stderr);
+    return true;
+}
+
+// ggml-org Q4_K_M: an HC module's down, inject and up resolved per tensor (resolve_format) must meet in one of hc.h's
+// layouts: down and up of one format (BF16, or Q8_0), the inject the down's or (TTTS2's mixed region) BF16 beside a
+// Q8_0 down. Refused otherwise, not misread (the BF16 module binds its up as BF16 bits unchecked)
+bool check_hc_formats(const model::model & m, std::string & err) {
+    for (int32_t t = 0; t < model::n_tensors; ++t) {
+        const model::tensor_place & d = m.tp(t);
+        if (d.lay != layout::hc_down) {
+            continue;
+        }
+        std::string up_name = d.name;
+        const size_t pos = up_name.rfind("_down");
+        if (pos == std::string::npos) {
+            continue;
+        }
+        std::string inj_name = up_name;
+        up_name.replace(pos, 5, "_up");
+        inj_name.replace(pos, 5, "_inject");
+        const int32_t u = model::model::find(up_name.c_str());
+        const int32_t j = model::model::find(inj_name.c_str());
+        const char *  fd = d.format;
+        const char *  fu = u >= 0 ? m.tp(u).format : fd;
+        const char *  fj = j >= 0 ? m.tp(j).format : fd;
+        const bool    q8 = std::strcmp(fd, "Q8_0") == 0;
+        if (std::strcmp(fd, fu) != 0 || (std::strcmp(fj, fd) != 0 && !(q8 && std::strcmp(fj, "BF16") == 0))) {
+            err = std::string(d.name) + " (" + fd + "), its inject (" + fj + ") and up (" + fu +
+                  "): not one of the HC layouts (down and up alike, the inject the down's or BF16 beside Q8_0)";
+            return false;
+        }
     }
     return true;
 }
@@ -1134,6 +1388,9 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
         if (!check_shapes(m, t2, err)) {
             return false;
         }
+    }
+    if (!check_hc_formats(m, err) || !own_host_table(m, err)) {
+        return false;
     }
     const int64_t kern = fnfl_gguf_read_int(paths[0], std::string(fn::arch) + ".ple.conv_kernel");
     const int64_t ngram = fnfl_gguf_read_int(paths[0], std::string(fn::arch) + ".ple.ngram_size");

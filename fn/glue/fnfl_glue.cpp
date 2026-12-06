@@ -14,7 +14,11 @@
 #include "fn/model/prompt.h"
 #include "fn/model/shapes.h"
 #include "fn/qwen35/qwen35.h"
+#include "fn/qwen35moe/qwen35moe.h"
 #include "fn/gemma4/gemma4.h"
+#include "fn/glm4moe/glm4moe.h"
+#include "fn/bailingmoe3/bailingmoe3.h"
+#include "fn/inkling2/inkling2.h"
 #include "fn/runtime/expert_cache.h"
 #include "fn/runtime/mem_admission.h"
 #include "fn/runtime/nvtx.h"
@@ -99,9 +103,18 @@ struct fnfl_split_side {
 
 struct fnfl_engine {
     fn::runtime::engine rt;
-    std::unique_ptr<fn::qwen35::engine> q35;
-    std::unique_ptr<fn::gemma4::engine> g4; // general.architecture "gemma4" (fn/gemma4/)
+    std::unique_ptr<fn::qwen35::engine>      q35;  // general.architecture "qwen35" (fn/qwen35/)
+    std::unique_ptr<fn::qwen35moe::engine>   q35m; // general.architecture "qwen35moe" (fn/qwen35moe/)
+    std::unique_ptr<fn::gemma4::engine>      g4;   // general.architecture "gemma4" (fn/gemma4/)
+    std::unique_ptr<fn::glm4moe::engine>     glm4; // general.architecture "glm4moe" (fn/glm4moe/)
+    std::unique_ptr<fn::bailingmoe3::engine> bm3;  // general.architecture "bailingmoe3" (fn/bailingmoe3/)
+    std::unique_ptr<fn::inkling2::engine>    ink2; // general.architecture "inkling2" / "inkling2_loop" (fn/inkling2/)
     std::unique_ptr<fnfl_split_side> split;
+
+    bool standalone() const {
+        return q35 != nullptr || q35m != nullptr || g4 != nullptr || glm4 != nullptr || bm3 != nullptr ||
+               ink2 != nullptr;
+    }
     // APF1: the last paced read step's decision (fnfl_pace_last), and when it was taken (the books' clock)
     fn::runtime::pace::decision      last_pace;
     double                           last_pace_t = -1;
@@ -416,7 +429,12 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     }
     const bool core = g.arch == fn::arch;
     const bool q35  = g.arch == "qwen35";
+    const bool q35m = g.arch == "qwen35moe";
     const bool g4   = g.arch == "gemma4";
+    const bool glm4 = g.arch == "glm4moe";
+    const bool bm3  = g.arch == "bailingmoe3";
+    const bool ink2 = g.arch == "inkling2" || g.arch == "inkling2_loop";
+    const bool no_mtp_subset = g4 || glm4 || bm3 || ink2;
     std::string why; // the reasons, for CHINOOK_EXPLAIN
     // host-RAM admission: what the launch asked for itself (explicit features are refused when over budget; the
     // plan's own additions are skipped instead)
@@ -478,25 +496,26 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     }
     if (auto_on && !c.spec_d_explicit) {
 #ifdef FNFL_HIP
-        const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 4) : q35 ? 3 : core ? 4 : c.spec_d;
+        const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 4) : (q35 || q35m) ? 3 : core ? 4 : c.spec_d;
 #else
-        const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 3) : q35 ? 4 : c.spec_d;
+        const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 3) : (q35 || q35m) ? 4 : c.spec_d;
 #endif
         if (d != c.spec_d) {
             c.spec_d = d;
             why += " spec_d per arch/backend;";
         }
     }
-    // qwen35 + --fnfl-dflash2: the engine drafts a whole block (spec_d = fn::qwen35::k_dflash2_spec_d) unless
+    // qwen35 / qwen35moe + --fnfl-dflash2: the engine drafts a whole block (spec_d = k_dflash2_spec_d) unless
     // --fnfl-spec-d is explicit, with or without the autoconfig; the plan reports the depth that runs
-    const bool spec_d_df2 = q35 && !c.dflash2_path.empty() && !c.spec_d_explicit;
-    if (spec_d_df2 && c.spec_d != fn::qwen35::k_dflash2_spec_d) {
-        c.spec_d = fn::qwen35::k_dflash2_spec_d;
+    const bool spec_d_df2 = (q35 || q35m) && !c.dflash2_path.empty() && !c.spec_d_explicit;
+    const int32_t df2_d = q35m ? fn::qwen35moe::k_dflash2_spec_d : fn::qwen35::k_dflash2_spec_d;
+    if (spec_d_df2 && c.spec_d != df2_d) {
+        c.spec_d = df2_d;
         why += " spec_d per dflash2 block;";
     }
     const bool lookup_env = std::getenv("FNFL_LOOKUP") != nullptr;
     bool lookup_auto = false;
-    if (auto_on && c.lookup < 0 && !lookup_env && (core || q35 || g4)) {
+    if (auto_on && c.lookup < 0 && !lookup_env && (core || q35 || q35m || g4 || glm4 || bm3 || ink2)) {
         c.lookup    = 6;
         lookup_auto = true;
     }
@@ -591,10 +610,12 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     host_txt += " host_need=" + std::to_string(host_need) + "MiB host_reserve=" + std::to_string(host_reserve) +
                 "MiB" + (host_admit ? "" : " host_admit=off");
 
-    const char * engine = q35 ? "qwen35" : g4 ? "gemma4" : !core ? "unsupported" : c.single_card >= 0 ? "core single-card"
-                          : c.cached_tp ? "core cached-TP" : c.split_layer != 0 ? "core split" : "core resident-TP";
+    const char * engine = q35 ? "qwen35" : q35m ? "qwen35moe" : g4 ? "gemma4" : glm4 ? "glm4moe" :
+                          bm3 ? "bailingmoe3" : ink2 ? g.arch.c_str() : !core ? "unsupported" :
+                          c.single_card >= 0 ? "core single-card" : c.cached_tp ? "core cached-TP" :
+                          c.split_layer != 0 ? "core split" : "core resident-TP";
     std::string subset = c.draft_subset;
-    if (g4) {
+    if (no_mtp_subset) {
         subset = "n/a";
     } else if (subset == "none") {
         subset = "off";
@@ -612,7 +633,8 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
                  c.spec_d_explicit ? "explicit" : spec_d_df2 ? "auto: dflash2" : auto_on ? "auto" : "default",
                  lookup_txt.c_str(),
                  c.host_embd ? (embd_auto ? "on (auto)" : "on") : "off",
-                 p.draft_path.empty() ? (g4 ? "none" : "bundled/none") : p.draft_path.c_str(), md_auto ? " (auto)" : "",
+                 p.draft_path.empty() ? (no_mtp_subset ? "none" : "bundled/none") : p.draft_path.c_str(),
+                 md_auto ? " (auto)" : "",
                  c.mmproj.empty() ? "none" : c.mmproj.c_str(), mmproj_auto ? " (auto, vision_host)" : "",
                  subset.c_str(), host_txt.c_str(), auto_on ? "on" : "off");
     if (env_is("CHINOOK_EXPLAIN", "1")) {
@@ -690,6 +712,26 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         }
         return eng;
     }
+    if (g.arch == "qwen35moe") {
+        if (params.n_parallel != 1) {
+            err = "qwen35moe: the Qwen3.5/3.6 MoE engine serves one slot (-np 1); the slot count is " +
+                  std::to_string(params.n_parallel);
+            return nullptr;
+        }
+        fnfl_load_params q35m_params = params;
+        if (q35m_params.config.draft_subset == "none") {
+            q35m_params.config.draft_subset.clear();
+        } else if (q35m_params.config.draft_subset.empty()) {
+            q35m_params.config.draft_subset = resolve_default_subset(/*allow_empty=*/true);
+        }
+        auto * eng = new fnfl_engine();
+        eng->q35m = std::make_unique<fn::qwen35moe::engine>();
+        if (!eng->q35m->load(q35m_params, meta, err)) {
+            delete eng;
+            return nullptr;
+        }
+        return eng;
+    }
     if (g.arch == "gemma4") {
         if (params.n_parallel != 1) {
             err = "gemma4: the Gemma 4 engine serves one slot (-np 1); the slot count is " +
@@ -699,6 +741,48 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         auto * eng = new fnfl_engine();
         eng->g4 = std::make_unique<fn::gemma4::engine>();
         if (!eng->g4->load(params, meta, err)) {
+            delete eng;
+            return nullptr;
+        }
+        return eng;
+    }
+    if (g.arch == "glm4moe") {
+        if (params.n_parallel != 1) {
+            err = "glm4moe: the GLM-4.5 MoE engine serves one slot (-np 1); the slot count is " +
+                  std::to_string(params.n_parallel);
+            return nullptr;
+        }
+        auto * eng = new fnfl_engine();
+        eng->glm4 = std::make_unique<fn::glm4moe::engine>();
+        if (!eng->glm4->load(params, meta, err)) {
+            delete eng;
+            return nullptr;
+        }
+        return eng;
+    }
+    if (g.arch == "bailingmoe3") {
+        if (params.n_parallel != 1) {
+            err = "bailingmoe3: the BailingMoE3 engine serves one slot (-np 1); the slot count is " +
+                  std::to_string(params.n_parallel);
+            return nullptr;
+        }
+        auto * eng = new fnfl_engine();
+        eng->bm3 = std::make_unique<fn::bailingmoe3::engine>();
+        if (!eng->bm3->load(params, meta, err)) {
+            delete eng;
+            return nullptr;
+        }
+        return eng;
+    }
+    if (g.arch == "inkling2" || g.arch == "inkling2_loop") {
+        if (params.n_parallel != 1) {
+            err = "inkling2: the Inkling 2 engine serves one slot (-np 1); the slot count is " +
+                  std::to_string(params.n_parallel);
+            return nullptr;
+        }
+        auto * eng = new fnfl_engine();
+        eng->ink2 = std::make_unique<fn::inkling2::engine>();
+        if (!eng->ink2->load(params, meta, err)) {
             delete eng;
             return nullptr;
         }
@@ -1045,11 +1129,14 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     fnfl_engine * e = fnfl_load_impl(p, meta, err);
     if (e != nullptr) {
         // the context_over_budget check's numbers (each engine's loader fills its meta)
-        e->n_ctx_slot = meta.n_ctx_slot > 0 ? meta.n_ctx_slot : e->q35 == nullptr && e->g4 == nullptr ?
-                                                                  e->rt.config().n_ctx_slot :
-                                                                  0;
+        e->n_ctx_slot = meta.n_ctx_slot > 0 ? meta.n_ctx_slot : !e->standalone() ? e->rt.config().n_ctx_slot : 0;
         e->n_slots    = std::max(1, meta.n_slots);
-        e->name       = e->q35 != nullptr ? "qwen35" : e->g4 != nullptr ? "gemma4" : meta.arch;
+        e->name       = e->q35 != nullptr  ? "qwen35" :
+                        e->q35m != nullptr ? "qwen35moe" :
+                        e->g4 != nullptr   ? "gemma4" :
+                        e->glm4 != nullptr ? "glm4moe" :
+                        e->bm3 != nullptr  ? "bailingmoe3" :
+                                             meta.arch;
         if (e->split != nullptr) {
             e->name += "-split";
         }
@@ -1063,12 +1150,12 @@ fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sam
         err = "no engine";
         return FNFL_BAD_REQUEST;
     }
-    if (engine->g4 != nullptr) {
-        return engine->g4->set_sampling(slot, params, err);
-    }
-    if (engine->q35 != nullptr) {
-        return engine->q35->set_sampling(slot, params, err);
-    }
+    if (engine->g4 != nullptr)   return engine->g4->set_sampling(slot, params, err);
+    if (engine->q35 != nullptr)  return engine->q35->set_sampling(slot, params, err);
+    if (engine->q35m != nullptr) return engine->q35m->set_sampling(slot, params, err);
+    if (engine->glm4 != nullptr) return engine->glm4->set_sampling(slot, params, err);
+    if (engine->bm3 != nullptr)  return engine->bm3->set_sampling(slot, params, err);
+    if (engine->ink2 != nullptr) return engine->ink2->set_sampling(slot, params, err);
     fn::runtime::request_options o;
     o.sampling.temp = params.temperature;
     o.sampling.top_k = params.top_k;
@@ -1144,7 +1231,7 @@ void fnfl_image_free(fnfl_image * image) {
 }
 
 bool fnfl_vision(const fnfl_engine * engine) {
-    return engine != nullptr && engine->q35 == nullptr && engine->g4 == nullptr && !engine->rt.config().mmproj.empty();
+    return engine != nullptr && !engine->standalone() && !engine->rt.config().mmproj.empty();
 }
 
 namespace {
@@ -1237,6 +1324,14 @@ fnfl_status fnfl_prefill_images(fnfl_engine *             engine,
         st = engine->g4->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
     } else if (engine->q35 != nullptr) {
         st = engine->q35->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
+    } else if (engine->q35m != nullptr) {
+        st = engine->q35m->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
+    } else if (engine->glm4 != nullptr) {
+        st = engine->glm4->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
+    } else if (engine->bm3 != nullptr) {
+        st = engine->bm3->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
+    } else if (engine->ink2 != nullptr) {
+        st = engine->ink2->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
     } else {
         st = prefill_core(engine, slot, tokens, n_tokens, n_reuse, im, n_processed, progress, user);
     }
@@ -1287,11 +1382,13 @@ uint32_t fnfl_think_utf8_entry(int32_t token, const char * bytes, size_t n) {
 
 // P1: the state blob for the server's prompt cache; the split pipe (TTTS1) does not carry blobs
 int64_t fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & err) {
-    if (engine != nullptr && engine->q35 != nullptr) {
-        return engine->q35->state_size(slot, err);
-    }
-    if (engine != nullptr && engine->g4 != nullptr) {
-        return engine->g4->state_size(slot, err);
+    if (engine != nullptr) {
+        if (engine->q35 != nullptr)  return engine->q35->state_size(slot, err);
+        if (engine->q35m != nullptr) return engine->q35m->state_size(slot, err);
+        if (engine->g4 != nullptr)   return engine->g4->state_size(slot, err);
+        if (engine->glm4 != nullptr) return engine->glm4->state_size(slot, err);
+        if (engine->bm3 != nullptr)  return engine->bm3->state_size(slot, err);
+        if (engine->ink2 != nullptr) return engine->ink2->state_size(slot, err);
     }
     if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots()) {
         err = "state bytes: no such slot";
@@ -1305,11 +1402,13 @@ int64_t fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & err) 
 }
 
 fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int64_t bytes, std::string & err) {
-    if (engine != nullptr && engine->q35 != nullptr) {
-        return engine->q35->state_dump(slot, dst, bytes, err);
-    }
-    if (engine != nullptr && engine->g4 != nullptr) {
-        return engine->g4->state_save(slot, dst, bytes, err);
+    if (engine != nullptr) {
+        if (engine->q35 != nullptr)  return engine->q35->state_dump(slot, dst, bytes, err);
+        if (engine->q35m != nullptr) return engine->q35m->state_dump(slot, dst, bytes, err);
+        if (engine->g4 != nullptr)   return engine->g4->state_save(slot, dst, bytes, err);
+        if (engine->glm4 != nullptr) return engine->glm4->state_save(slot, dst, bytes, err);
+        if (engine->bm3 != nullptr)  return engine->bm3->state_save(slot, dst, bytes, err);
+        if (engine->ink2 != nullptr) return engine->ink2->state_save(slot, dst, bytes, err);
     }
     if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots() || dst == nullptr || bytes < 1) {
         err = "state dump: no such slot or buffer";
@@ -1327,11 +1426,13 @@ fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int6
 
 fnfl_status fnfl_state_adopt(fnfl_engine * engine, int32_t slot, const void * src, int64_t bytes,
                              const int32_t * pfx, int64_t n_pfx, std::string & err) {
-    if (engine != nullptr && engine->q35 != nullptr) {
-        return engine->q35->state_adopt(slot, src, bytes, pfx, n_pfx, err);
-    }
-    if (engine != nullptr && engine->g4 != nullptr) {
-        return engine->g4->state_load(slot, src, bytes, pfx, n_pfx, err);
+    if (engine != nullptr) {
+        if (engine->q35 != nullptr)  return engine->q35->state_adopt(slot, src, bytes, pfx, n_pfx, err);
+        if (engine->q35m != nullptr) return engine->q35m->state_adopt(slot, src, bytes, pfx, n_pfx, err);
+        if (engine->g4 != nullptr)   return engine->g4->state_load(slot, src, bytes, pfx, n_pfx, err);
+        if (engine->glm4 != nullptr) return engine->glm4->state_load(slot, src, bytes, pfx, n_pfx, err);
+        if (engine->bm3 != nullptr)  return engine->bm3->state_load(slot, src, bytes, pfx, n_pfx, err);
+        if (engine->ink2 != nullptr) return engine->ink2->state_load(slot, src, bytes, pfx, n_pfx, err);
     }
     if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots() || src == nullptr || bytes < 1 ||
         pfx == nullptr || n_pfx < 1) {
@@ -1356,12 +1457,12 @@ fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & res
     if (engine == nullptr) {
         return FNFL_BAD_REQUEST;
     }
-    if (engine->g4 != nullptr) {
-        return engine->g4->step(slot, result);
-    }
-    if (engine->q35 != nullptr) {
-        return engine->q35->step(slot, result);
-    }
+    if (engine->g4 != nullptr)   return engine->g4->step(slot, result);
+    if (engine->q35 != nullptr)  return engine->q35->step(slot, result);
+    if (engine->q35m != nullptr) return engine->q35m->step(slot, result);
+    if (engine->glm4 != nullptr) return engine->glm4->step(slot, result);
+    if (engine->bm3 != nullptr)  return engine->bm3->step(slot, result);
+    if (engine->ink2 != nullptr) return engine->ink2->step(slot, result);
     if (engine->split != nullptr) {
         // one slot's step on the split: a group of one, synchronous
         fn::runtime::joint_step_out out;
@@ -1390,17 +1491,27 @@ fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t
         n < 1 || n > 4) {
         return FNFL_BAD_REQUEST;
     }
-    if (engine->g4 != nullptr) {
+    if (engine->standalone()) {
         for (int32_t k = 0; k < n; ++k) {
-            status[k] = engine->g4->step(slots[k], results[k]);
-            errors[k] = status[k] == FNFL_OK ? std::string() : engine->g4->last_error();
-        }
-        return FNFL_OK;
-    }
-    if (engine->q35 != nullptr) {
-        for (int32_t k = 0; k < n; ++k) {
-            status[k] = engine->q35->step(slots[k], results[k]);
-            errors[k] = status[k] == FNFL_OK ? std::string() : engine->q35->last_error();
+            if (engine->g4 != nullptr) {
+                status[k] = engine->g4->step(slots[k], results[k]);
+                errors[k] = status[k] == FNFL_OK ? std::string() : engine->g4->last_error();
+            } else if (engine->q35 != nullptr) {
+                status[k] = engine->q35->step(slots[k], results[k]);
+                errors[k] = status[k] == FNFL_OK ? std::string() : engine->q35->last_error();
+            } else if (engine->q35m != nullptr) {
+                status[k] = engine->q35m->step(slots[k], results[k]);
+                errors[k] = status[k] == FNFL_OK ? std::string() : engine->q35m->last_error();
+            } else if (engine->glm4 != nullptr) {
+                status[k] = engine->glm4->step(slots[k], results[k]);
+                errors[k] = status[k] == FNFL_OK ? std::string() : engine->glm4->last_error();
+            } else if (engine->bm3 != nullptr) {
+                status[k] = engine->bm3->step(slots[k], results[k]);
+                errors[k] = status[k] == FNFL_OK ? std::string() : engine->bm3->last_error();
+            } else {
+                status[k] = engine->ink2->step(slots[k], results[k]);
+                errors[k] = status[k] == FNFL_OK ? std::string() : engine->ink2->last_error();
+            }
         }
         return FNFL_OK;
     }
@@ -1511,12 +1622,12 @@ fnfl_status fnfl_truncate(fnfl_engine * engine, int32_t slot, int32_t n_keep) {
     if (engine == nullptr) {
         return FNFL_BAD_REQUEST;
     }
-    if (engine->g4 != nullptr) {
-        return engine->g4->truncate(slot, n_keep);
-    }
-    if (engine->q35 != nullptr) {
-        return engine->q35->truncate(slot, n_keep);
-    }
+    if (engine->g4 != nullptr)   return engine->g4->truncate(slot, n_keep);
+    if (engine->q35 != nullptr)  return engine->q35->truncate(slot, n_keep);
+    if (engine->q35m != nullptr) return engine->q35m->truncate(slot, n_keep);
+    if (engine->glm4 != nullptr) return engine->glm4->truncate(slot, n_keep);
+    if (engine->bm3 != nullptr)  return engine->bm3->truncate(slot, n_keep);
+    if (engine->ink2 != nullptr) return engine->ink2->truncate(slot, n_keep);
     if (engine->split != nullptr) {
         return to_status(engine->split->pipe->truncate(slot, n_keep));
     }
@@ -1527,11 +1638,13 @@ std::string fnfl_last_error(const fnfl_engine * engine) {
     if (engine != nullptr && !engine->glue_err.empty()) {
         return engine->glue_err;
     }
-    if (engine != nullptr && engine->g4 != nullptr) {
-        return engine->g4->last_error();
-    }
-    if (engine != nullptr && engine->q35 != nullptr) {
-        return engine->q35->last_error();
+    if (engine != nullptr) {
+        if (engine->g4 != nullptr)   return engine->g4->last_error();
+        if (engine->q35 != nullptr)  return engine->q35->last_error();
+        if (engine->q35m != nullptr) return engine->q35m->last_error();
+        if (engine->glm4 != nullptr) return engine->glm4->last_error();
+        if (engine->bm3 != nullptr)  return engine->bm3->last_error();
+        if (engine->ink2 != nullptr) return engine->ink2->last_error();
     }
     if (engine != nullptr && engine->split != nullptr) {
         const std::string & e = engine->split->lead.error();
@@ -1545,12 +1658,12 @@ fnfl_status fnfl_slot_tokens(const fnfl_engine * engine, int32_t slot, std::vect
     if (engine == nullptr) {
         return FNFL_BAD_REQUEST;
     }
-    if (engine->g4 != nullptr) {
-        return engine->g4->slot_tokens(slot, tokens, pending);
-    }
-    if (engine->q35 != nullptr) {
-        return engine->q35->slot_tokens(slot, tokens, pending);
-    }
+    if (engine->g4 != nullptr)   return engine->g4->slot_tokens(slot, tokens, pending);
+    if (engine->q35 != nullptr)  return engine->q35->slot_tokens(slot, tokens, pending);
+    if (engine->q35m != nullptr) return engine->q35m->slot_tokens(slot, tokens, pending);
+    if (engine->glm4 != nullptr) return engine->glm4->slot_tokens(slot, tokens, pending);
+    if (engine->bm3 != nullptr)  return engine->bm3->slot_tokens(slot, tokens, pending);
+    if (engine->ink2 != nullptr) return engine->ink2->slot_tokens(slot, tokens, pending);
     if (engine->split != nullptr) {
         // the slot's group in flight ends first (the shell checks between calls)
         engine->split->pipe->settle(slot);
@@ -1606,14 +1719,15 @@ static int32_t read_begin_any(fnfl_engine *                                  eng
                               int32_t                                        n_reuse,
                               const std::vector<fn::runtime::prompt_image> & im,
                               int32_t *                                      n_processed) {
-    if (engine->g4 != nullptr) {
+    if (engine->standalone()) {
         std::string err;
-        const fnfl_status st = engine->g4->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err);
-        return st == FNFL_OK ? 0 : (st == FNFL_NO_CONTEXT ? 1 : -1);
-    }
-    if (engine->q35 != nullptr) {
-        std::string err;
-        const fnfl_status st = engine->q35->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err);
+        const fnfl_status st =
+            engine->g4 != nullptr   ? engine->g4->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
+            engine->q35 != nullptr  ? engine->q35->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
+            engine->q35m != nullptr ? engine->q35m->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
+            engine->glm4 != nullptr ? engine->glm4->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
+            engine->bm3 != nullptr  ? engine->bm3->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
+                                      engine->ink2->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err);
         return st == FNFL_OK ? 0 : (st == FNFL_NO_CONTEXT ? 1 : -1);
     }
     const std::vector<fn::runtime::prompt_image> * imp = im.empty() ? nullptr : &im;
@@ -1663,12 +1777,12 @@ fnfl_read_status fnfl_read_step(fnfl_engine * engine, int32_t slot, int32_t n_gr
     if (engine == nullptr) {
         return FNFL_READ_ERROR;
     }
-    if (engine->g4 != nullptr) {
-        return engine->g4->read_step(slot, n_groups);
-    }
-    if (engine->q35 != nullptr) {
-        return engine->q35->read_step(slot, n_groups);
-    }
+    if (engine->g4 != nullptr)   return engine->g4->read_step(slot, n_groups);
+    if (engine->q35 != nullptr)  return engine->q35->read_step(slot, n_groups);
+    if (engine->q35m != nullptr) return engine->q35m->read_step(slot, n_groups);
+    if (engine->glm4 != nullptr) return engine->glm4->read_step(slot, n_groups);
+    if (engine->bm3 != nullptr)  return engine->bm3->read_step(slot, n_groups);
+    if (engine->ink2 != nullptr) return engine->ink2->read_step(slot, n_groups);
     const fn::runtime::read_mode m = mode == FNFL_READ_LONE    ? fn::runtime::read_mode::lone :
                                      mode == FNFL_READ_WRITERS ? fn::runtime::read_mode::writers :
                                                                  fn::runtime::read_mode::shared;
@@ -1718,12 +1832,12 @@ fnfl_read_status fnfl_read_step_paced(fnfl_engine * engine, int32_t slot) {
     if (engine == nullptr) {
         return FNFL_READ_ERROR;
     }
-    if (engine->g4 != nullptr) {
-        return engine->g4->read_step(slot, 1);
-    }
-    if (engine->q35 != nullptr) {
-        return engine->q35->read_step(slot, 1);
-    }
+    if (engine->g4 != nullptr)   return engine->g4->read_step(slot, 1);
+    if (engine->q35 != nullptr)  return engine->q35->read_step(slot, 1);
+    if (engine->q35m != nullptr) return engine->q35m->read_step(slot, 1);
+    if (engine->glm4 != nullptr) return engine->glm4->read_step(slot, 1);
+    if (engine->bm3 != nullptr)  return engine->bm3->read_step(slot, 1);
+    if (engine->ink2 != nullptr) return engine->ink2->read_step(slot, 1);
     // the owner's book: the split's front (its pipeline), or resident TP's engine
     pace::pacer &            p = engine->split != nullptr ? engine->split->pipe->pace() : engine->rt.pacer();
     fn::runtime::read_budget b;
@@ -1783,13 +1897,13 @@ fnfl_read_status fnfl_read_poll(fnfl_engine * engine, int32_t slot) {
 }
 
 void fnfl_read_cancel(fnfl_engine * engine, int32_t slot) {
-    if (engine != nullptr && engine->g4 != nullptr) {
-        engine->g4->read_cancel(slot);
-        return;
-    }
-    if (engine != nullptr && engine->q35 != nullptr) {
-        engine->q35->read_cancel(slot);
-        return;
+    if (engine != nullptr) {
+        if (engine->g4 != nullptr)   { engine->g4->read_cancel(slot); return; }
+        if (engine->q35 != nullptr)  { engine->q35->read_cancel(slot); return; }
+        if (engine->q35m != nullptr) { engine->q35m->read_cancel(slot); return; }
+        if (engine->glm4 != nullptr) { engine->glm4->read_cancel(slot); return; }
+        if (engine->bm3 != nullptr)  { engine->bm3->read_cancel(slot); return; }
+        if (engine->ink2 != nullptr) { engine->ink2->read_cancel(slot); return; }
     }
     if (engine != nullptr && engine->split != nullptr) {
         engine->split->lead.read_cancel(slot);
@@ -1800,11 +1914,13 @@ void fnfl_read_cancel(fnfl_engine * engine, int32_t slot) {
 
 bool fnfl_read_info(const fnfl_engine * engine, int32_t slot, fnfl_read_report & info) {
     info = fnfl_read_report();
-    if (engine != nullptr && engine->g4 != nullptr) {
-        return engine->g4->read_info(slot, info);
-    }
-    if (engine != nullptr && engine->q35 != nullptr) {
-        return engine->q35->read_info(slot, info);
+    if (engine != nullptr) {
+        if (engine->g4 != nullptr)   return engine->g4->read_info(slot, info);
+        if (engine->q35 != nullptr)  return engine->q35->read_info(slot, info);
+        if (engine->q35m != nullptr) return engine->q35m->read_info(slot, info);
+        if (engine->glm4 != nullptr) return engine->glm4->read_info(slot, info);
+        if (engine->bm3 != nullptr)  return engine->bm3->read_info(slot, info);
+        if (engine->ink2 != nullptr) return engine->ink2->read_info(slot, info);
     }
     fn::runtime::read_info r;
     if (engine == nullptr || !engine->rt.get_read_info(slot, r)) {
@@ -1874,44 +1990,45 @@ bool fnfl_read_info(const fnfl_engine * engine, int32_t slot, fnfl_read_report &
 
 bool fnfl_read_prefetch(fnfl_engine * engine, int32_t now_slot, int32_t next_slot) {
     glue_err_reset(engine);
-    return engine != nullptr && engine->q35 == nullptr && engine->g4 == nullptr && engine->rt.read_prefetch(now_slot, next_slot);
+    return engine != nullptr && !engine->standalone() && engine->rt.read_prefetch(now_slot, next_slot);
 }
 
 bool fnfl_resident_tp(const fnfl_engine * engine) {
-    if (engine != nullptr && engine->g4 != nullptr) {
-        return engine->g4->resident_tp();
-    }
-    if (engine != nullptr && engine->q35 != nullptr) {
-        return engine->q35->resident_tp();
+    if (engine != nullptr) {
+        if (engine->g4 != nullptr)   return engine->g4->resident_tp();
+        if (engine->q35 != nullptr)  return engine->q35->resident_tp();
+        if (engine->q35m != nullptr) return engine->q35m->resident_tp();
+        if (engine->glm4 != nullptr) return engine->glm4->resident_tp();
+        if (engine->bm3 != nullptr)  return engine->bm3->resident_tp();
+        if (engine->ink2 != nullptr) return engine->ink2->resident_tp();
     }
     return engine != nullptr && engine->rt.resident_tp();
 }
 
 bool fnfl_set_read_group(fnfl_engine * engine, int32_t n_layers) {
-    if (engine != nullptr && engine->g4 != nullptr) return true;
-    if (engine != nullptr && engine->q35 != nullptr) return true;
+    if (engine != nullptr && engine->standalone()) return true;
     return engine != nullptr && engine->rt.set_read_group(n_layers);
 }
 
 int32_t fnfl_lane_rows(const fnfl_engine * engine, int32_t lane) {
-    if (engine != nullptr && engine->g4 != nullptr) return 0;
-    if (engine != nullptr && engine->q35 != nullptr) return 0;
+    if (engine != nullptr && engine->standalone()) return 0;
     // TTTS1: one read at a time on the split (the back runs its chunks in order, in the main lane)
     return engine == nullptr || (engine->split != nullptr && lane != 0) ? 0 : engine->rt.lane_rows(lane);
 }
 
 int32_t fnfl_lane_owner(const fnfl_engine * engine, int32_t lane) {
-    if (engine != nullptr && engine->g4 != nullptr) return -1;
-    if (engine != nullptr && engine->q35 != nullptr) return -1;
+    if (engine != nullptr && engine->standalone()) return -1;
     return engine == nullptr ? -1 : engine->rt.lane_owner(lane);
 }
 
 fnfl_status fnfl_release_slot(fnfl_engine * engine, int32_t slot) {
-    if (engine != nullptr && engine->g4 != nullptr) {
-        return engine->g4->release_slot(slot);
-    }
-    if (engine != nullptr && engine->q35 != nullptr) {
-        return engine->q35->release_slot(slot);
+    if (engine != nullptr) {
+        if (engine->g4 != nullptr)   return engine->g4->release_slot(slot);
+        if (engine->q35 != nullptr)  return engine->q35->release_slot(slot);
+        if (engine->q35m != nullptr) return engine->q35m->release_slot(slot);
+        if (engine->glm4 != nullptr) return engine->glm4->release_slot(slot);
+        if (engine->bm3 != nullptr)  return engine->bm3->release_slot(slot);
+        if (engine->ink2 != nullptr) return engine->ink2->release_slot(slot);
     }
     if (engine != nullptr && engine->split != nullptr) {
         return to_status(engine->split->pipe->release_slot(slot));
@@ -1920,8 +2037,7 @@ fnfl_status fnfl_release_slot(fnfl_engine * engine, int32_t slot) {
 }
 
 fnfl_status fnfl_set_pos_offset(fnfl_engine * engine, int32_t slot, int32_t off) {
-    if (engine != nullptr && engine->g4 != nullptr) return FNFL_OK;
-    if (engine != nullptr && engine->q35 != nullptr) return FNFL_OK;
+    if (engine != nullptr && engine->standalone()) return FNFL_OK;
     if (engine != nullptr && engine->split != nullptr) {
         return to_status(engine->split->pipe->set_pos_offset(slot, off));
     }
@@ -1929,18 +2045,26 @@ fnfl_status fnfl_set_pos_offset(fnfl_engine * engine, int32_t slot, int32_t off)
 }
 
 int32_t fnfl_slot_held(const fnfl_engine * engine, int32_t slot) {
-    if (engine != nullptr && engine->q35 != nullptr) return engine->q35->held(slot);
-    if (engine != nullptr && engine->g4 != nullptr) return engine->g4->held(slot);
+    if (engine != nullptr) {
+        if (engine->q35 != nullptr)  return engine->q35->held(slot);
+        if (engine->q35m != nullptr) return engine->q35m->held(slot);
+        if (engine->g4 != nullptr)   return engine->g4->held(slot);
+        if (engine->glm4 != nullptr) return engine->glm4->held(slot);
+        if (engine->bm3 != nullptr)  return engine->bm3->held(slot);
+        if (engine->ink2 != nullptr) return engine->ink2->held(slot);
+    }
     return engine == nullptr ? 0 : static_cast<int32_t>(engine->rt.held(slot));
 }
 
 bool fnfl_pool(const fnfl_engine * engine, fnfl_pool_report & out) {
     out = fnfl_pool_report();
-    if (engine != nullptr && engine->g4 != nullptr) {
-        return engine->g4->pool(out);
-    }
-    if (engine != nullptr && engine->q35 != nullptr) {
-        return engine->q35->pool(out);
+    if (engine != nullptr) {
+        if (engine->g4 != nullptr)   return engine->g4->pool(out);
+        if (engine->q35 != nullptr)  return engine->q35->pool(out);
+        if (engine->q35m != nullptr) return engine->q35m->pool(out);
+        if (engine->glm4 != nullptr) return engine->glm4->pool(out);
+        if (engine->bm3 != nullptr)  return engine->bm3->pool(out);
+        if (engine->ink2 != nullptr) return engine->ink2->pool(out);
     }
     fn::runtime::pool_info p;
     if (engine == nullptr || !engine->rt.get_pool_info(p)) {

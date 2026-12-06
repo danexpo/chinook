@@ -652,14 +652,28 @@ add_library(fnfl-glue STATIC
 add_library(fnfl-qwen35 STATIC
     qwen35/qwen35.h
     qwen35/qwen35_types.h
+    qwen35/qwen35_host_embd.h
     qwen35/qwen35_kernels.cuh
     qwen35/qwen35_kernels.cu
     qwen35/qwen35_loader.cpp
     qwen35/qwen35_engine.cpp)
 fnfl_target_flags(fnfl-qwen35)
 target_compile_options(fnfl-qwen35 PRIVATE ${FNFL_GPU_STRICT_FLAGS})
-target_link_libraries(fnfl-qwen35 PUBLIC fnfl-borrowed fnfl-dflash2 fnfl-gpu-rt fnfl-gpu-blas)
+target_link_libraries(fnfl-qwen35 PUBLIC fnfl-borrowed fnfl-dflash2 fnfl-grids fnfl-gpu-rt fnfl-gpu-blas)
 add_dependencies(fnfl-qwen35 fnfl-check-includes)
+# Self-contained Qwen3.5 / Qwen3.6 MoE-hybrid engine (general.architecture "qwen35moe": GDN + FullAttn + routed MoE +
+# shared expert + optional bundled MTP / DFlash2); TP=2 or one card
+add_library(fnfl-qwen35moe STATIC
+    qwen35moe/qwen35moe.h
+    qwen35moe/qwen35moe_types.h
+    qwen35moe/qwen35moe_kernels.cuh
+    qwen35moe/qwen35moe_kernels.cu
+    qwen35moe/qwen35moe_loader.cpp
+    qwen35moe/qwen35moe_engine.cpp)
+fnfl_target_flags(fnfl-qwen35moe)
+target_compile_options(fnfl-qwen35moe PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-qwen35moe PUBLIC fnfl-borrowed fnfl-dflash2 fnfl-grids fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
+add_dependencies(fnfl-qwen35moe fnfl-check-includes)
 # Self-contained Gemma 4 engine (general.architecture "gemma4": iSWA + p-RoPE, shared GEGLU MLP + 128-expert top-8
 # MoE, soft-capped head) with the optional gemma4-assistant MTP drafter (-md); TP=2 or one card
 add_library(fnfl-gemma4 STATIC
@@ -673,9 +687,49 @@ fnfl_target_flags(fnfl-gemma4)
 target_compile_options(fnfl-gemma4 PRIVATE ${FNFL_GPU_STRICT_FLAGS})
 target_link_libraries(fnfl-gemma4 PUBLIC fnfl-borrowed fnfl-grids fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
 add_dependencies(fnfl-gemma4 fnfl-check-includes)
+# Self-contained GLM-4.5 / GLM-4.6 / GLM-4.7 MoE engine (general.architecture "glm4moe": GQA + partial NeoX RoPE +
+# leading dense SwiGLU + sigmoid-routed top-k MoE + shared expert); TP=2 or one card
+add_library(fnfl-glm4moe STATIC
+    glm4moe/glm4moe.h
+    glm4moe/glm4moe_types.h
+    glm4moe/glm4moe_kernels.cuh
+    glm4moe/glm4moe_kernels.cu
+    glm4moe/glm4moe_loader.cpp
+    glm4moe/glm4moe_engine.cpp)
+fnfl_target_flags(fnfl-glm4moe)
+target_compile_options(fnfl-glm4moe PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-glm4moe PUBLIC fnfl-borrowed fnfl-grids fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
+add_dependencies(fnfl-glm4moe fnfl-check-includes)
+# Self-contained BailingMoE3 engine (general.architecture "bailingmoe3": Ling-3.2-Air KDA + absorbed MLA + grouped
+# sigmoid-routed MoE + SwiGLU clamps); TP=2 or one card
+add_library(fnfl-bailingmoe3 STATIC
+    bailingmoe3/bailingmoe3.h
+    bailingmoe3/bailingmoe3_types.h
+    bailingmoe3/bailingmoe3_kernels.cuh
+    bailingmoe3/bailingmoe3_kernels.cu
+    bailingmoe3/bailingmoe3_loader.cpp
+    bailingmoe3/bailingmoe3_engine.cpp)
+fnfl_target_flags(fnfl-bailingmoe3)
+target_compile_options(fnfl-bailingmoe3 PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-bailingmoe3 PUBLIC fnfl-borrowed fnfl-grids fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
+add_dependencies(fnfl-bailingmoe3 fnfl-check-includes)
+# Self-contained Inkling 2 engine (general.architecture "inkling2" and "inkling2_loop": AttnRes + shortconv + NoPE with
+# relpos & sinks + SITU MoE + optional looped core + host expert overflow); TP=2 or one card
+add_library(fnfl-inkling2 STATIC
+    inkling2/inkling2.h
+    inkling2/inkling2_types.h
+    inkling2/inkling2_kernels.cuh
+    inkling2/inkling2_kernels.cu
+    inkling2/inkling2_loader.cpp
+    inkling2/inkling2_engine.cpp)
+fnfl_target_flags(fnfl-inkling2)
+target_compile_options(fnfl-inkling2 PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-inkling2 PUBLIC fnfl-borrowed fnfl-grids fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
+add_dependencies(fnfl-inkling2 fnfl-check-includes)
 
 fnfl_target_flags(fnfl-glue)
-target_link_libraries(fnfl-glue PUBLIC fnfl-loader fnfl-runtime fnfl-qwen35 fnfl-gemma4 fnfl-borrowed fnfl-stamp)
+target_link_libraries(fnfl-glue PUBLIC fnfl-loader fnfl-runtime fnfl-qwen35 fnfl-qwen35moe fnfl-gemma4 fnfl-glm4moe
+    fnfl-bailingmoe3 fnfl-inkling2 fnfl-borrowed fnfl-stamp)
 
 add_dependencies(fnfl-runtime  fnfl-check-includes)
 add_dependencies(fnfl-borrowed fnfl-check-includes)

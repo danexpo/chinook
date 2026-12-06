@@ -15,6 +15,42 @@
 
 namespace fn::model {
 
+host_table::~host_table() {
+    release();
+}
+
+bool host_table::allocate(uint64_t bytes, std::string & err) {
+    release();
+    const long page_l = sysconf(_SC_PAGESIZE);
+    const uint64_t page = page_l > 0 ? uint64_t(page_l) : 4096;
+    if (bytes == 0) {
+        err = "host table: no bytes";
+        return false;
+    }
+    const uint64_t n = (bytes + page - 1) / page * page;
+    void * p = mmap(nullptr, size_t(n), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        err = "host table: mmap of " + std::to_string(n) + " bytes: " + std::strerror(errno);
+        return false;
+    }
+#ifdef MADV_HUGEPAGE
+    madvise(p, size_t(n), MADV_HUGEPAGE); // a hint: fewer faults filling it, fewer pages to pin
+#endif
+    p_ = static_cast<uint8_t *>(p);
+    n_ = bytes;
+    map_ = n;
+    return true;
+}
+
+void host_table::release() {
+    if (p_ != nullptr) {
+        munmap(p_, size_t(map_));
+    }
+    p_ = nullptr;
+    n_ = 0;
+    map_ = 0;
+}
+
 device_buffer::~device_buffer() {
     release();
 }

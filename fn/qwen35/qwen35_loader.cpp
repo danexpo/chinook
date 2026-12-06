@@ -2,6 +2,7 @@
 
 #include "fn/qwen35/qwen35_types.h"
 #include "fn/borrowed/gguf_tensors.h"
+#include "fn/kernels/experts/grids.h"
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -338,11 +339,61 @@ bool load_weights(const std::string & model_path,
     hp.ssm_n_group    = read_i("qwen35.ssm.group_count", 16);
     hp.ssm_dt_rank    = read_i("qwen35.ssm.time_step_rank", 48);
     hp.ssm_d_inner    = read_i("qwen35.ssm.inner_size", hp.ssm_dt_rank * hp.ssm_d_state);
+    const int32_t value_length = read_i("qwen35.attention.value_length", hp.head_dim);
 
-    if (hp.n_embd % (n_cards * 256) != 0 || hp.n_ff % (n_cards * 256) != 0 ||
-        hp.n_head % n_cards != 0 || hp.n_head_kv % n_cards != 0 ||
-        hp.ssm_n_group % n_cards != 0 || hp.ssm_dt_rank % hp.ssm_n_group != 0) {
-        err = "qwen35: model dimensions not cleanly divisible for TP=" + std::to_string(n_cards);
+    // Explicit per-layer layout (qwen35.attention.recurrent_layers, n_layer + n_nextn bools; the MTP block is
+    // non-recurrent). llama.cpp's qwen35 loader prefers it over full_attention_interval; so do we.
+    hp.full_mask.clear();
+    {
+        std::vector<bool> rec;
+        if (fnfl_gguf_read_bools(shard_paths[0], "qwen35.attention.recurrent_layers", rec)) {
+            if (static_cast<int32_t>(rec.size()) < hp.n_layer) {
+                err = "qwen35: qwen35.attention.recurrent_layers has " + std::to_string(rec.size()) +
+                      " entries for " + std::to_string(hp.n_layer) + " layers";
+                return false;
+            }
+            hp.full_mask.resize(static_cast<size_t>(hp.n_layer));
+            for (int32_t i = 0; i < hp.n_layer; ++i) hp.full_mask[static_cast<size_t>(i)] = rec[static_cast<size_t>(i)] ? 0 : 1;
+        }
+    }
+
+    // What the kernels support (qwen35_kernels.cu): attention head_dim <= 256 in warps (one thread an element),
+    // GDN head 128 (a warp's float4 per state row), 4-tap conv, partial NeoX RoPE inside the head
+    auto bad_dims = [&](const std::string & what) {
+        err = "qwen35: unsupported model shape: " + what;
+        return false;
+    };
+    if (hp.n_layer <= 0) return bad_dims("n_layer " + std::to_string(hp.n_layer));
+    if (hp.n_embd <= 0 || hp.n_embd % 32 != 0) return bad_dims("n_embd " + std::to_string(hp.n_embd) + " (needs a multiple of 32)");
+    if (hp.n_ff <= 0 || hp.n_ff % 32 != 0) return bad_dims("n_ff " + std::to_string(hp.n_ff) + " (needs a multiple of 32)");
+    if (hp.head_dim <= 0 || hp.head_dim > 256 || hp.head_dim % 32 != 0 || value_length != hp.head_dim) {
+        return bad_dims("head_dim " + std::to_string(hp.head_dim) + "/" + std::to_string(value_length) +
+                        " (needs key_length == value_length, a multiple of 32, <= 256)");
+    }
+    if (hp.n_rot <= 0 || hp.n_rot > hp.head_dim || hp.n_rot % 2 != 0) return bad_dims("rope dims " + std::to_string(hp.n_rot));
+    if (hp.n_head <= 0 || hp.n_head_kv <= 0 || hp.n_head % hp.n_head_kv != 0) {
+        return bad_dims("heads " + std::to_string(hp.n_head) + "/" + std::to_string(hp.n_head_kv));
+    }
+    if (hp.ssm_d_state != 128) return bad_dims("ssm.state_size " + std::to_string(hp.ssm_d_state) + " (needs 128)");
+    if (hp.ssm_d_conv != 4) return bad_dims("ssm.conv_kernel " + std::to_string(hp.ssm_d_conv) + " (needs 4)");
+    if (hp.ssm_n_group <= 0 || hp.ssm_dt_rank <= 0 || hp.ssm_dt_rank % hp.ssm_n_group != 0 ||
+        hp.ssm_d_inner != hp.ssm_dt_rank * hp.ssm_d_state) {
+        return bad_dims("ssm groups " + std::to_string(hp.ssm_n_group) + " / v heads " + std::to_string(hp.ssm_dt_rank) +
+                        " / inner " + std::to_string(hp.ssm_d_inner));
+    }
+    if (hp.full_mask.empty() && hp.full_attn_int <= 0) return bad_dims("full_attention_interval " + std::to_string(hp.full_attn_int));
+    if (hp.n_full_layers() == 0 || hp.n_gdn_layers() == 0) {
+        return bad_dims(std::to_string(hp.n_full_layers()) + " attention + " + std::to_string(hp.n_gdn_layers()) + " GDN layers");
+    }
+
+    // TP=2 shards heads, GDN groups, D and n_ff in halves (the quant-block alignment of each sliced tensor is checked
+    // per tensor below)
+    if (n_cards == 2 &&
+        (hp.n_embd % 64 != 0 || hp.n_ff % 64 != 0 || hp.n_head % 2 != 0 || hp.n_head_kv % 2 != 0 ||
+         hp.ssm_n_group % 2 != 0)) {
+        err = "qwen35: model dimensions not cleanly divisible for TP=2 (D " + std::to_string(hp.n_embd) + ", FFN " +
+              std::to_string(hp.n_ff) + ", heads " + std::to_string(hp.n_head) + "/" + std::to_string(hp.n_head_kv) +
+              ", GDN groups " + std::to_string(hp.ssm_n_group) + "): run it on one card (--fnfl-single-card N)";
         return false;
     }
 
@@ -397,24 +448,61 @@ bool load_weights(const std::string & model_path,
         return true;
     };
 
+    // A tensor's shape [ne0, ne1] and format: a 2-D matmul weight in any supported format, or a 1-D/2-D F32 vector
+    auto expect = [&](const tensor_loc * tl, int64_t ne0, int64_t ne1, bool f32_only) -> bool {
+        const auto & ne = tl->info.ne;
+        if (ne[0] != ne0 || ne[1] != ne1 || ne[2] != 1 || ne[3] != 1) {
+            err = "qwen35: tensor '" + tl->info.name + "' has shape [" + std::to_string(ne[0]) + ", " +
+                  std::to_string(ne[1]) + ", " + std::to_string(ne[2]) + ", " + std::to_string(ne[3]) +
+                  "], expected [" + std::to_string(ne0) + ", " + std::to_string(ne1) + "]";
+            return false;
+        }
+        if (f32_only && tl->fmt != qfmt::f32) {
+            err = "qwen35: tensor '" + tl->info.name + "' is " + qfmt_name(tl->fmt) + ", expected F32";
+            return false;
+        }
+        if (!f32_only && qfmt_row_bytes(tl->fmt, ne0) <= 0) {
+            err = "qwen35: tensor '" + tl->info.name + "' row of " + std::to_string(ne0) + " is not whole " +
+                  qfmt_name(tl->fmt) + " blocks";
+            return false;
+        }
+        return true;
+    };
+    // Column (K) slices of a quantized row must start and end on a quant block
+    auto cols_ok = [&](const tensor_loc * tl, const std::vector<std::pair<int32_t, int32_t>> & ranges) -> bool {
+        const int32_t be = qfmt_block_elems(tl->fmt);
+        for (auto [c0, cn] : ranges) {
+            if (be <= 0 || c0 % be != 0 || cn % be != 0) {
+                err = "qwen35: tensor '" + tl->info.name + "' (" + qfmt_name(tl->fmt) + ", " + std::to_string(be) +
+                      "-value blocks) cannot be split at column " + std::to_string(c0) + " + " + std::to_string(cn) +
+                      " for TP=" + std::to_string(n_cards) + ": run it on one card (--fnfl-single-card N)";
+                return false;
+            }
+        }
+        return true;
+    };
+
     const tensor_loc * tl_embd = nullptr;
     if (!find_t("token_embd.weight", tl_embd)) return false;
     hp.n_vocab = static_cast<int32_t>(tl_embd->info.ne[1]);
+    if (hp.n_vocab <= 0 || !expect(tl_embd, hp.n_embd, hp.n_vocab, false)) return false;
 
-    // Host-RAM token_embd: decode reads only 1..k_max_verify rows per step, so an UNTIED embedding (separate
-    // output.weight) can live in host RAM and be dequantized on the CPU. A tied one doubles as the LM head and
-    // must stay on the GPU.
+    // Host-RAM token_embd: decode reads only 1..k_max_verify rows per step, so the embedding can live in host RAM and
+    // be dequantized on the CPU. Tied output (no output.weight, e.g. Qwen3.5-2B): the LM head is token_embd's rows,
+    // sliced along the vocab into its own GPU copy, while the embedding lookup reads D-columns. One card: the two are
+    // the same [n_vocab, D] bytes, so the lookup aliases the LM head (no second copy, nothing for host RAM to save).
+    // TP=2: the column shard is a second copy, which host_embd moves to host RAM like an untied one.
     host_embd = host_embd_table{};
     const bool embd_tied = (tmap.find("output.weight") == tmap.end());
-    if (host_embd_req && embd_tied) {
-        std::fprintf(stderr, "FNFL qwen35: host_embd requested but token_embd.weight is tied to the LM head "
-                             "(no output.weight): keeping it on the GPU\n");
+    if (host_embd_req && embd_tied && n_cards == 1) {
+        std::fprintf(stderr, "FNFL qwen35: host_embd requested but token_embd.weight is tied to the LM head on one "
+                             "card: the lookup already shares the LM head's VRAM, keeping it on the GPU\n");
     } else if (host_embd_req) {
         const int32_t cols = static_cast<int32_t>(tl_embd->info.ne[0]);
         const int64_t rb   = qfmt_row_bytes(tl_embd->fmt, cols);
         const size_t  nb   = static_cast<size_t>(hp.n_vocab) * static_cast<size_t>(rb);
         const mapped_shard & sh = shards[tl_embd->shard];
-        if (cols != hp.n_embd || rb <= 0 || tl_embd->info.offset + nb > sh.size) {
+        if (cols != hp.n_embd || rb <= 0 || tl_embd->info.offset + nb > sh.size || tl_embd->fmt == qfmt::unknown) {
             err = "qwen35: token_embd.weight has an unexpected shape for host_embd";
             return false;
         }
@@ -423,7 +511,7 @@ bool load_weights(const std::string & model_path,
         host_embd.cols      = cols;
         host_embd.row_bytes = rb;
         host_embd.saved_bytes_per_card =
-            static_cast<uint64_t>(hp.n_vocab) * static_cast<uint64_t>(qfmt_row_bytes(tl_embd->fmt, cols / n_cards));
+            static_cast<uint64_t>(hp.n_vocab) * static_cast<uint64_t>(std::max<int64_t>(0, qfmt_row_bytes(tl_embd->fmt, cols / n_cards)));
         host_embd.data.assign(sh.base + tl_embd->info.offset, sh.base + tl_embd->info.offset + nb);
     }
 
@@ -431,6 +519,13 @@ bool load_weights(const std::string & model_path,
     const std::string mtp_eh_name = "blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight";
     const bool has_mtp = (hp.n_nextn > 0) && (tmap.find(mtp_eh_name) != tmap.end());
     if (!has_mtp) hp.n_nextn = 0;
+
+    const tensor_loc * tl_out = embd_tied ? tl_embd : &tmap["output.weight"];
+    if (!expect(tl_out, hp.n_embd, hp.n_vocab, false)) return false;
+    const tensor_loc * tl_onorm = nullptr;
+    if (!find_t("output_norm.weight", tl_onorm) || !expect(tl_onorm, hp.n_embd, 1, true)) return false;
+    // Single card + tied: the embedding lookup reads the LM head's bytes (same [n_vocab, D] rows)
+    const bool embd_alias = embd_tied && n_cards == 1 && !host_embd.active();
 
     // Optional draft subset IDs
     std::vector<int32_t> subset_ids;
@@ -480,6 +575,25 @@ bool load_weights(const std::string & model_path,
     const int32_t n_gdn       = hp.n_gdn_layers();
     const int32_t n_kv_layers = n_full + (has_mtp ? 1 : 0);
 
+    // TP column splits of token_embd (D) must fall on its quant blocks
+    if (!host_embd.active() && !embd_alias && !cols_ok(tl_embd, {{0, D_card}})) return false;
+
+    // IQ grid tables (17 KB, staged once and copied into every card's slab: qmat::aux)
+    std::vector<uint8_t> grid_host(static_cast<size_t>(k_grid_bytes));
+    {
+        const int32_t goff[5] = {k_grid_iq2xxs, k_grid_iq2xs, k_grid_iq2s, k_grid_iq3xxs, k_grid_iq3s};
+        for (int32_t i = 0; i < 5; ++i) {
+            const size_t gb = fn::experts::grid_src_bytes[i];
+            const size_t lim = static_cast<size_t>(i + 1 < 5 ? goff[i + 1] : k_grid_bytes) - static_cast<size_t>(goff[i]);
+            if (gb != lim) {
+                err = "qwen35: IQ grid table " + std::to_string(i) + " has " + std::to_string(gb) + " bytes, expected " +
+                      std::to_string(lim);
+                return false;
+            }
+            std::memcpy(grid_host.data() + goff[i], fn::experts::grid_src[i], gb);
+        }
+    }
+
     // 3. Plan & upload weights for each card
     for (int32_t c = 0; c < n_cards; ++c) {
         card_ctx & cc = cards[c];
@@ -492,24 +606,20 @@ bool load_weights(const std::string & model_path,
 
         slab_builder sb;
 
-        // token_embd: sharded along D (cols) -> [n_vocab, D_card] (skipped entirely when it lives in host RAM)
+        // IQ grid tables first (256-aligned in the slab)
+        const size_t off_grid = sb.add_raw(grid_host.data(), grid_host.size());
+
+        // token_embd: sharded along D (cols) -> [n_vocab, D_card] (skipped entirely when it lives in host RAM, and
+        // on one card with a tied output, where it aliases the LM head below)
         size_t off_embd = 0;
-        if (!host_embd.active()) {
+        if (!host_embd.active() && !embd_alias) {
             cc.tok_embd = plan_col_stripes(sb, *tl_embd, shards[tl_embd->shard].base, {{c * D_card, D_card}}, off_embd);
         }
 
         // output_norm: replicated [D]
-        const tensor_loc * tl_onorm = nullptr;
-        if (!find_t("output_norm.weight", tl_onorm)) return false;
         const size_t off_onorm = sb.add_raw(shards[tl_onorm->shard].base + tl_onorm->info.offset, static_cast<size_t>(D) * 4);
 
         // output.weight (or tied token_embd.weight): sharded along vocab (rows)
-        const tensor_loc * tl_out = nullptr;
-        if (tmap.find("output.weight") != tmap.end()) {
-            tl_out = &tmap["output.weight"];
-        } else {
-            tl_out = tl_embd;
-        }
         const int32_t v0 = (hp.n_vocab / n_cards) * c;
         const int32_t vn = (c == n_cards - 1) ? (hp.n_vocab - v0) : (hp.n_vocab / n_cards);
         cc.vocab_off = v0;
@@ -546,10 +656,17 @@ bool load_weights(const std::string & model_path,
             lw.gdn_idx  = gdn_i;
             const std::string p = "blk." + std::to_string(il) + ".";
 
+            // find + shape/format check: m = matmul weight [ne0, ne1], v = F32 vector
             const tensor_loc * tl = nullptr;
-            if (!find_t(p + "attn_norm.weight", tl)) return false;
+            auto m = [&](const char * n, int64_t ne0, int64_t ne1) {
+                return find_t(p + n, tl) && expect(tl, ne0, ne1, false);
+            };
+            auto v = [&](const char * n, int64_t ne0, int64_t ne1) {
+                return find_t(p + n, tl) && expect(tl, ne0, ne1, true);
+            };
+            if (!v("attn_norm.weight", D, 1)) return false;
             lo.attn_norm = sb.add_raw(shards[tl->shard].base + tl->info.offset, static_cast<size_t>(D) * 4);
-            if (!find_t(p + "post_attention_norm.weight", tl)) return false;
+            if (!v("post_attention_norm.weight", D, 1)) return false;
             lo.post_attn_norm = sb.add_raw(shards[tl->shard].base + tl->info.offset, static_cast<size_t>(D) * 4);
 
             if (is_full) {
@@ -557,64 +674,75 @@ bool load_weights(const std::string & model_path,
                 const int32_t kv_rows_c = n_kv_card * hp.head_dim;
                 const int32_t o_cols_c  = n_head_card * hp.head_dim;
 
-                if (!find_t(p + "attn_q.weight", tl)) return false;
+                if (!m("attn_q.weight", D, static_cast<int64_t>(hp.n_head) * 2 * hp.head_dim)) return false;
                 lw.attn_q = plan_row_slice(sb, *tl, shards[tl->shard].base, c * q_rows_c, q_rows_c, lo.attn_q);
 
-                if (!find_t(p + "attn_k.weight", tl)) return false;
+                if (!m("attn_k.weight", D, static_cast<int64_t>(hp.n_head_kv) * hp.head_dim)) return false;
                 lw.attn_k = plan_row_slice(sb, *tl, shards[tl->shard].base, c * kv_rows_c, kv_rows_c, lo.attn_k);
 
-                if (!find_t(p + "attn_v.weight", tl)) return false;
+                if (!m("attn_v.weight", D, static_cast<int64_t>(hp.n_head_kv) * hp.head_dim)) return false;
                 lw.attn_v = plan_row_slice(sb, *tl, shards[tl->shard].base, c * kv_rows_c, kv_rows_c, lo.attn_v);
 
-                if (!find_t(p + "attn_output.weight", tl)) return false;
+                if (!m("attn_output.weight", static_cast<int64_t>(hp.n_head) * hp.head_dim, D) ||
+                    !cols_ok(tl, {{c * o_cols_c, o_cols_c}})) return false;
                 lw.attn_out = plan_col_stripes(sb, *tl, shards[tl->shard].base, {{c * o_cols_c, o_cols_c}}, lo.attn_out);
 
-                if (!find_t(p + "attn_q_norm.weight", tl)) return false;
+                if (!v("attn_q_norm.weight", hp.head_dim, 1)) return false;
                 lo.attn_q_norm = sb.add_raw(shards[tl->shard].base + tl->info.offset, static_cast<size_t>(hp.head_dim) * 4);
 
-                if (!find_t(p + "attn_k_norm.weight", tl)) return false;
+                if (!v("attn_k_norm.weight", hp.head_dim, 1)) return false;
                 lo.attn_k_norm = sb.add_raw(shards[tl->shard].base + tl->info.offset, static_cast<size_t>(hp.head_dim) * 4);
             } else {
                 const auto qkv_r = gdn_qkv_ranges(hp, c, n_cards);
                 const auto vh_r  = gdn_v_head_ranges(hp, c, n_cards, 1);
                 const auto vc_r  = gdn_v_head_ranges(hp, c, n_cards, hp.ssm_d_state);
+                const int64_t conv_dim = 2 * static_cast<int64_t>(hp.ssm_n_group) * hp.ssm_d_state + hp.ssm_d_inner;
 
-                if (!find_t(p + "attn_qkv.weight", tl)) return false;
+                if ((tmap.find(p + "attn_qkv.weight") == tmap.end() &&
+                     tmap.find(p + "attn_qkv_gate.weight") != tmap.end()) ||
+                    (tmap.find(p + "ssm_alpha.weight") == tmap.end() &&
+                     tmap.find(p + "ssm_beta_alpha.weight") != tmap.end())) {
+                    err = "qwen35: " + p + " uses the fused attn_qkv_gate / ssm_beta_alpha tensors (newer converter); "
+                          "this engine reads the separate attn_qkv / attn_gate / ssm_alpha / ssm_beta layout";
+                    return false;
+                }
+
+                if (!m("attn_qkv.weight", D, conv_dim)) return false;
                 lw.attn_qkv = plan_row_stripes(sb, *tl, shards[tl->shard].base, qkv_r, lo.attn_qkv);
 
-                if (!find_t(p + "attn_gate.weight", tl)) return false;
+                if (!m("attn_gate.weight", D, hp.ssm_d_inner)) return false;
                 lw.attn_gate = plan_row_stripes(sb, *tl, shards[tl->shard].base, vc_r, lo.attn_gate);
 
-                if (!find_t(p + "ssm_alpha.weight", tl)) return false;
+                if (!m("ssm_alpha.weight", D, hp.ssm_dt_rank)) return false;
                 lw.ssm_alpha = plan_row_stripes(sb, *tl, shards[tl->shard].base, vh_r, lo.ssm_alpha);
 
-                if (!find_t(p + "ssm_beta.weight", tl)) return false;
+                if (!m("ssm_beta.weight", D, hp.ssm_dt_rank)) return false;
                 lw.ssm_beta = plan_row_stripes(sb, *tl, shards[tl->shard].base, vh_r, lo.ssm_beta);
 
-                if (!find_t(p + "ssm_a", tl)) return false;
+                if (!v("ssm_a", hp.ssm_dt_rank, 1)) return false;
                 lo.ssm_a = plan_f32_stripes(sb, *tl, shards[tl->shard].base, vh_r);
 
-                if (!find_t(p + "ssm_dt.bias", tl)) return false;
+                if (!v("ssm_dt.bias", hp.ssm_dt_rank, 1)) return false;
                 lo.ssm_dt = plan_f32_stripes(sb, *tl, shards[tl->shard].base, vh_r);
 
-                if (!find_t(p + "ssm_conv1d.weight", tl)) return false;
+                if (!v("ssm_conv1d.weight", hp.ssm_d_conv, conv_dim)) return false;
                 lo.ssm_conv1d = plan_conv1d_stripes(sb, *tl, shards[tl->shard].base, hp.ssm_d_conv, qkv_r);
 
-                if (!find_t(p + "ssm_norm.weight", tl)) return false;
+                if (!v("ssm_norm.weight", hp.ssm_d_state, 1)) return false;
                 lo.ssm_norm = sb.add_raw(shards[tl->shard].base + tl->info.offset, static_cast<size_t>(hp.ssm_d_state) * 4);
 
-                if (!find_t(p + "ssm_out.weight", tl)) return false;
+                if (!m("ssm_out.weight", hp.ssm_d_inner, D) || !cols_ok(tl, vc_r)) return false;
                 lw.ssm_out = plan_col_stripes(sb, *tl, shards[tl->shard].base, vc_r, lo.ssm_out);
             }
 
             // Dense SwiGLU FFN
-            if (!find_t(p + "ffn_gate.weight", tl)) return false;
+            if (!m("ffn_gate.weight", D, hp.n_ff)) return false;
             lw.ffn_gate = plan_row_slice(sb, *tl, shards[tl->shard].base, c * n_ff_card, n_ff_card, lo.ffn_gate);
 
-            if (!find_t(p + "ffn_up.weight", tl)) return false;
+            if (!m("ffn_up.weight", D, hp.n_ff)) return false;
             lw.ffn_up = plan_row_slice(sb, *tl, shards[tl->shard].base, c * n_ff_card, n_ff_card, lo.ffn_up);
 
-            if (!find_t(p + "ffn_down.weight", tl)) return false;
+            if (!m("ffn_down.weight", hp.n_ff, D) || !cols_ok(tl, {{c * n_ff_card, n_ff_card}})) return false;
             lw.ffn_down = plan_col_stripes(sb, *tl, shards[tl->shard].base, {{c * n_ff_card, n_ff_card}}, lo.ffn_down);
 
             return true;
@@ -635,18 +763,23 @@ bool load_weights(const std::string & model_path,
             cc.mtp.present = true;
             const std::string mp = "blk." + std::to_string(hp.n_layer) + ".";
             const tensor_loc * tl = nullptr;
-            if (!find_t(mp + "nextn.enorm.weight", tl)) return false;
+            if (!find_t(mp + "nextn.enorm.weight", tl) || !expect(tl, D, 1, true)) return false;
             moffs.enorm = sb.add_raw(shards[tl->shard].base + tl->info.offset, static_cast<size_t>(D) * 4);
 
-            if (!find_t(mp + "nextn.hnorm.weight", tl)) return false;
+            if (!find_t(mp + "nextn.hnorm.weight", tl) || !expect(tl, D, 1, true)) return false;
             moffs.hnorm = sb.add_raw(shards[tl->shard].base + tl->info.offset, static_cast<size_t>(D) * 4);
 
-            if (!find_t(mp + "nextn.eh_proj.weight", tl)) return false;
+            if (!find_t(mp + "nextn.eh_proj.weight", tl) || !expect(tl, 2 * static_cast<int64_t>(D), D, false)) return false;
             // Replicated [D, 2*D] on each card to save a P2P round-trip per MTP step
             cc.mtp.eh_proj = plan_row_slice(sb, *tl, shards[tl->shard].base, 0, D, moffs.eh_proj);
 
+            if (tmap.find(mp + "nextn.shared_head_head.weight") != tmap.end() && c == 0) {
+                std::fprintf(stderr, "FNFL qwen35: %snextn.shared_head_head.weight present but unused: the MTP draft "
+                                     "head projects through the target LM head\n", mp.c_str());
+            }
             if (tmap.find(mp + "nextn.shared_head_norm.weight") != tmap.end()) {
                 tl = &tmap[mp + "nextn.shared_head_norm.weight"];
+                if (!expect(tl, D, 1, true)) return false;
                 moffs.shared_head_norm = sb.add_raw(shards[tl->shard].base + tl->info.offset, static_cast<size_t>(D) * 4);
             } else {
                 moffs.shared_head_norm = off_onorm;
@@ -680,11 +813,19 @@ bool load_weights(const std::string & model_path,
         auto ptr  = [&](size_t off) -> const uint8_t * { return cc.weight_slab + off; };
         auto fptr = [&](size_t off) -> const float *   { return reinterpret_cast<const float *>(cc.weight_slab + off); };
 
-        cc.tok_embd.data = host_embd.active() ? nullptr : ptr(off_embd);
+        const uint8_t * grid = ptr(off_grid);
         cc.output_norm   = fptr(off_onorm);
         cc.lm_head.data  = ptr(off_head);
+        cc.lm_head.aux   = grid;
+        if (embd_alias) {
+            cc.tok_embd = cc.lm_head; // one card: [n_vocab, D] rows of the same tensor
+        } else {
+            cc.tok_embd.data = host_embd.active() ? nullptr : ptr(off_embd);
+            cc.tok_embd.aux  = grid;
+        }
         if (cc.draft_subset_n > 0) {
             cc.draft_lm_head.data = ptr(off_dhead);
+            cc.draft_lm_head.aux  = grid;
             if (!cuda_ok(cudaMalloc(&cc.draft_subset_ids, static_cast<size_t>(cc.draft_subset_n) * sizeof(int32_t)),
                          "cudaMalloc draft_subset_ids", err)) return false;
             if (!cuda_ok(cudaMemcpy(cc.draft_subset_ids, card_sub_ids.data(),
@@ -693,6 +834,10 @@ bool load_weights(const std::string & model_path,
         }
 
         auto bind_block = [&](layer_weights & lw, const layer_offs & lo) {
+            for (qmat * q : {&lw.attn_q, &lw.attn_k, &lw.attn_v, &lw.attn_out, &lw.attn_qkv, &lw.attn_gate,
+                             &lw.ssm_alpha, &lw.ssm_beta, &lw.ssm_out, &lw.ffn_gate, &lw.ffn_up, &lw.ffn_down}) {
+                q->aux = grid;
+            }
             lw.attn_norm      = fptr(lo.attn_norm);
             lw.post_attn_norm = fptr(lo.post_attn_norm);
             if (lw.is_full) {
@@ -725,6 +870,7 @@ bool load_weights(const std::string & model_path,
             cc.mtp.enorm            = fptr(moffs.enorm);
             cc.mtp.hnorm            = fptr(moffs.hnorm);
             cc.mtp.eh_proj.data     = ptr(moffs.eh_proj);
+            cc.mtp.eh_proj.aux      = grid;
             cc.mtp.shared_head_norm = fptr(moffs.shared_head_norm);
             bind_block(cc.mtp.block, moffs.block);
         }
