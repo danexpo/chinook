@@ -316,6 +316,12 @@ bool load_weights(const std::string & model_path,
         return fnfl_gguf_read_float(shard_paths[0], k, v) ? static_cast<float>(v) : def;
     };
 
+    if (fnfl_gguf_has_key(shard_paths[0], "prism.hadamard.block_size") ||
+        fnfl_gguf_has_key(shard_paths[0], "prism.hadamard.axis")) {
+        err = "qwen35: this GGUF uses Prism Hadamard-rotated weights (prism.hadamard.*), which Chinook does not implement";
+        return false;
+    }
+
     const int32_t block_count = read_i("qwen35.block_count", -1);
     hp.n_nextn        = read_i("qwen35.nextn_predict_layers", 0);
     if (block_count <= 0) {

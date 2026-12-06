@@ -302,6 +302,36 @@ bool add_vec(slab_builder & sb, const tensor_loc * t, int64_t e0, int64_t n, con
     return true;
 }
 
+// shortconv weight [n_ch, L]: PR #32187 GGUFs (shortconv_*) folded the +1 residual and 1/sqrt(k) output scale into
+// the stored taps; unfold back to canonical convention when legacy_conv is set.
+bool add_conv_vec(slab_builder & sb, const tensor_loc * t, int64_t ch0, int64_t n_ch, int32_t L, bool dynamic,
+                  bool legacy_conv, const float *& p, std::string & err, const char * what) {
+    if (!legacy_conv) {
+        return add_vec(sb, t, ch0 * L, n_ch * L, p, err, what);
+    }
+    if (t == nullptr) {
+        err = std::string("inkling2: missing tensor ") + what;
+        return false;
+    }
+    std::vector<float> v;
+    if (!f32_elems(*t, ch0 * L, n_ch * L, v)) {
+        err = std::string("inkling2: tensor ") + what + " is not a float type";
+        return false;
+    }
+    const float inv_sc = std::sqrt(static_cast<float>((dynamic ? 2 : 1) * L + 1));
+    for (int64_t ch = 0; ch < n_ch; ++ch) {
+        float * row = v.data() + ch * L;
+        for (int32_t j = 0; j < L; ++j) {
+            row[j] *= inv_sc;
+        }
+        row[L - 1] -= 1.0f;
+    }
+    std::vector<uint8_t> buf(v.size() * 4);
+    std::memcpy(buf.data(), v.data(), buf.size());
+    sb.bind_f(p, sb.add_staged(std::move(buf)));
+    return true;
+}
+
 bool fmt_ok(const tensor_loc * t) {
     return t != nullptr && t->fmt != qfmt::unknown && qfmt_block_elems(t->fmt) > 0 &&
            (t->info.ne[0] % std::max(32, qfmt_block_elems(t->fmt))) == 0;
@@ -323,6 +353,36 @@ bool add_rows(slab_builder & sb, const tensor_loc * t, int32_t r0, int32_t n, qm
     }
     m      = {nullptr, t->fmt, n, cols, rb};
     sb.bind_q(m, sb.add_raw(t->base + static_cast<size_t>(r0) * static_cast<size_t>(rb), static_cast<size_t>(n) * rb));
+    return true;
+}
+
+// rows [r0, r0 + n) scaled by `scale` (for legacy PR #32187 shortconv_{k,v}_dyn pre-multiplied by 1/sqrt(2*L+1))
+bool add_scaled_rows(slab_builder & sb, const tensor_loc * t, int32_t r0, int32_t n, float scale, qmat & m,
+                     std::string & err, const char * what) {
+    if (scale == 1.0f) {
+        return add_rows(sb, t, r0, n, m, err, what);
+    }
+    if (t == nullptr) {
+        err = std::string("inkling2: missing tensor ") + what;
+        return false;
+    }
+    const int32_t cols = static_cast<int32_t>(t->info.ne[0]);
+    if (r0 + n > t->info.ne[1] * t->info.ne[2]) {
+        err = std::string("inkling2: tensor ") + what + " has fewer rows than the model needs";
+        return false;
+    }
+    std::vector<float> v;
+    if (!f32_elems(*t, static_cast<int64_t>(r0) * cols, static_cast<int64_t>(n) * cols, v)) {
+        err = std::string("inkling2: legacy tensor ") + what + " is not a float type";
+        return false;
+    }
+    for (float & x : v) {
+        x *= scale;
+    }
+    std::vector<uint8_t> buf(v.size() * 4);
+    std::memcpy(buf.data(), v.data(), buf.size());
+    m = {nullptr, qfmt::f32, n, cols, static_cast<int64_t>(cols) * 4};
+    sb.bind_q(m, sb.add_staged(std::move(buf)));
     return true;
 }
 
@@ -555,6 +615,10 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
         return false;
     }
 
+    // PR #32187 GGUFs name shortconv weights shortconv_* and pre-fold residual + 1/sqrt(k) scale into them.
+    const bool  legacy_conv = gf.blk(0, {"attn_k_conv"}) == nullptr && gf.blk(0, {"shortconv_k"}) != nullptr;
+    const float dyn_scale   = legacy_conv ? std::sqrt(static_cast<float>(2 * L + 1)) : 1.0f;
+
     // ---- plan each card ----
     std::vector<slab_builder>          sbs(static_cast<size_t>(n_cards));
     std::vector<std::vector<exp_plan>> eplans(static_cast<size_t>(n_cards));
@@ -602,10 +666,10 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                 if (!add_vec(sb, T({"attn_q_inp_norm", "attn_q_in_norm"}), 0, D, lw.q_in_norm, err, "attn_q_inp_norm") ||
                     !add_vec(sb, T({"attn_k_inp_norm", "attn_k_in_norm"}), 0, D, lw.k_in_norm, err, "attn_k_inp_norm") ||
                     !add_vec(sb, T({"attn_v_inp_norm", "attn_v_in_norm"}), 0, D, lw.v_in_norm, err, "attn_v_inp_norm") ||
-                    !add_rows(sb, T({"attn_k_conv_proj", "shortconv_k_dyn"}), kv0 * L, nkv_c * L, lw.k_dyn, err,
-                              "attn_k_conv_proj") ||
-                    !add_rows(sb, T({"attn_v_conv_proj", "shortconv_v_dyn"}), kv0 * L, nkv_c * L, lw.v_dyn, err,
-                              "attn_v_conv_proj")) {
+                    !add_scaled_rows(sb, T({"attn_k_conv_proj", "shortconv_k_dyn"}), kv0 * L, nkv_c * L, dyn_scale,
+                                     lw.k_dyn, err, "attn_k_conv_proj") ||
+                    !add_scaled_rows(sb, T({"attn_v_conv_proj", "shortconv_v_dyn"}), kv0 * L, nkv_c * L, dyn_scale,
+                                     lw.v_dyn, err, "attn_v_conv_proj")) {
                     return false;
                 }
             }
@@ -620,14 +684,14 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                          "attn_q_clip") ||
                 !add_vec(sb, T({"attn_rel_clip", "attn_r_clip"}), static_cast<int64_t>(h0) * hp.n_rel,
                          nq_c * hp.n_rel, lw.rel_clip, err, "attn_rel_clip") ||
-                !add_vec(sb, T({"attn_k_conv", "shortconv_k"}), static_cast<int64_t>(kv0) * hd * L, nkv_c * hd * L,
-                         lw.k_conv, err, "attn_k_conv") ||
-                !add_vec(sb, T({"attn_v_conv", "shortconv_v"}), static_cast<int64_t>(kv0) * hd * L, nkv_c * hd * L,
-                         lw.v_conv, err, "attn_v_conv") ||
-                !add_vec(sb, T({"attn_post_conv", "shortconv_attn"}), 0, static_cast<int64_t>(D) * L, lw.post_conv,
-                         err, "attn_post_conv") ||
-                !add_vec(sb, T({"ffn_post_conv", "shortconv_mlp"}), 0, static_cast<int64_t>(D) * L, lw.ffn_conv, err,
-                         "ffn_post_conv") ||
+                !add_conv_vec(sb, T({"attn_k_conv", "shortconv_k"}), static_cast<int64_t>(kv0) * hd, nkv_c * hd, L,
+                              !lw.is_swa, legacy_conv, lw.k_conv, err, "attn_k_conv") ||
+                !add_conv_vec(sb, T({"attn_v_conv", "shortconv_v"}), static_cast<int64_t>(kv0) * hd, nkv_c * hd, L,
+                              !lw.is_swa, legacy_conv, lw.v_conv, err, "attn_v_conv") ||
+                !add_conv_vec(sb, T({"attn_post_conv", "shortconv_attn"}), 0, D, L, false, legacy_conv, lw.post_conv,
+                              err, "attn_post_conv") ||
+                !add_conv_vec(sb, T({"ffn_post_conv", "shortconv_mlp"}), 0, D, L, false, legacy_conv, lw.ffn_conv, err,
+                              "ffn_post_conv") ||
                 !add_vec(sb, T({"ffn_res_query", "ffn_res_score"}), 0, D, lw.ffn_res_q, err, "ffn_res_query") ||
                 !add_vec(sb, T({"ffn_norm"}), 0, D, lw.ffn_norm, err, "ffn_norm") ||
                 !add_rows(sb, T({"ffn_gate_inp"}), 0, E, lw.gate_inp, err, "ffn_gate_inp")) {

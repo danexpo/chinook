@@ -2280,13 +2280,15 @@ void llama_vocab::impl::load(llama_gguf_kv & ml, const LLM_KV & kv) {
                 clean_spaces = false;
             } else if (
                 tokenizer_pre == "glm4" ||
+                tokenizer_pre == "glm5" ||
                 tokenizer_pre == "chatglm-bpe") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_CHATGLM4;
                 special_bos_id = LLAMA_TOKEN_NULL;
-                // glm4 tokenizer.json sets "ignore_merges": true; without it greedy BPE cannot
+                clean_spaces = false;
+                // glm4/glm5 tokenizer.json sets "ignore_merges": true; without it greedy BPE cannot
                 // reach some vocab entries, inflating mixed Chinese-English ~13%. chatglm-bpe
                 // shares this pre_type but is ChatGLM3 and not confirmed to declare the flag
-                if (tokenizer_pre == "glm4") {
+                if (tokenizer_pre == "glm4" || tokenizer_pre == "glm5") {
                     ignore_merges = true;
                 }
             } else if (
@@ -2346,6 +2348,12 @@ void llama_vocab::impl::load(llama_gguf_kv & ml, const LLM_KV & kv) {
                 tokenizer_pre == "inkling") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_INKLING;
                 clean_spaces = false;
+            } else if (
+                tokenizer_pre == "inkling2") {
+                pre_type = LLAMA_VOCAB_PRE_TYPE_GPT4O;
+                special_bos_id = LLAMA_TOKEN_NULL;
+                clean_spaces = false;
+                ignore_merges = true;
             } else if (
                 tokenizer_pre == "granite-embed-multi-97m") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_GRANITE_EMB_MULTI;

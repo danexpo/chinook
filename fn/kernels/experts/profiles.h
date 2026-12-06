@@ -90,6 +90,8 @@ inline constexpr expert_profile expert_profiles[] = {
     { "UD-Q4_K_XL", profile_src::gu_of(profile_src::q4_gu,       -1), profile_src::dn_of(profile_src::q4_dn,       -1) },
     { "Q8_0 draft", profile_src::gu_of(profile_src::deployed_gu, 1),  profile_src::dn_of(profile_src::deployed_dn, 1)  },
     { "Q2_0 draft", profile_src::gu_of(profile_src::q2d_gu,      -1), profile_src::dn_of(profile_src::q2d_dn,      -1) },
+    // Q6_K / UD-Q6_K_XL: routed gate/up converted Q6_K->Q8_0 (deployed_gu draft=1) with Q6_K/Q5_K/Q8_0 routed down (q4_dn).
+    { "Q6_K",       profile_src::gu_of(profile_src::deployed_gu, 1),  profile_src::dn_of(profile_src::q4_dn,       -1) },
 #ifdef FNFL_MODEL_FLASH_NEXT_CODER
     // Flash-Next Coder L47 converts IQ4_XS routed gate/up to Q8_0 while keeping IQ4_NL routed down + Q8_0 shared down.
     { "FN-Coder",   profile_src::gu_of(profile_src::deployed_gu, -1), profile_src::dn_of(profile_src::deployed_dn, -1) },

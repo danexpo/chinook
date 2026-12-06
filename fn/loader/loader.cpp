@@ -1041,6 +1041,11 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
         case layout::ex1_up:
         case layout::ex1_down:
             {
+                if (bf16 && placed_q8) {
+                    // UD-Q8_K_XL's BF16 MTP draft experts: no BF16 EX1 codec, held Q8_0
+                    res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
+                    break;
+                }
                 if (tp.lay != layout::ex1_down && (iq4xs || q6k) && placed_q8) {
                     // IQ4_XS (Flash-Next Coder L47) and Q6_K (ggml-org Q6_K) routed gate/up: no gate/up codec, held
                     // Q8_0

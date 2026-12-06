@@ -1714,25 +1714,24 @@ template <fmt F, dfmt FG, dfmt FU> bool gate_up_rows(int32_t rows, const gate_up
             return launch_gate_up<F, FG, FU, 3>(a, st);
         case 4:
             return launch_gate_up<F, FG, FU, 4>(a, st);
-        case 5: // SP2: the target's verification rows; the draft's Q8_0 layer runs B <= 4 (catch-up has no FFN); ME7:
-                // its Q2_0 too
-            if constexpr (F != fmt::q8_0 && F != fmt::q2_0) {
+        case 5: // SP2: the target's verification rows (Q8_0 included for Q6_K/Q8_0 target layers); ME7: Q2_0 draft B <= 4
+            if constexpr (F != fmt::q2_0 && gu_smem_bytes<F, FG, FU, 5>() <= 96 * 1024) {
                 return launch_gate_up<F, FG, FU, 5>(a, st);
             }
             return false;
 #ifndef FNFL_MODEL_FN
         case 6:
-            if constexpr (F != fmt::q8_0 && F != fmt::q2_0 && gu_smem_bytes<F, FG, FU, 6>() <= 96 * 1024) {
+            if constexpr (F != fmt::q2_0 && gu_smem_bytes<F, FG, FU, 6>() <= 96 * 1024) {
                 return launch_gate_up<F, FG, FU, 6>(a, st);
             }
             return false;
         case 7:
-            if constexpr (F != fmt::q8_0 && F != fmt::q2_0 && gu_smem_bytes<F, FG, FU, 7>() <= 96 * 1024) {
+            if constexpr (F != fmt::q2_0 && gu_smem_bytes<F, FG, FU, 7>() <= 96 * 1024) {
                 return launch_gate_up<F, FG, FU, 7>(a, st);
             }
             return false;
         case 8:
-            if constexpr (F != fmt::q8_0 && F != fmt::q2_0 && gu_smem_bytes<F, FG, FU, 8>() <= 96 * 1024) {
+            if constexpr (F != fmt::q2_0 && gu_smem_bytes<F, FG, FU, 8>() <= 96 * 1024) {
                 return launch_gate_up<F, FG, FU, 8>(a, st);
             }
             return false;
