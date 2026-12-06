@@ -648,103 +648,10 @@ template <class Fn> void with_nb(int32_t nb, Fn && fn) {
 constexpr int32_t k_gv_threads = 256;
 constexpr int32_t k_gv_rows    = k_gv_threads / 32;
 
-// NVFP4 against n <= NB rows: each weight decoded once where its FMAs need it (dec32's values, every row's FMAs in the
-// same order as the generic path: the bitwise same sums), so few registers stay live. XF(b, q) returns x[4 q .. 4 q + 4)
-// of row b's sub-block as a float4
-template <int NB, class XF>
-__device__ __forceinline__ void nvfp4_dot(const uint8_t * wr, int32_t sb, int32_t n, float (&s)[NB], XF && xf) {
-    const uint8_t *  blk = wr + (sb >> 1) * k_nvfp4_block;
-    const int32_t    h   = sb & 1;
-    const float      d0  = ue4m3_to_f32(blk[2 * h]);
-    const float      d1  = ue4m3_to_f32(blk[2 * h + 1]);
-    const uint32_t * q   = reinterpret_cast<const uint32_t *>(blk + 4 + 16 * h); // 4-byte aligned
-#pragma unroll
-    for (int sub = 0; sub < 2; ++sub) {
-        const float d = sub == 0 ? d0 : d1;
-#pragma unroll
-        for (int hi = 0; hi < 2; ++hi) { // weights 16 sub + 8 hi + jj: nibble hi of the half's byte 8 sub + jj
-#pragma unroll
-            for (int v4 = 0; v4 < 2; ++v4) {
-                const uint32_t u = q[2 * sub + v4];
-                float4         xv[NB];
-#pragma unroll
-                for (int b = 0; b < NB; ++b) {
-                    if (b < n) {
-                        xv[b] = xf(b, 4 * sub + 2 * hi + v4);
-                    }
-                }
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const float w = static_cast<float>(e2m1_value((u >> (8 * k + 4 * hi)) & 0xFu)) * d;
-#pragma unroll
-                    for (int b = 0; b < NB; ++b) {
-                        if (b < n) {
-                            const float xk = k == 0 ? xv[b].x : k == 1 ? xv[b].y : k == 2 ? xv[b].z : xv[b].w;
-                            s[b]           = fmaf(w, xk, s[b]);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// sub-block sb against n <= NB rows via XF(b) -> const float4 * pointing to row b's sub-block sb
+// sub-block sb against n <= NB rows via row_ptr(b) -> const float4 * pointing to row b's sub-block sb
 template <qfmt F, int NB, class RowPtr>
 __device__ __forceinline__ void gv_acc_direct(const uint8_t * wr, int32_t sb, int32_t n, const uint8_t * grids,
                                               RowPtr && row_ptr, float (&acc)[NB]) {
-    if constexpr (F == qfmt::nvfp4) {
-        (void) grids;
-        float s[NB];
-#pragma unroll
-        for (int b = 0; b < NB; ++b) {
-            s[b] = 0.0f;
-        }
-        nvfp4_dot<NB>(wr, sb, n, s, [&](int b, int q4) { return row_ptr(b)[q4]; });
-#pragma unroll
-        for (int b = 0; b < NB; ++b) {
-            if (b < n) {
-                acc[b] += s[b];
-            }
-        }
-        return;
-    }
-    if constexpr (F == qfmt::q8_0 && NB >= 4) {
-        // decode 4 weights at a time so w[32] never stays live across NB rows
-        (void) grids;
-        const uint8_t * blk = wr + sb * 34;
-        const float     d   = half_to_f32(ld16(blk));
-        const int8_t *  qs  = reinterpret_cast<const int8_t *>(blk + 2);
-        float           s[NB];
-#pragma unroll
-        for (int b = 0; b < NB; ++b) {
-            s[b] = 0.0f;
-        }
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float w0 = d * static_cast<float>(qs[4 * i]);
-            const float w1 = d * static_cast<float>(qs[4 * i + 1]);
-            const float w2 = d * static_cast<float>(qs[4 * i + 2]);
-            const float w3 = d * static_cast<float>(qs[4 * i + 3]);
-#pragma unroll
-            for (int b = 0; b < NB; ++b) {
-                if (b < n) {
-                    const float4 v = row_ptr(b)[i];
-                    s[b]           = fmaf(w0, v.x, s[b]);
-                    s[b]           = fmaf(w1, v.y, s[b]);
-                    s[b]           = fmaf(w2, v.z, s[b]);
-                    s[b]           = fmaf(w3, v.w, s[b]);
-                }
-            }
-        }
-#pragma unroll
-        for (int b = 0; b < NB; ++b) {
-            if (b < n) {
-                acc[b] += s[b];
-            }
-        }
-        return;
-    }
     float w[32];
     dec32<F>(wr, sb, grids, w);
 #pragma unroll
@@ -766,7 +673,87 @@ __device__ __forceinline__ void gv_acc_direct(const uint8_t * wr, int32_t sb, in
     }
 }
 
-// one row of W (and of W2 when PAIR) against n <= NB rows of x: acc0 (acc1) the warp's full sums on every lane
+// one row of W (and of W2 when PAIR) against n <= NB rows of x: acc0 (acc1) the warp's full sums on every lane.
+// Q8_0 and NVFP4 use 4 lanes per 32-element sub-block (8 contiguous weights per lane) so both W and x float4 loads
+// coalesce across adjacent lanes within a single L1 cache line / sector and never hold a 32-float w[] array.
+template <int NB, class RowPtr>
+__device__ __forceinline__ void gv_q8_quarter(const uint8_t * wr, int32_t sb, int32_t t, int32_t n, RowPtr && row_ptr,
+                                              float (&acc)[NB]) {
+    const uint8_t * blk = wr + sb * 34;
+    const float     d   = half_to_f32(ld16(blk));
+    const uint8_t * qp  = blk + 2 + 8 * t;
+    const uint32_t  u0  = ld16(qp);
+    const uint32_t  u1  = ld16(qp + 2);
+    const uint32_t  u2  = ld16(qp + 4);
+    const uint32_t  u3  = ld16(qp + 6);
+    const float     w0  = d * static_cast<float>(static_cast<int8_t>(u0 & 0xffu));
+    const float     w1  = d * static_cast<float>(static_cast<int8_t>(u0 >> 8));
+    const float     w2  = d * static_cast<float>(static_cast<int8_t>(u1 & 0xffu));
+    const float     w3  = d * static_cast<float>(static_cast<int8_t>(u1 >> 8));
+    const float     w4  = d * static_cast<float>(static_cast<int8_t>(u2 & 0xffu));
+    const float     w5  = d * static_cast<float>(static_cast<int8_t>(u2 >> 8));
+    const float     w6  = d * static_cast<float>(static_cast<int8_t>(u3 & 0xffu));
+    const float     w7  = d * static_cast<float>(static_cast<int8_t>(u3 >> 8));
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+        if (b >= n) {
+            break;
+        }
+        const float4 * xp = row_ptr(b, sb) + 2 * t;
+        const float4   v0 = xp[0];
+        const float4   v1 = xp[1];
+        float          s  = fmaf(w0, v0.x, 0.0f);
+        s                 = fmaf(w1, v0.y, s);
+        s                 = fmaf(w2, v0.z, s);
+        s                 = fmaf(w3, v0.w, s);
+        s                 = fmaf(w4, v1.x, s);
+        s                 = fmaf(w5, v1.y, s);
+        s                 = fmaf(w6, v1.z, s);
+        s                 = fmaf(w7, v1.w, s);
+        acc[b] += s;
+    }
+}
+
+template <int NB, class RowPtr>
+__device__ __forceinline__ void gv_nvfp4_quarter(const uint8_t * wr, int32_t sb, int32_t t, int32_t n, RowPtr && row_ptr,
+                                                 float (&acc)[NB]) {
+    const uint8_t *  blk = wr + (sb >> 1) * k_nvfp4_block;
+    const int32_t    h   = sb & 1;
+    const int32_t    sub = t >> 1;
+    const int32_t    hi  = t & 1;
+    const float      d   = ue4m3_to_f32(blk[2 * h + sub]);
+    const uint32_t * q   = reinterpret_cast<const uint32_t *>(blk + 4 + 16 * h);
+    const uint32_t   u0  = q[2 * sub];
+    const uint32_t   u1  = q[2 * sub + 1];
+    const int32_t    sh  = 4 * hi;
+    const float      w0  = static_cast<float>(e2m1_value((u0 >> (0 + sh)) & 0xFu)) * d;
+    const float      w1  = static_cast<float>(e2m1_value((u0 >> (8 + sh)) & 0xFu)) * d;
+    const float      w2  = static_cast<float>(e2m1_value((u0 >> (16 + sh)) & 0xFu)) * d;
+    const float      w3  = static_cast<float>(e2m1_value((u0 >> (24 + sh)) & 0xFu)) * d;
+    const float      w4  = static_cast<float>(e2m1_value((u1 >> (0 + sh)) & 0xFu)) * d;
+    const float      w5  = static_cast<float>(e2m1_value((u1 >> (8 + sh)) & 0xFu)) * d;
+    const float      w6  = static_cast<float>(e2m1_value((u1 >> (16 + sh)) & 0xFu)) * d;
+    const float      w7  = static_cast<float>(e2m1_value((u1 >> (24 + sh)) & 0xFu)) * d;
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+        if (b >= n) {
+            break;
+        }
+        const float4 * xp = row_ptr(b, sb) + 2 * t;
+        const float4   v0 = xp[0];
+        const float4   v1 = xp[1];
+        float          s  = fmaf(w0, v0.x, 0.0f);
+        s                 = fmaf(w1, v0.y, s);
+        s                 = fmaf(w2, v0.z, s);
+        s                 = fmaf(w3, v0.w, s);
+        s                 = fmaf(w4, v1.x, s);
+        s                 = fmaf(w5, v1.y, s);
+        s                 = fmaf(w6, v1.z, s);
+        s                 = fmaf(w7, v1.w, s);
+        acc[b] += s;
+    }
+}
+
 template <qfmt F, int NB, bool PAIR, class RowPtr>
 __device__ __forceinline__ void gv_rows(const uint8_t * w0, const uint8_t * w1, bool row_ok, int32_t K, int32_t n,
                                         RowPtr && row_ptr, const uint8_t * grids, float (&acc0)[NB],
@@ -779,11 +766,33 @@ __device__ __forceinline__ void gv_rows(const uint8_t * w0, const uint8_t * w1, 
     }
     if (row_ok) {
         const int32_t nsb = K >> 5;
-        for (int32_t sb = lane; sb < nsb; sb += 32) {
-            auto rp = [&](int b) { return row_ptr(b, sb); };
-            gv_acc_direct<F, NB>(w0, sb, n, grids, rp, acc0);
-            if constexpr (PAIR) {
-                gv_acc_direct<F, NB>(w1, sb, n, grids, rp, acc1);
+        if constexpr (F == qfmt::q8_0) {
+            (void) grids;
+            const int32_t g = lane >> 2;
+            const int32_t t = lane & 3;
+            for (int32_t sb = g; sb < nsb; sb += 8) {
+                gv_q8_quarter<NB>(w0, sb, t, n, row_ptr, acc0);
+                if constexpr (PAIR) {
+                    gv_q8_quarter<NB>(w1, sb, t, n, row_ptr, acc1);
+                }
+            }
+        } else if constexpr (F == qfmt::nvfp4) {
+            (void) grids;
+            const int32_t g = lane >> 2;
+            const int32_t t = lane & 3;
+            for (int32_t sb = g; sb < nsb; sb += 8) {
+                gv_nvfp4_quarter<NB>(w0, sb, t, n, row_ptr, acc0);
+                if constexpr (PAIR) {
+                    gv_nvfp4_quarter<NB>(w1, sb, t, n, row_ptr, acc1);
+                }
+            }
+        } else {
+            for (int32_t sb = lane; sb < nsb; sb += 32) {
+                auto rp = [&](int b) { return row_ptr(b, sb); };
+                gv_acc_direct<F, NB>(w0, sb, n, grids, rp, acc0);
+                if constexpr (PAIR) {
+                    gv_acc_direct<F, NB>(w1, sb, n, grids, rp, acc1);
+                }
             }
         }
     }

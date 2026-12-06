@@ -477,7 +477,7 @@ struct load_options {
     int32_t n_ckpt       = 16;    // conv-state checkpoints
     int32_t device_cap_mib = -1;  // a ceiling on each device's use; -1 none
     bool    experts_host = false; // every expert in pinned host memory (testing)
-    int32_t cpu_experts  = -1;    // 1: on, 0: off, -1 auto (on when the experts overflow the cards): a layer's
+    int32_t cpu_experts  = 0;     // 0: off (default: GPU-mapped host experts + graphs), 1: on, -1: auto (on when experts overflow)
                                   // experts are placed whole (device or host) so the CPU path can run it
 };
 

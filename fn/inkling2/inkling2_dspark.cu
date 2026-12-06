@@ -226,40 +226,48 @@ __global__ void __launch_bounds__(k_gv_threads)
     if (ok) {
         const uint8_t * rw  = W + static_cast<int64_t>(r) * rb;
         const int32_t   nsb = K >> 5;
-        for (int32_t sb = gl; sb < nsb; sb += LPR) {
-            if constexpr (F == qfmt::q8_0) {
+        if constexpr (F == qfmt::q8_0 && LPR >= 8) {
+            // 4 lanes per Q8_0 sub-block (8 contiguous weights/lane) for coalesced W and float4 x reads
+            constexpr int32_t G_STRIDE = LPR / 4;
+            const int32_t     g        = gl >> 2;
+            const int32_t     t        = gl & 3;
+            for (int32_t sb = g; sb < nsb; sb += G_STRIDE) {
                 const uint8_t * blk = rw + sb * 34;
                 const float     d   = half_to_f32(static_cast<uint16_t>(ld16(blk)));
-                const int8_t *  qs  = reinterpret_cast<const int8_t *>(blk + 2);
-                float           s[NB];
-#pragma unroll
-                for (int b = 0; b < NB; ++b) {
-                    s[b] = 0.0f;
-                }
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const float w0 = d * static_cast<float>(qs[4 * i]);
-                    const float w1 = d * static_cast<float>(qs[4 * i + 1]);
-                    const float w2 = d * static_cast<float>(qs[4 * i + 2]);
-                    const float w3 = d * static_cast<float>(qs[4 * i + 3]);
-#pragma unroll
-                    for (int b = 0; b < NB; ++b) {
-                        if (b < B) {
-                            const float4 v = reinterpret_cast<const float4 *>(x + static_cast<int64_t>(b) * ldx + 32 * sb)[i];
-                            s[b]           = fmaf(w0, v.x, s[b]);
-                            s[b]           = fmaf(w1, v.y, s[b]);
-                            s[b]           = fmaf(w2, v.z, s[b]);
-                            s[b]           = fmaf(w3, v.w, s[b]);
-                        }
-                    }
-                }
+                const uint8_t * qp  = blk + 2 + 8 * t;
+                const uint32_t  u0  = ld16(qp);
+                const uint32_t  u1  = ld16(qp + 2);
+                const uint32_t  u2  = ld16(qp + 4);
+                const uint32_t  u3  = ld16(qp + 6);
+                const float     w0  = d * static_cast<float>(static_cast<int8_t>(u0 & 0xffu));
+                const float     w1  = d * static_cast<float>(static_cast<int8_t>(u0 >> 8));
+                const float     w2  = d * static_cast<float>(static_cast<int8_t>(u1 & 0xffu));
+                const float     w3  = d * static_cast<float>(static_cast<int8_t>(u1 >> 8));
+                const float     w4  = d * static_cast<float>(static_cast<int8_t>(u2 & 0xffu));
+                const float     w5  = d * static_cast<float>(static_cast<int8_t>(u2 >> 8));
+                const float     w6  = d * static_cast<float>(static_cast<int8_t>(u3 & 0xffu));
+                const float     w7  = d * static_cast<float>(static_cast<int8_t>(u3 >> 8));
 #pragma unroll
                 for (int b = 0; b < NB; ++b) {
                     if (b < B) {
-                        acc[b] += s[b];
+                        const float4 * xp =
+                            reinterpret_cast<const float4 *>(x + static_cast<int64_t>(b) * ldx + 32 * sb + 8 * t);
+                        const float4 v0 = xp[0];
+                        const float4 v1 = xp[1];
+                        float        s  = fmaf(w0, v0.x, 0.0f);
+                        s               = fmaf(w1, v0.y, s);
+                        s               = fmaf(w2, v0.z, s);
+                        s               = fmaf(w3, v0.w, s);
+                        s               = fmaf(w4, v1.x, s);
+                        s               = fmaf(w5, v1.y, s);
+                        s               = fmaf(w6, v1.z, s);
+                        s               = fmaf(w7, v1.w, s);
+                        acc[b] += s;
                     }
                 }
-            } else {
+            }
+        } else {
+            for (int32_t sb = gl; sb < nsb; sb += LPR) {
                 float w[32];
                 dec32<F>(rw, sb, w);
 #pragma unroll
