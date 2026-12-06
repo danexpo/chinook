@@ -605,8 +605,9 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         x.valid = false;
         x.keep.clear();
     }
-    // FMU2: the joint round's frame on resident TP with two or more slots (eager: enqueued in phases, no graphs)
-    if (n > 1 && c_.joint && c_.experts == nullptr && !m_->single && !m_->kv_host) {
+    // FMU2: the joint round's frame on resident TP with two or more slots (eager: enqueued in phases, no graphs);
+    // JF1 (PR E): one device's single resident too (one stream, one graph a joint step holding both cards' lanes)
+    if (n > 1 && c_.joint && c_.experts == nullptr && !m_->kv_host) {
         joint_ = std::make_unique<joint_frame>();
         if (!joint_->init(*m_, st_, c_.joint_cache, c_.eager, c_.joint_x16, c_.joint_router_tc, c_.joint_dense_f16,
                           err)) {
@@ -1876,7 +1877,7 @@ int32_t engine::pos_offset(int32_t slot) const {
 }
 
 bool engine::small_read(int32_t slot) const {
-    if (!slot_ok(slot) || !s_[size_t(slot)].job.live || c_.small_read_rows <= 0 || !resident_tp()) {
+    if (!slot_ok(slot) || !s_[size_t(slot)].job.live || c_.small_read_rows <= 0 || !resident_sched()) {
         return false;
     }
     const pf_job & j = s_[size_t(slot)].job;
@@ -2198,6 +2199,18 @@ int32_t engine::read_restart(int32_t slot, int32_t & n_processed) {
 
 bool engine::resident_tp() const {
     return n_slots() > 1 && pf_ != nullptr && m_->pool != nullptr && !m_->single && !m_->kv_host && ex_ == nullptr;
+}
+
+bool engine::resident_sched() const {
+    if (resident_tp()) {
+        return true;
+    }
+    static const bool off = [] {
+        const char * v = std::getenv("FNFL_SINGLE_SCHED");
+        return v != nullptr && std::string(v) == "0";
+    }();
+    return !off && n_slots() > 1 && pf_ != nullptr && m_->pool != nullptr && m_->single && !m_->kv_host &&
+           ex_ == nullptr;
 }
 
 bool engine::read_prefetch(int32_t now_slot, int32_t next_slot) {

@@ -1509,8 +1509,10 @@ step_status catchup_joint_pair_enqueue(catchup_joint * const j[2], use_counters 
         }
     }
     if (j[0]->lanes != j[1]->lanes || j[0]->p[0]->c.card != 0 || j[1]->p[0]->c.card != 1 ||
-        j[0]->p[0]->c.device == j[1]->p[0]->c.device) {
-        fail(err, "joint catch-up: the cards' lanes differ, or both cards on one device");
+        (j[0]->p[0]->c.device == j[1]->p[0]->c.device && j[0]->p[0]->c.stream != j[1]->p[0]->c.stream)) {
+        // JF1 (PR E): one device is admitted with its one stream (each phase's receives follow both cards' sends, so
+        // the one stream's order is a valid schedule, as draft_pair_enqueue's ME3 use)
+        fail(err, "joint catch-up: the cards' lanes differ, or both cards on one device on two streams");
         return step_status::failed;
     }
     for (int32_t ph = 0; ph < catchup_phases; ++ph) {
@@ -1542,8 +1544,10 @@ step_status draft_joint_pair_enqueue(draft_joint * const j[2], int32_t rows, use
         }
     }
     if (j[0]->lanes != j[1]->lanes || j[0]->p[0]->c.card != 0 || j[1]->p[0]->c.card != 1 ||
-        j[0]->p[0]->c.device == j[1]->p[0]->c.device) {
-        fail(err, "joint draft: the cards' lanes differ, or both cards on one device");
+        (j[0]->p[0]->c.device == j[1]->p[0]->c.device && j[0]->p[0]->c.stream != j[1]->p[0]->c.stream)) {
+        // JF1 (PR E): one device is admitted with its one stream (each phase's receives follow both cards' sends, so
+        // the one stream's order is a valid schedule, as draft_pair_enqueue's ME3 use)
+        fail(err, "joint draft: the cards' lanes differ, or both cards on one device on two streams");
         return step_status::failed;
     }
     for (int32_t ph = 0; ph < rows * step_phases; ++ph) {

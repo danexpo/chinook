@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -1169,6 +1170,15 @@ bool prefiller::resident(target & t) const {
     return m_->pool != nullptr && !m_->single && !m_->kv_host && t.card(0).c.ex_service == nullptr;
 }
 
+bool prefiller::units_ok(target & t) const {
+    static const bool off = [] {
+        const char * v = std::getenv("FNFL_SINGLE_SCHED");
+        return v != nullptr && std::string(v) == "0";
+    }();
+    return resident(t) || (!off && m_->pool != nullptr && m_->single && !m_->kv_host &&
+                           t.card(0).c.ex_service == nullptr);
+}
+
 int32_t prefiller::staged(int64_t id, int64_t chunk) const {
     for (int32_t k = 0; k < 2; ++k) {
         if (dev_tag_job_[k] == id && dev_tag_chunk_[k] == chunk) {
@@ -1447,9 +1457,10 @@ bool prefiller::job_start(target &      t,
     // (the back). Writers mode without a budget keeps FMU1's 1-layer groups: the split's back runs a reader that has no
     // writers (the server's shared mode, the leader's interleaved chunk) that way, as before MUP2
     const int32_t n_win     = m_->win.hi - m_->win.lo + 1;
-    j.units                 = res && mode == pf_mode::writers && budgeted;
-    j.layers    = !res || mode == pf_mode::shared ? std::min(layers, n_win) : mode == pf_mode::lone ? n_win : 1;
-    j.end_group = res && mode == pf_mode::writers;
+    const bool uo           = units_ok(t);  // JF2 (PR E): one device's single resident too
+    j.units                 = uo && mode == pf_mode::writers && budgeted;
+    j.layers    = !uo || mode == pf_mode::shared ? std::min(layers, n_win) : mode == pf_mode::lone ? n_win : 1;
+    j.end_group = uo && mode == pf_mode::writers;
     // (TEST: test_piece_rows sets the pieces in every mode, so a lone or shared read runs them too)
     if ((j.units || piece_rows_test_ != 0) && m_->win.lo == 0) {
         bool          below = false;

@@ -53,7 +53,9 @@ class joint_frame {
     bool router_tc() const { return router_tc_; }
     bool dense_f16() const { return dense_f16_; }
 
-    bool q8() const { return q8_; }  // TTTS6: the dense sites on the Q8_0 instances (model::dense_q8_of)
+    bool q8() const { return q8_; }
+    // JF1 (PR E): the graph launches a joint step makes: one on one device (card 0's graph holds both cards' lanes)
+    int32_t launches() const { return m_ != nullptr && m_->single ? 1 : 2; }  // TTTS6: the dense sites on the Q8_0 instances (model::dense_q8_of)
 
     // One joint round of n (2..4) members t[k], each a verify of d[k] proposals prop[k] under budget[k] (FMS13: d in
     // 1 .. 4, the same for every member; lanes of R = d + 1 rows): the graphs (captured on the membership's first

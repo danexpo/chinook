@@ -238,6 +238,15 @@ static void startup_ledger(const fn::model::model & m, const fn::runtime::engine
         fprintf(stderr, "FNFL: %s\n", line.c_str());
     }
     int64_t slot_b[2] = {0, 0}, engine_b[2] = {0, 0}, lane_b[2] = {0, 0}, pooled_tail[2] = {0, 0};
+    // JF3 (PR E, diagnostic): FNFL_LEDGER_CLASSES=1 lists every state class's device bytes (the headroom work)
+    const char * lc = std::getenv("FNFL_LEDGER_CLASSES");
+    if (lc != nullptr && lc[0] == '1') {
+        for (const auto & rc : m.state) {
+            fprintf(stderr, "FNFL: ledger class %s%s: %.2f / %.2f MiB on cards 0 / 1\n", rc->plan.name.c_str(),
+                    rc->pool != nullptr ? " (pooled)" : "", double(rc->plan.allocation(0)) / 1048576.0,
+                    double(rc->plan.allocation(1)) / 1048576.0);
+        }
+    }
     for (const auto & rc : m.state) {
         for (int32_t c = 0; c < 2; ++c) {
             const int64_t b = rc->plan.allocation(c);
@@ -2173,7 +2182,7 @@ bool fnfl_resident_tp(const fnfl_engine * engine) {
         if (engine->bm3 != nullptr)  return engine->bm3->resident_tp();
         if (engine->ink2 != nullptr) return engine->ink2->resident_tp();
     }
-    return engine != nullptr && engine->rt.resident_tp();
+    return engine != nullptr && engine->rt.resident_sched();  // JF2 (PR E): the server's scheduling path
 }
 
 bool fnfl_set_read_group(fnfl_engine * engine, int32_t n_layers) {
