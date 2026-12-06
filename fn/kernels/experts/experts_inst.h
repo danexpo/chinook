@@ -8,16 +8,21 @@
 // bench routes layer 47's traffic in its place.
 // X(routed, shared gate, shared up, first layer): fn::experts::fmt and fn::dense::fmt member names.
 #ifdef FNFL_MODEL_FLASH_NEXT_CODER
-#define FN_EXPERTS_CODER_GATE_UP_EXTRA(X)                                                                              \
-    X(iq2_s, q8_0, q8_0, 3)        /* Flash-Next Coder IQ2_S layers (shared expert converted to Q8_0) */               \
-    X(iq3_xxs, q8_0, q8_0, 0)      /* Flash-Next Coder IQ3_XXS layers */                                               \
-    X(iq3_s, q8_0, q8_0, 1)        /* Flash-Next Coder IQ3_S layers */
 #define FN_EXPERTS_CODER_DOWN_EXTRA(X)                                                                                 \
     X(iq4_nl, q8_0, 0)             /* Flash-Next Coder IQ4_NL routed + Q8_0 shared down */
 #else
-#define FN_EXPERTS_CODER_GATE_UP_EXTRA(X)
 #define FN_EXPERTS_CODER_DOWN_EXTRA(X)
 #endif
+// The IQ2 / IQ3 routed gate/up with a Q8_0 shared gate and up, in every build: Flash-Next Coder's IQ2_S / IQ3_XXS /
+// IQ3_S layers (its shared expert converted to Q8_0) and ISTA-DASLab Qwen4-35B-A3B-GSQ-RCO's target layers (Q8_0
+// shared expert, IQ2_XXS .. IQ3_S routed gate/up; its IQ1 gate/up and every routed down are held Q8_0, fn/loader).
+// Listed last of the IQ triples so the IQ bodies' pair lists (experts_gu.cuh pairs_are) end with (Q8_0, Q8_0)
+#define FN_EXPERTS_Q8_SHARED_GATE_UP_EXTRA(X)                                                                          \
+    X(iq2_xxs, q8_0, q8_0, 1)      /* GSQ-RCO IQ2_XXS layers */                                                        \
+    X(iq2_xs, q8_0, q8_0, 0)       /* GSQ-RCO IQ2_XS layers */                                                         \
+    X(iq2_s, q8_0, q8_0, 3)        /* Flash-Next Coder / GSQ-RCO IQ2_S layers */                                       \
+    X(iq3_xxs, q8_0, q8_0, 0)      /* Flash-Next Coder / GSQ-RCO IQ3_XXS layers */                                     \
+    X(iq3_s, q8_0, q8_0, 1)        /* Flash-Next Coder / GSQ-RCO IQ3_S layers */
 
 #define FN_EXPERTS_GATE_UP_INSTANCES(X)                                                                                \
     X(iq2_xxs, iq4_xs, iq3_s, 1)   /* layers 1,27,31 */                                                                \
@@ -50,7 +55,7 @@
     X(iq3_s, iq4_xs, iq4_xs, 23)   /* layers 23 */                                                                     \
     X(iq3_s, iq4_xs, q4_k, 30)     /* layers 30,33 */                                                                  \
     X(iq3_s, q4_k, iq4_xs, 34)     /* layers 34 */                                                                     \
-    FN_EXPERTS_CODER_GATE_UP_EXTRA(X)                                                                                  \
+    FN_EXPERTS_Q8_SHARED_GATE_UP_EXTRA(X)                                                                              \
     X(q8_0, q8_0, q8_0, 48)        /* layer 48 (the MTP draft, DR1) */
 
 // X(routed down, shared down, first layer): fn::experts::fmt member names

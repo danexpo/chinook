@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check FNFL hub-header and no-borrowed-kernel rules
+        run: python3 fn/tools/check-includes.py .
+
+      - name: Privacy and local-path hygiene check
+        run: |
+          if git grep -nE '(/home/[a-zA-Z0-9._-]+|/Users/[a-zA-Z0-9._-]+|/data/localai|192\.168\.[0-9]+\.[0-9]+|10\.77\.0\.[0-9]+)' -- fn/ src/ common/ include/ cmake/ CMakeLists.txt CHANGELOG.md; then
+            echo "::error::Tracked source files contain personal paths or LAN IPs"
+            exit 1
+          fi
+          echo "Privacy scan clean."

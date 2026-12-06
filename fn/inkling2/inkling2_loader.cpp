@@ -56,10 +56,19 @@ struct mapped_shard {
 };
 
 struct tensor_loc {
-    const uint8_t *  base = nullptr;
-    fnfl_gguf_tensor info;
-    qfmt             fmt = qfmt::unknown;
+    const uint8_t *    base = nullptr;
+    fnfl_gguf_tensor   info;
+    qfmt               fmt   = qfmt::unknown;
+    const tensor_loc * scale = nullptr; // "<name>.scale" of a "<name>.weight" (llama.cpp's matmul weight scale)
 };
+
+int64_t tensor_nel(const tensor_loc & t) {
+    int64_t n = 1;
+    for (int d = 0; d < 4; ++d) {
+        n *= std::max<int64_t>(1, t.info.ne[d]);
+    }
+    return n;
+}
 
 struct gguf_file {
     std::vector<std::string>                    paths;
@@ -107,6 +116,14 @@ struct gguf_file {
                 tmap[t.name] = {ms->base + t.offset, t, f};
             }
             shards.push_back(std::move(ms));
+        }
+        // the weight scales (".input_scale" only steers ggml's activation quantization: the products are the same)
+        static const std::string k_w = ".weight";
+        for (auto & kv : tmap) {
+            const std::string & n = kv.first;
+            if (n.size() > k_w.size() && n.compare(n.size() - k_w.size(), k_w.size(), k_w) == 0) {
+                kv.second.scale = get(n.substr(0, n.size() - k_w.size()) + ".scale");
+            }
         }
         return fnfl_gguf_read_string(paths[0], "general.architecture", arch) || (err = "inkling2: no architecture", false);
     }
@@ -332,6 +349,33 @@ bool add_conv_vec(slab_builder & sb, const tensor_loc * t, int64_t ch0, int64_t 
     return true;
 }
 
+// a dense weight's .scale (ggml_mul_mat_ext: scalar or one a row of the whole tensor): rows [r0, r0 + n) bound to m
+bool bind_dense_scale(slab_builder & sb, const tensor_loc * t, int32_t r0, int32_t n, qmat & m, std::string & err,
+                      const char * what) {
+    const tensor_loc * sc = t->scale;
+    if (sc == nullptr) {
+        if (t->fmt == qfmt::nvfp4) {
+            err = std::string("inkling2: NVFP4 tensor ") + what + " has no .scale tensor";
+            return false;
+        }
+        return true;
+    }
+    const int64_t rows = t->info.ne[1] * std::max<int64_t>(1, t->info.ne[2]);
+    const int64_t nel  = tensor_nel(*sc);
+    if (sc->fmt != qfmt::f32 || (nel != 1 && nel != rows)) {
+        err = std::string("inkling2: the .scale of ") + what + " is not F32 scalar or one a row";
+        return false;
+    }
+    if (nel == 1) {
+        m.scale_n = 1;
+        sb.bind_f(m.scale, sb.add_raw(sc->base, 4));
+    } else {
+        m.scale_n = n;
+        sb.bind_f(m.scale, sb.add_raw(sc->base + 4 * static_cast<size_t>(r0), 4 * static_cast<size_t>(n)));
+    }
+    return true;
+}
+
 bool fmt_ok(const tensor_loc * t) {
     return t != nullptr && t->fmt != qfmt::unknown && qfmt_block_elems(t->fmt) > 0 &&
            (t->info.ne[0] % std::max(32, qfmt_block_elems(t->fmt))) == 0;
@@ -339,7 +383,7 @@ bool fmt_ok(const tensor_loc * t) {
 
 // rows [r0, r0 + n) of a matrix (ne[0] = cols)
 bool add_rows(slab_builder & sb, const tensor_loc * t, int32_t r0, int32_t n, qmat & m, std::string & err,
-              const char * what) {
+              const char * what, bool with_scale = true) {
     if (!fmt_ok(t)) {
         err = std::string("inkling2: missing or unsupported tensor ") + what +
               (t != nullptr ? " (" + t->info.type_name + ")" : std::string());
@@ -353,7 +397,7 @@ bool add_rows(slab_builder & sb, const tensor_loc * t, int32_t r0, int32_t n, qm
     }
     m      = {nullptr, t->fmt, n, cols, rb};
     sb.bind_q(m, sb.add_raw(t->base + static_cast<size_t>(r0) * static_cast<size_t>(rb), static_cast<size_t>(n) * rb));
-    return true;
+    return !with_scale || bind_dense_scale(sb, t, r0, n, m, err, what);
 }
 
 // rows [r0, r0 + n) scaled by `scale` (for legacy PR #32187 shortconv_{k,v}_dyn pre-multiplied by 1/sqrt(2*L+1))
@@ -413,7 +457,8 @@ bool add_cols(slab_builder & sb, const tensor_loc * t, int32_t c0, int32_t n, qm
     }
     m = {nullptr, t->fmt, rows, n, dst_rb};
     sb.bind_q(m, sb.add_staged(std::move(buf)));
-    return true;
+    // row-parallel: each card's partial sums times the row's scale, (a + b) s = a s + b s
+    return bind_dense_scale(sb, t, 0, rows, m, err, what);
 }
 
 // one expert tensor's plan on a card: experts [e0, e0 + en) of [cols, rows, E]
@@ -636,7 +681,8 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
         cc.vocab_off       = c == 0 ? 0 : half;
         cc.vocab_n         = c == 0 ? std::min(half, hp.n_vocab) : hp.n_vocab - half;
 
-        if (!add_rows(sb, t_embd, cc.vocab_off, cc.vocab_n, cc.tok_embd, err, "token_embd") ||
+        // token_embd is a lookup (ggml_get_rows: no weight scale)
+        if (!add_rows(sb, t_embd, cc.vocab_off, cc.vocab_n, cc.tok_embd, err, "token_embd", false) ||
             !add_rows(sb, gf.get_any({"output.weight"}), cc.vocab_off, cc.vocab_n, cc.lm_head, err, "output") ||
             !add_vec(sb, gf.get_any({"token_embd_norm.weight"}), 0, D, cc.tok_norm, err, "token_embd_norm") ||
             !add_vec(sb, gf.get_any({"output_norm.weight"}), 0, D, cc.output_norm, err, "output_norm") ||
@@ -774,7 +820,45 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                 m.rows      = rows;
                 m.cols      = cols;
                 m.row_bytes = qfmt_row_bytes(t->fmt, cols);
-                eplans[static_cast<size_t>(c)].push_back({t, &m, static_cast<int64_t>(rows) * m.row_bytes, il});
+                m.ebytes    = static_cast<int64_t>(rows) * m.row_bytes;
+                m.e0        = cc.exp_off;
+                eplans[static_cast<size_t>(c)].push_back({t, &m, m.ebytes, il});
+                // the .scale (ggml_mul_mat_id_ext): scalar, one an expert, or one an output row and expert; kept as
+                // [E][scale_rows] on the card and on the host (the CPU path)
+                const tensor_loc * sc = t->scale;
+                if (sc == nullptr) {
+                    if (t->fmt == qfmt::nvfp4) {
+                        err = "inkling2: " + w + ": NVFP4 " + what + " has no .scale tensor";
+                        return false;
+                    }
+                    return true;
+                }
+                const int64_t nel = tensor_nel(*sc);
+                int32_t       srows = 0;
+                if (sc->fmt == qfmt::f32 && nel == 1) {
+                    srows = 1;
+                } else if (sc->fmt == qfmt::f32 && nel == E && sc->info.ne[0] == E) {
+                    srows = 1;
+                } else if (sc->fmt == qfmt::f32 && sc->info.ne[0] == rows && sc->info.ne[1] == E && nel == int64_t(rows) * E) {
+                    srows = rows;
+                } else {
+                    err = "inkling2: " + w + ": the .scale of " + what + " is not F32 scalar, per expert or per row";
+                    return false;
+                }
+                std::vector<float> hs(static_cast<size_t>(E) * srows);
+                if (nel == 1) {
+                    float v;
+                    std::memcpy(&v, sc->base, 4);
+                    std::fill(hs.begin(), hs.end(), v);
+                } else {
+                    std::memcpy(hs.data(), sc->base, hs.size() * 4);
+                }
+                std::vector<uint8_t> buf(hs.size() * 4);
+                std::memcpy(buf.data(), hs.data(), buf.size());
+                m.scale_rows = srows;
+                sb.bind_f(m.scale, sb.add_staged(std::move(buf)));
+                cc.host_scales.push_back(std::move(hs));
+                m.scale_h = cc.host_scales.back().data();
                 return true;
             };
             if (gu != nullptr) {
@@ -903,6 +987,9 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
     }
     lr.n_ctx = n_ctx;
     const size_t exp_budget = opt.experts_host ? 0 : min_free - static_cast<size_t>(n_ctx) * full_tok;
+    // the CPU host-expert path: on, off, or auto (on when some card's experts overflow its budget); it places each
+    // layer's experts whole (all on the card or all in host memory), the mapped path tensor by tensor
+    const bool cpu_exp = opt.cpu_experts > 0 || (opt.cpu_experts < 0 && exp_max > exp_budget);
 
     // ---- allocate and upload each card ----
     for (int32_t c = 0; c < n_cards; ++c) {
@@ -946,17 +1033,18 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
         }
 
         // experts: each tensor's experts of this card in one device or one pinned host block
-        size_t used = 0;
-        for (const auto & ep : eplans[static_cast<size_t>(c)]) {
-            const size_t   bytes = static_cast<size_t>(ep.ebytes) * cc.exp_n;
-            const uint8_t * src  = ep.t->base + static_cast<size_t>(ep.ebytes) * cc.exp_off;
-            uint8_t *      base  = nullptr; // the kernels' address
-            if (used + bytes <= exp_budget) {
+        cc.cpu_experts = cpu_exp;
+        size_t      used  = 0;
+        const auto & plans = eplans[static_cast<size_t>(c)];
+        auto place = [&](const exp_plan & ep, bool on_dev) {
+            const size_t    bytes = static_cast<size_t>(ep.ebytes) * cc.exp_n;
+            const uint8_t * src   = ep.t->base + static_cast<size_t>(ep.ebytes) * cc.exp_off;
+            uint8_t *       base  = nullptr; // the kernels' address
+            if (on_dev) {
                 if (!dalloc(cc, base, bytes, "experts", err) ||
                     !cuda_ok(cudaMemcpy(base, src, bytes, cudaMemcpyHostToDevice), "upload experts", err)) {
                     return false;
                 }
-                used += bytes;
                 cc.weight_bytes += bytes;
             } else {
                 void * h = nullptr;
@@ -970,10 +1058,13 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                 if (!cuda_ok(cudaHostGetDevicePointer(&dptr, h, 0), "host expert pointer", err)) {
                     return false;
                 }
-                base = static_cast<uint8_t *>(dptr);
+                base             = static_cast<uint8_t *>(dptr);
+                ep.dst->host     = static_cast<const uint8_t *>(h);
                 cc.host_expert_bytes += bytes;
                 cc.experts_host += 1;
             }
+            ep.dst->ebytes = ep.ebytes;
+            ep.dst->e0     = cc.exp_off;
             std::vector<uint64_t> tab(static_cast<size_t>(E), 0);
             for (int32_t e = 0; e < cc.exp_n; ++e) {
                 tab[static_cast<size_t>(cc.exp_off + e)] =
@@ -985,6 +1076,31 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                 return false;
             }
             ep.dst->ptr = dtab;
+            return true;
+        };
+        for (size_t i = 0; i < plans.size();) {
+            size_t j      = i + 1;
+            size_t lbytes = static_cast<size_t>(plans[i].ebytes) * cc.exp_n;
+            if (cpu_exp) {
+                while (j < plans.size() && plans[j].layer == plans[i].layer) {
+                    lbytes += static_cast<size_t>(plans[j].ebytes) * cc.exp_n;
+                    ++j;
+                }
+            }
+            const bool on_dev = used + lbytes <= exp_budget;
+            if (on_dev) {
+                used += lbytes;
+            }
+            for (size_t k = i; k < j; ++k) {
+                if (!place(plans[k], on_dev)) {
+                    return false;
+                }
+            }
+            if (cpu_exp && !on_dev) {
+                cc.layers[static_cast<size_t>(plans[i].layer)].exp_host = true;
+                cc.layers_host += 1;
+            }
+            i = j;
         }
 
         // caches

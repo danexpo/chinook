@@ -341,11 +341,11 @@ bool down_lanes(fmt f, fmt fs, int32_t lanes, int32_t rows, const down_lanes_arg
 bool write_meta(int32_t rows, const int32_t * ids, const class_table & cw, uint8_t * meta, void * stream);
 
 // The deployed instantiations (experts_inst.h), in that list's order; i out of range returns false
+// (gate/up: 30 IQ triples, 5 with a Q8_0 shared expert (Flash-Next Coder, GSQ-RCO) in every build, and the draft's)
+constexpr int32_t n_gate_up_inst = 36;
 #ifdef FNFL_MODEL_FLASH_NEXT_CODER
-constexpr int32_t n_gate_up_inst = 34;
 constexpr int32_t n_down_inst = 6;
 #else
-constexpr int32_t n_gate_up_inst = 31;
 constexpr int32_t n_down_inst = 5;
 #endif
 bool gate_up_inst(int32_t i, fmt & f, fn::dense::fmt & fg, fn::dense::fmt & fu, int32_t & first_layer);

@@ -428,12 +428,15 @@ struct card_ctx {
     void * mtp_exec                     = nullptr;
 };
 
-// Loader entry point (qwen35moe_loader.cpp)
+// Loader entry point (qwen35moe_loader.cpp). load_mtp = false skips the bundled MTP block (its weights and its KV
+// layer) even when the GGUF carries it, e.g. under --fnfl-dflash2 where the external drafter replaces it; hp.n_nextn
+// still reports what the file has.
 bool load_weights(const std::string & model_path,
                   const std::string & draft_subset_path,
                   int32_t n_cards,
                   const int32_t * devices,
                   int32_t n_ctx,
+                  bool load_mtp,
                   hparams & hp,
                   std::vector<card_ctx> & cards,
                   uint64_t & total_params,

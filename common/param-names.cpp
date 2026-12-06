@@ -230,7 +230,14 @@ std::vector<common_spec_type> common_spec_types_from_gguf(const std::string & pa
     }
 
     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
-    const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str()));
+    const int64_t     bc_id = gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str());
+    if (bc_id < 0 || gguf_get_kv_type(gguf_ctx.get(), bc_id) != GGUF_TYPE_UINT32) {
+        return {};
+    }
+    const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), bc_id);
+    if (block_count == 0) {
+        return {};
+    }
 
     if (gguf_find_tensor(gguf_ctx.get(), ("blk." + std::to_string(block_count - 1) + ".nextn.eh_proj.weight").c_str()) >= 0) {
         return { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };

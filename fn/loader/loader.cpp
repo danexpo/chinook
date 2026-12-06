@@ -153,6 +153,34 @@ inline bool kq_src(model::src_conv c, fn::quant::wfmt & wf, int64_t & sbb) {
     }
 }
 
+// GSQ-RCO: the IQ conversions to Q8_0 (256-value source blocks): the source block's bytes, 0 for any other conversion
+inline int64_t iq_src_bytes(model::src_conv c) {
+    switch (c) {
+        case model::src_conv::iq1_s_q8_0: return fn::quant::iq1_s_block_bytes;
+        case model::src_conv::iq1_m_q8_0: return fn::quant::iq1_m_block_bytes;
+        case model::src_conv::iq2_xxs_q8_0: return fn::quant::info(fn::quant::wfmt::iq2_xxs).block_bytes;
+        case model::src_conv::iq2_xs_q8_0: return fn::quant::info(fn::quant::wfmt::iq2_xs).block_bytes;
+        case model::src_conv::iq2_s_q8_0: return fn::quant::info(fn::quant::wfmt::iq2_s).block_bytes;
+        case model::src_conv::iq3_xxs_q8_0: return fn::quant::info(fn::quant::wfmt::iq3_xxs).block_bytes;
+        case model::src_conv::iq3_s_q8_0: return fn::quant::info(fn::quant::wfmt::iq3_s).block_bytes;
+        default: return 0;
+    }
+}
+
+// one 256-value source block of an IQ conversion decoded to F32 (fn/quant/decode)
+inline void iq_decode(model::src_conv c, const uint8_t * b, float * v) {
+    switch (c) {
+        case model::src_conv::iq1_s_q8_0: fn::quant::decode_iq1_s_block(b, v); return;
+        case model::src_conv::iq1_m_q8_0: fn::quant::decode_iq1_m_block(b, v); return;
+        case model::src_conv::iq2_xxs_q8_0: fn::quant::decode_block(fn::quant::wfmt::iq2_xxs, b, v); return;
+        case model::src_conv::iq2_xs_q8_0: fn::quant::decode_block(fn::quant::wfmt::iq2_xs, b, v); return;
+        case model::src_conv::iq2_s_q8_0: fn::quant::decode_block(fn::quant::wfmt::iq2_s, b, v); return;
+        case model::src_conv::iq3_xxs_q8_0: fn::quant::decode_block(fn::quant::wfmt::iq3_xxs, b, v); return;
+        case model::src_conv::iq3_s_q8_0: fn::quant::decode_block(fn::quant::wfmt::iq3_s, b, v); return;
+        default: return;
+    }
+}
+
 int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t * dst) {
     switch (c) {
         case model::src_conv::none:
@@ -275,6 +303,28 @@ int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t
                 }
             }
             return nsb * 512;
+        }
+        case model::src_conv::iq1_s_q8_0:
+        case model::src_conv::iq1_m_q8_0:
+        case model::src_conv::iq2_xxs_q8_0:
+        case model::src_conv::iq2_xs_q8_0:
+        case model::src_conv::iq2_s_q8_0:
+        case model::src_conv::iq3_xxs_q8_0:
+        case model::src_conv::iq3_s_q8_0: {
+            // GSQ-RCO: each 256-value IQ block decoded, then requantized as 8 Q8_0 blocks (the K-quants' rounding)
+            const int64_t sbb = iq_src_bytes(c);
+            if (sbb <= 0 || len % sbb != 0) {
+                return -1;
+            }
+            const int64_t nsb = len / sbb;
+            for (int64_t sb = 0; sb < nsb; ++sb) {
+                float vals[256];
+                iq_decode(c, src + sb * sbb, vals);
+                for (int32_t g = 0; g < 8; ++g) {
+                    q8_block_of(vals + g * 32, dst + (sb * 8 + g) * 34);
+                }
+            }
+            return nsb * 272;
         }
         case model::src_conv::q5_0_q8_0: {
             if (len % 22 != 0) {
@@ -884,7 +934,8 @@ const char * format_name(const std::string & g) {
     static const char * const names[] = {
         "F32",    "F16",    "BF16",  "Q8_0",    "Q4_K",    "Q5_K",   "Q6_K",  "Q5_1",
         "IQ4_NL", "IQ4_XS", "IQ3_S", "IQ3_XXS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_0",
-        "Q5_0"  // ggml-org Q4_K_M's fallback for rows not a multiple of 256 (the PLE table), converted at load
+        "Q5_0",  // ggml-org Q4_K_M's fallback for rows not a multiple of 256 (the PLE table), converted at load
+        "IQ1_S", "IQ1_M"  // GSQ-RCO's 1-bit routed experts, converted to Q8_0 at load (no IQ1 codec)
     };
     for (const char * n : names) {
         if (strcasecmp(n, g.c_str()) == 0) {
@@ -926,6 +977,16 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                  q6k = std::strcmp(gf, "Q6_K") == 0, iq4xs = std::strcmp(gf, "IQ4_XS") == 0,
                  q50 = std::strcmp(gf, "Q5_0") == 0, q51 = std::strcmp(gf, "Q5_1") == 0;
     const bool   kq          = q4k || q5k || q6k;  // a K-quant (256-value super-blocks)
+    // GSQ-RCO: the IQ formats' conversion to Q8_0 (IQ1_S / IQ1_M: no IQ1 codec anywhere; IQ2 / IQ3: no down codec)
+    const model::src_conv iq_q8 = std::strcmp(gf, "IQ1_S") == 0     ? model::src_conv::iq1_s_q8_0
+                                : std::strcmp(gf, "IQ1_M") == 0     ? model::src_conv::iq1_m_q8_0
+                                : std::strcmp(gf, "IQ2_XXS") == 0   ? model::src_conv::iq2_xxs_q8_0
+                                : std::strcmp(gf, "IQ2_XS") == 0    ? model::src_conv::iq2_xs_q8_0
+                                : std::strcmp(gf, "IQ2_S") == 0     ? model::src_conv::iq2_s_q8_0
+                                : std::strcmp(gf, "IQ3_XXS") == 0   ? model::src_conv::iq3_xxs_q8_0
+                                : std::strcmp(gf, "IQ3_S") == 0     ? model::src_conv::iq3_s_q8_0
+                                                                    : model::src_conv::none;
+    const bool            iq1   = iq_q8 == model::src_conv::iq1_s_q8_0 || iq_q8 == model::src_conv::iq1_m_q8_0;
     // the K-quant (or IQ4_XS) conversion to Q8_0 and to BF16 of this file's format
     const model::src_conv kq_q8   = q5k   ? model::src_conv::q5_k_q8_0
                                   : q4k   ? model::src_conv::q4_k_q8_0
@@ -960,8 +1021,12 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                 // Q8_0 rows to match
                 res = "Q8_0", rblk = 32, rbb = 34;
                 src.conv = q50 ? model::src_conv::q5_0_q8_0 : model::src_conv::q5_1_q8_0;
+            } else if (bf16) {
+                // GSQ-RCO's ngram-BF16.gguf: held as Q8_0 in the owned host table as Q5_0 / Q5_1 (open_model);
+                // read_ple_params reads such a file's table as Q8_0 rows to match
+                res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
             } else if (!q8 && !iq4nl) {
-                return refuse("the host table takes Q8_0, IQ4_NL, or Q5_0 / Q5_1 (as Q8_0)");
+                return refuse("the host table takes Q8_0, IQ4_NL, or Q5_0 / Q5_1 / BF16 (as Q8_0)");
             }
             break;
         case layout::gguf:
@@ -1058,6 +1123,20 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
                     break;
                 }
+                // GSQ-RCO (placement-independent: the resident format is the conversion's, EX1 sizes follow it):
+                // IQ1_S / IQ1_M routed gate/up and down (no IQ1 codec) and IQ2 / IQ3 routed down (no IQ down codec,
+                // codec_down.cuh) held Q8_0, each expert converted by fill_unit; IQ2 / IQ3 gate/up stay native (the
+                // GSQ-RCO profile's (IQ, Q8_0, Q8_0) triples, profiles.h)
+                if (iq_q8 != model::src_conv::none && (iq1 || tp.lay == layout::ex1_down)) {
+                    res = "Q8_0", rblk = 32, rbb = 34, src.conv = iq_q8;
+                    break;
+                }
+                if (is_draft && tp.lay != layout::ex1_down && q4k) {
+                    // GSQ-RCO's in-file MTP draft is Q4_K throughout: its Q4_K routed down is held Q8_0 (above), so
+                    // its gate/up are too (the draft's routed experts are one format: Q8_0, Q2_0 or Q5_K)
+                    res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
+                    break;
+                }
                 experts::fmt f{};
                 if (!ex1_fmt(gf, f)) {
                     return refuse("not an EX1 expert format");
@@ -1121,8 +1200,10 @@ bool own_host_table(model::model & m, std::string & err) {
     const model::tensor_source & src = m.sources[size_t(t)];
     const model::tensor_place &  tp  = m.tp(t);
     const int64_t n_blocks = tp.ne[0] / 32 * tp.ne[1] * tp.ne[2];
-    if (src.file == nullptr || src.src_bb <= 0 || src.src_blk != 32 ||
-        int64_t(src.offset) + n_blocks * src.src_bb > int64_t(src.file->size())) {
+    // the file bytes of one 32-value Q8_0 block's values: a Q5_0 / Q5_1 block, or (GSQ-RCO BF16) 32 BF16 values
+    const int64_t sbb = src.src_blk > 0 && 32 % src.src_blk == 0 ? int64_t(src.src_bb) * (32 / src.src_blk) : 0;
+    if (src.file == nullptr || sbb <= 0 || tp.ne[0] % 32 != 0 ||
+        int64_t(src.offset) + n_blocks * sbb > int64_t(src.file->size())) {
         err = std::string(tp.name) + ": the host table's file bytes are not whole 32-value blocks inside its mapping";
         return false;
     }
@@ -1133,7 +1214,6 @@ bool own_host_table(model::model & m, std::string & err) {
     }
     const uint8_t *  in  = src.file->data() + src.offset;
     uint8_t *        out = m.ple_owned.data();
-    const int64_t    sbb = src.src_bb;
     const int32_t    n_threads =
         int32_t(std::clamp<unsigned>(std::thread::hardware_concurrency(), 1u, 32u));
     constexpr int64_t chunk = int64_t(1) << 16;  // blocks a claim (2.1 MiB out)
@@ -1163,7 +1243,10 @@ bool own_host_table(model::model & m, std::string & err) {
     m.ple_table = m.ple_owned.data();
     m.ple_bytes = m.ple_owned.size();
     fprintf(stderr, "FNFL: PLE table: %s %.2f GiB converted to Q8_0 %.2f GiB in owned host memory, %.1f s, %d threads\n",
-            src.conv == model::src_conv::q5_0_q8_0 ? "Q5_0 (exact)" : "Q5_1", double(n_blocks * sbb) / 1073741824.0,
+            src.conv == model::src_conv::q5_0_q8_0   ? "Q5_0 (exact)"
+            : src.conv == model::src_conv::bf16_q8_0 ? "BF16"
+                                                     : "Q5_1",
+            double(n_blocks * sbb) / 1073741824.0,
             double(m.ple_bytes) / 1073741824.0, seconds_since(t0), n_threads);
     fflush(stderr);
     return true;
@@ -1846,7 +1929,7 @@ bool hash_gguf_slices(const model::model & m, int32_t threads, std::vector<card_
                     h.update(p, (size_t) len);
                     return;
                 }
-                conv.resize(size_t(len) * 4);
+                conv.resize(size_t(len) * 6);  // the largest growth: IQ1_S to Q8_0, 50 to 272 bytes
                 const int64_t n = convert_run(s.conv, p, len, conv.data());
                 h.update(conv.data(), size_t(std::max<int64_t>(n, 0)));
             });

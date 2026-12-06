@@ -2,26 +2,630 @@
 // slot a visit), prefill chunks (FP16 dequant + BLAS, tiled MoE), decode / verify graphs (B = 1..k_max_b), n-gram
 // lookup drafts (--fnfl-lookup), the thinking budget, short-convolution state (committed after verification, with
 // checkpoints so a shorter prefix can be resumed), the prompt-cache state blob and the server's read jobs. One slot.
+// The CPU host-expert path (FNFL_INK_CPU_EXPERTS) runs the routed experts of host-resident layers on the CPU.
 
 #include "fn/inkling2/inkling2.h"
+#include "fn/inkling2/inkling2_dspark.h"
 #include "fn/inkling2/inkling2_kernels.cuh"
 #include "fn/inkling2/inkling2_types.h"
 #include "fn/borrowed/gguf_meta.h"
 #include "fn/runtime/think_budget.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <random>
 #include <thread>
 
 #include <cuda_runtime.h>
+
+#if defined(__x86_64__) || defined(__i386__)
+#    include <immintrin.h>
+#endif
+
+// ================================ CPU host-expert kernels ================================
+// The routed experts of the layers whose experts sit in pinned host memory (FNFL_INK_CPU_EXPERTS): each card's host
+// thread copies the FFN inputs and the routing (a few KiB) to the host, its share of the CPU threads computes the
+// card's (token, expert) pairs with FP32 activations (the weights decoded to ggml's dequantize_row_* values), and the
+// partial sums [T, D] go back before the all-reduce. Decoders: a portable scalar one a format (the reference, mirroring
+// the kernels' dec32), and AVX2 / FMA / F16C ones (runtime-detected) for the float, Q8_0, NVFP4, IQ2 / IQ3 / IQ1
+// formats; the others decode scalar into a buffer and take the AVX2 dot.
+
+namespace fn::inkling2::cpu {
+namespace {
+
+inline uint32_t ld16h(const uint8_t * p) {
+    uint16_t v;
+    std::memcpy(&v, p, 2);
+    return v;
+}
+
+inline uint32_t ld32h(const uint8_t * p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+inline uint64_t grid64(const uint8_t * grids, int32_t off, uint32_t i) {
+    uint64_t v;
+    std::memcpy(&v, grids + off + 8 * static_cast<size_t>(i), 8);
+    return v;
+}
+
+inline uint32_t grid32(const uint8_t * grids, int32_t off, uint32_t i) {
+    uint32_t v;
+    std::memcpy(&v, grids + off + 4 * static_cast<size_t>(i), 4);
+    return v;
+}
+
+inline float f16_to_f32(uint32_t h) {
+    const uint32_t s = (h & 0x8000u) << 16;
+    uint32_t       e = (h >> 10) & 0x1fu;
+    uint32_t       m = h & 0x3ffu;
+    uint32_t       bits;
+    if (e == 0) {
+        if (m == 0) {
+            bits = s;
+        } else { // subnormal: normalize
+            e = 113;
+            while ((m & 0x400u) == 0) {
+                m <<= 1;
+                --e;
+            }
+            bits = s | (e << 23) | ((m & 0x3ffu) << 13);
+        }
+    } else if (e == 31) {
+        bits = s | 0x7f800000u | (m << 13);
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+inline float bf16_to_f32(uint32_t b) {
+    const uint32_t u = b << 16;
+    float          f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline uint32_t ksigns_h(uint32_t i) {
+    return i | ((static_cast<uint32_t>(__builtin_popcount(i)) & 1u) << 7);
+}
+
+constexpr int8_t k_iq4nl_h[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+inline void scale_min_k4(int32_t j, const uint8_t * q, uint32_t & d, uint32_t & m) {
+    if (j < 4) {
+        d = q[j] & 63u;
+        m = q[j + 4] & 63u;
+    } else {
+        d = (q[j + 4] & 0xFu) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+// the scalar decoders (the kernels' dec32, line by line)
+template <qfmt F> inline void dec32_t(const uint8_t * rw, int32_t sb, const uint8_t * grids, float * w) {
+    if constexpr (F == qfmt::f32) {
+        std::memcpy(w, rw + static_cast<size_t>(sb) * 128, 128);
+    } else if constexpr (F == qfmt::f16 || F == qfmt::bf16) {
+        const uint8_t * p = rw + static_cast<size_t>(sb) * 64;
+        for (int i = 0; i < 32; ++i) {
+            const uint32_t h = ld16h(p + 2 * i);
+            w[i]             = F == qfmt::f16 ? f16_to_f32(h) : bf16_to_f32(h);
+        }
+    } else if constexpr (F == qfmt::q8_0) {
+        const uint8_t * b = rw + static_cast<size_t>(sb) * 34;
+        const float     d = f16_to_f32(ld16h(b));
+        for (int i = 0; i < 32; ++i) {
+            w[i] = d * static_cast<float>(static_cast<int8_t>(b[2 + i]));
+        }
+    } else if constexpr (F == qfmt::q4_0 || F == qfmt::iq4_nl) {
+        const uint8_t * b = rw + static_cast<size_t>(sb) * 18;
+        const float     d = f16_to_f32(ld16h(b));
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t byte = b[2 + i];
+            if constexpr (F == qfmt::q4_0) {
+                w[i]      = d * static_cast<float>(static_cast<int32_t>(byte & 0xFu) - 8);
+                w[16 + i] = d * static_cast<float>(static_cast<int32_t>(byte >> 4) - 8);
+            } else {
+                w[i]      = d * static_cast<float>(k_iq4nl_h[byte & 0xFu]);
+                w[16 + i] = d * static_cast<float>(k_iq4nl_h[byte >> 4]);
+            }
+        }
+    } else if constexpr (F == qfmt::q2_0) {
+        const uint8_t * b = rw + static_cast<size_t>(sb >> 1) * 18;
+        const float     d = f16_to_f32(ld16h(b));
+        const uint8_t * q = b + 2 + 8 * (sb & 1);
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t u = ld16h(q + 2 * i);
+            for (int k = 0; k < 8; ++k) {
+                w[8 * i + k] = d * static_cast<float>(static_cast<int32_t>((u >> (2 * k)) & 3u) - 1);
+            }
+        }
+    } else if constexpr (F == qfmt::q4_k || F == qfmt::q5_k) {
+        constexpr bool  q5   = F == qfmt::q5_k;
+        const uint8_t * b    = rw + static_cast<size_t>(sb >> 3) * (q5 ? 176 : 144);
+        const int32_t   j    = sb & 7;
+        const float     d    = f16_to_f32(ld16h(b));
+        const float     dmin = f16_to_f32(ld16h(b + 2));
+        uint32_t        sc, m;
+        scale_min_k4(j, b + 4, sc, m);
+        const float     d1 = d * static_cast<float>(sc);
+        const float     m1 = dmin * static_cast<float>(m);
+        const uint8_t * qs = b + (q5 ? 48 : 16) + 32 * (j >> 1);
+        const int32_t   sh = (j & 1) ? 4 : 0;
+        for (int l = 0; l < 32; ++l) {
+            uint32_t q = (static_cast<uint32_t>(qs[l]) >> sh) & 0xFu;
+            if constexpr (q5) {
+                q |= ((static_cast<uint32_t>(b[16 + l]) >> j) & 1u) << 4;
+            }
+            w[l] = d1 * static_cast<float>(q) - m1;
+        }
+    } else if constexpr (F == qfmt::q6_k) {
+        const uint8_t * b  = rw + static_cast<size_t>(sb >> 3) * 210;
+        const int32_t   j  = sb & 7;
+        const int32_t   n  = j >> 2, k = j & 3;
+        const float     d  = f16_to_f32(ld16h(b + 208));
+        const uint8_t * ql = b + 64 * n + 32 * (k & 1);
+        const uint8_t * qh = b + 128 + 32 * n;
+        const int8_t *  sc = reinterpret_cast<const int8_t *>(b + 192) + 8 * n + 2 * k;
+        const float     d0 = d * static_cast<float>(sc[0]);
+        const float     d1 = d * static_cast<float>(sc[1]);
+        const int32_t   sl = (k >= 2) ? 4 : 0;
+        for (int l = 0; l < 32; ++l) {
+            const int32_t q = static_cast<int32_t>(((ql[l] >> sl) & 0xFu) | (((qh[l] >> (2 * k)) & 3u) << 4)) - 32;
+            w[l]            = (l < 16 ? d0 : d1) * static_cast<float>(q);
+        }
+    } else if constexpr (F == qfmt::iq4_xs) {
+        const uint8_t * b  = rw + static_cast<size_t>(sb >> 3) * 136;
+        const int32_t   j  = sb & 7;
+        const float     d  = f16_to_f32(ld16h(b));
+        const uint32_t  sh = ld16h(b + 2);
+        const uint32_t  ls = ((b[4 + (j >> 1)] >> (4 * (j & 1))) & 0xFu) | (((sh >> (2 * j)) & 3u) << 4);
+        const float     dl = d * static_cast<float>(static_cast<int32_t>(ls) - 32);
+        const uint8_t * qs = b + 8 + 16 * j;
+        for (int i = 0; i < 16; ++i) {
+            w[i]      = dl * static_cast<float>(k_iq4nl_h[qs[i] & 0xFu]);
+            w[16 + i] = dl * static_cast<float>(k_iq4nl_h[qs[i] >> 4]);
+        }
+    } else if constexpr (F == qfmt::iq3_s || F == qfmt::iq3_xxs) {
+        const int32_t j = sb & 7;
+        float         db;
+        uint32_t      g1[4], g2[4], s[4];
+        if constexpr (F == qfmt::iq3_s) {
+            const uint8_t * b  = rw + static_cast<size_t>(sb >> 3) * 110;
+            const float     d  = f16_to_f32(ld16h(b));
+            db                 = d * static_cast<float>(1 + 2 * ((b[106 + (j >> 1)] >> (4 * (j & 1))) & 0xF));
+            const uint8_t * qs = b + 2 + 8 * j;
+            const uint32_t  qh = b[66 + j];
+            for (int l = 0; l < 4; ++l) {
+                g1[l] = grid32(grids, k_grid_iq3s, qs[2 * l] | ((qh << (8 - 2 * l)) & 256u));
+                g2[l] = grid32(grids, k_grid_iq3s, qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256u));
+                s[l]  = b[74 + 4 * j + l];
+            }
+        } else {
+            const uint8_t * b   = rw + static_cast<size_t>(sb >> 3) * 98;
+            const float     d   = f16_to_f32(ld16h(b));
+            const uint32_t  aux = ld32h(b + 66 + 4 * j);
+            db                  = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+            const uint8_t * qs  = b + 2 + 8 * j;
+            for (int l = 0; l < 4; ++l) {
+                s[l]  = ksigns_h((aux >> (7 * l)) & 127u);
+                g1[l] = grid32(grids, k_grid_iq3xxs, qs[2 * l]);
+                g2[l] = grid32(grids, k_grid_iq3xxs, qs[2 * l + 1]);
+            }
+        }
+        for (int l = 0; l < 4; ++l) {
+            for (int k = 0; k < 4; ++k) {
+                const float v1   = static_cast<float>((g1[l] >> (8 * k)) & 0xffu);
+                const float v2   = static_cast<float>((g2[l] >> (8 * k)) & 0xffu);
+                w[8 * l + k]     = db * ((s[l] >> k) & 1u ? -v1 : v1);
+                w[8 * l + 4 + k] = db * ((s[l] >> (4 + k)) & 1u ? -v2 : v2);
+            }
+        }
+    } else if constexpr (F == qfmt::iq2_xxs || F == qfmt::iq2_xs || F == qfmt::iq2_s) {
+        constexpr int32_t bb = F == qfmt::iq2_xxs ? 66 : F == qfmt::iq2_xs ? 74 : 82;
+        const uint8_t *   b  = rw + static_cast<size_t>(sb >> 3) * bb;
+        const int32_t     j  = sb & 7;
+        const float       d  = f16_to_f32(ld16h(b));
+        uint64_t          g[4];
+        uint32_t          s[4];
+        float             db[2];
+        if constexpr (F == qfmt::iq2_xxs) {
+            const uint32_t a0 = ld32h(b + 2 + 8 * j);
+            const uint32_t a1 = ld32h(b + 6 + 8 * j);
+            db[0] = db[1] = d * (0.5f + static_cast<float>(a1 >> 28)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                g[l] = grid64(grids, k_grid_iq2xxs, (a0 >> (8 * l)) & 0xffu);
+                s[l] = ksigns_h((a1 >> (7 * l)) & 127u);
+            }
+        } else if constexpr (F == qfmt::iq2_xs) {
+            const uint32_t sc = b[66 + j];
+            db[0]             = d * (0.5f + static_cast<float>(sc & 0xFu)) * 0.25f;
+            db[1]             = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t q = ld16h(b + 2 + 2 * (4 * j + l));
+                g[l]             = grid64(grids, k_grid_iq2xs, q & 511u);
+                s[l]             = ksigns_h(q >> 9);
+            }
+        } else {
+            const uint32_t sc = b[74 + j];
+            const uint32_t qh = b[66 + j];
+            db[0]             = d * (0.5f + static_cast<float>(sc & 0xFu)) * 0.25f;
+            db[1]             = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                g[l] = grid64(grids, k_grid_iq2s, b[2 + 4 * j + l] | ((qh << (8 - 2 * l)) & 0x300u));
+                s[l] = b[34 + 4 * j + l];
+            }
+        }
+        for (int l = 0; l < 4; ++l) {
+            const float dl = db[l >> 1];
+            for (int k = 0; k < 8; ++k) {
+                const float v = static_cast<float>(static_cast<uint32_t>(g[l] >> (8 * k)) & 0xffu);
+                w[8 * l + k]  = dl * ((s[l] >> k) & 1u ? -v : v);
+            }
+        }
+    } else if constexpr (F == qfmt::iq1_s || F == qfmt::iq1_m) {
+        const int32_t j = sb & 7;
+        uint32_t      idx[4];
+        float         dl[4], delta[4];
+        if constexpr (F == qfmt::iq1_s) {
+            const uint8_t * b  = rw + static_cast<size_t>(sb >> 3) * 50;
+            const float     d  = f16_to_f32(ld16h(b));
+            const uint32_t  qh = ld16h(b + 34 + 2 * j);
+            const float     dd = d * static_cast<float>(2 * ((qh >> 12) & 7u) + 1);
+            const float     de = (qh & 0x8000u) ? -0.125f : 0.125f;
+            for (int l = 0; l < 4; ++l) {
+                idx[l]   = b[2 + 4 * j + l] | (((qh >> (3 * l)) & 7u) << 8);
+                dl[l]    = dd;
+                delta[l] = de;
+            }
+        } else {
+            const uint8_t * b   = rw + static_cast<size_t>(sb >> 3) * 56;
+            const uint32_t  s0  = ld16h(b + 48), s1 = ld16h(b + 50), s2 = ld16h(b + 52), s3 = ld16h(b + 54);
+            const uint32_t  du  = (s0 >> 12) | ((s1 >> 8) & 0x00f0u) | ((s2 >> 4) & 0x0f00u) | (s3 & 0xf000u);
+            const float     d   = f16_to_f32(du);
+            const uint32_t  sc  = ld16h(b + 48 + 2 * (j >> 1));
+            const float     dl1 = d * static_cast<float>(2 * ((sc >> (6 * (j & 1))) & 7u) + 1);
+            const float     dl2 = d * static_cast<float>(2 * ((sc >> (6 * (j & 1) + 3)) & 7u) + 1);
+            const uint8_t * qs  = b + 4 * j;
+            const uint32_t  h0  = b[32 + 2 * j], h1 = b[33 + 2 * j];
+            idx[0]   = qs[0] | ((h0 << 8) & 0x700u);
+            idx[1]   = qs[1] | ((h0 << 4) & 0x700u);
+            idx[2]   = qs[2] | ((h1 << 8) & 0x700u);
+            idx[3]   = qs[3] | ((h1 << 4) & 0x700u);
+            delta[0] = (h0 & 0x08u) ? -0.125f : 0.125f;
+            delta[1] = (h0 & 0x80u) ? -0.125f : 0.125f;
+            delta[2] = (h1 & 0x08u) ? -0.125f : 0.125f;
+            delta[3] = (h1 & 0x80u) ? -0.125f : 0.125f;
+            dl[0] = dl[1] = dl1;
+            dl[2] = dl[3] = dl2;
+        }
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = grid64(grids, k_grid_iq1s, idx[l]);
+            for (int k = 0; k < 8; ++k) {
+                const float v = static_cast<float>(static_cast<int8_t>((g >> (8 * k)) & 0xffu));
+                w[8 * l + k]  = dl[l] * (v + delta[l]);
+            }
+        }
+    } else if constexpr (F == qfmt::nvfp4) {
+        const uint8_t * b  = rw + static_cast<size_t>(sb >> 1) * k_nvfp4_block;
+        const int32_t   h  = sb & 1;
+        const float     d0 = ue4m3_to_f32(b[2 * h]);
+        const float     d1 = ue4m3_to_f32(b[2 * h + 1]);
+        const uint8_t * q  = b + 4 + 16 * h;
+        for (int jj = 0; jj < 16; ++jj) {
+            const float   d = jj < 8 ? d0 : d1;
+            const int32_t o = 16 * (jj >> 3) + (jj & 7);
+            w[o]            = static_cast<float>(e2m1_value(q[jj] & 0xFu)) * d;
+            w[o + 8]        = static_cast<float>(e2m1_value(static_cast<uint32_t>(q[jj]) >> 4)) * d;
+        }
+    } else {
+        for (int i = 0; i < 32; ++i) {
+            w[i] = 0.0f;
+        }
+    }
+}
+
+template <class Fn> bool with_fmt_h(qfmt f, Fn && fn) {
+    switch (f) {
+        case qfmt::f32:     fn(std::integral_constant<qfmt, qfmt::f32>{}); return true;
+        case qfmt::f16:     fn(std::integral_constant<qfmt, qfmt::f16>{}); return true;
+        case qfmt::bf16:    fn(std::integral_constant<qfmt, qfmt::bf16>{}); return true;
+        case qfmt::q4_0:    fn(std::integral_constant<qfmt, qfmt::q4_0>{}); return true;
+        case qfmt::q8_0:    fn(std::integral_constant<qfmt, qfmt::q8_0>{}); return true;
+        case qfmt::q2_0:    fn(std::integral_constant<qfmt, qfmt::q2_0>{}); return true;
+        case qfmt::q4_k:    fn(std::integral_constant<qfmt, qfmt::q4_k>{}); return true;
+        case qfmt::q5_k:    fn(std::integral_constant<qfmt, qfmt::q5_k>{}); return true;
+        case qfmt::q6_k:    fn(std::integral_constant<qfmt, qfmt::q6_k>{}); return true;
+        case qfmt::iq4_nl:  fn(std::integral_constant<qfmt, qfmt::iq4_nl>{}); return true;
+        case qfmt::iq4_xs:  fn(std::integral_constant<qfmt, qfmt::iq4_xs>{}); return true;
+        case qfmt::iq3_s:   fn(std::integral_constant<qfmt, qfmt::iq3_s>{}); return true;
+        case qfmt::iq3_xxs: fn(std::integral_constant<qfmt, qfmt::iq3_xxs>{}); return true;
+        case qfmt::iq2_xxs: fn(std::integral_constant<qfmt, qfmt::iq2_xxs>{}); return true;
+        case qfmt::iq2_xs:  fn(std::integral_constant<qfmt, qfmt::iq2_xs>{}); return true;
+        case qfmt::iq2_s:   fn(std::integral_constant<qfmt, qfmt::iq2_s>{}); return true;
+        case qfmt::iq1_s:   fn(std::integral_constant<qfmt, qfmt::iq1_s>{}); return true;
+        case qfmt::iq1_m:   fn(std::integral_constant<qfmt, qfmt::iq1_m>{}); return true;
+        case qfmt::nvfp4:   fn(std::integral_constant<qfmt, qfmt::nvfp4>{}); return true;
+        default:            return false;
+    }
+}
+
+// NT rows of x (padded: the extra pointers repeat a real row, their sums discarded)
+template <qfmt F, int NT>
+void dot_scalar(const uint8_t * row, int32_t nsb, const float * const * x, float * out, const uint8_t * grids) {
+    float acc[NT] = {};
+    float w[32];
+    for (int32_t sb = 0; sb < nsb; ++sb) {
+        dec32_t<F>(row, sb, grids, w);
+        for (int t = 0; t < NT; ++t) {
+            const float * xp = x[t] + static_cast<size_t>(sb) * 32;
+            float         s  = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                s += w[i] * xp[i];
+            }
+            acc[t] += s;
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        out[t] = acc[t];
+    }
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+#    define FN_INK_AVX2 __attribute__((target("avx2,fma,f16c")))
+
+FN_INK_AVX2 inline __m256 vec8_signed(uint64_t g, uint32_t s, __m256 d) {
+    const __m256i bit = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i v   = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<long long>(g)));
+    const __m256i neg = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(static_cast<int>(s)), bit), bit);
+    const __m256  f   = _mm256_xor_ps(_mm256_cvtepi32_ps(v), _mm256_castsi256_ps(_mm256_slli_epi32(neg, 31)));
+    return _mm256_mul_ps(f, d);
+}
+
+FN_INK_AVX2 inline __m256 vec8_delta(uint64_t g, float delta, float dl) {
+    const __m256 v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_cvtsi64_si128(static_cast<long long>(g))));
+    return _mm256_mul_ps(_mm256_set1_ps(dl), _mm256_add_ps(v, _mm256_set1_ps(delta)));
+}
+
+FN_INK_AVX2 inline __m256 vec8_i8(const uint8_t * p, __m256 d) {
+    long long v;
+    std::memcpy(&v, p, 8);
+    return _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_cvtsi64_si128(v))));
+}
+
+// the 32 weights of sub-block sb as 4 vectors
+template <qfmt F>
+FN_INK_AVX2 inline void dec32_avx2(const uint8_t * rw, int32_t sb, const uint8_t * grids, __m256 (&w)[4]) {
+    if constexpr (F == qfmt::f32) {
+        const float * p = reinterpret_cast<const float *>(rw) + static_cast<size_t>(sb) * 32;
+        for (int i = 0; i < 4; ++i) {
+            w[i] = _mm256_loadu_ps(p + 8 * i);
+        }
+    } else if constexpr (F == qfmt::f16) {
+        const uint8_t * p = rw + static_cast<size_t>(sb) * 64;
+        for (int i = 0; i < 4; ++i) {
+            w[i] = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 16 * i)));
+        }
+    } else if constexpr (F == qfmt::bf16) {
+        const uint8_t * p = rw + static_cast<size_t>(sb) * 64;
+        for (int i = 0; i < 4; ++i) {
+            const __m256i u = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 16 * i)));
+            w[i]            = _mm256_castsi256_ps(_mm256_slli_epi32(u, 16));
+        }
+    } else if constexpr (F == qfmt::q8_0) {
+        const uint8_t * b = rw + static_cast<size_t>(sb) * 34;
+        const __m256    d = _mm256_set1_ps(f16_to_f32(ld16h(b)));
+        for (int i = 0; i < 4; ++i) {
+            w[i] = vec8_i8(b + 2 + 8 * i, d);
+        }
+    } else if constexpr (F == qfmt::nvfp4) {
+        const uint8_t * b   = rw + static_cast<size_t>(sb >> 1) * k_nvfp4_block;
+        const int32_t   h   = sb & 1;
+        const __m256    d0  = _mm256_set1_ps(ue4m3_to_f32(b[2 * h]));
+        const __m256    d1  = _mm256_set1_ps(ue4m3_to_f32(b[2 * h + 1]));
+        const __m128i   lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+        const __m128i   m4  = _mm_set1_epi8(0x0f);
+        const __m128i   q   = _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + 4 + 16 * h));
+        const __m128i   lo  = _mm_shuffle_epi8(lut, _mm_and_si128(q, m4));
+        const __m128i   hi  = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m4));
+        w[0] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), d0);
+        w[1] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), d0);
+        w[2] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), d1);
+        w[3] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), d1);
+    } else if constexpr (F == qfmt::iq2_xxs || F == qfmt::iq2_xs || F == qfmt::iq2_s) {
+        constexpr int32_t bb = F == qfmt::iq2_xxs ? 66 : F == qfmt::iq2_xs ? 74 : 82;
+        const uint8_t *   b  = rw + static_cast<size_t>(sb >> 3) * bb;
+        const int32_t     j  = sb & 7;
+        const float       d  = f16_to_f32(ld16h(b));
+        if constexpr (F == qfmt::iq2_xxs) {
+            const uint32_t a0 = ld32h(b + 2 + 8 * j);
+            const uint32_t a1 = ld32h(b + 6 + 8 * j);
+            const __m256   db = _mm256_set1_ps(d * (0.5f + static_cast<float>(a1 >> 28)) * 0.25f);
+            for (int l = 0; l < 4; ++l) {
+                w[l] = vec8_signed(grid64(grids, k_grid_iq2xxs, (a0 >> (8 * l)) & 0xffu),
+                                   ksigns_h((a1 >> (7 * l)) & 127u), db);
+            }
+        } else if constexpr (F == qfmt::iq2_xs) {
+            const uint32_t sc    = b[66 + j];
+            const __m256   db[2] = {_mm256_set1_ps(d * (0.5f + static_cast<float>(sc & 0xFu)) * 0.25f),
+                                    _mm256_set1_ps(d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f)};
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t q = ld16h(b + 2 + 2 * (4 * j + l));
+                w[l]             = vec8_signed(grid64(grids, k_grid_iq2xs, q & 511u), ksigns_h(q >> 9), db[l >> 1]);
+            }
+        } else {
+            const uint32_t sc    = b[74 + j];
+            const uint32_t qh    = b[66 + j];
+            const __m256   db[2] = {_mm256_set1_ps(d * (0.5f + static_cast<float>(sc & 0xFu)) * 0.25f),
+                                    _mm256_set1_ps(d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f)};
+            for (int l = 0; l < 4; ++l) {
+                w[l] = vec8_signed(grid64(grids, k_grid_iq2s, b[2 + 4 * j + l] | ((qh << (8 - 2 * l)) & 0x300u)),
+                                   b[34 + 4 * j + l], db[l >> 1]);
+            }
+        }
+    } else if constexpr (F == qfmt::iq3_s || F == qfmt::iq3_xxs) {
+        const int32_t j = sb & 7;
+        if constexpr (F == qfmt::iq3_s) {
+            const uint8_t * b  = rw + static_cast<size_t>(sb >> 3) * 110;
+            const float     d  = f16_to_f32(ld16h(b));
+            const __m256    db = _mm256_set1_ps(d * static_cast<float>(1 + 2 * ((b[106 + (j >> 1)] >> (4 * (j & 1))) & 0xF)));
+            const uint8_t * qs = b + 2 + 8 * j;
+            const uint32_t  qh = b[66 + j];
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g1 = grid32(grids, k_grid_iq3s, qs[2 * l] | ((qh << (8 - 2 * l)) & 256u));
+                const uint64_t g2 = grid32(grids, k_grid_iq3s, qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256u));
+                w[l]              = vec8_signed(g1 | (g2 << 32), b[74 + 4 * j + l], db);
+            }
+        } else {
+            const uint8_t * b   = rw + static_cast<size_t>(sb >> 3) * 98;
+            const float     d   = f16_to_f32(ld16h(b));
+            const uint32_t  aux = ld32h(b + 66 + 4 * j);
+            const __m256    db  = _mm256_set1_ps(d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f);
+            const uint8_t * qs  = b + 2 + 8 * j;
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g1 = grid32(grids, k_grid_iq3xxs, qs[2 * l]);
+                const uint64_t g2 = grid32(grids, k_grid_iq3xxs, qs[2 * l + 1]);
+                w[l]              = vec8_signed(g1 | (g2 << 32), ksigns_h((aux >> (7 * l)) & 127u), db);
+            }
+        }
+    } else if constexpr (F == qfmt::iq1_s) {
+        const int32_t   j  = sb & 7;
+        const uint8_t * b  = rw + static_cast<size_t>(sb >> 3) * 50;
+        const float     d  = f16_to_f32(ld16h(b));
+        const uint32_t  qh = ld16h(b + 34 + 2 * j);
+        const float     dd = d * static_cast<float>(2 * ((qh >> 12) & 7u) + 1);
+        const float     de = (qh & 0x8000u) ? -0.125f : 0.125f;
+        for (int l = 0; l < 4; ++l) {
+            w[l] = vec8_delta(grid64(grids, k_grid_iq1s, b[2 + 4 * j + l] | (((qh >> (3 * l)) & 7u) << 8)), de, dd);
+        }
+    } else {
+        alignas(32) float buf[32];
+        dec32_t<F>(rw, sb, grids, buf);
+        for (int i = 0; i < 4; ++i) {
+            w[i] = _mm256_load_ps(buf + 8 * i);
+        }
+    }
+}
+
+FN_INK_AVX2 inline float hsum8(__m256 v) {
+    const __m128 a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    const __m128 b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+    return _mm_cvtss_f32(_mm_add_ss(b, _mm_shuffle_ps(b, b, 1)));
+}
+
+// one decode of each sub-block for NT rows of x; independent FMA chains (4 for one row, 2 for two)
+template <qfmt F, int NT>
+FN_INK_AVX2 void dot_avx2(const uint8_t * row, int32_t nsb, const float * const * x, float * out,
+                          const uint8_t * grids) {
+    constexpr int NA = NT == 1 ? 4 : (NT == 2 ? 2 : 1);
+    __m256        acc[NT][NA];
+    for (int t = 0; t < NT; ++t) {
+        for (int a = 0; a < NA; ++a) {
+            acc[t][a] = _mm256_setzero_ps();
+        }
+    }
+    for (int32_t sb = 0; sb < nsb; ++sb) {
+        __m256 w[4];
+        dec32_avx2<F>(row, sb, grids, w);
+        for (int t = 0; t < NT; ++t) {
+            const float * xp = x[t] + static_cast<size_t>(sb) * 32;
+            for (int i = 0; i < 4; ++i) {
+                acc[t][i % NA] = _mm256_fmadd_ps(w[i], _mm256_loadu_ps(xp + 8 * i), acc[t][i % NA]);
+            }
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        __m256 s = acc[t][0];
+        for (int a = 1; a < NA; ++a) {
+            s = _mm256_add_ps(s, acc[t][a]);
+        }
+        out[t] = hsum8(s);
+    }
+}
+
+bool detect_avx2() {
+    if (const char * e = std::getenv("FNFL_INK_CPU_AVX2")) {
+        if (std::atoi(e) == 0) {
+            return false;
+        }
+    }
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+}
+#else
+bool detect_avx2() {
+    return false;
+}
+#endif
+
+template <int NT>
+void dot_nt(qfmt f, const uint8_t * row, int32_t nsb, const float * const * x, float * out, const uint8_t * grids,
+            bool avx2) {
+    with_fmt_h(f, [&](auto fc) {
+        constexpr qfmt F = decltype(fc)::value;
+#if defined(__x86_64__) || defined(__i386__)
+        if (avx2) {
+            dot_avx2<F, NT>(row, nsb, x, out, grids);
+            return;
+        }
+#endif
+        (void) avx2;
+        dot_scalar<F, NT>(row, nsb, x, out, grids);
+    });
+}
+
+} // namespace
+
+bool has_avx2() {
+    static const bool v = detect_avx2();
+    return v;
+}
+
+void dec32(qfmt f, const uint8_t * row, int32_t sb, const uint8_t * grids, float * w) {
+    if (!with_fmt_h(f, [&](auto fc) { dec32_t<decltype(fc)::value>(row, sb, grids, w); })) {
+        std::memset(w, 0, 32 * sizeof(float));
+    }
+}
+
+void row_dot(qfmt f, const uint8_t * row, int32_t K, const float * const * x, int32_t nt, float * out,
+             const uint8_t * grids, bool use_avx2) {
+    const bool    avx2 = use_avx2 && has_avx2();
+    const int32_t nsb  = K >> 5;
+    for (int32_t t0 = 0; t0 < nt; t0 += k_max_b) {
+        const int32_t n = std::min<int32_t>(k_max_b, nt - t0);
+        const int32_t nb = n <= 1 ? 1 : (n <= 2 ? 2 : (n <= 4 ? 4 : 8));
+        const float * xs[k_max_b];
+        float         o[k_max_b];
+        for (int32_t t = 0; t < nb; ++t) {
+            xs[t] = x[t0 + std::min(t, n - 1)];
+        }
+        switch (nb) {
+            case 1:  dot_nt<1>(f, row, nsb, xs, o, grids, avx2); break;
+            case 2:  dot_nt<2>(f, row, nsb, xs, o, grids, avx2); break;
+            case 4:  dot_nt<4>(f, row, nsb, xs, o, grids, avx2); break;
+            default: dot_nt<8>(f, row, nsb, xs, o, grids, avx2); break;
+        }
+        for (int32_t t = 0; t < n; ++t) {
+            out[t0 + t] = o[t];
+        }
+    }
+}
+
+} // namespace fn::inkling2::cpu
 
 namespace fn::inkling2 {
 namespace {
@@ -110,6 +714,131 @@ struct tp_pool {
     }
 
     ~tp_pool() { shutdown(); }
+};
+
+inline void cpu_relax() {
+#if defined(__x86_64__) || defined(__i386__)
+    _mm_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
+
+// a card's CPU workers for the host-expert path: run(n, fn) calls fn(0 .. n) on the workers and the caller (tasks
+// claimed from an atomic counter), returning when all are done. Workers spin briefly between runs (a layer's runs
+// come back to back), then sleep
+struct cpu_pool {
+    std::vector<std::thread>             threads;
+    std::mutex                           mu;
+    std::condition_variable              cv;
+    std::atomic<uint64_t>                gen{0};
+    std::atomic<int32_t>                 next{0};
+    std::atomic<int32_t>                 busy{0};
+    std::atomic<bool>                    stop{false};
+    int32_t                              n_tasks = 0;
+    const std::function<void(int32_t)> * fn      = nullptr;
+
+    explicit cpu_pool(int32_t n_threads) {
+        for (int32_t i = 1; i < n_threads; ++i) {
+            threads.emplace_back([this]() { worker(); });
+        }
+    }
+
+    cpu_pool(const cpu_pool &)             = delete;
+    cpu_pool & operator=(const cpu_pool &) = delete;
+
+    ~cpu_pool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop.store(true);
+        }
+        cv.notify_all();
+        for (auto & t : threads) {
+            t.join();
+        }
+    }
+
+    int32_t size() const { return static_cast<int32_t>(threads.size()) + 1; }
+
+    void work() {
+        for (;;) {
+            const int32_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= n_tasks) {
+                return;
+            }
+            (*fn)(i);
+        }
+    }
+
+    void worker() {
+        uint64_t seen = 0;
+        for (;;) {
+            uint64_t g     = gen.load(std::memory_order_acquire);
+            int32_t  spins = 0;
+            while (g == seen && !stop.load(std::memory_order_relaxed)) {
+                if (++spins < 8192) {
+                    cpu_relax();
+                } else {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&]() { return gen.load(std::memory_order_acquire) != seen || stop.load(); });
+                }
+                g = gen.load(std::memory_order_acquire);
+            }
+            if (stop.load()) {
+                return;
+            }
+            seen = g;
+            work();
+            busy.fetch_sub(1, std::memory_order_release);
+        }
+    }
+
+    void run(int32_t n, const std::function<void(int32_t)> & f) {
+        if (threads.empty() || n <= 1) {
+            for (int32_t i = 0; i < n; ++i) {
+                f(i);
+            }
+            return;
+        }
+        fn      = &f;
+        n_tasks = n;
+        next.store(0, std::memory_order_relaxed);
+        busy.store(static_cast<int32_t>(threads.size()), std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            gen.fetch_add(1, std::memory_order_release);
+        }
+        cv.notify_all();
+        work();
+        while (busy.load(std::memory_order_acquire) != 0) {
+            cpu_relax();
+        }
+    }
+};
+
+float situ_h(float g, float u, float beta, float lb) {
+    const float act = beta * std::tanh(g / beta) * (1.0f / (1.0f + std::exp(-g)));
+    const float up  = lb > 0.0f ? lb * std::tanh(u / lb) : u;
+    return act * up;
+}
+
+// the CPU host-expert state of a card: pinned staging and scratch
+struct cpu_card {
+    std::unique_ptr<cpu_pool> pool;
+    float *                   h_x    = nullptr; // [max_t, D] the normed FFN inputs
+    int32_t *                 h_e    = nullptr; // [max_t * top_k]
+    float *                   h_w    = nullptr;
+    float *                   h_part = nullptr; // [max_t, D]
+    std::vector<float>        hbuf;             // [pairs, n_ff]
+    std::vector<float>        ybuf;             // [pairs, D]
+    std::vector<int32_t>      order;
+    struct chunk {
+        int32_t e = 0;
+        int32_t n = 0;
+        int32_t p[k_max_b] = {};
+    };
+    std::vector<chunk> chunks;
+    double             ms = 0.0; // CPU expert time (profile)
 };
 
 struct prob_entry {
@@ -241,6 +970,12 @@ struct engine::impl {
     tp_pool               pool;
     std::string           last_err;
 
+    // the CPU host-expert path (empty: off)
+    std::vector<cpu_card> cpuc;
+    std::vector<uint8_t>  grids_h;      // the host grid tables
+    int32_t               cpu_max_t = 32; // rows a CPU MoE takes (decode / verify always); more: the mapped kernels
+    int32_t               cpu_threads = 0;
+
     // the slot
     fnfl_sampling        samp;
     std::mt19937_64      rng{0};
@@ -274,7 +1009,33 @@ struct engine::impl {
 
     bool    prof     = std::getenv("FNFL_INK_PROFILE") != nullptr && std::atoi(std::getenv("FNFL_INK_PROFILE")) != 0;
     int64_t st_steps = 0, st_tokens = 0, st_look_prop = 0, st_look_acc = 0;
+    int64_t st_dspark_prop = 0, st_dspark_acc = 0;
     double  pr_gpu_ms = 0.0, pr_host_ms = 0.0;
+    double  pr_ds_emb_ms = 0.0, pr_ds_fwd_ms = 0.0, pr_ds_lm_ms = 0.0, pr_ds_mk_ms = 0.0;
+    double  pr_verify_ms = 0.0, pr_ingest_ms = 0.0;
+
+    // optional DSpark drafter on GPU 0 (dflash or inkling2-mtp GGUF via -md / auto sibling)
+    dspark_drafter       dspark;
+    bool                 has_dspark   = false;
+    int32_t              dspark_max_d = 0;
+    std::vector<int32_t> tap_slot_of_visit; // [n_visits + 1] -> tap index in [0..n_taps) or -1
+    float *              d_taps[k_dspark_max_taps] = {};
+
+    void free_dspark() {
+        if (!cards.empty()) {
+            (void) cudaSetDevice(cards[0].device);
+        }
+        for (int32_t i = 0; i < k_dspark_max_taps; ++i) {
+            if (d_taps[i] != nullptr) {
+                (void) cudaFree(d_taps[i]);
+                d_taps[i] = nullptr;
+            }
+        }
+        dspark.unload();
+        has_dspark = false;
+        dspark_max_d = 0;
+        tap_slot_of_visit.clear();
+    }
 
     bool is_eog(int32_t tok) const { return std::find(eog_ids.begin(), eog_ids.end(), tok) != eog_ids.end(); }
 
@@ -357,13 +1118,21 @@ struct engine::impl {
         const kern::gemm_scratch gs = scratch(cc);
         kern::ctrl_prep(cur, msg, cc.g2, T, D, st);
         kern::matmul(gs, lw.ctrl[j].down, cc.g2, 2 * D, cc.cdown, hp.gate_rank, T, cc.grids, st);
-        kern::matmul(gs, lw.ctrl[j].gain, cc.cdown, hp.gate_rank, cc.cgain, D, T, cc.grids, st);
-        kern::matmul(gs, lw.ctrl[j].forget, cc.cdown, hp.gate_rank, cc.cforget, D, T, cc.grids, st);
+        if (T <= k_max_b) {
+            const kern::gemv_job jobs[2] = {{&lw.ctrl[j].gain, cc.cdown, cc.cgain, D},
+                                            {&lw.ctrl[j].forget, cc.cdown, cc.cforget, D}};
+            kern::gemv_multi(jobs, 2, hp.gate_rank, T, cc.grids, st);
+        } else {
+            kern::matmul(gs, lw.ctrl[j].gain, cc.cdown, hp.gate_rank, cc.cgain, D, T, cc.grids, st);
+            kern::matmul(gs, lw.ctrl[j].forget, cc.cdown, hp.gate_rank, cc.cforget, D, T, cc.grids, st);
+        }
         kern::ctrl_apply(cur, msg, cc.cgain, cc.cforget, out, T, D, st);
     }
 
+    // norm_outs: also the RMSNorm of each output with norm_ws (the bitwise rms_rows result, one launch)
     void mix_into(card_ctx & cc, const std::vector<int32_t> & blocks, const float * last, const float * query,
-                  int32_t nq, float * const * outs, int32_t T, size_t row_off) {
+                  int32_t nq, float * const * outs, int32_t T, size_t row_off, float * const * norm_outs = nullptr,
+                  const float * const * norm_ws = nullptr) {
         kern::mix_args m;
         m.n_states = 0;
         for (int32_t b : blocks) {
@@ -377,11 +1146,18 @@ struct engine::impl {
         }
         m.D           = hp.n_embd;
         m.norm_values = hp.norm_values;
+        if (norm_outs != nullptr) {
+            for (int32_t q = 0; q < nq; ++q) {
+                m.norm_out[q] = norm_outs[q] != nullptr ? norm_outs[q] + row_off : nullptr;
+                m.norm_w[q]   = norm_ws[q];
+            }
+            m.norm_eps = hp.rms_eps;
+        }
         kern::mix(m, T, cc.stream);
     }
 
     // ---- one layer visit on card c, T rows (decode: positions from d_meta; prefill: from start) ----
-    void layer(int32_t c, const visit & v, int32_t T, bool decode, int32_t start) {
+    void layer(int32_t c, int32_t vi, const visit & v, int32_t T, bool decode, int32_t start) {
         card_ctx &               cc   = cards[static_cast<size_t>(c)];
         const layer_weights &    lw   = cc.layers[static_cast<size_t>(v.phys)];
         void *                   st   = cc.stream;
@@ -402,17 +1178,28 @@ struct engine::impl {
             kern::copy_rows(cc.bank_out, x, T, D, st);
             kern::copy_rows(x, cc.prelude, T, D, st);
         }
+        if (c == 0 && has_dspark && vi >= 0 && vi < static_cast<int32_t>(tap_slot_of_visit.size()) &&
+            tap_slot_of_visit[static_cast<size_t>(vi)] >= 0) {
+            kern::copy_rows(d_taps[tap_slot_of_visit[static_cast<size_t>(vi)]], x, T, D, st);
+        }
 
         // attention inputs
         const float * in[3] = {x, x, x};
+        float *       ninp[3] = {cc.ninp, cc.ninp + mD, cc.ninp + 2 * mD};
+        bool          normed  = false; // the input norms done by the mix (no loop messages in between)
         if (lw.attn_res_q != nullptr) {
             float * outs[3] = {cc.mixo, cc.mixo + mD, cc.mixo + 2 * mD};
-            mix_into(cc, v.blocks, x, lw.attn_res_q, lw.attn_res_nq, outs, T, 0);
+            if (!v.msgs) {
+                const float * nw[3] = {full ? lw.q_in_norm : lw.attn_norm, lw.k_in_norm, lw.v_in_norm};
+                mix_into(cc, v.blocks, x, lw.attn_res_q, lw.attn_res_nq, outs, T, 0, ninp, nw);
+                normed = true;
+            } else {
+                mix_into(cc, v.blocks, x, lw.attn_res_q, lw.attn_res_nq, outs, T, 0);
+            }
             for (int32_t j = 0; j < 3; ++j) {
                 in[j] = outs[full ? j : 0];
             }
         }
-        float * ninp[3] = {cc.ninp, cc.ninp + mD, cc.ninp + 2 * mD};
         if (v.msgs) {
             float * mo[4] = {cc.msg, cc.msg + mD, cc.msg + 2 * mD, cc.msg + 3 * mD};
             mix_into(cc, v.bank, cc.bank_out, lw.msg_query, k_ctrl, mo, T, 0);
@@ -424,7 +1211,11 @@ struct engine::impl {
         const float * n0;
         const float * n1;
         const float * n2;
-        if (!full && v.msgs) {
+        if (normed) {
+            n0 = ninp[0];
+            n1 = full ? ninp[1] : ninp[0];
+            n2 = full ? ninp[2] : ninp[0];
+        } else if (!full && v.msgs) {
             for (int32_t j = 0; j < 3; ++j) {
                 kern::rms_rows(in[j], D, lw.attn_norm, hp.rms_eps, ninp[j], D, T, D, st);
             }
@@ -445,15 +1236,24 @@ struct engine::impl {
 
         // projections
         const int32_t qw = nq * hd, kw = nkv * hd;
-        kern::matmul(gs, lw.wq, n0, D, cc.q, qw, T, cc.grids, st);
-        kern::matmul(gs, lw.wgate, n0, D, cc.gte, qw, T, cc.grids, st);
-        kern::matmul(gs, lw.wrel, n0, D, cc.r, nq * hp.n_rel, T, cc.grids, st);
-        kern::matmul(gs, lw.wsink, n0, D, cc.snk, nq, T, cc.grids, st);
-        kern::matmul(gs, lw.wk, n1, D, cc.k_pre, kw, T, cc.grids, st);
-        kern::matmul(gs, lw.wv, n2, D, cc.v_pre, kw, T, cc.grids, st);
-        if (full) {
-            kern::matmul(gs, lw.k_dyn, n1, D, cc.kd, nkv * L, T, cc.grids, st);
-            kern::matmul(gs, lw.v_dyn, n2, D, cc.vd, nkv * L, T, cc.grids, st);
+        if (T <= k_max_b) {
+            // decode / verify: the projections in one launch a weight format (bitwise the same rows as one GEMV each)
+            kern::gemv_job jobs[8] = {{&lw.wq, n0, cc.q, qw},          {&lw.wgate, n0, cc.gte, qw},
+                                      {&lw.wrel, n0, cc.r, nq * hp.n_rel}, {&lw.wsink, n0, cc.snk, nq},
+                                      {&lw.wk, n1, cc.k_pre, kw},       {&lw.wv, n2, cc.v_pre, kw},
+                                      {&lw.k_dyn, n1, cc.kd, nkv * L},  {&lw.v_dyn, n2, cc.vd, nkv * L}};
+            kern::gemv_multi(jobs, full ? 8 : 6, D, T, cc.grids, st);
+        } else {
+            kern::matmul(gs, lw.wq, n0, D, cc.q, qw, T, cc.grids, st);
+            kern::matmul(gs, lw.wgate, n0, D, cc.gte, qw, T, cc.grids, st);
+            kern::matmul(gs, lw.wrel, n0, D, cc.r, nq * hp.n_rel, T, cc.grids, st);
+            kern::matmul(gs, lw.wsink, n0, D, cc.snk, nq, T, cc.grids, st);
+            kern::matmul(gs, lw.wk, n1, D, cc.k_pre, kw, T, cc.grids, st);
+            kern::matmul(gs, lw.wv, n2, D, cc.v_pre, kw, T, cc.grids, st);
+            if (full) {
+                kern::matmul(gs, lw.k_dyn, n1, D, cc.kd, nkv * L, T, cc.grids, st);
+                kern::matmul(gs, lw.v_dyn, n2, D, cc.vd, nkv * L, T, cc.grids, st);
+            }
         }
 
         // short convolutions of K and V (the slot's state: K channels, V channels, attn out, FFN out)
@@ -478,14 +1278,13 @@ struct engine::impl {
             k.out     = cc.k_post;
             k.ld_out  = kw;
             k.scale   = 1.0f / std::sqrt(static_cast<float>((full ? 2 : 1) * L + 1));
-            kern::conv(k, T, st);
             kern::conv_args vv = k;
             vv.in              = cc.v_pre;
             vv.w               = lw.v_conv;
             vv.taps            = full ? cc.vd : nullptr;
             vv.ch_off          = kw;
             vv.out             = cc.v_post;
-            kern::conv(vv, T, st);
+            kern::conv2(k, vv, T, st);
         }
 
         // clips, tau, the cache writes and the relative bias
@@ -574,18 +1373,72 @@ struct engine::impl {
             blocks.push_back(v.push);
         }
         float * fo[1] = {cc.mixo};
-        mix_into(cc, blocks, x, lw.ffn_res_q, 1, fo, T, 0);
-        const float * f = cc.mixo;
         if (v.msgs) {
-            control(cc, lw, 3, f, cc.msg + 3 * mD, ninp[0], T);
-            f = ninp[0];
+            mix_into(cc, blocks, x, lw.ffn_res_q, 1, fo, T, 0);
+            control(cc, lw, 3, cc.mixo, cc.msg + 3 * mD, ninp[0], T);
+            kern::rms_rows(ninp[0], D, lw.ffn_norm, hp.rms_eps, cc.fnorm, D, T, D, st);
+        } else {
+            float *       fn_out[1] = {cc.fnorm};
+            const float * fn_w[1]   = {lw.ffn_norm};
+            mix_into(cc, blocks, x, lw.ffn_res_q, 1, fo, T, 0, fn_out, fn_w);
         }
-        kern::rms_rows(f, D, lw.ffn_norm, hp.rms_eps, cc.fnorm, D, T, D, st);
         const int32_t E = hp.n_expert, top_k = hp.n_expert_used;
         kern::matmul(gs, lw.gate_inp, cc.fnorm, D, cc.rlogits, E, T, cc.grids, st);
-        kern::route(cc.rlogits, T, E, top_k, lw.exp_probs_b, hp.w_scale, cc.sel_e, cc.sel_w, st);
-        const int32_t max_tiles = decode ? std::min(T * top_k, cc.exp_n) : (T * top_k) / k_moe_tb + cc.exp_n;
-        kern::build_tiles(cc.sel_e, T * top_k, cc.exp_off, cc.exp_n, k_moe_tb, max_tiles, cc.tiles, cc.tiles_n, st);
+        if (lw.exp_host && !cpuc.empty() && T <= cpu_max_t) {
+            // the CPU host-expert path: the inputs and the routing to the host, the card's pairs on its CPU
+            // threads, the partial sums back
+            kern::route(cc.rlogits, T, E, top_k, lw.exp_probs_b, hp.w_scale, cc.sel_e, cc.sel_w, st);
+            cpu_card &         k  = cpuc[static_cast<size_t>(c)];
+            const cudaStream_t cs = static_cast<cudaStream_t>(st);
+            (void) cudaMemcpyAsync(k.h_x, cc.fnorm, static_cast<size_t>(T) * D * sizeof(float),
+                                   cudaMemcpyDeviceToHost, cs);
+            (void) cudaMemcpyAsync(k.h_e, cc.sel_e, static_cast<size_t>(T) * top_k * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, cs);
+            (void) cudaMemcpyAsync(k.h_w, cc.sel_w, static_cast<size_t>(T) * top_k * sizeof(float),
+                                   cudaMemcpyDeviceToHost, cs);
+            const cudaError_t se = cudaStreamSynchronize(cs);
+            if (se != cudaSuccess) {
+                std::fprintf(stderr, "FNFL inkling2: card %d CPU experts sync error: %s\n", c, cudaGetErrorString(se));
+            }
+            cpu_moe(c, lw, T);
+            (void) cudaMemcpyAsync(cc.part, k.h_part, static_cast<size_t>(T) * D * sizeof(float),
+                                   cudaMemcpyHostToDevice, cs);
+        } else {
+            moe_gpu(c, lw, T, decode);
+        }
+        kern::all_reduce(p2p, cc.part, T, D, st);
+        {
+            kern::conv_args p = ca;
+            p.in              = cc.part;
+            p.ld_in           = D;
+            p.w               = lw.ffn_conv;
+            p.ch_off          = 2 * kw + D;
+            p.n_ch            = D;
+            p.resid           = x;
+            p.ld_resid        = D;
+            p.out             = x;
+            p.ld_out          = D;
+            p.scale           = 1.0f / std::sqrt(static_cast<float>(L + 1));
+            kern::conv(p, T, st);
+        }
+    }
+
+    // the routed experts on the card (device or mapped host memory): part = this card's share of the MoE output
+    void moe_gpu(int32_t c, const layer_weights & lw, int32_t T, bool decode) {
+        card_ctx &    cc  = cards[static_cast<size_t>(c)];
+        void *        st  = cc.stream;
+        const int32_t D   = hp.n_embd;
+        const int32_t E = hp.n_expert, top_k = hp.n_expert_used;
+        const int32_t dec_tb    = std::min(T, 4);
+        const int32_t max_tiles = decode ? T * top_k : (T * top_k) / k_moe_tb + cc.exp_n;
+        if (decode) {
+            kern::route_tiles(cc.rlogits, T, E, top_k, lw.exp_probs_b, hp.w_scale, cc.sel_e, cc.sel_w, cc.exp_off,
+                              cc.exp_n, dec_tb, max_tiles, cc.tiles, cc.tiles_n, st);
+        } else {
+            kern::route(cc.rlogits, T, E, top_k, lw.exp_probs_b, hp.w_scale, cc.sel_e, cc.sel_w, st);
+            kern::build_tiles(cc.sel_e, T * top_k, cc.exp_off, cc.exp_n, k_moe_tb, max_tiles, cc.tiles, cc.tiles_n,
+                              st);
+        }
         kern::moe_args ma;
         ma.gate      = lw.gate;
         ma.up        = lw.up;
@@ -606,23 +1459,123 @@ struct engine::impl {
         ma.y         = cc.moe_y;
         ma.sel_w     = cc.sel_w;
         ma.n_pairs   = T * top_k;
-        kern::moe_experts(ma, decode ? nb_for(T) : k_moe_tb, cc.grids, st);
+        kern::moe_experts(ma, decode ? nb_for(dec_tb) : k_moe_tb, cc.grids, st);
         kern::moe_sum(cc.moe_y, cc.sel_e, top_k, cc.exp_off, cc.exp_n, cc.part, T, D, st);
-        kern::all_reduce(p2p, cc.part, T, D, st);
-        {
-            kern::conv_args p = ca;
-            p.in              = cc.part;
-            p.ld_in           = D;
-            p.w               = lw.ffn_conv;
-            p.ch_off          = 2 * kw + D;
-            p.n_ch            = D;
-            p.resid           = x;
-            p.ld_resid        = D;
-            p.out             = x;
-            p.ld_out          = D;
-            p.scale           = 1.0f / std::sqrt(static_cast<float>(L + 1));
-            kern::conv(p, T, st);
+    }
+
+    // the card's (token, expert) pairs of a host-resident layer on its CPU threads: h_x / h_e / h_w in, h_part out
+    // (the same sums as moe_sum: each token's pairs in k order). Gate / up rows, then down rows, a task a row block
+    // of one expert's pairs (up to k_max_b, so a weight row is decoded once for all of them)
+    void cpu_moe(int32_t c, const layer_weights & lw, int32_t T) {
+        const auto    t0    = clk::now();
+        card_ctx &    cc    = cards[static_cast<size_t>(c)];
+        cpu_card &    k     = cpuc[static_cast<size_t>(c)];
+        const int32_t D     = hp.n_embd;
+        const int32_t n_ff  = hp.n_ff_exp;
+        const int32_t top_k = hp.n_expert_used;
+        const int32_t P     = T * top_k;
+        const int32_t e_lo  = cc.exp_off, e_hi = cc.exp_off + cc.exp_n;
+        k.order.clear();
+        for (int32_t p = 0; p < P; ++p) {
+            if (k.h_e[p] >= e_lo && k.h_e[p] < e_hi) {
+                k.order.push_back(p);
+            }
         }
+        std::stable_sort(k.order.begin(), k.order.end(), [&](int32_t a, int32_t b) { return k.h_e[a] < k.h_e[b]; });
+        k.chunks.clear();
+        for (size_t i = 0; i < k.order.size();) {
+            cpu_card::chunk ch;
+            ch.e = k.h_e[k.order[i]];
+            while (i < k.order.size() && k.h_e[k.order[i]] == ch.e && ch.n < k_max_b) {
+                ch.p[ch.n++] = k.order[i++];
+            }
+            k.chunks.push_back(ch);
+        }
+        if (k.hbuf.size() < static_cast<size_t>(P) * n_ff) {
+            k.hbuf.resize(static_cast<size_t>(P) * n_ff);
+        }
+        if (k.ybuf.size() < static_cast<size_t>(P) * D) {
+            k.ybuf.resize(static_cast<size_t>(P) * D);
+        }
+        const uint8_t * grids = grids_h.data();
+        const exp_mat & G     = lw.gate;
+        const exp_mat & U     = lw.up;
+        const exp_mat & Dn    = lw.down;
+        const bool      fused = lw.gu_fused;
+        const qfmt      u_fmt = fused ? G.fmt : U.fmt;
+        const int64_t   u_rb  = fused ? G.row_bytes : U.row_bytes;
+        const float *   u_sc  = fused ? G.scale_h : U.scale_h;
+        const int32_t   u_sr  = fused ? G.scale_rows : U.scale_rows;
+        const int32_t   u_so  = fused && G.scale_rows > 1 ? n_ff : 0;
+        const float     beta = hp.situ_beta, lb = hp.situ_lb;
+        const int32_t   n_ch = static_cast<int32_t>(k.chunks.size());
+
+        constexpr int32_t rb_a = 16;
+        const int32_t     na   = (n_ff + rb_a - 1) / rb_a;
+        const std::function<void(int32_t)> gate_up = [&](int32_t task) {
+            const cpu_card::chunk & ch = k.chunks[static_cast<size_t>(task / na)];
+            const int32_t           r0 = (task % na) * rb_a, r1 = std::min(n_ff, r0 + rb_a);
+            const int64_t           e  = ch.e;
+            const uint8_t *         gb = G.host + (e - G.e0) * G.ebytes;
+            const uint8_t *         ub = fused ? gb + static_cast<int64_t>(n_ff) * G.row_bytes : U.host + (e - U.e0) * U.ebytes;
+            const float *           xs[k_max_b];
+            for (int32_t t = 0; t < ch.n; ++t) {
+                xs[t] = k.h_x + static_cast<size_t>(ch.p[t] / top_k) * D;
+            }
+            float g[k_max_b], u[k_max_b];
+            for (int32_t r = r0; r < r1; ++r) {
+                cpu::row_dot(G.fmt, gb + r * G.row_bytes, D, xs, ch.n, g, grids);
+                cpu::row_dot(u_fmt, ub + r * u_rb, D, xs, ch.n, u, grids);
+                const float sg = G.scale_h != nullptr ? G.scale_h[e * G.scale_rows + (G.scale_rows > 1 ? r : 0)] : 1.0f;
+                const float su = u_sc != nullptr ? u_sc[e * u_sr + (u_sr > 1 ? u_so + r : 0)] : 1.0f;
+                for (int32_t t = 0; t < ch.n; ++t) {
+                    const float gv = G.scale_h != nullptr ? g[t] * sg : g[t];
+                    const float uv = u_sc != nullptr ? u[t] * su : u[t];
+                    k.hbuf[static_cast<size_t>(ch.p[t]) * n_ff + r] = situ_h(gv, uv, beta, lb);
+                }
+            }
+        };
+        k.pool->run(n_ch * na, gate_up);
+
+        constexpr int32_t rb_b = 32;
+        const int32_t     nb   = (D + rb_b - 1) / rb_b;
+        const std::function<void(int32_t)> down = [&](int32_t task) {
+            const cpu_card::chunk & ch = k.chunks[static_cast<size_t>(task / nb)];
+            const int32_t           r0 = (task % nb) * rb_b, r1 = std::min(D, r0 + rb_b);
+            const int64_t           e  = ch.e;
+            const uint8_t *         db = Dn.host + (e - Dn.e0) * Dn.ebytes;
+            const float *           xs[k_max_b];
+            for (int32_t t = 0; t < ch.n; ++t) {
+                xs[t] = k.hbuf.data() + static_cast<size_t>(ch.p[t]) * n_ff;
+            }
+            float y[k_max_b];
+            for (int32_t r = r0; r < r1; ++r) {
+                cpu::row_dot(Dn.fmt, db + r * Dn.row_bytes, n_ff, xs, ch.n, y, grids);
+                const float sd = Dn.scale_h != nullptr ? Dn.scale_h[e * Dn.scale_rows + (Dn.scale_rows > 1 ? r : 0)] : 1.0f;
+                for (int32_t t = 0; t < ch.n; ++t) {
+                    const float v = Dn.scale_h != nullptr ? y[t] * sd : y[t];
+                    k.ybuf[static_cast<size_t>(ch.p[t]) * D + r] = k.h_w[ch.p[t]] * v;
+                }
+            }
+        };
+        k.pool->run(n_ch * nb, down);
+
+        const std::function<void(int32_t)> sum = [&](int32_t t) {
+            float * o = k.h_part + static_cast<size_t>(t) * D;
+            std::fill(o, o + D, 0.0f);
+            for (int32_t kk = 0; kk < top_k; ++kk) {
+                const int32_t p = t * top_k + kk;
+                if (k.h_e[p] < e_lo || k.h_e[p] >= e_hi) {
+                    continue;
+                }
+                const float * y = k.ybuf.data() + static_cast<size_t>(p) * D;
+                for (int32_t i = 0; i < D; ++i) {
+                    o[i] += y[i];
+                }
+            }
+        };
+        k.pool->run(T, sum);
+        k.ms += ms_since(t0);
     }
 
     // the embedding of T tokens (d_tok) into x
@@ -643,6 +1596,13 @@ struct engine::impl {
         float *       outs[1] = {cc.h_out};
         mix_into(cc, final_blocks, cc.x, cc.output_res_q, 1, outs, B, off);
         kern::rms_rows(cc.h_out + off, D, cc.output_norm, hp.rms_eps, cc.h_out, D, B, D, st);
+        if (c == 0 && has_dspark && r0 == 0) {
+            const int32_t nv = static_cast<int32_t>(sched.size());
+            if (nv < static_cast<int32_t>(tap_slot_of_visit.size()) &&
+                tap_slot_of_visit[static_cast<size_t>(nv)] >= 0) {
+                kern::copy_rows(d_taps[tap_slot_of_visit[static_cast<size_t>(nv)]], cc.h_out, B, D, st);
+            }
+        }
         kern::gemv(cc.lm_head, cc.h_out, D, cc.logits, cc.vocab_n, B, cc.grids, st);
         kern::argmax_softcap(cc.logits, B, cc.vocab_n, cc.vocab_off, hp.n_vocab_out, hp.softcap, cc.d_argmax_id,
                              cc.d_argmax_v, st);
@@ -655,8 +1615,8 @@ struct engine::impl {
         kern::conv_commit_all(cc.conv_all, cc.conv_ext, hp.n_slot(), cc.conv_ch, hp.n_conv, cc.d_meta + 1, 0,
                               cc.stream);
         embed(c, cc.d_tokens, B);
-        for (const visit & v : sched) {
-            layer(c, v, B, true, 0);
+        for (int32_t vi = 0; vi < static_cast<int32_t>(sched.size()); ++vi) {
+            layer(c, vi, sched[static_cast<size_t>(vi)], B, true, 0);
         }
         head(c, 0, B);
     }
@@ -690,7 +1650,14 @@ struct engine::impl {
     bool capture_graphs(std::string & err) {
         std::vector<std::string> errs(cards.size());
         std::vector<char>        ok(cards.size(), 1);
-        const int32_t            b_cap = lookup_n > 0 ? std::min(k_max_b, look_max + 1) : 1;
+        int32_t max_spec = 0;
+        if (lookup_n > 0) {
+            max_spec = std::max(max_spec, look_max);
+        }
+        if (has_dspark) {
+            max_spec = std::max(max_spec, dspark_max_d);
+        }
+        const int32_t b_cap = std::min(k_max_b, max_spec + 1);
         pool.run([&](int32_t c) {
             card_ctx & cc = cards[static_cast<size_t>(c)];
             (void) cudaSetDevice(cc.device);
@@ -825,8 +1792,19 @@ struct engine::impl {
             (void) cudaMemcpyAsync(cc.d_tok_pf, tok, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice,
                                    st);
             embed(c, cc.d_tok_pf, T);
-            for (const visit & v : sched) {
-                layer(c, v, T, false, start);
+            for (int32_t vi = 0; vi < static_cast<int32_t>(sched.size()); ++vi) {
+                layer(c, vi, sched[static_cast<size_t>(vi)], T, false, start);
+            }
+            if (c == 0 && has_dspark) {
+                const int32_t nv = static_cast<int32_t>(sched.size());
+                if (nv < static_cast<int32_t>(tap_slot_of_visit.size()) &&
+                    tap_slot_of_visit[static_cast<size_t>(nv)] >= 0) {
+                    float * outs[1] = {cc.h_out};
+                    mix_into(cc, final_blocks, cc.x, cc.output_res_q, 1, outs, T, 0);
+                    kern::rms_rows(cc.h_out, hp.n_embd, cc.output_norm, hp.rms_eps,
+                                   d_taps[tap_slot_of_visit[static_cast<size_t>(nv)]], hp.n_embd, T, hp.n_embd, st);
+                }
+                (void) dspark.ingest_context(start, T, d_taps, hp.n_embd, st);
             }
             if (last) {
                 head(c, T - 1, 1);
@@ -896,6 +1874,15 @@ struct engine::impl {
             zero_conv();
             ring_lo = 0;
         }
+        if (has_dspark) {
+            (void) cudaSetDevice(cards[0].device);
+            if (from == 0) {
+                dspark.reset(cards[0].stream);
+            } else if (from < dspark.kv_pos()) {
+                dspark.truncate(from, cards[0].stream);
+            }
+            (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cards[0].stream));
+        }
         drop_ckpts_after(from);
         pos       = from;
         cpos      = from;
@@ -944,6 +1931,11 @@ struct engine::impl {
         ckpts.clear();
         ck_last = 0;
         rj      = read_state{};
+        if (has_dspark && !cards.empty()) {
+            (void) cudaSetDevice(cards[0].device);
+            dspark.reset(cards[0].stream);
+            (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cards[0].stream));
+        }
     }
 
     // the state blob: the header, then card by card the conv state of every slot and, slot by slot, K then V head by
@@ -995,11 +1987,22 @@ struct engine::impl {
         }
         const double s = static_cast<double>(st_steps);
         std::fprintf(stderr,
-                     "FNFL inkling2 PROFILE: steps=%lld tokens=%lld (%.2f tok/step) | lookup %lld/%lld | avg ms/step: "
-                     "gpu=%.2f host=%.2f\n",
+                     "FNFL inkling2 PROFILE: steps=%lld tokens=%lld (%.2f tok/step) | lookup %lld/%lld | dspark "
+                     "%lld/%lld | avg ms/step: gpu=%.2f host=%.2f\n",
                      static_cast<long long>(st_steps), static_cast<long long>(st_tokens),
                      static_cast<double>(st_tokens) / s, static_cast<long long>(st_look_acc),
-                     static_cast<long long>(st_look_prop), pr_gpu_ms / s, pr_host_ms / s);
+                     static_cast<long long>(st_look_prop), static_cast<long long>(st_dspark_acc),
+                     static_cast<long long>(st_dspark_prop), pr_gpu_ms / s, pr_host_ms / s);
+        if (has_dspark) {
+            std::fprintf(stderr,
+                         "FNFL inkling2 PROFILE: dspark avg ms/step: emb=%.2f fwd=%.2f lm=%.2f mk=%.2f | verify=%.2f | "
+                         "ingest=%.2f\n",
+                         pr_ds_emb_ms / s, pr_ds_fwd_ms / s, pr_ds_lm_ms / s, pr_ds_mk_ms / s, pr_verify_ms / s,
+                         pr_ingest_ms / s);
+        }
+        if (!cpuc.empty()) {
+            std::fprintf(stderr, "FNFL inkling2 PROFILE: CPU experts avg ms/step (card 0) %.2f\n", cpuc[0].ms / s);
+        }
     }
 
     // the n-gram lookup drafter (--fnfl-lookup N): the latest earlier match of the last N tokens
@@ -1037,6 +2040,100 @@ struct engine::impl {
         }
         return 0;
     }
+
+    // DSpark block drafter (GPU 0; TP=2 splits target lm_head across cards 0 & 1 and gathers into base_logits)
+    int32_t try_dspark(int32_t anchor, int32_t max_d, int32_t * out) {
+        if (!has_dspark || max_d <= 0 || dspark.kv_pos() != pos) {
+            return 0;
+        }
+        if (dspark.info().has_markov_context && pos < 1) {
+            return 0;
+        }
+        const int32_t want = std::min(max_d, dspark_max_d);
+        if (want <= 0) {
+            return 0;
+        }
+        // 1. Anchor normed embedding on card 0 (replicated across cards under TP=2)
+        const auto te0 = prof ? clk::now() : clk::time_point{};
+        pool.run([&](int32_t c) {
+            card_ctx &         cc = cards[static_cast<size_t>(c)];
+            const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
+            (void) cudaSetDevice(cc.device);
+            cc.h_tokens[0] = anchor;
+            (void) cudaMemcpyAsync(cc.d_tokens, cc.h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+            embed(c, cc.d_tokens, 1);
+            (void) cudaStreamSynchronize(st);
+        });
+        if (prof) pr_ds_emb_ms += ms_since(te0);
+        dspark_draft_out dout;
+        if (n_cards == 1) {
+            (void) cudaSetDevice(cards[0].device);
+            const cudaStream_t st0 = static_cast<cudaStream_t>(cards[0].stream);
+            const auto         tf0 = prof ? clk::now() : clk::time_point{};
+            if (!dspark.forward_block(pos, cards[0].x, false, want, st0)) {
+                return 0;
+            }
+            if (prof) {
+                (void) cudaStreamSynchronize(st0);
+                pr_ds_fwd_ms += ms_since(tf0);
+            }
+            const auto tl0 = prof ? clk::now() : clk::time_point{};
+            qmat       lm  = cards[0].lm_head;
+            lm.rows        = hp.n_vocab_out;
+            kern::gemv(lm, dspark.draft_hidden(), hp.n_embd, dspark.base_logits(),
+                       static_cast<int32_t>(dspark.base_logits_ld()), want, cards[0].grids, st0);
+            if (prof) {
+                (void) cudaStreamSynchronize(st0);
+                pr_ds_lm_ms += ms_since(tl0);
+            }
+            const auto tm0 = prof ? clk::now() : clk::time_point{};
+            if (!dspark.markov_draft(anchor, want, dspark.base_logits(), dspark.base_logits_ld(), dout, st0)) {
+                return 0;
+            }
+            if (prof) pr_ds_mk_ms += ms_since(tm0);
+        } else {
+            (void) cudaSetDevice(cards[0].device);
+            const cudaStream_t st0 = static_cast<cudaStream_t>(cards[0].stream);
+            const auto         tf0 = prof ? clk::now() : clk::time_point{};
+            if (!dspark.forward_block(pos, cards[0].x, false, want, st0)) {
+                return 0;
+            }
+            const size_t hbytes = static_cast<size_t>(want) * static_cast<size_t>(hp.n_embd) * sizeof(float);
+            (void) cudaStreamSynchronize(st0);
+            if (prof) pr_ds_fwd_ms += ms_since(tf0);
+            const auto tl0 = prof ? clk::now() : clk::time_point{};
+            (void) cudaMemcpyPeer(cards[1].h_out, cards[1].device, dspark.draft_hidden(), cards[0].device, hbytes);
+            float *       dst_base = dspark.base_logits();
+            const int64_t dst_ld   = dspark.base_logits_ld();
+            pool.run([&](int32_t c) {
+                card_ctx &         cc  = cards[static_cast<size_t>(c)];
+                const cudaStream_t st  = static_cast<cudaStream_t>(cc.stream);
+                const float *      hid = c == 0 ? dspark.draft_hidden() : cc.h_out;
+                (void) cudaSetDevice(cc.device);
+                kern::gemv(cc.lm_head, hid, hp.n_embd, cc.logits, cc.vocab_n, want, cc.grids, st);
+                const int32_t cols = std::max(0, std::min(cc.vocab_n, hp.n_vocab_out - cc.vocab_off));
+                if (cols > 0) {
+                    (void) cudaMemcpy2DAsync(dst_base + cc.vocab_off, static_cast<size_t>(dst_ld) * sizeof(float),
+                                             cc.logits, static_cast<size_t>(cc.vocab_n) * sizeof(float),
+                                             static_cast<size_t>(cols) * sizeof(float), static_cast<size_t>(want),
+                                             cudaMemcpyDefault, st);
+                }
+                (void) cudaStreamSynchronize(st);
+            });
+            if (prof) pr_ds_lm_ms += ms_since(tl0);
+            (void) cudaSetDevice(cards[0].device);
+            const auto tm0 = prof ? clk::now() : clk::time_point{};
+            if (!dspark.markov_draft(anchor, want, dst_base, dst_ld, dout, st0)) {
+                return 0;
+            }
+            if (prof) pr_ds_mk_ms += ms_since(tm0);
+        }
+        const int32_t got = std::min(dout.n, max_d);
+        for (int32_t i = 0; i < got; ++i) {
+            out[i] = dout.tokens[i];
+        }
+        return got;
+    }
 };
 
 engine::engine() : p_(std::make_unique<impl>()) {}
@@ -1046,6 +2143,7 @@ engine::~engine() {
         return;
     }
     p_->pool.shutdown();
+    p_->free_dspark();
     for (auto & c : p_->cards) {
         free_card(c);
     }
@@ -1109,6 +2207,27 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     if (const char * eh = std::getenv("FNFL_INK_EXPERTS_HOST")) {
         opt.experts_host = std::atoi(eh) != 0;
     }
+    // FNFL_INK_CPU_EXPERTS: auto (default: on when the experts overflow the cards), 1 / on, 0 / off
+    if (const char * ce = std::getenv("FNFL_INK_CPU_EXPERTS")) {
+        const std::string v = ce;
+        if (v == "0" || v == "off" || v == "false") {
+            opt.cpu_experts = 0;
+        } else if (v == "1" || v == "on" || v == "true") {
+            opt.cpu_experts = 1;
+        } else {
+            opt.cpu_experts = -1;
+        }
+    }
+    if (!params.draft_path.empty()) {
+        std::error_code ec;
+        const auto      fsz = std::filesystem::file_size(params.draft_path, ec);
+        if (!ec && fsz > 0) {
+            const int32_t mib = static_cast<int32_t>((fsz + (1ull << 20) - 1) >> 20);
+            opt.reserve_mib += std::max<int32_t>(512, mib + 512);
+        } else {
+            opt.reserve_mib += 1024;
+        }
+    }
     if (!load_weights(params.model_path, n_cards, devices, opt, p.hp, p.cards, p.lr, err)) {
         for (auto & c : p.cards) {
             free_card(c);
@@ -1120,6 +2239,107 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     p.has_ring = p.lr.swa_cells < p.n_ctx;
     p.build_schedule();
     p.pool.init(n_cards, devices);
+
+    // optional DSpark drafter (-md / auto sibling) on GPU 0
+    if (!params.draft_path.empty()) {
+        const int32_t n_visits = static_cast<int32_t>(p.sched.size());
+        std::string   derr;
+        if (!p.dspark.load(params.draft_path, p.cards[0].device, p.hp.n_embd, p.hp.n_vocab_out, n_visits, p.n_ctx,
+                           derr)) {
+            err = "inkling2: " + derr;
+            p.free_dspark();
+            for (auto & c : p.cards) {
+                free_card(c);
+            }
+            p.cards.clear();
+            return false;
+        }
+        if (p.dspark.needs_head_fold()) {
+            (void) cudaSetDevice(p.cards[0].device);
+            bool fold_ok = true;
+            for (int32_t c = 0; c < n_cards && fold_ok; ++c) {
+                fold_ok = p.dspark.fold_head(p.cards[static_cast<size_t>(c)].lm_head,
+                                             p.cards[static_cast<size_t>(c)].vocab_off, p.cards[0].stream, derr);
+            }
+            if (fold_ok) {
+                fold_ok = p.dspark.finish_fold(p.cards[0].stream, derr);
+            }
+            if (!fold_ok) {
+                err = "inkling2: " + derr;
+                p.free_dspark();
+                for (auto & c : p.cards) {
+                    free_card(c);
+                }
+                p.cards.clear();
+                return false;
+            }
+        }
+        (void) cudaSetDevice(p.cards[0].device);
+        const size_t tap_bytes = static_cast<size_t>(k_prefill_chunk) * static_cast<size_t>(p.hp.n_embd) * sizeof(float);
+        p.tap_slot_of_visit.assign(static_cast<size_t>(n_visits) + 1, -1);
+        for (int32_t ti = 0; ti < p.dspark.n_taps(); ++ti) {
+            const int32_t v = p.dspark.target_layers()[static_cast<size_t>(ti)];
+            if (v >= 0 && v <= n_visits) {
+                p.tap_slot_of_visit[static_cast<size_t>(v)] = ti;
+            }
+            if (cudaMalloc(&p.d_taps[ti], tap_bytes) != cudaSuccess) {
+                err = "inkling2: OOM allocating DSpark tap buffers";
+                p.free_dspark();
+                for (auto & c : p.cards) {
+                    free_card(c);
+                }
+                p.cards.clear();
+                return false;
+            }
+        }
+        p.has_dspark   = true;
+        p.dspark_max_d = std::min(k_max_b - 1, p.dspark.max_draft());
+    }
+
+    // the CPU host-expert path: when a layer's experts sit in host memory (the cards' share of the CPU threads each,
+    // pinned staging); the host work mid-layer rules out the decode graphs
+    int32_t layers_host = 0;
+    for (const auto & cc : p.cards) {
+        layers_host = std::max(layers_host, cc.cpu_experts ? cc.layers_host : 0);
+    }
+    if (layers_host > 0) {
+        if (const char * mt = std::getenv("FNFL_INK_CPU_MAX_T")) {
+            p.cpu_max_t = std::atoi(mt);
+        }
+        p.cpu_max_t = std::max(k_max_b, std::min(k_prefill_chunk, p.cpu_max_t));
+        const int32_t hw    = static_cast<int32_t>(std::max(1u, std::thread::hardware_concurrency()));
+        int32_t       total = std::max(1, hw / 2);
+        if (const char * ct = std::getenv("FNFL_INK_CPU_THREADS")) {
+            total = std::max(1, std::atoi(ct));
+        }
+        p.cpu_threads = total;
+        p.grids_h.assign(k_grid_bytes, 0);
+        (void) kern::build_grids(p.grids_h.data());
+        p.cpuc.resize(static_cast<size_t>(n_cards));
+        const int32_t mt    = p.cpu_max_t;
+        const size_t  xs    = static_cast<size_t>(mt) * p.hp.n_embd * sizeof(float);
+        const size_t  ks    = static_cast<size_t>(mt) * p.hp.n_expert_used;
+        for (int32_t c = 0; c < n_cards; ++c) {
+            card_ctx & cc = p.cards[static_cast<size_t>(c)];
+            cpu_card & k  = p.cpuc[static_cast<size_t>(c)];
+            (void) cudaSetDevice(cc.device);
+            void * h = nullptr;
+            if (cudaHostAlloc(&h, 2 * xs + ks * (sizeof(int32_t) + sizeof(float)), cudaHostAllocPortable) !=
+                cudaSuccess) {
+                err = "inkling2: pinned CPU-expert staging";
+                p.cpuc.clear();
+                return false;
+            }
+            cc.host_allocs.push_back(h);
+            auto * b = static_cast<uint8_t *>(h);
+            k.h_x    = reinterpret_cast<float *>(b);
+            k.h_part = reinterpret_cast<float *>(b + xs);
+            k.h_e    = reinterpret_cast<int32_t *>(b + 2 * xs);
+            k.h_w    = reinterpret_cast<float *>(b + 2 * xs + ks * sizeof(int32_t));
+            k.pool   = std::make_unique<cpu_pool>(std::max(1, total / n_cards));
+        }
+        p.use_graph = false;
+    }
 
     if (p.use_graph) {
         std::string gerr;
@@ -1165,6 +2385,19 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
                  p.hp.n_swa, p.hp.n_embd, p.hp.n_expert, p.hp.n_expert_used, static_cast<double>(p.hp.softcap),
                  n_cards, ms_since(t0) / 1000.0, p.n_ctx, static_cast<double>(p.cards[0].weight_bytes) / gib, host_gib,
                  p.lookup_n, p.use_graph ? "on" : "off");
+    if (!p.cpuc.empty()) {
+        std::fprintf(stderr,
+                     "FNFL inkling2: CPU host experts on: %d of %d layers on the host, %d threads (%d a card), %s, rows "
+                     "<= %d on the CPU (FNFL_INK_CPU_EXPERTS=0: the mapped kernels)\n",
+                     layers_host, p.hp.n_layer, p.cpu_threads, p.cpuc[0].pool->size(),
+                     cpu::has_avx2() ? "AVX2" : "scalar", p.cpu_max_t);
+    } else if (host_gib > 0.0) {
+        std::fprintf(stderr, "FNFL inkling2: host experts read by the GPU over the bus (mapped)\n");
+    }
+    if (p.has_dspark) {
+        std::fprintf(stderr, "FNFL inkling2: DSpark drafter on: %s (spec_d=%d, max_d=%d)\n",
+                     p.dspark.summary().c_str(), p.spec_d, p.dspark_max_d);
+    }
     return true;
 }
 
@@ -1272,11 +2505,13 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         return FNFL_OK;
     }
 
-    const auto    t0    = clk::now();
-    const int32_t room  = std::min(p.budget - 1, p.n_ctx - 1 - p.pos);
-    const int32_t max_d = std::min(p.spec_d, room);
+    const auto    t0          = clk::now();
+    const int32_t room        = std::min(p.budget - 1, p.n_ctx - 1 - p.pos);
+    const int32_t max_d       = std::min(p.spec_d, room);
     int32_t       drafts[k_max_b] = {};
-    int32_t       n_draft         = 0;
+    int32_t       n_draft     = 0;
+    bool          used_lookup = false;
+    bool          used_dspark = false;
     if (max_d > 0 && p.lookup_n > 0) {
         // a burst past spec_d (up to look_max drafts) when the match is strong: 8 more tokens before it agree, or the
         // last lookup step took all its drafts
@@ -1286,6 +2521,11 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         if (n_draft > max_d && !(p.look_full || ctx >= k_lookup_long_ctx)) {
             n_draft = max_d;
         }
+        used_lookup = n_draft > 0;
+    }
+    if (n_draft == 0 && max_d > 0 && p.has_dspark) {
+        n_draft     = p.try_dspark(p.pending, max_d, drafts);
+        used_dspark = n_draft > 0;
     }
     int32_t batch[k_max_b] = {};
     batch[0]               = p.pending;
@@ -1293,7 +2533,9 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         batch[j + 1] = drafts[j];
     }
     int32_t final_ids[k_max_b] = {};
+    const auto tv0 = p.prof ? clk::now() : clk::time_point{};
     p.run_step(batch, n_draft + 1, final_ids);
+    if (p.prof) p.pr_verify_ms += ms_since(tv0);
     p.note_written(p.pos + n_draft + 1);
     const auto t1 = clk::now();
 
@@ -1364,6 +2606,15 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         bonus    = out[n_out - 1];
     }
 
+    // commit accepted verify rows [0..accepted] into the DSpark context KV cache before advancing pos
+    if (p.has_dspark && p.dspark.kv_pos() == p.pos) {
+        const auto ti0 = p.prof ? clk::now() : clk::time_point{};
+        (void) cudaSetDevice(p.cards[0].device);
+        (void) p.dspark.ingest_context(p.pos, accepted + 1, p.d_taps, p.hp.n_embd, p.cards[0].stream);
+        (void) cudaStreamSynchronize(static_cast<cudaStream_t>(p.cards[0].stream));
+        if (p.prof) p.pr_ingest_ms += ms_since(ti0);
+    }
+
     // the KV of rows 0..accepted is kept; their conv inputs are committed at the start of the next step
     p.tokens.resize(static_cast<size_t>(p.pos));
     p.tokens.push_back(p.pending);
@@ -1385,14 +2636,22 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     result.n_tokens = n_out;
     result.d        = n_draft;
     result.a        = accepted;
-    result.lookup   = n_draft > 0;
+    result.lookup   = used_lookup;
     result.end      = hit_eog || p.budget <= 0 || p.pos >= p.n_ctx - 1;
 
     p.st_steps += 1;
     p.st_tokens += n_out;
-    p.st_look_prop += n_draft;
-    p.st_look_acc += accepted;
-    p.look_full = n_draft > 0 && accepted == n_draft;
+    if (used_lookup) {
+        p.st_look_prop += n_draft;
+        p.st_look_acc += accepted;
+        p.look_full = accepted == n_draft;
+    } else {
+        p.look_full = false;
+        if (used_dspark) {
+            p.st_dspark_prop += n_draft;
+            p.st_dspark_acc += accepted;
+        }
+    }
     p.pr_gpu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
     p.pr_host_ms += ms_since(t1);
     if (result.end) {
@@ -1425,6 +2684,15 @@ fnfl_status engine::truncate(int32_t slot, int32_t n_keep) {
     } else {
         p.pos     = 0;
         p.ring_lo = 0;
+    }
+    if (p.has_dspark) {
+        (void) cudaSetDevice(p.cards[0].device);
+        if (p.pos == 0) {
+            p.dspark.reset(p.cards[0].stream);
+        } else if (p.pos < p.dspark.kv_pos()) {
+            p.dspark.truncate(p.pos, p.cards[0].stream);
+        }
+        (void) cudaStreamSynchronize(static_cast<cudaStream_t>(p.cards[0].stream));
     }
     return FNFL_OK;
 }
@@ -1669,6 +2937,11 @@ fnfl_status engine::state_load(int32_t slot, const void * src, int64_t bytes, co
     p.ckpts.clear();
     p.ck_last = 0;
     p.take_ckpt(p.pos);
+    if (p.has_dspark) {
+        (void) cudaSetDevice(p.cards[0].device);
+        p.dspark.reset(p.cards[0].stream);
+        (void) cudaStreamSynchronize(static_cast<cudaStream_t>(p.cards[0].stream));
+    }
     return FNFL_OK;
 }
 

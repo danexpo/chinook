@@ -110,10 +110,15 @@ bool read_ple_params(const std::string & first_shard, ple_params & p, std::strin
                     wf = fn::quant::wfmt::q8_0;
                     rb = ple_head_dim / 32 * 34;
                     file_rb = ple_head_dim / 32 * (t.type_name == "q5_0" ? 22 : 24);
+                } else if (t.type_name == "bf16") {
+                    // GSQ-RCO ngram-BF16.gguf: held as Q8_0 rows in the owned host table as Q5_0 / Q5_1 (above)
+                    wf = fn::quant::wfmt::q8_0;
+                    rb = ple_head_dim / 32 * 34;
+                    file_rb = ple_head_dim * 2;
                 }
                 if (rb == 0 || t.ne[0] != ple_head_dim || t.ne[2] != 1 ||
                     t.bytes != uint64_t(t.ne[1]) * uint64_t(file_rb > 0 ? file_rb : rb)) {
-                    err = "per_layer_token_embd.weight is not Q8_0, IQ4_NL, Q5_0 or Q5_1 with " +
+                    err = "per_layer_token_embd.weight is not Q8_0, IQ4_NL, Q5_0, Q5_1 or BF16 with " +
                           std::to_string(ple_head_dim) + " values a row";
                     return false;
                 }

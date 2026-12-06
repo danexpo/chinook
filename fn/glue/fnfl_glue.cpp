@@ -418,6 +418,33 @@ std::string find_gemma4_mtp(const std::filesystem::path & model) {
     return found.empty() ? std::string() : found.front().string();
 }
 
+// a sibling DSpark draft for Inkling 2: dspark-*.gguf beside the model, non-*_old and Q8_0 preferred
+std::string find_inkling2_dspark(const std::filesystem::path & model) {
+    std::error_code ec;
+    std::vector<std::filesystem::path> found;
+    const std::filesystem::path dir = model.parent_path().empty() ? std::filesystem::path(".") : model.parent_path();
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = lower(it->path().filename().string());
+        if (it->is_regular_file(ec) && name.rfind("dspark-", 0) == 0 && name.size() > 5 &&
+            name.compare(name.size() - 5, 5, ".gguf") == 0 && it->path() != model) {
+            found.push_back(it->path());
+        }
+    }
+    std::sort(found.begin(), found.end());
+    for (const auto & f : found) {
+        const std::string n = lower(f.filename().string());
+        if (n.find("_old") == std::string::npos && n.find("q8_0") != std::string::npos) {
+            return f.string();
+        }
+    }
+    for (const auto & f : found) {
+        if (lower(f.filename().string()).find("_old") == std::string::npos) {
+            return f.string();
+        }
+    }
+    return found.empty() ? std::string() : found.front().string();
+}
+
 // the plan's adjustments on a copy of the launch parameters; false (err set) only when the GGUF cannot be read
 bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     namespace fs = std::filesystem;
@@ -481,6 +508,13 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
             why += " -md sibling MTP found;";
         }
     }
+    if (auto_on && ink2 && p.draft_path.empty() && !env_is("CHINOOK_NO_AUTO_DRAFT", "1")) {
+        p.draft_path = find_inkling2_dspark(fs::path(p.model_path));
+        md_auto      = !p.draft_path.empty();
+        if (md_auto) {
+            why += " -md sibling DSpark found;";
+        }
+    }
     // CPU vision (0 GiB VRAM) from a sibling projector: the core engine on resident TP, one box
     bool mmproj_auto = false;
     if (auto_on && core && c.mmproj.empty() && !env_is("CHINOOK_NO_AUTO_MMPROJ", "1") && c.split_layer == 0 &&
@@ -496,9 +530,16 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     }
     if (auto_on && !c.spec_d_explicit) {
 #ifdef FNFL_HIP
-        const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 4) : (q35 || q35m) ? 3 : core ? 4 : c.spec_d;
+        const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 4)
+                             : (ink2 && !p.draft_path.empty()) ? 3
+                             : (q35 || q35m) ? 3
+                             : core ? 4
+                                    : c.spec_d;
 #else
-        const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 3) : (q35 || q35m) ? 4 : c.spec_d;
+        const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 3)
+                             : (ink2 && !p.draft_path.empty()) ? 4
+                             : (q35 || q35m) ? 4
+                                             : c.spec_d;
 #endif
         if (d != c.spec_d) {
             c.spec_d = d;

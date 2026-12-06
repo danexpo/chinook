@@ -1283,8 +1283,9 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
 
     uint64_t total_params = 0, total_bytes = 0;
-    if (!load_weights(params.model_path, params.config.draft_subset, n_cards, devices, n_ctx, p_->hp, p_->cards,
-                      total_params, total_bytes, err)) {
+    // DFlash2 replaces the bundled MTP drafter: skip its weights and KV layer instead of loading them unused
+    if (!load_weights(params.model_path, params.config.draft_subset, n_cards, devices, n_ctx, /*load_mtp=*/!want_df2,
+                      p_->hp, p_->cards, total_params, total_bytes, err)) {
         return false;
     }
     p_->use_mtp = (p_->hp.n_nextn > 0) && p_->cards[0].mtp.present;

@@ -518,6 +518,7 @@ bool load_weights(const std::string & model_path,
                   int32_t n_cards,
                   const int32_t * devices,
                   int32_t n_ctx,
+                  bool load_mtp,
                   hparams & hp,
                   std::vector<card_ctx> & cards,
                   uint64_t & total_params,
@@ -664,9 +665,11 @@ bool load_weights(const std::string & model_path,
     if (!find_t("token_embd.weight", tl_embd)) return false;
     hp.n_vocab = static_cast<int32_t>(tl_embd->info.ne[1]);
 
-    // Is the bundled MTP block blk.<n_layer> present?
-    const bool has_mtp = hp.n_nextn > 0 && opt_t("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight");
-    if (!has_mtp) hp.n_nextn = 0;
+    // Is the bundled MTP block blk.<n_layer> present? (and wanted: load_mtp = false leaves it in the file, with no
+    // weights and no KV layer on the cards)
+    const bool file_mtp = hp.n_nextn > 0 && opt_t("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight");
+    if (!file_mtp) hp.n_nextn = 0;
+    const bool has_mtp = file_mtp && load_mtp;
     // the shared expert: present when blk.0 has it
     const bool has_shexp = hp.n_ff_shexp > 0 && opt_t("blk.0.ffn_up_shexp.weight") != nullptr;
     if (!has_shexp) hp.n_ff_shexp = 0;

@@ -574,6 +574,26 @@ __device__ __forceinline__ void dec32(const uint8_t * __restrict__ rw, int32_t s
                 w[8 * l + k]  = dl[l] * (v + delta[l]);
             }
         }
+    } else if constexpr (F == qfmt::nvfp4) {
+        // half sb & 1 of block sb >> 1: sub-blocks 2h (weights 0..15) and 2h + 1 (16..31), codes qs[16h .. 16h + 16)
+        const uint8_t * b  = rw + (sb >> 1) * k_nvfp4_block;
+        const int32_t   h  = sb & 1;
+        const float     d0 = ue4m3_to_f32(b[2 * h]);
+        const float     d1 = ue4m3_to_f32(b[2 * h + 1]);
+        const uint8_t * q  = b + 4 + 16 * h; // 4-byte aligned (blocks of 36 bytes, rows of whole blocks)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t u = *reinterpret_cast<const uint32_t *>(q + 4 * i);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int32_t  j    = 4 * i + k; // byte of the half: sub-block j >> 3, weight j & 7 (and + 8)
+                const uint32_t byte = (u >> (8 * k)) & 0xffu;
+                const float    d    = j < 8 ? d0 : d1;
+                const int32_t  o    = 16 * (j >> 3) + (j & 7);
+                w[o]                = static_cast<float>(e2m1_value(byte & 0xFu)) * d;
+                w[o + 8]            = static_cast<float>(e2m1_value(byte >> 4)) * d;
+            }
+        }
     } else {
 #pragma unroll
         for (int i = 0; i < 32; ++i) {
@@ -602,6 +622,7 @@ template <class Fn> bool with_fmt(qfmt f, Fn && fn) {
         case qfmt::iq2_s:   fn(std::integral_constant<qfmt, qfmt::iq2_s>{}); return true;
         case qfmt::iq1_s:   fn(std::integral_constant<qfmt, qfmt::iq1_s>{}); return true;
         case qfmt::iq1_m:   fn(std::integral_constant<qfmt, qfmt::iq1_m>{}); return true;
+        case qfmt::nvfp4:   fn(std::integral_constant<qfmt, qfmt::nvfp4>{}); return true;
         default:            return false;
     }
 }
@@ -618,99 +639,251 @@ template <class Fn> void with_nb(int32_t nb, Fn && fn) {
     }
 }
 
-// ---- The GEMV core: 8 warps a block, one weight row a warp; the K axis in tiles of 1024 staged in shared memory
-// (row b's sub-block j at b * k_gv_bstride + 33 j: no bank conflicts); lane j decodes sub-block j of the tile ----
+// ---- The GEMV core: 8 warps a block, one weight row a warp; lane j decodes sub-blocks j, j + 32, ... of the row
+// and keeps one partial sum, the row's sum the warp's butterfly of them. Every NB (1, 2, 4, 8) reads x directly from
+// global memory via 128-bit float4 loads (L1 / L2-resident: <= 72 KiB for decode/verify), with zero shared memory and
+// zero block barriers. Each sub-block's 32 FMAs start from 0 and are added to the lane's sum in K order, so every path
+// gives the bitwise same row sums ----
 
 constexpr int32_t k_gv_threads = 256;
 constexpr int32_t k_gv_rows    = k_gv_threads / 32;
-constexpr int32_t k_gv_tile    = 1024;
-constexpr int32_t k_gv_bstride = 33 * 32;
 
-template <int NB>
-__device__ __forceinline__ void gv_stage(float * sx, const float * const (&xr)[NB], int32_t k0, int32_t K) {
-    for (int32_t idx = static_cast<int32_t>(threadIdx.x); idx < NB * k_gv_tile; idx += k_gv_threads) {
-        const int32_t b = idx / k_gv_tile;
-        const int32_t e = idx - b * k_gv_tile;
-        float         v = 0.0f;
-        if (xr[b] != nullptr && k0 + e < K) {
-            v = xr[b][k0 + e];
-        }
-        sx[b * k_gv_bstride + (e >> 5) * 33 + (e & 31)] = v;
-    }
-}
-
-template <qfmt F, int NB>
-__device__ __forceinline__ void gv_acc(const uint8_t * wr, int32_t sb, const uint8_t * grids, const float * sx,
-                                       int32_t lane, float (&acc)[NB]) {
+// sub-block sb against n <= NB rows via row_ptr(b) -> const float4 * pointing to row b's sub-block sb
+template <qfmt F, int NB, class RowPtr>
+__device__ __forceinline__ void gv_acc_direct(const uint8_t * wr, int32_t sb, int32_t n, const uint8_t * grids,
+                                              RowPtr && row_ptr, float (&acc)[NB]) {
     float w[32];
     dec32<F>(wr, sb, grids, w);
 #pragma unroll
     for (int b = 0; b < NB; ++b) {
-        const float * xs = sx + b * k_gv_bstride + lane * 33;
-        float         s  = 0.0f;
+        if (b >= n) {
+            break;
+        }
+        const float4 * xp = row_ptr(b);
+        float          s  = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            s = fmaf(w[i], xs[i], s);
+        for (int i = 0; i < 8; ++i) {
+            const float4 v = xp[i];
+            s              = fmaf(w[4 * i], v.x, s);
+            s              = fmaf(w[4 * i + 1], v.y, s);
+            s              = fmaf(w[4 * i + 2], v.z, s);
+            s              = fmaf(w[4 * i + 3], v.w, s);
         }
         acc[b] += s;
     }
 }
 
-// one row of W (and of W2 when PAIR) against NB staged rows: acc0 (acc1) the warp's full sums on every lane
-template <qfmt F, int NB, bool PAIR>
-__device__ __forceinline__ void gv_rows(const uint8_t * w0, const uint8_t * w1, bool row_ok, int32_t K,
-                                        const float * const (&xr)[NB], float * sx, const uint8_t * grids,
-                                        float (&acc0)[NB], float (&acc1)[NB]) {
+// one row of W (and of W2 when PAIR) against n <= NB rows of x: acc0 (acc1) the warp's full sums on every lane.
+// Q8_0 and NVFP4 use 4 lanes per 32-element sub-block (8 contiguous weights per lane) so both W and x float4 loads
+// coalesce across adjacent lanes within a single L1 cache line / sector and never hold a 32-float w[] array.
+template <int NB, class RowPtr>
+__device__ __forceinline__ void gv_q8_quarter(const uint8_t * wr, int32_t sb, int32_t t, int32_t n, RowPtr && row_ptr,
+                                              float (&acc)[NB]) {
+    const uint8_t * blk = wr + sb * 34;
+    const float     d   = half_to_f32(ld16(blk));
+    const uint8_t * qp  = blk + 2 + 8 * t;
+    const uint32_t  u0  = ld16(qp);
+    const uint32_t  u1  = ld16(qp + 2);
+    const uint32_t  u2  = ld16(qp + 4);
+    const uint32_t  u3  = ld16(qp + 6);
+    const float     w0  = d * static_cast<float>(static_cast<int8_t>(u0 & 0xffu));
+    const float     w1  = d * static_cast<float>(static_cast<int8_t>(u0 >> 8));
+    const float     w2  = d * static_cast<float>(static_cast<int8_t>(u1 & 0xffu));
+    const float     w3  = d * static_cast<float>(static_cast<int8_t>(u1 >> 8));
+    const float     w4  = d * static_cast<float>(static_cast<int8_t>(u2 & 0xffu));
+    const float     w5  = d * static_cast<float>(static_cast<int8_t>(u2 >> 8));
+    const float     w6  = d * static_cast<float>(static_cast<int8_t>(u3 & 0xffu));
+    const float     w7  = d * static_cast<float>(static_cast<int8_t>(u3 >> 8));
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+        if (b >= n) {
+            break;
+        }
+        const float4 * xp = row_ptr(b, sb) + 2 * t;
+        const float4   v0 = xp[0];
+        const float4   v1 = xp[1];
+        float          s  = fmaf(w0, v0.x, 0.0f);
+        s                 = fmaf(w1, v0.y, s);
+        s                 = fmaf(w2, v0.z, s);
+        s                 = fmaf(w3, v0.w, s);
+        s                 = fmaf(w4, v1.x, s);
+        s                 = fmaf(w5, v1.y, s);
+        s                 = fmaf(w6, v1.z, s);
+        s                 = fmaf(w7, v1.w, s);
+        acc[b] += s;
+    }
+}
+
+template <int NB, class RowPtr>
+__device__ __forceinline__ void gv_nvfp4_quarter(const uint8_t * wr, int32_t sb, int32_t t, int32_t n, RowPtr && row_ptr,
+                                                 float (&acc)[NB]) {
+    const uint8_t *  blk = wr + (sb >> 1) * k_nvfp4_block;
+    const int32_t    h   = sb & 1;
+    const int32_t    sub = t >> 1;
+    const int32_t    hi  = t & 1;
+    const float      d   = ue4m3_to_f32(blk[2 * h + sub]);
+    const uint32_t * q   = reinterpret_cast<const uint32_t *>(blk + 4 + 16 * h);
+    const uint32_t   u0  = q[2 * sub];
+    const uint32_t   u1  = q[2 * sub + 1];
+    const int32_t    sh  = 4 * hi;
+    const float      w0  = static_cast<float>(e2m1_value((u0 >> (0 + sh)) & 0xFu)) * d;
+    const float      w1  = static_cast<float>(e2m1_value((u0 >> (8 + sh)) & 0xFu)) * d;
+    const float      w2  = static_cast<float>(e2m1_value((u0 >> (16 + sh)) & 0xFu)) * d;
+    const float      w3  = static_cast<float>(e2m1_value((u0 >> (24 + sh)) & 0xFu)) * d;
+    const float      w4  = static_cast<float>(e2m1_value((u1 >> (0 + sh)) & 0xFu)) * d;
+    const float      w5  = static_cast<float>(e2m1_value((u1 >> (8 + sh)) & 0xFu)) * d;
+    const float      w6  = static_cast<float>(e2m1_value((u1 >> (16 + sh)) & 0xFu)) * d;
+    const float      w7  = static_cast<float>(e2m1_value((u1 >> (24 + sh)) & 0xFu)) * d;
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+        if (b >= n) {
+            break;
+        }
+        const float4 * xp = row_ptr(b, sb) + 2 * t;
+        const float4   v0 = xp[0];
+        const float4   v1 = xp[1];
+        float          s  = fmaf(w0, v0.x, 0.0f);
+        s                 = fmaf(w1, v0.y, s);
+        s                 = fmaf(w2, v0.z, s);
+        s                 = fmaf(w3, v0.w, s);
+        s                 = fmaf(w4, v1.x, s);
+        s                 = fmaf(w5, v1.y, s);
+        s                 = fmaf(w6, v1.z, s);
+        s                 = fmaf(w7, v1.w, s);
+        acc[b] += s;
+    }
+}
+
+template <qfmt F, int NB, bool PAIR, class RowPtr>
+__device__ __forceinline__ void gv_rows(const uint8_t * w0, const uint8_t * w1, bool row_ok, int32_t K, int32_t n,
+                                        RowPtr && row_ptr, const uint8_t * grids, float (&acc0)[NB],
+                                        float (&acc1)[NB]) {
     const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
 #pragma unroll
     for (int b = 0; b < NB; ++b) {
         acc0[b] = 0.0f;
         acc1[b] = 0.0f;
     }
-    for (int32_t k0 = 0; k0 < K; k0 += k_gv_tile) {
-        __syncthreads();
-        gv_stage<NB>(sx, xr, k0, K);
-        __syncthreads();
-        const int32_t e0 = k0 + lane * 32;
-        if (row_ok && e0 < K) {
-            gv_acc<F, NB>(w0, e0 >> 5, grids, sx, lane, acc0);
-            if constexpr (PAIR) {
-                gv_acc<F, NB>(w1, e0 >> 5, grids, sx, lane, acc1);
+    if (row_ok) {
+        const int32_t nsb = K >> 5;
+        if constexpr (F == qfmt::q8_0) {
+            (void) grids;
+            const int32_t g = lane >> 2;
+            const int32_t t = lane & 3;
+            for (int32_t sb = g; sb < nsb; sb += 8) {
+                gv_q8_quarter<NB>(w0, sb, t, n, row_ptr, acc0);
+                if constexpr (PAIR) {
+                    gv_q8_quarter<NB>(w1, sb, t, n, row_ptr, acc1);
+                }
+            }
+        } else if constexpr (F == qfmt::nvfp4) {
+            (void) grids;
+            const int32_t g = lane >> 2;
+            const int32_t t = lane & 3;
+            for (int32_t sb = g; sb < nsb; sb += 8) {
+                gv_nvfp4_quarter<NB>(w0, sb, t, n, row_ptr, acc0);
+                if constexpr (PAIR) {
+                    gv_nvfp4_quarter<NB>(w1, sb, t, n, row_ptr, acc1);
+                }
+            }
+        } else {
+            for (int32_t sb = lane; sb < nsb; sb += 32) {
+                auto rp = [&](int b) { return row_ptr(b, sb); };
+                gv_acc_direct<F, NB>(w0, sb, n, grids, rp, acc0);
+                if constexpr (PAIR) {
+                    gv_acc_direct<F, NB>(w1, sb, n, grids, rp, acc1);
+                }
             }
         }
     }
 #pragma unroll
     for (int b = 0; b < NB; ++b) {
-        acc0[b] = warp_sum(acc0[b]);
-        if constexpr (PAIR) {
-            acc1[b] = warp_sum(acc1[b]);
+        if (b < n) {
+            acc0[b] = warp_sum(acc0[b]);
+            if constexpr (PAIR) {
+                acc1[b] = warp_sum(acc1[b]);
+            }
         }
     }
+}
+
+// the weight's .scale (ggml_mul_mat_ext: products times the scale; none: the sum unchanged)
+__device__ __forceinline__ float gv_scaled(float v, const float * scale, int32_t scale_n, int32_t row) {
+    return scale != nullptr ? v * scale[scale_n > 1 ? row : 0] : v;
 }
 
 template <qfmt F, int NB>
 __global__ __launch_bounds__(k_gv_threads) void gemv_kernel(const uint8_t * __restrict__ W, int64_t rb, int32_t rows,
                                                             int32_t K, const float * __restrict__ x, int32_t ldx,
                                                             int32_t B, float * __restrict__ y, int32_t ldy,
+                                                            const float * __restrict__ scale, int32_t scale_n,
                                                             const uint8_t * __restrict__ grids) {
-    __shared__ float sx[NB * k_gv_bstride];
-    const int32_t    warp = static_cast<int32_t>(threadIdx.x >> 5);
-    const int32_t    lane = static_cast<int32_t>(threadIdx.x & 31);
-    const int32_t    row  = static_cast<int32_t>(blockIdx.x) * k_gv_rows + warp;
-    const bool       ok   = row < rows;
-    const uint8_t *  wr   = W + static_cast<int64_t>(ok ? row : 0) * rb;
-    const float *    xr[NB];
-#pragma unroll
-    for (int b = 0; b < NB; ++b) {
-        xr[b] = b < B ? x + static_cast<int64_t>(b) * ldx : nullptr;
-    }
-    float acc[NB], unused[NB];
-    gv_rows<F, NB, false>(wr, nullptr, ok, K, xr, sx, grids, acc, unused);
+    const int32_t   warp = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t   lane = static_cast<int32_t>(threadIdx.x & 31);
+    const int32_t   row  = static_cast<int32_t>(blockIdx.x) * k_gv_rows + warp;
+    const bool      ok   = row < rows;
+    const uint8_t * wr   = W + static_cast<int64_t>(ok ? row : 0) * rb;
+    float           acc[NB], unused[NB];
+    gv_rows<F, NB, false>(
+        wr, nullptr, ok, K, B,
+        [&](int b, int32_t sb) {
+            return reinterpret_cast<const float4 *>(x + static_cast<int64_t>(b) * ldx + static_cast<int64_t>(sb) * 32);
+        },
+        grids, acc, unused);
     if (ok && lane == 0) {
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
             if (b < B) {
-                y[static_cast<int64_t>(b) * ldy + row] = acc[b];
+                y[static_cast<int64_t>(b) * ldy + row] = gv_scaled(acc[b], scale, scale_n, row);
+            }
+        }
+    }
+}
+
+// several matrices of one format and width (each its own x, y, scale): block ranges [blk0[m], blk0[m + 1])
+struct gemv_multi_args {
+    int32_t         n = 0;
+    const uint8_t * w[k_gemv_jobs]       = {};
+    int64_t         rb[k_gemv_jobs]      = {};
+    int32_t         rows[k_gemv_jobs]    = {};
+    const float *   x[k_gemv_jobs]       = {};
+    float *         y[k_gemv_jobs]       = {};
+    int32_t         ldy[k_gemv_jobs]     = {};
+    const float *   scale[k_gemv_jobs]   = {};
+    int32_t         scale_n[k_gemv_jobs] = {};
+    int32_t         blk0[k_gemv_jobs + 1] = {};
+};
+
+template <qfmt F, int NB>
+__global__ __launch_bounds__(k_gv_threads) void gemv_multi_kernel(gemv_multi_args a, int32_t K, int32_t ldx,
+                                                                  int32_t B, const uint8_t * __restrict__ grids) {
+    const int32_t bx = static_cast<int32_t>(blockIdx.x);
+    int32_t       m  = 0;
+#pragma unroll
+    for (int j = 1; j < k_gemv_jobs; ++j) {
+        if (j < a.n && bx >= a.blk0[j]) {
+            m = j;
+        }
+    }
+    const int32_t   warp = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t   lane = static_cast<int32_t>(threadIdx.x & 31);
+    const int32_t   row  = (bx - a.blk0[m]) * k_gv_rows + warp;
+    const bool      ok   = row < a.rows[m];
+    const uint8_t * wr   = a.w[m] + static_cast<int64_t>(ok ? row : 0) * a.rb[m];
+    const float *   xm   = a.x[m];
+    float           acc[NB], unused[NB];
+    gv_rows<F, NB, false>(
+        wr, nullptr, ok, K, B,
+        [&](int b, int32_t sb) {
+            return reinterpret_cast<const float4 *>(xm + static_cast<int64_t>(b) * ldx + static_cast<int64_t>(sb) * 32);
+        },
+        grids, acc, unused);
+    if (ok && lane == 0) {
+        float * y = a.y[m];
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            if (b < B) {
+                y[static_cast<int64_t>(b) * a.ldy[m] + row] = gv_scaled(acc[b], a.scale[m], a.scale_n[m], row);
             }
         }
     }
@@ -779,6 +952,15 @@ __global__ void rescale_rows_kernel(float * y, int32_t ldy, int32_t n, const flo
     const float s = a_scale[t];
     if (s != 1.0f) {
         y[static_cast<int64_t>(t) * ldy + i] *= s;
+    }
+}
+
+// y[t][i] *= scale[scale_n > 1 ? i : 0] (a weight's .scale after a BLAS product)
+__global__ void scale_out_kernel(float * y, int32_t ldy, int32_t n, const float * scale, int32_t scale_n) {
+    const int32_t t = static_cast<int32_t>(blockIdx.y);
+    const int32_t i = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) {
+        y[static_cast<int64_t>(t) * ldy + i] *= scale[scale_n > 1 ? i : 0];
     }
 }
 
@@ -942,6 +1124,9 @@ __global__ __launch_bounds__(256) void mix_kernel(mix_args a) {
         }
     }
     __syncthreads();
+    const bool norm = a.norm_out[0] != nullptr || a.norm_out[1] != nullptr || a.norm_out[2] != nullptr ||
+                      a.norm_out[3] != nullptr;
+    float      ss[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int32_t i = tid; i < D; i += 256) {
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int32_t s = 0; s < a.n_states; ++s) {
@@ -955,7 +1140,27 @@ __global__ __launch_bounds__(256) void mix_kernel(mix_args a) {
         for (int q = 0; q < 4; ++q) {
             if (q < a.nq) {
                 a.out[q][ro + i] = acc[q];
+                const float x    = acc[q];
+                ss[q] += x * x; // rms_rows' sum: the same threads, elements and order
             }
+        }
+    }
+    if (!norm) {
+        return;
+    }
+    // rms_rows on the outputs (its block sum, rsqrt and products), each thread re-reading the elements it wrote
+    block_sum_n<4>(ss, s_red);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        if (q >= a.nq || a.norm_out[q] == nullptr) {
+            continue;
+        }
+        const float   r  = rsqrtf(ss[q] / static_cast<float>(D) + a.norm_eps);
+        const float * xr = a.out[q] + ro;
+        const float * w  = a.norm_w[q];
+        float *       yr = a.norm_out[q] + ro;
+        for (int32_t i = tid; i < D; i += 256) {
+            yr[i] = w != nullptr ? xr[i] * r * w[i] : xr[i] * r;
         }
     }
 }
@@ -993,11 +1198,7 @@ __global__ void ctrl_apply_kernel(const float * cur, const float * msg, const fl
 
 // ---- Short convolutions ----
 
-__global__ __launch_bounds__(256) void conv_kernel(conv_args a, int32_t B) {
-    const int32_t c = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (c >= a.n_ch) {
-        return;
-    }
+__device__ __forceinline__ void conv_body(const conv_args & a, int32_t B, int32_t c) {
     const int32_t L  = a.L;
     const int32_t sc = a.ch_off + c;
     float         prev[k_max_conv];
@@ -1055,6 +1256,25 @@ __global__ __launch_bounds__(256) void conv_kernel(conv_args a, int32_t B) {
                 a.state[static_cast<int64_t>(sc) * (L - 1) + i] = prev[i];
             }
         }
+    }
+}
+
+__global__ __launch_bounds__(256) void conv_kernel(conv_args a, int32_t B) {
+    const int32_t c = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (c < a.n_ch) {
+        conv_body(a, B, c);
+    }
+}
+
+// blockIdx.y selects the stream
+__global__ __launch_bounds__(256) void conv2_kernel(conv_args a, conv_args b, int32_t B) {
+    const int32_t c = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (blockIdx.y == 0) {
+        if (c < a.n_ch) {
+            conv_body(a, B, c);
+        }
+    } else if (c < b.n_ch) {
+        conv_body(b, B, c);
     }
 }
 
@@ -1336,19 +1556,13 @@ __global__ __launch_bounds__(256) void attn_combine_kernel(attn_args a, int32_t 
 
 // ---- MoE ----
 
-// one warp a token: sigmoid probabilities, the top_k by probability + bias (ties: the lower id), normalized weights
-__global__ __launch_bounds__(256) void route_kernel(const float * logits, int32_t T, int32_t n_exp, int32_t top_k,
-                                                    const float * bias, float w_scale, int32_t * sel_e,
-                                                    float * sel_w) {
-    __shared__ float s_sel[8][1024];
-    const int32_t    warp = static_cast<int32_t>(threadIdx.x >> 5);
-    const int32_t    lane = static_cast<int32_t>(threadIdx.x & 31);
-    const int32_t    t    = static_cast<int32_t>(blockIdx.x) * 8 + warp;
-    if (t >= T) {
-        return;
-    }
-    const float * lg = logits + static_cast<int64_t>(t) * n_exp;
-    float *       ss = s_sel[warp];
+// one warp a token: sigmoid probabilities, the top_k by probability + bias (ties: the lower id), normalized weights;
+// ss: the warp's [n_exp] scratch
+__device__ __forceinline__ void route_token(const float * logits, int32_t t, int32_t n_exp, int32_t top_k,
+                                            const float * bias, float w_scale, int32_t * sel_e, float * sel_w,
+                                            float * ss) {
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+    const float * lg   = logits + static_cast<int64_t>(t) * n_exp;
     for (int32_t e = lane; e < n_exp; e += 32) {
         ss[e] = sigmoidf(lg[e]) + (bias != nullptr ? bias[e] : 0.0f);
     }
@@ -1396,21 +1610,29 @@ __global__ __launch_bounds__(256) void route_kernel(const float * logits, int32_
     }
 }
 
-// one block: the tiles of this card's experts (counts, offsets, then the pairs)
-__global__ __launch_bounds__(1024) void build_tiles_kernel(const int32_t * sel_e, int32_t n_pairs, int32_t e0,
-                                                           int32_t e_n, int32_t tb, int32_t max_tiles,
-                                                           int32_t * tiles, int32_t * tiles_n) {
-    __shared__ int32_t s_cnt[1024];
-    __shared__ int32_t s_off[1024];
-    __shared__ int32_t s_cur[1024];
+__global__ __launch_bounds__(256) void route_kernel(const float * logits, int32_t T, int32_t n_exp, int32_t top_k,
+                                                    const float * bias, float w_scale, int32_t * sel_e,
+                                                    float * sel_w) {
+    __shared__ float s_sel[8][1024];
+    const int32_t    warp = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t    t    = static_cast<int32_t>(blockIdx.x) * 8 + warp;
+    if (t < T) {
+        route_token(logits, t, n_exp, top_k, bias, w_scale, sel_e, sel_w, s_sel[warp]);
+    }
+}
+
+// one block of nth threads: the tiles of this card's experts (counts, offsets, then the pairs)
+__device__ __forceinline__ void build_tiles_block(const int32_t * sel_e, int32_t n_pairs, int32_t e0, int32_t e_n,
+                                                  int32_t tb, int32_t max_tiles, int32_t * tiles, int32_t * tiles_n,
+                                                  int32_t * s_cnt, int32_t * s_off, int32_t * s_cur, int32_t nth) {
     const int32_t      tid    = static_cast<int32_t>(threadIdx.x);
     constexpr int32_t  stride = 2 + k_moe_tb;
-    for (int32_t e = tid; e < e_n; e += 1024) {
+    for (int32_t e = tid; e < e_n; e += nth) {
         s_cnt[e] = 0;
         s_cur[e] = 0;
     }
     __syncthreads();
-    for (int32_t p = tid; p < n_pairs; p += 1024) {
+    for (int32_t p = tid; p < n_pairs; p += nth) {
         const int32_t e = sel_e[p] - e0;
         if (e >= 0 && e < e_n) {
             atomicAdd(&s_cnt[e], 1);
@@ -1433,7 +1655,7 @@ __global__ __launch_bounds__(1024) void build_tiles_kernel(const int32_t * sel_e
         tiles_n[0] = min(nt, max_tiles);
     }
     __syncthreads();
-    for (int32_t p = tid; p < n_pairs; p += 1024) {
+    for (int32_t p = tid; p < n_pairs; p += nth) {
         const int32_t e = sel_e[p] - e0;
         if (e >= 0 && e < e_n) {
             const int32_t slot = atomicAdd(&s_cur[e], 1);
@@ -1443,6 +1665,33 @@ __global__ __launch_bounds__(1024) void build_tiles_kernel(const int32_t * sel_e
             }
         }
     }
+}
+
+__global__ __launch_bounds__(1024) void build_tiles_kernel(const int32_t * sel_e, int32_t n_pairs, int32_t e0,
+                                                           int32_t e_n, int32_t tb, int32_t max_tiles,
+                                                           int32_t * tiles, int32_t * tiles_n) {
+    __shared__ int32_t s_cnt[1024];
+    __shared__ int32_t s_off[1024];
+    __shared__ int32_t s_cur[1024];
+    build_tiles_block(sel_e, n_pairs, e0, e_n, tb, max_tiles, tiles, tiles_n, s_cnt, s_off, s_cur, 1024);
+}
+
+// decode: warp t < T routes token t, then the block builds the tiles (44 KiB of shared memory: Pascal's 48 fit)
+__global__ __launch_bounds__(256) void route_tiles_kernel(const float * logits, int32_t T, int32_t n_exp,
+                                                          int32_t top_k, const float * bias, float w_scale,
+                                                          int32_t * sel_e, float * sel_w, int32_t e0, int32_t e_n,
+                                                          int32_t tb, int32_t max_tiles, int32_t * tiles,
+                                                          int32_t * tiles_n) {
+    __shared__ float   s_sel[8][1024];
+    __shared__ int32_t s_cnt[1024];
+    __shared__ int32_t s_off[1024];
+    __shared__ int32_t s_cur[1024];
+    const int32_t      warp = static_cast<int32_t>(threadIdx.x >> 5);
+    if (warp < T) {
+        route_token(logits, warp, n_exp, top_k, bias, w_scale, sel_e, sel_w, s_sel[warp]);
+    }
+    __syncthreads(); // sel_e (global) visible to the block
+    build_tiles_block(sel_e, T * top_k, e0, e_n, tb, max_tiles, tiles, tiles_n, s_cnt, s_off, s_cur, 256);
 }
 
 // MODE 0: gate | up paired (one format) -> h = SITU; MODE 1: one matrix (gate when UP false) -> out; MODE 2: down
@@ -1457,7 +1706,14 @@ struct moe_kparams {
     float *          out = nullptr; int32_t ldo = 0;
     const float *    sel_w = nullptr;
     float            beta = 1.0f, lb = 0.0f;
+    // the experts' .scale: [n_expert][s_rows] (s_rows 1: one an expert; else one an output row, s1's at s1_off)
+    const float *    s0 = nullptr; int32_t s0_rows = 0;
+    const float *    s1 = nullptr; int32_t s1_rows = 0; int32_t s1_off = 0;
 };
+
+__device__ __forceinline__ float exp_scale(const float * s, int32_t s_rows, int32_t e, int32_t off, int32_t row) {
+    return s[static_cast<int64_t>(e) * s_rows + (s_rows > 1 ? off + row : 0)];
+}
 
 __device__ __forceinline__ float situ(float g, float u, float beta, float lb) {
     const float act = beta * tanhf(g / beta) * sigmoidf(g);
@@ -1467,8 +1723,7 @@ __device__ __forceinline__ float situ(float g, float u, float beta, float lb) {
 
 template <qfmt F, int NB, int MODE>
 __global__ __launch_bounds__(k_gv_threads) void moe_kernel(moe_kparams p, const uint8_t * __restrict__ grids) {
-    __shared__ float  sx[NB * k_gv_bstride];
-    const int32_t     tile = static_cast<int32_t>(blockIdx.y);
+    const int32_t tile = static_cast<int32_t>(blockIdx.y);
     if (tile >= p.tiles_n[0]) {
         return;
     }
@@ -1496,20 +1751,28 @@ __global__ __launch_bounds__(k_gv_threads) void moe_kernel(moe_kparams p, const 
                               : p.x + static_cast<int64_t>(p.x_by_token ? pair[b] / p.top_k : pair[b]) * p.ldx;
     }
     float acc0[NB], acc1[NB];
-    gv_rows<F, NB, MODE == 0>(w0, w1, ok, p.K, xr, sx, grids, acc0, acc1);
+    gv_rows<F, NB, MODE == 0>(
+        w0, w1, ok, p.K, n,
+        [&](int b, int32_t sb) { return reinterpret_cast<const float4 *>(xr[b] + static_cast<int64_t>(sb) * 32); },
+        grids, acc0, acc1);
     if (ok && lane == 0) {
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
-            if (pair[b] < 0) {
-                continue;
+            if (b >= n) {
+                break;
             }
-            float v;
+            float v = acc0[b];
+            if (p.s0 != nullptr) {
+                v *= exp_scale(p.s0, p.s0_rows, e, 0, row);
+            }
             if constexpr (MODE == 0) {
-                v = situ(acc0[b], acc1[b], p.beta, p.lb);
+                float u = acc1[b];
+                if (p.s1 != nullptr) {
+                    u *= exp_scale(p.s1, p.s1_rows, e, p.s1_off, row);
+                }
+                v = situ(v, u, p.beta, p.lb);
             } else if constexpr (MODE == 2) {
-                v = p.sel_w[pair[b]] * acc0[b];
-            } else {
-                v = acc0[b];
+                v = p.sel_w[pair[b]] * v;
             }
             p.out[static_cast<int64_t>(pair[b]) * p.ldo + row] = v;
         }
@@ -1682,10 +1945,54 @@ void gemv(const qmat & w, const float * x, int32_t ldx, float * y, int32_t ldy, 
     const uint32_t     gx = blocks_for(w.rows, k_gv_rows);
     with_fmt(w.fmt, [&](auto f) {
         with_nb(B, [&](auto nb) {
-            gemv_kernel<decltype(f)::value, decltype(nb)::value>
-                <<<gx, k_gv_threads, 0, st>>>(w.data, w.row_bytes, w.rows, w.cols, x, ldx, B, y, ldy, grids);
+            gemv_kernel<decltype(f)::value, decltype(nb)::value><<<gx, k_gv_threads, 0, st>>>(
+                w.data, w.row_bytes, w.rows, w.cols, x, ldx, B, y, ldy, w.scale, w.scale_n, grids);
         });
     });
+}
+
+void gemv_multi(const gemv_job * jobs, int32_t n, int32_t ldx, int32_t B, const uint8_t * grids, void * stream) {
+    if (B <= 0) {
+        return;
+    }
+    const cudaStream_t st = to_stream(stream);
+    bool               done[64] = {};
+    n = std::min<int32_t>(n, 64);
+    for (int32_t i = 0; i < n; ++i) {
+        if (done[i] || jobs[i].w == nullptr || jobs[i].w->rows <= 0) {
+            done[i] = true;
+            continue;
+        }
+        const qfmt      f = jobs[i].w->fmt;
+        const int32_t   K = jobs[i].w->cols;
+        gemv_multi_args a;
+        int32_t         nblk = 0;
+        for (int32_t j = i; j < n && a.n < k_gemv_jobs; ++j) {
+            const qmat * w = jobs[j].w;
+            if (done[j] || w == nullptr || w->rows <= 0 || w->fmt != f || w->cols != K) {
+                continue;
+            }
+            done[j]          = true;
+            const int32_t m  = a.n++;
+            a.w[m]           = w->data;
+            a.rb[m]          = w->row_bytes;
+            a.rows[m]        = w->rows;
+            a.x[m]           = jobs[j].x;
+            a.y[m]           = jobs[j].y;
+            a.ldy[m]         = jobs[j].ldy;
+            a.scale[m]       = w->scale;
+            a.scale_n[m]     = w->scale_n;
+            a.blk0[m]        = nblk;
+            nblk += static_cast<int32_t>(blocks_for(w->rows, k_gv_rows));
+        }
+        a.blk0[a.n] = nblk;
+        with_fmt(f, [&](auto fc) {
+            with_nb(B, [&](auto nb) {
+                gemv_multi_kernel<decltype(fc)::value, decltype(nb)::value>
+                    <<<static_cast<uint32_t>(nblk), k_gv_threads, 0, st>>>(a, K, ldx, B, grids);
+            });
+        });
+    }
 }
 
 void matmul(const gemm_scratch & s, const qmat & w, const float * x, int32_t ldx, float * y, int32_t ldy, int32_t T,
@@ -1694,10 +2001,7 @@ void matmul(const gemm_scratch & s, const qmat & w, const float * x, int32_t ldx
         return;
     }
     if (T <= k_max_b) {
-        for (int32_t t0 = 0; t0 < T; t0 += k_max_b) {
-            gemv(w, x + static_cast<int64_t>(t0) * ldx, ldx, y + static_cast<int64_t>(t0) * ldy, ldy,
-                 std::min<int32_t>(k_max_b, T - t0), grids, stream);
-        }
+        gemv(w, x, ldx, y, ldy, T, grids, stream);
         return;
     }
     const cudaStream_t st    = to_stream(stream);
@@ -1713,25 +2017,29 @@ void matmul(const gemm_scratch & s, const qmat & w, const float * x, int32_t ldx
         (void) cublasGemmEx(static_cast<cublasHandle_t>(s.blas), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, T, w.cols, &alpha,
                             w.data, CUDA_R_32F, w.cols, x, CUDA_R_32F, ldx, &beta, y, CUDA_R_32F, ldy,
                             CUBLAS_COMPUTE_32F, algo);
-        return;
-    }
-    const uint16_t * wf = nullptr;
-    if (w.fmt == qfmt::f16) {
-        wf = reinterpret_cast<const uint16_t *>(w.data);
     } else {
-        const int64_t nsb = static_cast<int64_t>(w.rows) * (w.cols >> 5);
-        with_fmt(w.fmt, [&](auto f) {
-            dequant_f16_kernel<decltype(f)::value>
-                <<<blocks_for(nsb, 256), 256, 0, st>>>(w.data, w.row_bytes, w.rows, w.cols, s.w_f16, grids);
-        });
-        wf = s.w_f16;
+        const uint16_t * wf = nullptr;
+        if (w.fmt == qfmt::f16) {
+            wf = reinterpret_cast<const uint16_t *>(w.data);
+        } else {
+            const int64_t nsb = static_cast<int64_t>(w.rows) * (w.cols >> 5);
+            with_fmt(w.fmt, [&](auto f) {
+                dequant_f16_kernel<decltype(f)::value>
+                    <<<blocks_for(nsb, 256), 256, 0, st>>>(w.data, w.row_bytes, w.rows, w.cols, s.w_f16, grids);
+            });
+            wf = s.w_f16;
+        }
+        act_to_f16_kernel<<<static_cast<uint32_t>(T), 256, 0, st>>>(x, ldx, w.cols, s.a_f16, s.a_scale);
+        (void) cublasGemmEx(static_cast<cublasHandle_t>(s.blas), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, T, w.cols, &alpha,
+                            wf, CUDA_R_16F, w.cols, s.a_f16, CUDA_R_16F, w.cols, &beta, y, CUDA_R_32F, ldy,
+                            CUBLAS_COMPUTE_32F, algo);
+        const dim3 gr(blocks_for(w.rows, 256), static_cast<uint32_t>(T));
+        rescale_rows_kernel<<<gr, 256, 0, st>>>(y, ldy, w.rows, s.a_scale);
     }
-    act_to_f16_kernel<<<static_cast<uint32_t>(T), 256, 0, st>>>(x, ldx, w.cols, s.a_f16, s.a_scale);
-    (void) cublasGemmEx(static_cast<cublasHandle_t>(s.blas), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, T, w.cols, &alpha, wf,
-                        CUDA_R_16F, w.cols, s.a_f16, CUDA_R_16F, w.cols, &beta, y, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F,
-                        algo);
-    const dim3 gr(blocks_for(w.rows, 256), static_cast<uint32_t>(T));
-    rescale_rows_kernel<<<gr, 256, 0, st>>>(y, ldy, w.rows, s.a_scale);
+    if (w.scale != nullptr) {
+        const dim3 gr(blocks_for(w.rows, 256), static_cast<uint32_t>(T));
+        scale_out_kernel<<<gr, 256, 0, st>>>(y, ldy, w.rows, w.scale, w.scale_n);
+    }
 }
 
 void embed_rows(const qmat & table, int32_t vocab_off, const int32_t * d_tok, int32_t B, float * out, int32_t ldo,
@@ -1780,6 +2088,11 @@ void ctrl_apply(const float * cur, const float * msg, const float * gain, const 
 
 void conv(const conv_args & a, int32_t B, void * stream) {
     conv_kernel<<<blocks_for(a.n_ch, 256), 256, 0, to_stream(stream)>>>(a, B);
+}
+
+void conv2(const conv_args & a, const conv_args & b, int32_t B, void * stream) {
+    const dim3 gr(blocks_for(std::max(a.n_ch, b.n_ch), 256), 2);
+    conv2_kernel<<<gr, 256, 0, to_stream(stream)>>>(a, b, B);
 }
 
 void conv_commit_all(float * conv_all, const float * conv_ext, int32_t n_slot, int32_t conv_ch, int32_t L,
@@ -1831,6 +2144,18 @@ void build_tiles(const int32_t * sel_e, int32_t n_pairs, int32_t e0, int32_t e_n
     build_tiles_kernel<<<1, 1024, 0, to_stream(stream)>>>(sel_e, n_pairs, e0, e_n, tb, max_tiles, tiles, tiles_n);
 }
 
+void route_tiles(const float * logits, int32_t T, int32_t n_exp, int32_t top_k, const float * bias, float w_scale,
+                 int32_t * sel_e, float * sel_w, int32_t e0, int32_t e_n, int32_t tb, int32_t max_tiles,
+                 int32_t * tiles, int32_t * tiles_n, void * stream) {
+    if (T > 8 || n_exp > 1024 || e_n > 1024) {
+        route(logits, T, n_exp, top_k, bias, w_scale, sel_e, sel_w, stream);
+        build_tiles(sel_e, T * top_k, e0, e_n, tb, max_tiles, tiles, tiles_n, stream);
+        return;
+    }
+    route_tiles_kernel<<<1, 256, 0, to_stream(stream)>>>(logits, T, n_exp, top_k, bias, w_scale, sel_e, sel_w, e0,
+                                                           e_n, tb, max_tiles, tiles, tiles_n);
+}
+
 void moe_experts(const moe_args & a, int32_t nb, const uint8_t * grids, void * stream) {
     const cudaStream_t st = to_stream(stream);
     moe_kparams        p;
@@ -1850,9 +2175,15 @@ void moe_experts(const moe_args & a, int32_t nb, const uint8_t * grids, void * s
     p.K          = a.D;
     p.rb         = a.gate.row_bytes;
     p.p0         = a.gate.ptr;
+    p.s0         = a.gate.scale;
+    p.s0_rows    = a.gate.scale_rows;
     if (same_fmt) {
         p.p1     = a.fused ? nullptr : a.up.ptr;
         p.up_off = a.fused ? static_cast<int64_t>(a.n_ff) * a.gate.row_bytes : 0;
+        // fused: one scale tensor over the 2 n_ff rows (up's rows from n_ff)
+        p.s1      = a.fused ? a.gate.scale : a.up.scale;
+        p.s1_rows = a.fused ? a.gate.scale_rows : a.up.scale_rows;
+        p.s1_off  = a.fused && a.gate.scale_rows > 1 ? a.n_ff : 0;
         p.out    = a.h;
         p.ldo    = a.n_ff;
         with_fmt(a.gate.fmt, [&](auto f) {
@@ -1868,9 +2199,11 @@ void moe_experts(const moe_args & a, int32_t nb, const uint8_t * grids, void * s
                 moe_kernel<decltype(f)::value, decltype(n)::value, 1><<<gr_gu, k_gv_threads, 0, st>>>(p, grids);
             });
         });
-        p.p0  = a.up.ptr;
-        p.rb  = a.up.row_bytes;
-        p.out = a.h2;
+        p.p0      = a.up.ptr;
+        p.rb      = a.up.row_bytes;
+        p.out     = a.h2;
+        p.s0      = a.up.scale;
+        p.s0_rows = a.up.scale_rows;
         with_fmt(a.up.fmt, [&](auto f) {
             with_nb(nb, [&](auto n) {
                 moe_kernel<decltype(f)::value, decltype(n)::value, 1><<<gr_gu, k_gv_threads, 0, st>>>(p, grids);
@@ -1884,6 +2217,9 @@ void moe_experts(const moe_args & a, int32_t nb, const uint8_t * grids, void * s
     moe_kparams q = p;
     q.p0          = a.down.ptr;
     q.p1          = nullptr;
+    q.s0          = a.down.scale;
+    q.s0_rows     = a.down.scale_rows;
+    q.s1          = nullptr;
     q.rb          = a.down.row_bytes;
     q.rows        = a.D;
     q.K           = a.n_ff;

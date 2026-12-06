@@ -720,6 +720,9 @@ add_library(fnfl-inkling2 STATIC
     inkling2/inkling2_types.h
     inkling2/inkling2_kernels.cuh
     inkling2/inkling2_kernels.cu
+    inkling2/inkling2_dspark.h
+    inkling2/inkling2_dspark.cu
+    inkling2/inkling2_dspark.cpp
     inkling2/inkling2_loader.cpp
     inkling2/inkling2_engine.cpp)
 fnfl_target_flags(fnfl-inkling2)
