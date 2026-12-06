@@ -1011,6 +1011,8 @@ struct engine::impl {
     int64_t st_steps = 0, st_tokens = 0, st_look_prop = 0, st_look_acc = 0;
     int64_t st_dspark_prop = 0, st_dspark_acc = 0;
     double  pr_gpu_ms = 0.0, pr_host_ms = 0.0;
+    double  pr_ds_emb_ms = 0.0, pr_ds_fwd_ms = 0.0, pr_ds_lm_ms = 0.0, pr_ds_mk_ms = 0.0;
+    double  pr_verify_ms = 0.0, pr_ingest_ms = 0.0;
 
     // optional DSpark drafter on GPU 0 (dflash or inkling2-mtp GGUF via -md / auto sibling)
     dspark_drafter       dspark;
@@ -1427,10 +1429,11 @@ struct engine::impl {
         void *        st  = cc.stream;
         const int32_t D   = hp.n_embd;
         const int32_t E = hp.n_expert, top_k = hp.n_expert_used;
-        const int32_t max_tiles = decode ? std::min(T * top_k, cc.exp_n) : (T * top_k) / k_moe_tb + cc.exp_n;
+        const int32_t dec_tb    = std::min(T, 4);
+        const int32_t max_tiles = decode ? T * top_k : (T * top_k) / k_moe_tb + cc.exp_n;
         if (decode) {
             kern::route_tiles(cc.rlogits, T, E, top_k, lw.exp_probs_b, hp.w_scale, cc.sel_e, cc.sel_w, cc.exp_off,
-                              cc.exp_n, k_moe_tb, max_tiles, cc.tiles, cc.tiles_n, st);
+                              cc.exp_n, dec_tb, max_tiles, cc.tiles, cc.tiles_n, st);
         } else {
             kern::route(cc.rlogits, T, E, top_k, lw.exp_probs_b, hp.w_scale, cc.sel_e, cc.sel_w, st);
             kern::build_tiles(cc.sel_e, T * top_k, cc.exp_off, cc.exp_n, k_moe_tb, max_tiles, cc.tiles, cc.tiles_n,
@@ -1456,7 +1459,7 @@ struct engine::impl {
         ma.y         = cc.moe_y;
         ma.sel_w     = cc.sel_w;
         ma.n_pairs   = T * top_k;
-        kern::moe_experts(ma, decode ? nb_for(T) : k_moe_tb, cc.grids, st);
+        kern::moe_experts(ma, decode ? nb_for(dec_tb) : k_moe_tb, cc.grids, st);
         kern::moe_sum(cc.moe_y, cc.sel_e, top_k, cc.exp_off, cc.exp_n, cc.part, T, D, st);
     }
 
@@ -1990,6 +1993,13 @@ struct engine::impl {
                      static_cast<double>(st_tokens) / s, static_cast<long long>(st_look_acc),
                      static_cast<long long>(st_look_prop), static_cast<long long>(st_dspark_acc),
                      static_cast<long long>(st_dspark_prop), pr_gpu_ms / s, pr_host_ms / s);
+        if (has_dspark) {
+            std::fprintf(stderr,
+                         "FNFL inkling2 PROFILE: dspark avg ms/step: emb=%.2f fwd=%.2f lm=%.2f mk=%.2f | verify=%.2f | "
+                         "ingest=%.2f\n",
+                         pr_ds_emb_ms / s, pr_ds_fwd_ms / s, pr_ds_lm_ms / s, pr_ds_mk_ms / s, pr_verify_ms / s,
+                         pr_ingest_ms / s);
+        }
         if (!cpuc.empty()) {
             std::fprintf(stderr, "FNFL inkling2 PROFILE: CPU experts avg ms/step (card 0) %.2f\n", cpuc[0].ms / s);
         }
@@ -2044,6 +2054,7 @@ struct engine::impl {
             return 0;
         }
         // 1. Anchor normed embedding on card 0 (replicated across cards under TP=2)
+        const auto te0 = prof ? clk::now() : clk::time_point{};
         pool.run([&](int32_t c) {
             card_ctx &         cc = cards[static_cast<size_t>(c)];
             const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
@@ -2053,20 +2064,44 @@ struct engine::impl {
             embed(c, cc.d_tokens, 1);
             (void) cudaStreamSynchronize(st);
         });
+        if (prof) pr_ds_emb_ms += ms_since(te0);
         dspark_draft_out dout;
         if (n_cards == 1) {
             (void) cudaSetDevice(cards[0].device);
-            if (!dspark.draft_block(pos, anchor, cards[0].x, false, want, cards[0].lm_head, dout, cards[0].stream)) {
+            const cudaStream_t st0 = static_cast<cudaStream_t>(cards[0].stream);
+            const auto         tf0 = prof ? clk::now() : clk::time_point{};
+            if (!dspark.forward_block(pos, cards[0].x, false, want, st0)) {
                 return 0;
             }
+            if (prof) {
+                (void) cudaStreamSynchronize(st0);
+                pr_ds_fwd_ms += ms_since(tf0);
+            }
+            const auto tl0 = prof ? clk::now() : clk::time_point{};
+            qmat       lm  = cards[0].lm_head;
+            lm.rows        = hp.n_vocab_out;
+            kern::gemv(lm, dspark.draft_hidden(), hp.n_embd, dspark.base_logits(),
+                       static_cast<int32_t>(dspark.base_logits_ld()), want, cards[0].grids, st0);
+            if (prof) {
+                (void) cudaStreamSynchronize(st0);
+                pr_ds_lm_ms += ms_since(tl0);
+            }
+            const auto tm0 = prof ? clk::now() : clk::time_point{};
+            if (!dspark.markov_draft(anchor, want, dspark.base_logits(), dspark.base_logits_ld(), dout, st0)) {
+                return 0;
+            }
+            if (prof) pr_ds_mk_ms += ms_since(tm0);
         } else {
             (void) cudaSetDevice(cards[0].device);
             const cudaStream_t st0 = static_cast<cudaStream_t>(cards[0].stream);
+            const auto         tf0 = prof ? clk::now() : clk::time_point{};
             if (!dspark.forward_block(pos, cards[0].x, false, want, st0)) {
                 return 0;
             }
             const size_t hbytes = static_cast<size_t>(want) * static_cast<size_t>(hp.n_embd) * sizeof(float);
             (void) cudaStreamSynchronize(st0);
+            if (prof) pr_ds_fwd_ms += ms_since(tf0);
+            const auto tl0 = prof ? clk::now() : clk::time_point{};
             (void) cudaMemcpyPeer(cards[1].h_out, cards[1].device, dspark.draft_hidden(), cards[0].device, hbytes);
             float *       dst_base = dspark.base_logits();
             const int64_t dst_ld   = dspark.base_logits_ld();
@@ -2085,10 +2120,13 @@ struct engine::impl {
                 }
                 (void) cudaStreamSynchronize(st);
             });
+            if (prof) pr_ds_lm_ms += ms_since(tl0);
             (void) cudaSetDevice(cards[0].device);
+            const auto tm0 = prof ? clk::now() : clk::time_point{};
             if (!dspark.markov_draft(anchor, want, dst_base, dst_ld, dout, st0)) {
                 return 0;
             }
+            if (prof) pr_ds_mk_ms += ms_since(tm0);
         }
         const int32_t got = std::min(dout.n, max_d);
         for (int32_t i = 0; i < got; ++i) {
@@ -2495,7 +2533,9 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         batch[j + 1] = drafts[j];
     }
     int32_t final_ids[k_max_b] = {};
+    const auto tv0 = p.prof ? clk::now() : clk::time_point{};
     p.run_step(batch, n_draft + 1, final_ids);
+    if (p.prof) p.pr_verify_ms += ms_since(tv0);
     p.note_written(p.pos + n_draft + 1);
     const auto t1 = clk::now();
 
@@ -2568,9 +2608,11 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
 
     // commit accepted verify rows [0..accepted] into the DSpark context KV cache before advancing pos
     if (p.has_dspark && p.dspark.kv_pos() == p.pos) {
+        const auto ti0 = p.prof ? clk::now() : clk::time_point{};
         (void) cudaSetDevice(p.cards[0].device);
         (void) p.dspark.ingest_context(p.pos, accepted + 1, p.d_taps, p.hp.n_embd, p.cards[0].stream);
         (void) cudaStreamSynchronize(static_cast<cudaStream_t>(p.cards[0].stream));
+        if (p.prof) p.pr_ingest_ms += ms_since(ti0);
     }
 
     // the KV of rows 0..accepted is kept; their conv inputs are committed at the start of the next step

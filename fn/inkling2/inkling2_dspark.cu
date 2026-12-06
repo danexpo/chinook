@@ -227,18 +227,56 @@ __global__ void __launch_bounds__(k_gv_threads)
         const uint8_t * rw  = W + static_cast<int64_t>(r) * rb;
         const int32_t   nsb = K >> 5;
         for (int32_t sb = gl; sb < nsb; sb += LPR) {
-            float w[32];
-            dec32<F>(rw, sb, w);
+            if constexpr (F == qfmt::q8_0) {
+                const uint8_t * blk = rw + sb * 34;
+                const float     d   = half_to_f32(static_cast<uint16_t>(ld16(blk)));
+                const int8_t *  qs  = reinterpret_cast<const int8_t *>(blk + 2);
+                float           s[NB];
 #pragma unroll
-            for (int b = 0; b < NB; ++b) {
-                if (b < B) {
-                    const float * xp = x + static_cast<int64_t>(b) * ldx + 32 * sb;
-                    float         s  = 0.0f;
+                for (int b = 0; b < NB; ++b) {
+                    s[b] = 0.0f;
+                }
 #pragma unroll
-                    for (int i = 0; i < 32; ++i) {
-                        s = fmaf(w[i], xp[i], s);
+                for (int i = 0; i < 8; ++i) {
+                    const float w0 = d * static_cast<float>(qs[4 * i]);
+                    const float w1 = d * static_cast<float>(qs[4 * i + 1]);
+                    const float w2 = d * static_cast<float>(qs[4 * i + 2]);
+                    const float w3 = d * static_cast<float>(qs[4 * i + 3]);
+#pragma unroll
+                    for (int b = 0; b < NB; ++b) {
+                        if (b < B) {
+                            const float4 v = reinterpret_cast<const float4 *>(x + static_cast<int64_t>(b) * ldx + 32 * sb)[i];
+                            s[b]           = fmaf(w0, v.x, s[b]);
+                            s[b]           = fmaf(w1, v.y, s[b]);
+                            s[b]           = fmaf(w2, v.z, s[b]);
+                            s[b]           = fmaf(w3, v.w, s[b]);
+                        }
                     }
-                    acc[b] += s;
+                }
+#pragma unroll
+                for (int b = 0; b < NB; ++b) {
+                    if (b < B) {
+                        acc[b] += s[b];
+                    }
+                }
+            } else {
+                float w[32];
+                dec32<F>(rw, sb, w);
+#pragma unroll
+                for (int b = 0; b < NB; ++b) {
+                    if (b < B) {
+                        const float4 * xp = reinterpret_cast<const float4 *>(x + static_cast<int64_t>(b) * ldx + 32 * sb);
+                        float          s  = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const float4 v = xp[i];
+                            s              = fmaf(w[4 * i], v.x, s);
+                            s              = fmaf(w[4 * i + 1], v.y, s);
+                            s              = fmaf(w[4 * i + 2], v.z, s);
+                            s              = fmaf(w[4 * i + 3], v.w, s);
+                        }
+                        acc[b] += s;
+                    }
                 }
             }
         }
