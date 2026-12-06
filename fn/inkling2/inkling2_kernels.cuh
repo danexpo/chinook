@@ -17,9 +17,20 @@ namespace fn::inkling2::kern {
 bool build_grids(uint8_t * host_out /* k_grid_bytes */);
 
 // ---- Dense products ----
-// y[b * ldy + r] = W[r] . x[b] for r < W.rows, b < B <= k_max_b (any format; F32 activations)
+// y[b * ldy + r] = W[r] . x[b] (* W.scale) for r < W.rows, b < B <= k_max_b (any format; F32 activations)
 void gemv(const qmat & w, const float * x, int32_t ldx, float * y, int32_t ldy, int32_t B, const uint8_t * grids,
           void * stream);
+
+// several GEMVs over the same B (and ldx) in as few launches as their formats allow (one launch per format and
+// width, up to k_gemv_jobs matrices each): every row the bitwise same sums as gemv
+constexpr int32_t k_gemv_jobs = 8;
+struct gemv_job {
+    const qmat *  w   = nullptr;
+    const float * x   = nullptr;
+    float *       y   = nullptr;
+    int32_t       ldy = 0;
+};
+void gemv_multi(const gemv_job * jobs, int32_t n, int32_t ldx, int32_t B, const uint8_t * grids, void * stream);
 
 struct gemm_scratch {
     void *     blas        = nullptr;
@@ -49,6 +60,7 @@ void all_reduce(const p2p_card * p2p, float * buf, int32_t B, int32_t D, void * 
 
 // ---- Block attention residuals (depth mix) ----
 // out[q][b] = sum_s softmax_s(query[q] . rms(state_s[b]) / sqrt(D)) * (norm_values ? rms(state_s[b]) : state_s[b])
+// norm_out[q] != nullptr: also norm_out[q][b] = rms_rows(out[q][b]) * norm_w[q] (bitwise rms_rows' result)
 struct mix_args {
     int32_t       n_states = 0;
     const float * states[k_max_states] = {}; // [B, D] each
@@ -57,6 +69,9 @@ struct mix_args {
     float *       out[4] = {};               // [B, D] each
     int32_t       D     = 0;
     bool          norm_values = true;
+    float *       norm_out[4] = {};          // [B, D] each, or nullptr
+    const float * norm_w[4]   = {};
+    float         norm_eps    = 1e-6f;
 };
 void mix(const mix_args & a, int32_t B, void * stream);
 
@@ -86,6 +101,8 @@ struct conv_args {
     float         scale  = 1.0f;
 };
 void conv(const conv_args & a, int32_t B, void * stream);
+// two independent convolutions (the K and V streams) in one launch
+void conv2(const conv_args & a, const conv_args & b, int32_t B, void * stream);
 // every slot's state advanced by the first n rows of its ext (n = d_n[0] when d_n != nullptr, else host_n; 0: none)
 void conv_commit_all(float * conv_all, const float * conv_ext, int32_t n_slot, int32_t conv_ch, int32_t L,
                      const int32_t * d_n, int32_t host_n, void * stream);
@@ -133,6 +150,10 @@ void route(const float * logits, int32_t T, int32_t n_exp, int32_t top_k, const 
            int32_t * sel_e, float * sel_w, void * stream);
 // the tiles of this card's experts: [tile][2 + k_moe_tb] (expert, n, pair[k_moe_tb]) of at most tb pairs each
 void build_tiles(const int32_t * sel_e, int32_t n_pairs, int32_t e0, int32_t e_n, int32_t tb, int32_t max_tiles,
+                 int32_t * tiles, int32_t * tiles_n, void * stream);
+// route + build_tiles in one launch (T <= k_max_b, n_exp <= 1024): the same selections, weights and tiles
+void route_tiles(const float * logits, int32_t T, int32_t n_exp, int32_t top_k, const float * bias, float w_scale,
+                 int32_t * sel_e, float * sel_w, int32_t e0, int32_t e_n, int32_t tb, int32_t max_tiles,
                  int32_t * tiles, int32_t * tiles_n, void * stream);
 struct moe_args {
     exp_mat       gate, up, down;

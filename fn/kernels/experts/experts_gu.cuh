@@ -539,7 +539,7 @@ using gu_q8_0 = gu_family<fmt::q8_0>;
 static_assert(gu_iq2::table == gu_u_table && gu_iq3::table == gu_u3_table && gu_iq2::b_min == 1 && gu_iq3::b_min == 4,
               "the IQ bodies' table regions and B");
 // the IQ bodies' pair switches (experts_gu_u_body.inc) list exactly their profiles' pairs, in order
-#ifdef FNFL_MODEL_FLASH_NEXT_CODER
+// (Q8_0, Q8_0) last: the IQ triples with a Q8_0 shared expert (experts_inst.h FN_EXPERTS_Q8_SHARED_GATE_UP_EXTRA)
 static_assert(pairs_are(gu_iq2::pairs,
                         { pair_key(dfmt::iq4_xs, dfmt::iq3_s), pair_key(dfmt::q4_k, dfmt::q4_k),
                           pair_key(dfmt::iq4_xs, dfmt::q6_k), pair_key(dfmt::iq3_s, dfmt::iq4_xs),
@@ -555,21 +555,6 @@ static_assert(pairs_are(gu_iq3::pairs,
                           pair_key(dfmt::iq4_xs, dfmt::q4_k), pair_key(dfmt::q4_k, dfmt::iq4_xs),
                           pair_key(dfmt::q8_0, dfmt::q8_0) }),
               "the IQ3 body's pairs");
-#else
-static_assert(pairs_are(gu_iq2::pairs,
-                        { pair_key(dfmt::iq4_xs, dfmt::iq3_s), pair_key(dfmt::q4_k, dfmt::q4_k),
-                          pair_key(dfmt::iq4_xs, dfmt::q6_k), pair_key(dfmt::iq3_s, dfmt::iq4_xs),
-                          pair_key(dfmt::iq3_s, dfmt::iq3_s), pair_key(dfmt::q4_k, dfmt::iq3_s),
-                          pair_key(dfmt::q4_k, dfmt::q5_k), pair_key(dfmt::q5_k, dfmt::q4_k),
-                          pair_key(dfmt::iq4_xs, dfmt::q4_k), pair_key(dfmt::iq4_xs, dfmt::iq4_xs) }),
-              "the IQ2 body's pairs");
-static_assert(pairs_are(gu_iq3::pairs,
-                        { pair_key(dfmt::iq4_xs, dfmt::q6_k), pair_key(dfmt::iq3_s, dfmt::iq3_s),
-                          pair_key(dfmt::q4_k, dfmt::iq3_s), pair_key(dfmt::iq3_s, dfmt::q4_k),
-                          pair_key(dfmt::q6_k, dfmt::iq3_s), pair_key(dfmt::iq4_xs, dfmt::iq4_xs),
-                          pair_key(dfmt::iq4_xs, dfmt::q4_k), pair_key(dfmt::q4_k, dfmt::iq4_xs) }),
-              "the IQ3 body's pairs");
-#endif
 
 // the family's shared pair for key (gate x 16 + up): body(gate, up) as integral constants, one block-uniform switch
 // whose cases are the family's pairs (its slots past pairs.n are no key's)
@@ -1614,9 +1599,7 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
                     FN_GU_PAIR(q5_k, q4_k)
                     FN_GU_PAIR(iq4_xs, q4_k)
                     FN_GU_PAIR(iq4_xs, iq4_xs)
-#ifdef FNFL_MODEL_FLASH_NEXT_CODER
                     FN_GU_PAIR(q8_0, q8_0)
-#endif
                     default:
                         break;
                 }

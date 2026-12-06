@@ -468,9 +468,7 @@
                 FN_GU_PAIR(q5_k, q4_k)
                 FN_GU_PAIR(iq4_xs, q4_k)
                 FN_GU_PAIR(iq4_xs, iq4_xs)
-#ifdef FNFL_MODEL_FLASH_NEXT_CODER
                 FN_GU_PAIR(q8_0, q8_0)
-#endif
                 default:
                     break;
             }
@@ -513,9 +511,7 @@
                     FN_GU_PAIR(iq4_xs, iq4_xs)
                     FN_GU_PAIR(iq4_xs, q4_k)
                     FN_GU_PAIR(q4_k, iq4_xs)
-#ifdef FNFL_MODEL_FLASH_NEXT_CODER
                     FN_GU_PAIR(q8_0, q8_0)
-#endif
                     default:
                         break;
                 }
@@ -531,9 +527,7 @@
                     FN_GU_PAIR(q5_k, q4_k)
                     FN_GU_PAIR(iq4_xs, q4_k)
                     FN_GU_PAIR(iq4_xs, iq4_xs)
-#ifdef FNFL_MODEL_FLASH_NEXT_CODER
                     FN_GU_PAIR(q8_0, q8_0)
-#endif
                     default:
                         break;
                 }

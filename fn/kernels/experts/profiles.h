@@ -73,6 +73,24 @@ template <int N> constexpr gu_list gu_of(const gu_inst (&src)[N], int32_t draft)
     return l;
 }
 
+// GSQ-RCO: a source list's entries whose shared gate and up are both Q8_0, then (more) another list's
+template <int N> constexpr gu_list gu_shared_q8_of(const gu_inst (&src)[N]) {
+    gu_list l;
+    for (int32_t i = 0; i < N; ++i) {
+        if (src[i].g == fn::dense::fmt::q8_0 && src[i].u == fn::dense::fmt::q8_0) {
+            l.e[l.n++] = src[i];
+        }
+    }
+    return l;
+}
+
+template <int N> constexpr gu_list gu_cat(gu_list l, const gu_inst (&more)[N]) {
+    for (int32_t i = 0; i < N; ++i) {
+        l.e[l.n++] = more[i];
+    }
+    return l;
+}
+
 template <int N> constexpr dn_list dn_of(const dn_inst (&src)[N], int32_t draft) {
     dn_list l;
     for (int32_t i = 0; i < N; ++i) {
@@ -92,6 +110,12 @@ inline constexpr expert_profile expert_profiles[] = {
     { "Q2_0 draft", profile_src::gu_of(profile_src::q2d_gu,      -1), profile_src::dn_of(profile_src::q2d_dn,      -1) },
     // Q6_K / UD-Q6_K_XL: routed gate/up converted Q6_K->Q8_0 (deployed_gu draft=1) with Q6_K/Q5_K/Q8_0 routed down (q4_dn).
     { "Q6_K",       profile_src::gu_of(profile_src::deployed_gu, 1),  profile_src::dn_of(profile_src::q4_dn,       -1) },
+    // ISTA-DASLab Qwen4-35B-A3B-GSQ-RCO (IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S builds): IQ2_XXS .. IQ3_S routed gate/up
+    // native (IQ1_S / IQ1_M held Q8_0) with the Q8_0 shared expert, every routed down held Q8_0 (fn/loader); the
+    // in-file Q4_K MTP draft held Q8_0 throughout. The UD-Q4_K_XL lists join so K-quant gate/up meet the same downs
+    { "GSQ-RCO",
+      profile_src::gu_cat(profile_src::gu_shared_q8_of(profile_src::deployed_gu), profile_src::q4_gu),
+      profile_src::dn_of(profile_src::q4_dn, -1) },
 #ifdef FNFL_MODEL_FLASH_NEXT_CODER
     // Flash-Next Coder L47 converts IQ4_XS routed gate/up to Q8_0 while keeping IQ4_NL routed down + Q8_0 shared down.
     { "FN-Coder",   profile_src::gu_of(profile_src::deployed_gu, -1), profile_src::dn_of(profile_src::deployed_dn, -1) },
@@ -121,6 +145,13 @@ constexpr bool profile_has_dn(const expert_profile & p, fmt f, fmt s) {
     }
     return false;
 }
+
+static_assert(expert_profiles[5].gu.n == 8 && expert_profiles[5].dn.n == n_q4_down_inst &&
+                  profile_has_dn(expert_profiles[5], fmt::q8_0, fmt::q8_0) &&
+                  profile_has_gu(expert_profiles[5], fmt::iq2_xxs, fn::dense::fmt::q8_0, fn::dense::fmt::q8_0) &&
+                  profile_has_gu(expert_profiles[5], fmt::iq3_s, fn::dense::fmt::q8_0, fn::dense::fmt::q8_0) &&
+                  profile_has_gu(expert_profiles[5], fmt::q8_0, fn::dense::fmt::q8_0, fn::dense::fmt::q8_0),
+              "GSQ-RCO: the five IQ triples with a Q8_0 shared expert, the Q8_0 triple and the two K-quant triples");
 
 // the first compiled profile holding a layer's gate/up triple and down pair, or -1 (the loader's check, once a layer)
 constexpr int32_t profile_of(fmt f, fn::dense::fmt g, fn::dense::fmt u, fmt d, fmt s) {

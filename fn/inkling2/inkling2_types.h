@@ -43,6 +43,13 @@
 #include <string>
 #include <vector>
 
+// host + device helpers (the kernels and the CPU host-expert path share them)
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP__)
+#    define FN_INK_HD __host__ __device__ inline
+#else
+#    define FN_INK_HD inline
+#endif
+
 namespace fn::inkling2 {
 
 enum class qfmt : int32_t {
@@ -65,9 +72,35 @@ enum class qfmt : int32_t {
     iq2_s   = 15,
     iq1_s   = 16,
     iq1_m   = 17,
+    nvfp4   = 18, // ggml type 40: 64 weights, 4 UE4M3 sub-block scales + 32 bytes of E2M1 codes (needs a .scale)
 };
 
-constexpr int32_t k_n_qfmt = 18;
+constexpr int32_t k_n_qfmt = 19;
+
+// ---- NVFP4 (ggml-common.h block_nvfp4, ggml-quants.c dequantize_row_nvfp4): block of 64 = d[4] (UE4M3, one a
+// 16-weight sub-block) + qs[32]; sub-block s's weights j and j + 8 (j < 8) are the low and high nibbles of
+// qs[8 s + j]; w = kvalues_mxfp4[code] * ggml_ue4m3_to_fp32(d[s]) (kvalues = 2 x E2M1, the scale halved) ----
+constexpr int32_t k_nvfp4_block = 36;
+
+// ggml_ue4m3_to_fp32, bit-exact: 0 and 0x7F -> 0, the sign bit ignored, (1 + m / 8) 2^(e - 8) = ((8 + m) << e) 2^-11
+// (e > 0), m 2^-10 = (2 m) 2^-11 (e == 0); the integer stays below 2^24, so both products are exact
+FN_INK_HD float ue4m3_to_f32(uint32_t x) {
+    x &= 0xffu;
+    if (x == 0u || x == 0x7fu) {
+        return 0.0f;
+    }
+    const uint32_t e = (x >> 3) & 0xFu;
+    const uint32_t m = x & 7u;
+    const uint32_t v = e == 0u ? (m << 1) : ((8u + m) << e);
+    return static_cast<float>(v) * (1.0f / 2048.0f);
+}
+
+// kvalues_mxfp4[code] (0, 1, 2, 3, 4, 6, 8, 12, then negated): 2 x E2M1, v < 4: v, else (2 + (v & 1)) << (v / 2 - 1)
+FN_INK_HD int32_t e2m1_value(uint32_t code) {
+    const uint32_t v   = code & 7u;
+    const int32_t  mag = static_cast<int32_t>(v < 4u ? v : (2u | (v & 1u)) << ((v >> 1) - 1u));
+    return (code & 8u) ? -mag : mag;
+}
 
 inline int32_t qfmt_block_elems(qfmt f) {
     switch (f) {
@@ -89,6 +122,7 @@ inline int32_t qfmt_block_elems(qfmt f) {
         case qfmt::iq2_s:
         case qfmt::iq1_s:
         case qfmt::iq1_m:   return 256;
+        case qfmt::nvfp4:   return 64;
         default:            return 0;
     }
 }
@@ -113,6 +147,7 @@ inline int32_t qfmt_block_bytes(qfmt f) {
         case qfmt::iq2_s:   return 82;
         case qfmt::iq1_s:   return 50;
         case qfmt::iq1_m:   return 56;
+        case qfmt::nvfp4:   return k_nvfp4_block;
         default:            return 0;
     }
 }
@@ -137,6 +172,7 @@ inline const char * qfmt_name(qfmt f) {
         case qfmt::iq2_s:   return "IQ2_S";
         case qfmt::iq1_s:   return "IQ1_S";
         case qfmt::iq1_m:   return "IQ1_M";
+        case qfmt::nvfp4:   return "NVFP4";
         default:            return "UNKNOWN";
     }
 }
@@ -151,7 +187,8 @@ inline qfmt qfmt_from_name(const std::string & s) {
     }
     static const char * const names[k_n_qfmt] = {"f32",    "f16",    "bf16",    "q4_0",    "q8_0",   "q2_0",
                                                  "q4_k",   "q5_k",   "q6_k",    "iq4_nl",  "iq4_xs", "iq3_s",
-                                                 "iq3_xxs", "iq2_xxs", "iq2_xs", "iq2_s",   "iq1_s",  "iq1_m"};
+                                                 "iq3_xxs", "iq2_xxs", "iq2_xs", "iq2_s",   "iq1_s",  "iq1_m",
+                                                 "nvfp4"};
     for (int32_t i = 0; i < k_n_qfmt; ++i) {
         if (l == names[i]) {
             return static_cast<qfmt>(i);
@@ -243,23 +280,35 @@ struct hparams {
     }
 };
 
-// Device matrix [rows, cols] row-major in native GGUF blocks
+// Device matrix [rows, cols] row-major in native GGUF blocks. The weight's ".scale" tensor (llama.cpp's
+// ggml_mul_mat_ext: y = (W x) * scale, scalar or one a row; NVFP4 always has one) multiplies the products
 struct qmat {
     const uint8_t * data      = nullptr;
     qfmt            fmt       = qfmt::unknown;
     int32_t         rows      = 0; // output dim (ne[1])
     int32_t         cols      = 0; // input dim (ne[0])
     int64_t         row_bytes = 0;
+    const float *   scale     = nullptr; // device: [1] or [rows] (the card's rows), nullptr: none
+    int32_t         scale_n   = 0;       // 1: one for every row, rows: one a row
 };
 
 // one expert tensor of a layer: expert e's rows at ptr[e] (device memory or mapped pinned host memory; 0 for an expert
-// another card holds)
+// another card holds). The ".scale" tensor (ggml_mul_mat_id_ext: y = (W_e x) * s) as [n_expert][scale_rows]
+// (scale_rows 1: scalar or per expert; else per output row and expert, the tensor's rows: 2 n_ff for fused gate_up)
 struct exp_mat {
-    const uint64_t * ptr       = nullptr; // device table [n_expert]
-    qfmt             fmt       = qfmt::unknown;
-    int32_t          rows      = 0;
-    int32_t          cols      = 0;
-    int64_t          row_bytes = 0;
+    const uint64_t * ptr        = nullptr; // device table [n_expert]
+    qfmt             fmt        = qfmt::unknown;
+    int32_t          rows       = 0;
+    int32_t          cols       = 0;
+    int64_t          row_bytes  = 0;
+    const float *    scale      = nullptr; // device [n_expert * scale_rows] or nullptr
+    int32_t          scale_rows = 0;
+    // host-resident experts (pinned): the card's experts [e0, e0 + n) at host + (e - e0) * ebytes; the CPU
+    // host-expert path reads them there, the kernels through ptr (the mapped device addresses)
+    const uint8_t *  host       = nullptr;
+    int64_t          ebytes     = 0;
+    int32_t          e0         = 0;
+    const float *    scale_h    = nullptr; // host copy of scale
 };
 
 struct ctrl_weights {
@@ -295,6 +344,7 @@ struct layer_weights {
     const float * exp_probs_b = nullptr; // [n_expert] or nullptr
     exp_mat       gate, up, down;        // fused gate_up: up.ptr == nullptr, up rows at gate + n_ff rows
     bool          gu_fused = false;
+    bool          exp_host = false;      // every expert tensor of the layer in pinned host memory (CPU path)
 
     // inkling2_loop core layers
     bool          has_ctrl  = false;
@@ -324,7 +374,10 @@ struct card_ctx {
     size_t   weight_bytes      = 0;  // device
     size_t   host_expert_bytes = 0;  // pinned host
     int32_t  experts_host      = 0;  // expert matrices placed in host memory
+    bool     cpu_experts       = false; // host-resident expert layers run on the CPU (FNFL_INK_CPU_EXPERTS)
+    int32_t  layers_host       = 0;  // layers whose experts are all in host memory
     uint8_t * grids            = nullptr;
+    std::vector<std::vector<float>> host_scales; // the host copies exp_mat::scale_h point into
 
     qmat          tok_embd;          // vocab rows [vocab_off, vocab_off + vocab_n)
     qmat          lm_head;
@@ -424,11 +477,28 @@ struct load_options {
     int32_t n_ckpt       = 16;    // conv-state checkpoints
     int32_t device_cap_mib = -1;  // a ceiling on each device's use; -1 none
     bool    experts_host = false; // every expert in pinned host memory (testing)
+    int32_t cpu_experts  = -1;    // 1: on, 0: off, -1 auto (on when the experts overflow the cards): a layer's
+                                  // experts are placed whole (device or host) so the CPU path can run it
 };
 
 bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t * devices, const load_options & opt,
                   hparams & hp, std::vector<card_ctx> & cards, load_result & lr, std::string & err);
 
 void free_card(card_ctx & c);
+
+// ---- CPU host-expert kernels (inkling2_engine.cpp): FP32 activations, the weights decoded to ggml's
+// dequantize_row_* values (AVX2 / FMA / F16C when the CPU has them, else portable scalar code) ----
+namespace cpu {
+
+// true when this build and CPU use the AVX2 kernels
+bool has_avx2();
+// the 32 weights [32 sb, 32 sb + 32) of a row, F32 (scalar reference decoders; grids: the host grid tables)
+void dec32(qfmt f, const uint8_t * row, int32_t sb, const uint8_t * grids, float * w);
+// out[t] = row . x[t] for t < nt (1..k_max_b); K a multiple of qfmt_block_elems (and of 32); use_avx2 false: the
+// scalar kernels (testing)
+void row_dot(qfmt f, const uint8_t * row, int32_t K, const float * const * x, int32_t nt, float * out,
+             const uint8_t * grids, bool use_avx2 = true);
+
+} // namespace cpu
 
 } // namespace fn::inkling2

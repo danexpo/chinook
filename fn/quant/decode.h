@@ -17,4 +17,12 @@ void decode_block(wfmt f, const uint8_t * block, float * out);
 // n values (a positive multiple of the block's values) from consecutive blocks; false otherwise
 bool decode_row(wfmt f, const void * src, float * dst, int64_t n);
 
+// GSQ-RCO: IQ1_S (50 bytes: FP16 d, 32 index bytes, 8 u16 of index-high, scale and delta sign) and IQ1_M (56 bytes: 32
+// index bytes, 16 bytes of index-high and delta signs, 8 bytes of 3-bit scales with the FP16 d in their top nibbles),
+// 256 values a block. Not deployed formats (no wfmt, no kernel): the loader's load-time conversions to Q8_0 decode
+// them (fn/loader resolve_format)
+constexpr int32_t iq1_block_values = 256, iq1_s_block_bytes = 50, iq1_m_block_bytes = 56;
+void decode_iq1_s_block(const uint8_t * block, float * out);
+void decode_iq1_m_block(const uint8_t * block, float * out);
+
 } // namespace fn::quant

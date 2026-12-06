@@ -131,6 +131,9 @@ struct reserved_class {
 // ggml-org Q4_K_M: q5_0_q8_0 (exact: Q5_0's scale and its codes - 16) and q5_1_q8_0 (requantized) for the PLE host
 // table and the PLE key/value; q4_k_bf16, q5_k_bf16 and q6_k_bf16 (decoded, rounded to BF16) for the BF16-read
 // tensors (GDN alpha and beta, the indexer projections)
+// GSQ-RCO (ISTA-DASLab Qwen4-35B-A3B-GSQ-RCO): iq1_s_q8_0 and iq1_m_q8_0 (routed gate/up and down: no IQ1 codec),
+// iq2_xxs_q8_0 .. iq3_s_q8_0 (routed down: no IQ down codec), each 256-value block decoded (fn/quant/decode) and
+// requantized to 8 Q8_0 blocks; bf16_q8_0 also takes a BF16 PLE host table (ngram-BF16.gguf)
 enum class src_conv : uint8_t {
     none,
     f32_bf16,
@@ -146,6 +149,13 @@ enum class src_conv : uint8_t {
     q4_k_bf16,
     q5_k_bf16,
     q6_k_bf16,
+    iq1_s_q8_0,
+    iq1_m_q8_0,
+    iq2_xxs_q8_0,
+    iq2_xs_q8_0,
+    iq2_s_q8_0,
+    iq3_xxs_q8_0,
+    iq3_s_q8_0,
 };
 
 // Where one tensor's bytes come from: its file mapping and data offset (set by the loader at open).
