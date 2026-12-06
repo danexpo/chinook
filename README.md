@@ -3,16 +3,18 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/NVIDIA_CUDA-sm__70_Volta_%7C_sm__61_Pascal-5B6E84?style=flat-square&labelColor=171C25&logo=nvidia&logoColor=EDE7DA" alt="NVIDIA CUDA sm_70 and sm_61">
+  <img src="https://img.shields.io/badge/NVIDIA_CUDA-sm__70_Volta_%7C_sm__61_Pascal_(exp)-5B6E84?style=flat-square&labelColor=171C25&logo=nvidia&logoColor=EDE7DA" alt="NVIDIA CUDA sm_70 and experimental sm_61">
   <img src="https://img.shields.io/badge/AMD_ROCm_HIP-gfx1030_RDNA2-D95B32?style=flat-square&labelColor=171C25&logo=amd&logoColor=EDE7DA" alt="AMD ROCm HIP gfx1030">
-  <img src="https://img.shields.io/badge/Models-Qwen4_%7C_Flash--Next_%7C_Qwen3.8--27B_%7C_Gemma_4-283140?style=flat-square&labelColor=171C25" alt="Supported Models">
+  <img src="https://img.shields.io/badge/Models-Qwen4_%7C_Gemma_4_%7C_Qwen3.5--3.8_%7C_Inkling--2_%7C_GLM--4_%7C_Ling--3.2-283140?style=flat-square&labelColor=171C25" alt="Supported Models">
   <img src="https://img.shields.io/badge/Parity-100%25_Greedy_Exact-283140?style=flat-square&labelColor=171C25" alt="100% Greedy Parity">
+  <a href="https://github.com/danexpo/chinook/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/danexpo/chinook/ci.yml?branch=main&style=flat-square&label=CI&labelColor=171C25" alt="CI Status"></a>
+  <a href="https://github.com/danexpo/chinook/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Release-v0.2.0-283140?style=flat-square&labelColor=171C25" alt="Release v0.2.0"></a>
   <img src="https://img.shields.io/badge/License-MIT-283140?style=flat-square&labelColor=171C25" alt="MIT License">
 </p>
 
 <p align="center">
-  <strong>Run Qwen4-35B-A3B (200–380 t/s), Gemma 4 26B-A4B (164–322 t/s), and Qwen3.8-27B (85–145 t/s) on used workhorse GPUs.</strong><br>
-  A drop-in <code>llama-server</code> replacement for standard GGUF models supporting zero-flag auto-configuration, single-GPU (<code>--fnfl-single-card</code>), dual-GPU tensor/expert parallelism, and multi-node split stages — pushing <strong>2.1–5.6× stock <code>llama.cpp</code></strong> on <strong>NVIDIA Tesla V100</strong> and <strong>AMD RX 6900 XT</strong> (plus experimental <strong>Tesla P40 <code>sm_61</code></strong> 30-SM / 48 KiB support across <code>qwen4exp</code>, <code>qwen35</code>, and <code>gemma4</code>) with <strong>100% lossless greedy parity</strong>.
+  <strong>Run Qwen4-35B-A3B (200–380 t/s), Gemma 4 26B-A4B (164–322 t/s), Qwen3.8-27B (85–145 t/s), Qwen3.6-35B-A3B (105 t/s), and Inkling-2-Mini + DSpark (70–99 t/s) on used workhorse GPUs.</strong><br>
+  A drop-in <code>llama-server</code> replacement for standard GGUF models supporting zero-flag auto-configuration, single-GPU (<code>--fnfl-single-card</code>), dual-GPU tensor/expert parallelism, and multi-node split stages — pushing <strong>2.1–5.6× stock <code>llama.cpp</code></strong> on <strong>NVIDIA Tesla V100</strong> and <strong>AMD RX 6900 XT</strong> (plus <strong>experimental Tesla P40 <code>sm_61</code></strong> 30-SM / 48 KiB support) with <strong>100% lossless greedy parity</strong>.
 </p>
 
 <p align="center">
@@ -30,7 +32,7 @@
 
 Older workhorse GPUs like used **Tesla V100 32GB** and **Radeon RX 6900 XT 16GB** cards still pack serious memory bandwidth, but stock inference engines leave most of it on the table on modern sparse MoE + hybrid-attention models. Chinook replaces the hot path end to end:
 
-- **Drop-in `llama-server` replacement:** Speaks the same OpenAI and Anthropic APIs with Jinja tool calling and multi-slot serving, auto-dispatching **Qwen4-35B-A3B**, **Gemma 4 26B-A4B (+ `-md` MTP)**, **Qwen3.8-27B / Qwen3.5**, and **Qwen3.8-Flash-Next Coder** straight from standard GGUF files with zero model conversion.
+- **Drop-in `llama-server` replacement:** Speaks the same OpenAI and Anthropic APIs with Jinja tool calling and multi-slot serving, auto-dispatching **Qwen4-35B-A3B** (`UD-Q4_K_XL` / `UD-Q6_K_XL` / `UD-Q8_K_XL` / `ggml-org` `Q4_K_M`–`Q6_K`, plus experimental `GSQ-RCO`), **Gemma 4 26B-A4B (+ `-md` MTP)**, **Qwen3.8-27B / Qwen3.5 (2B/9B/27B)**, **Qwen3.5/3.6-MoE (35B-A3B & 122B-A10B)**, **Thinking Machines Inkling-2-Mini & Inkling-2-Small (594B, + DSpark & native NVFP4)**, **GLM-4.5/4.6/4.7 MoE**, **Ling-3.2-Air (`bailingmoe3`)**, and **Qwen3.8-Flash-Next Coder** straight from standard GGUF files with zero model conversion.
 - **2.1–5.6× lossless speedups on older workhorse silicon:** Hand-tuned CUDA and ROCm HIP kernels paired with built-in speculative decoding (bundled MTP, 6-gram lookup, and native Q8 **DFlash2** block drafting) scale from single-card (`--fnfl-single-card`) to dual-GPU parallelism — hitting **286–380 t/s** on Qwen4-35B-A3B (**6,316 t/s** prefill), **164–277 t/s** on Gemma 4 26B-A4B, and **110–145 t/s** on dense Qwen3.8-27B on 2× Tesla V100, plus **200–322 t/s** on Gemma 4 26B-A4B, **204–238 t/s** on Qwen4-35B-A3B, and **85–110 t/s** on dense Qwen3.8-27B on 2× RX 6900 XT.
 - **Built for real multi-user & coding-agent workloads:** Simultaneous multi-slot serving with live 2 MiB VMM KV reclaim, instant host-RAM prompt restore (**11.9 ms** on 2.2K Qwen3.8-27B turns, **~123 ms** on evicted 12K Qwen4 conversations with 0 ms/turn steady-state tax), shared-prefix checkpoints & in-flight prefill coalescing, `/proc/meminfo` host-RAM admission, structured `context_over_budget` errors, and 0 GiB VRAM host-CPU vision (`mmproj-BF16.gguf`).
 - **One unified codebase across NVIDIA and AMD:** Over **97% shared** across NVIDIA Volta (`sm_70`), AMD RDNA2 (`gfx1030`), and NVIDIA Pascal (`sm_61` via auto-enabled `-DFNFL_PASCAL=ON`: 30 SMs, ≤48 KiB shared memory, native GP102 `dp4a`, FP32 MMA emulation) — **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, and **Qwen3.8-27B** are all verified live on both 2× Tesla V100 (CUDA) and 2× RX 6900 XT (ROCm HIP) — and pairs naturally with [Tarmac](https://github.com/danexpo/tarmac) when pooling mixed NVIDIA, AMD, and Intel Arc machines behind one local endpoint.
@@ -101,6 +103,13 @@ Dynamic-GGUF dense-hybrid engine (64L `D=5120`, `FFN=17408`, 48 GDN + 16 Full At
 | **Needle-in-Haystack (2K / 13K / 24K)** | 19.8 t/s *(13K)* | **47.0 / 32.6 / 24.2 t/s** *(`199 / 125 / 91 t/s` pp)* | — | **1.65×** *(13K)* | **100% recall** (all 3 depths) |
 | **`Qwen3.5-9B` (`Q4_K_M`, 1× 6900 XT)** | — | **66.8 t/s** *(`--fnfl-single-card 0`, no MTP)* | — | — | Verified dynamic TP=1 |
 
+#### Inkling-2-Mini (+ DSpark) & Qwen3.6-35B-A3B on 2× RX 6900 XT (auto-dispatched)
+
+| Model (2× RX 6900 XT, ROCm HIP) | No Draft | **With Auto DSpark (`d=3`)** | Speedup | Verification |
+|---|---:|---:|---:|---|
+| **`Inkling-2-Mini` (`GSQ-RCO-IQ3_S`)** | `52.0 t/s` | **`74.9 t/s`** *(`2.74 tok/step`, `fwd 1.57 ms`)* | **1.44×** | **100% exact** *(with `dspark-Caveling-2-Mini-Q8_0`)* |
+| **`Qwen3.6-35B-A3B` (`UD-IQ3_XXS`)** | **`104.7 t/s`** | — *(supports bundled MTP & `--fnfl-dflash2`)* | — | Verified TP=2 |
+
 ### NVIDIA Volta — 2× Tesla V100 32GB PCIe (`UD-Q8_K_XL`, `-DFNFL_HIP=OFF`)
 
 Measured on 2× V100 32GB PCIe (`sm_70`, CUDA 12.9, `-np 4 -c 1048576`, pooled Q8 KV, sparse draft, `SPEC_D=2`, `--fnfl-adaptive-d 1`, `--fnfl-lookup 6`, `--fnfl-pc-evict-only --fnfl-pc-min-tokens 1024 --cache-ram 8192`):
@@ -143,6 +152,17 @@ Measured on 2× Tesla V100 32GB PCIe (`sm_70`, CUDA 12.9, `Swift-1.5-Qwen3.8-27B
 | **C++20 LRU Cache (384t, greedy)** | 33.3 t/s | **53.3 t/s** *(1.60× 2× stock!)* | **102.8 t/s** | **110.2 t/s** | **3.31×** | **100% exact** |
 | **Needle-in-Haystack (2K / 13K / 24K)** | 29.6 t/s *(13K)* | — | **73.5 / 46.1 / 33.6 t/s** *(`607 / 266 / 169 t/s` pp)* | — | **1.56×** *(13K)* | **100% recall** (all 3 depths) |
 
+#### Inkling-2-Mini (Q8_0 & Native NVFP4 + DSpark) & Inkling-2-Small (594B) on 2× Tesla V100
+
+Measured on 2× Tesla V100 32GB PCIe (`sm_70`, CUDA 12.9, auto-discovered sibling `dspark-Inkling-2-Mini-Q8_0.gguf`, 4-lanes/block coalesced `Q8_0` & `NVFP4`, zero-LDS direct `float4` GEMV/MoE):
+
+| Model (2× Tesla V100, CUDA) | No Draft | **With Auto DSpark / MTP (`d=4`)** | Speedup | Verification |
+|---|---:|---:|---:|---|
+| **`Inkling-2-Mini-Q8_0`** | `63.2 t/s` *(`15.8 ms/step`)* | **`99.1 t/s`** *(fact, `3.96 tok/step`)* / **`64.6 t/s`** *(code)* | **1.57×** | **100% exact** |
+| **`Inkling-2-Mini-UD-Q8_K_XL` (Native NVFP4 + `.scale`)** | `50.3 t/s` *(`19.9 ms/step`)* | **`70.6 t/s`** *(fact, `3.80 tok/step`)* | **1.40×** | **100% exact** |
+| **`Inkling-2-Small-IQ2_XXS-mix` (594B, 139.7 GiB)** | `4.4 t/s` *(mapped PCIe + graphs)* | `4.4 t/s` *(`3.32 tok/step`, `58.7%` acc, `MTP-BF16`)* | Exact parity | **100% exact** *(5L folded head)* |
+| **`Qwen4-35B-A3B-UD-Q6_K_XL`** | — | **`266.6 t/s`** *(bundled MTP + lookup)* | — | Verified TP=2 |
+
 ---
 
 ## Architecture
@@ -170,9 +190,12 @@ flowchart LR
   - 80-CU decode grid widening across dense, MoE experts, QSA, and output head (`#ifdef FNFL_HIP`, keeping 3-lane joint grids at 72).
   - Single-instruction `global_load_dwordx4/x2 glc slc dlc + s_waitcnt vmcnt(0)` polling and `global_store_dwordx2 glc slc dlc` writes in `fn/xchg/xchg.cuh`, cutting two-card P2P round latency from `42 µs` to `34 µs`.
 
-### Additional Auto-Dispatched Model Engines (`fn/gemma4/`, `fn/qwen35/`)
+### Additional Auto-Dispatched Model Engines
 - **Gemma 4 MoE + MTP Assistant (`fn/gemma4/`):** Automatically handles `general.architecture == "gemma4"` from the same `llama-server` binary on 1 or 2 GPUs (CUDA + ROCm HIP). Combines expert-parallel (`EP=2`) top-8 MoE (`IQ3_S`/`IQ4_XS`/`IQ4_NL`/`Q8_0`) with tensor-parallel shared MLP and fused `2·D` P2P AllReduce, ring-buffered SWA-1024 KV (<80 MiB/card at 32K ctx), proportional global RoPE, logit softcapping, and single-graph chained `-md` `gemma4-assistant` MTP drafting (`0.00 ms` host overhead).
-- **Qwen3.8-27B / Qwen3.5 Dense-Hybrid (`fn/qwen35/`):** Automatically handles `general.architecture == "qwen35"` dynamically across quant formats (`Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `BF16`, `F32`) on 1 or 2 GPUs. Features 16-lane/superblock `uint2` coalesced decode GEMV + fused SwiGLU (475.8 GB/s single-card microbench, 93% of RX 6900 XT peak), modulo-striped lossless TP=2 GDN sharding with exact speculative state rollback, bundled `blk.64` MTP drafting with `--fnfl-draft-subset`, and `--fnfl-lookup`.
+- **Qwen3.8-27B / Qwen3.5 Dense-Hybrid (`fn/qwen35/`):** Automatically handles `general.architecture == "qwen35"` across the full 2B / 9B / 27B lineup and quant formats (`Q2_0`–`Q8_0`, `Q4_K`/`Q5_K`/`Q6_K`/`Q6_K_L`, `IQ4_NL`/`IQ4_XS`, `BF16`, `F32`) on 1 or 2 GPUs, with tied-head support, 16-lane/superblock `uint2` coalesced GEMV + fused SwiGLU, modulo-striped lossless TP=2 GDN sharding, bundled `blk.64` MTP, native DFlash2, and `--fnfl-lookup`.
+- **Qwen3.5 / 3.6 MoE (`fn/qwen35moe/`):** Dedicated TP1/TP2 engine for `Qwen3.5/3.6-35B-A3B` and `122B-A10B` with bundled MTP and external DFlash2 (`--fnfl-dflash2`, automatically skipping unused MTP VRAM upload).
+- **Thinking Machines Inkling-2 (`fn/inkling2/`, `inkling2` & `inkling2_loop`):** Dedicated TP1/TP2 engine for **Inkling-2-Mini** (looped 24L → 48 visits) and **Inkling-2-Small** (594B with pinned host-RAM expert overflow and legacy PR #32187 `shortconv_*` unfolding). Features standalone **DSpark** speculative decoding (`fn/inkling2/inkling2_dspark.*`, supporting both `dflash` `dspark-*-Q8_0.gguf` and `inkling2-mtp` `*-MTP-BF16.gguf` folded heads with sibling auto-discovery), native **`NVFP4`** + per-expert `.scale` kernels, zero-LDS direct `float4` GEMV/MoE across `B=1..8`, 4-lanes/block coalesced `Q8_0`/`NVFP4`, and opt-in multi-threaded AVX2/F16C CPU host-expert GEMV (`FNFL_INK_CPU_EXPERTS=1`; defaults to `0` for GPU-mapped PCIe + CUDA graphs).
+- **GLM-4 MoE (`fn/glm4moe/`) & Bailing MoE 3 (`fn/bailingmoe3/`):** Dedicated TP1/TP2 engines for `GLM-4.5 / 4.5-Air / 4.6 / 4.7` and `Ling-3.2-Air` (KDA + absorbed MLA + grouped sigmoid MoE).
 
 ### Qwen4-35B-A3B Core, Speculation & Multi-Slot Features
 - **Full 40-layer Qwen4 architecture:** `n_layer=40`, `D=2048`, `route_used=8`, `n_qsa=10`, `n_gdn=30`, PLE/engram, and MTP layer 40 (`UD-Q8_K_XL` and `UD-Q4_K_XL`).
@@ -242,6 +265,13 @@ HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0 \
   -m /path/to/Qwen3.8-27B-Q5_K_M.gguf \
   --fnfl-dflash2 /path/to/qwen38-27b-dflash2 \
   --fnfl-pc -np 1 -c 32768 --host 127.0.0.1 --port 8080
+
+# Launch Inkling-2-Mini with DSpark (auto-discovers sibling dspark-*.gguf, or pass -md explicitly)
+HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0 \
+  ./build-chinook-hip/bin/llama-server \
+  -m /path/to/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf \
+  -md /path/to/dspark-Inkling-2-Mini-Q8_0.gguf \
+  -np 1 -c 8192 --host 127.0.0.1 --port 8080
 ```
 
 Useful overrides for `chinook-hip-run.sh`:
@@ -283,6 +313,11 @@ MODEL_DIR=/path/to/qwen4-35b-a3b-q8 ./fnfl-qwen4-run.sh
 ./build-fnfl-dev/bin/llama-server \
   -m /path/to/Qwen3.8-27B-Q5_K_M.gguf \
   -np 1 -c 32768 --fnfl-spec-d 4 --host 127.0.0.1 --port 8080
+
+# Launch Inkling-2-Mini (Q8_0 or NVFP4 UD-Q8_K_XL; auto-discovers sibling dspark-Inkling-2-Mini-Q8_0.gguf)
+./build-fnfl-dev/bin/llama-server \
+  -m /path/to/Inkling-2-Mini-Q8_0.gguf \
+  -np 1 -c 8192 --host 127.0.0.1 --port 8080
 ```
 
 ---
@@ -319,12 +354,13 @@ Chinook builds directly on the FNFL ecosystem and wider open-source inference co
 - **[`keberhart/fnfl-v100-draft-substitution`](https://github.com/keberhart/fnfl-v100-draft-substitution)** — Authored the host-RAM prompt state cache (`--fnfl-pc`), OpenAI/Prometheus draft telemetry, and per-slot AIMD adaptive draft depth controller.
 - **[`danexpo/fnfl-v100-qwen4`](https://github.com/danexpo/fnfl-v100-qwen4)** — Original Qwen4-35B-A3B V100 port, DFlash2/Hybrid drafter, and initial RDNA2 HIP lineage.
 - **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)** — HTTP server (`llama-server`), OpenAI/Anthropic API layers, Jinja chat templating, tokenizer, and `ggml` foundation.
-- **Qwen Team** & **Unsloth** — For `Qwen/Qwen4-35B-A3B` and the `UD-Q8_K_XL` / `UD-Q4_K_XL` / `MTP` / `mmproj` releases.
+- **Qwen Team**, **Thinking Machines**, & **Unsloth** — For `Qwen4-35B-A3B`, `Inkling-2` / `DSpark`, and the `UD-Q8_K_XL` / `UD-Q4_K_XL` / `NVFP4` / `MTP` / `mmproj` releases.
 
 ---
 
 ## Documentation
-Detailed engine architecture, kernel design, and server docs live under [`docs/fnfl/`](docs/fnfl/).
+- Release history and experimental status notes: [`CHANGELOG.md`](CHANGELOG.md)
+- Detailed engine architecture, kernel design, and server docs: [`docs/fnfl/`](docs/fnfl/)
 
 <p align="center">
   <img src="media/chinook-mark.svg" alt="Chinook Emblem" width="76">
