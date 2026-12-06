@@ -42,7 +42,7 @@ Older workhorse GPUs like used **Tesla V100 32GB** and **Radeon RX 6900 XT 16GB*
 ## Performance
 
 <p align="center">
-  <img src="media/chinook-benchmarks.png" alt="Chinook Dual-Architecture Performance vs Stock llama.cpp on 2x NVIDIA Tesla V100 32GB (CUDA) and 2x AMD RX 6900 XT 16GB (HIP)" width="100%">
+  <img src="media/chinook-v020-infographic.png" alt="Chinook v0.2.0 Full-Lineup Speculative LLM Performance on 2x NVIDIA Tesla V100 32GB (CUDA) and 2x AMD RX 6900 XT 16GB (HIP)" width="100%">
 </p>
 
 ### AMD RDNA2 — 2× Radeon RX 6900 XT 16GB (`UD-Q4_K_XL`, `-DFNFL_HIP=ON`)
