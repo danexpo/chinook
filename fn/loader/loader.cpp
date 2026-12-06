@@ -155,6 +155,18 @@ int64_t convert_run(model::src_conv c, const uint8_t * src, int64_t len, uint8_t
             }
             return nb * 34;
         }
+        case model::src_conv::bf16_f32: {  // exact widening (ggml-org GGUFs store the PLE conv taps BF16)
+            if (len % 2 != 0) {
+                return -1;
+            }
+            for (int64_t i = 0; i < len / 2; ++i) {
+                uint16_t b16;
+                std::memcpy(&b16, src + 2 * i, 2);
+                const uint32_t u = uint32_t(b16) << 16;
+                std::memcpy(dst + 4 * i, &u, 4);
+            }
+            return len * 2;
+        }
         case model::src_conv::q8_bf16: {
             if (len % 34 != 0) {
                 return -1;
@@ -315,6 +327,12 @@ bool hc_row_bf16(const slice_info & s, int64_t j, int32_t c, int64_t n, uint8_t 
     return convert_run(s.conv, s.at(0, j, c), src_len, dst) == n * 2;
 }
 
+// the file bytes of n values converted into an HC layout's Q8_0 planes (q5_k_q8_0: Q5_K super-blocks; bf16_q8_0:
+// BF16 values; -1 for a conversion the HC Q8_0 fill does not take)
+int64_t hc_q8_src_len(model::src_conv c, int64_t n) {
+    return c == model::src_conv::q5_k_q8_0 ? (n / 256) * 176 : c == model::src_conv::bf16_q8_0 ? n * 2 : -1;
+}
+
 // one row of n Q8_0 blocks (GGUF bytes at src) to the planar codes at q and scales at d
 void q8_split(const uint8_t * src, int64_t n, uint8_t * q, uint8_t * d) {
     for (int64_t b = 0; b < n; ++b) {
@@ -428,9 +446,9 @@ bool fill_unit(const model::model & m, int32_t card, const unit & u, uint8_t * h
                             }
                             const int64_t row = c * R + row0 + j;
                             if (q8) {
-                                if (s.conv == model::src_conv::q5_k_q8_0) {
+                                if (s.conv != model::src_conv::none) {  // q5_k_q8_0, bf16_q8_0
                                     uint8_t tmp[hc_feat / q8_block * q8_block_bytes];
-                                    if (convert_run(s.conv, s.at(0, j, c), (hc_feat / 256) * 176, tmp) !=
+                                    if (convert_run(s.conv, s.at(0, j, c), hc_q8_src_len(s.conv, hc_feat), tmp) !=
                                         static_cast<int64_t>(sizeof(tmp))) {
                                         return false;
                                     }
@@ -457,9 +475,9 @@ bool fill_unit(const model::model & m, int32_t card, const unit & u, uint8_t * h
                     const int64_t row = f * hc_streams + c;
                     const uint8_t * src = s.base + (s.rows[c].first + f) * s.row_bytes;
                     if (q8) {
-                        if (s.conv == model::src_conv::q5_k_q8_0) {
+                        if (s.conv != model::src_conv::none) {  // q5_k_q8_0, bf16_q8_0
                             uint8_t tmp[hc_low / q8_block * q8_block_bytes];
-                            if (convert_run(s.conv, src, (hc_low / 256) * 176, tmp) !=
+                            if (convert_run(s.conv, src, hc_q8_src_len(s.conv, hc_low), tmp) !=
                                 static_cast<int64_t>(sizeof(tmp))) {
                                 return false;
                             }
@@ -833,6 +851,13 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                          : q4k ? model::src_conv::q4_k_q8_0
                          : q6k ? model::src_conv::q6_k_q8_0
                                : model::src_conv::iq4_xs_q8_0;
+            } else if (bf16 && std::strcmp(tp.format, "F16") == 0 && ends_with(".ple_conv1d.weight")) {
+                // ggml-org GGUFs store the PLE conv taps BF16: held F32 (exact), the TTTS2 F32-taps path reads them;
+                // left BF16 they were read as F16 bits (the kernels take F16 or F32 only)
+                res = "F32", rblk = 1, rbb = 4, src.conv = model::src_conv::bf16_f32;
+            } else if (std::strcmp(tp.format, "F16") == 0 && !f32) {
+                // the readers of an F16-placed tensor take F16 bits or (ple_conv32_of) F32 only: refuse, not misread
+                return refuse("an F16-placed tensor is read as F16 or F32");
             } else if (q8 && placed_bf16 && (ends_with(".ssm_alpha.weight") || ends_with(".ssm_beta.weight"))) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
             }  // TTTS3: Q8_0 placed BF16 (PLE key and value) stays Q8_0 as stored
@@ -843,6 +868,9 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
             } else if (q5k && placed_q8) {
                 res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::q5_k_q8_0;
+            } else if (bf16 && placed_q8 && is_draft) {
+                // ggml-org MTP GGUFs keep the draft's HC modules BF16; the draft binds only hc.h's Q8_0 layout
+                res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
             } else if (!q8 && !bf16) {
                 return refuse("an HC layout holds Q8_0 or BF16");
             }
@@ -855,6 +883,8 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
             } else if (q5k && placed_q8) {
                 // Qwen4 UD-Q4_K_XL stores blk.40.hc_*_inject as Q5_K (placed Q8_0); converted in layout::hc_down (q8 path).
                 res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::q5_k_q8_0;
+            } else if (bf16 && placed_q8 && is_draft) {
+                res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;  // as the down (above)
             } else if (!q8 && !bf16) {
                 return refuse("an HC inject is BF16, Q8_0 or F32 (as BF16)");
             }
