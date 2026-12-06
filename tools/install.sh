@@ -234,7 +234,8 @@ fi
 # ---------------------------------------------------------------------------------------------------------------
 step "Step 2/6: The prefixed CPU ggml helper (CPU vision)"
 
-ggml_ok() { [[ -f "$1/lib/libggml.a" && -f "$1/lib/libggml-cpu.a" && -f "$1/lib/libggml-base.a" ]]; }
+# the libraries and the headers (an interrupted build-ggml-cpu.sh can leave the archives without include/)
+ggml_ok() { [[ -f "$1/lib/libggml.a" && -f "$1/lib/libggml-cpu.a" && -f "$1/lib/libggml-base.a" && -f "$1/include/fnflggml/ggml.h" ]]; }
 GGML_DIR=""
 for cand in "${FNFL_GGML_DIR:-}" "$ROOT/build-fnflggml" "$BUILD_DIR/fnflggml"; do
     if [[ -n "$cand" ]] && ggml_ok "$cand"; then

@@ -55,7 +55,8 @@ done
 
 left=$(nm --defined-only "$OUT/lib"/*.a | awk '$3 ~ /^(ggml|gguf)_/' | wc -l)
 test "$left" = 0 || { echo "ERROR: $left unprefixed ggml/gguf definitions survived"; exit 1; }
-stray=$(nm -u "$OUT/lib"/*.a | awk '/^[ \t]*U /{print $NF}' | sort -u | grep -Fxf "$WORK/internal.names" | wc -l)
+# grep exits 1 on no match (the success case); under pipefail that would end the script here
+stray=$(nm -u "$OUT/lib"/*.a | awk '/^[ \t]*U /{print $NF}' | sort -u | { grep -Fxf "$WORK/internal.names" || true; } | wc -l)
 test "$stray" = 0 || { echo "ERROR: $stray unprefixed cross-archive references survived"; exit 1; }
 
 cp "$WORK/src/include/"*.h "$OUT/include/fnflggml/"

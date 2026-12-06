@@ -8,11 +8,14 @@
 #
 # Two digests, because the tar we build from is a packaging artifact and a stranger will make their own:
 #   tree digest  sha256 over "find . -type f | sort | xargs -d'\n' sha256sum | sha256sum" of the
-#                extracted subtree (1673 files). This is what tools/get-ggml.sh verifies, so it does
+#                extracted subtree (1672 files). This is what tools/get-ggml.sh verifies, so it does
 #                not care how the archive was made or what gzip did.
 #   tar md5      the exact file used for fnfl:0.5.0-steamer.7 through .9 on our box.
-tree_digest_sha256 2b5db998e58d41ed1f1568959df23dc3c35a57158301a1f1a0ccc087fc522210
-tree_files           1673
+#                That hand-packed tar held one file more than upstream's ggml/ (1673), so its tree digest
+#                (2b5db998...) could never be reproduced by tools/get-ggml.sh from github; the digest above is
+#                git archive of ggml-org/llama.cpp@0f72a86:ggml (1672 files). build-ggml-cpu.sh writes ggml.pc.in.
+tree_digest_sha256 3db7c965909d71dfa41b7eb3c3899ca0ff5b13c1fc22b36861c7d37d2bda4645
+tree_files           1672
 tar_name           ggml-0f72a86.tgz
 tar_bytes          4248662
 tar_md5            4ea9f72acf765c256ca193c4d729d61a
