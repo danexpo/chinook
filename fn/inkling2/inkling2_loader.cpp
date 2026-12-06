@@ -483,6 +483,106 @@ template <class T> bool dalloc(card_ctx & c, T *& p, size_t n, const char * what
     return true;
 }
 
+// a host-placed expert tensor: its layer, its weights and the mapped (device-visible) address of its first expert
+struct host_place {
+    int32_t   layer = 0;
+    exp_mat * m     = nullptr;
+    uint8_t * base  = nullptr;
+};
+
+// the card's LRU expert cache over its host-placed tensors (exp_cache in inkling2_types.h): a slot holds one (layer,
+// expert)'s host tensors, each at a 256-byte aligned offset (at least the alignment the experts have in their own
+// blocks). Too little memory for one slot, or a failed allocation: the cache stays off (the exact mapped path)
+bool build_exp_cache(card_ctx & cc, int32_t n_layer, size_t cache_bytes, const std::vector<host_place> & hp,
+                     std::string & err) {
+    exp_cache & xc = cc.xcache;
+    xc             = exp_cache{};
+    xc.layers.assign(static_cast<size_t>(n_layer), exp_cache_layer{});
+    const int32_t n = cc.exp_n;
+    int64_t       slot_bytes = 0;
+    size_t        n_tabs     = 0;
+    for (int32_t il = 0; il < n_layer; ++il) {
+        exp_cache_layer & xl  = xc.layers[static_cast<size_t>(il)];
+        int64_t           off = 0;
+        for (const host_place & h : hp) {
+            if (h.layer != il) {
+                continue;
+            }
+            exp_cache_tensor t;
+            t.dtab     = const_cast<uint64_t *>(h.m->ptr);
+            t.host     = h.m->host;
+            t.ebytes   = h.m->ebytes;
+            t.slot_off = off;
+            t.mapped.resize(static_cast<size_t>(n));
+            for (int32_t e = 0; e < n; ++e) {
+                t.mapped[static_cast<size_t>(e)] =
+                    reinterpret_cast<uint64_t>(h.base + static_cast<size_t>(h.m->ebytes) * static_cast<size_t>(e));
+            }
+            off += (h.m->ebytes + 255) / 256 * 256;
+            xl.t.push_back(std::move(t));
+            ++n_tabs;
+        }
+        if (!xl.t.empty()) {
+            xl.slot_of.assign(static_cast<size_t>(n), -1);
+        }
+        slot_bytes = std::max(slot_bytes, off);
+    }
+    if (slot_bytes <= 0 || n <= 0) {
+        xc = exp_cache{};
+        return true;
+    }
+    const int64_t n_slots = static_cast<int64_t>(cache_bytes) / slot_bytes;
+    if (n_slots < 1) {
+        std::fprintf(stderr, "FNFL inkling2: card %d expert cache off: %.1f MiB is less than one slot (%.1f MiB)\n",
+                     cc.card_idx, static_cast<double>(cache_bytes) / k_mib, static_cast<double>(slot_bytes) / k_mib);
+        xc = exp_cache{};
+        return true;
+    }
+    void * slots = nullptr;
+    if (cudaMalloc(&slots, static_cast<size_t>(n_slots) * static_cast<size_t>(slot_bytes)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "FNFL inkling2: card %d expert cache off: the slots do not fit (%.1f MiB)\n", cc.card_idx,
+                     static_cast<double>(n_slots * slot_bytes) / k_mib);
+        xc = exp_cache{};
+        return true;
+    }
+    cc.dev_allocs.push_back(slots);
+    void *       h      = nullptr;
+    const size_t tab_n  = n_tabs * static_cast<size_t>(n);
+    const size_t h_size = tab_n * sizeof(uint64_t) + static_cast<size_t>(k_max_b) * k_top_k_max * sizeof(int32_t);
+    if (!cuda_ok(cudaHostAlloc(&h, h_size, cudaHostAllocPortable), "pinned expert cache tables", err)) {
+        return false;
+    }
+    cc.host_allocs.push_back(h);
+    auto * tabs = static_cast<uint64_t *>(h);
+    xc.h_sel    = reinterpret_cast<int32_t *>(tabs + tab_n);
+    size_t ti   = 0;
+    for (exp_cache_layer & xl : xc.layers) {
+        for (exp_cache_tensor & t : xl.t) {
+            t.htab = tabs + ti * static_cast<size_t>(n);
+            std::copy(t.mapped.begin(), t.mapped.end(), t.htab);
+            ++ti;
+        }
+    }
+    xc.n_slots    = static_cast<int32_t>(n_slots);
+    xc.slot_bytes = slot_bytes;
+    xc.slots      = static_cast<uint8_t *>(slots);
+    const size_t ns = static_cast<size_t>(n_slots);
+    xc.prev.resize(ns);
+    xc.next.resize(ns);
+    xc.key_layer.assign(ns, -1);
+    xc.key_e.assign(ns, -1);
+    xc.stamp.assign(ns, 0);
+    for (int32_t s = 0; s < xc.n_slots; ++s) {
+        xc.prev[static_cast<size_t>(s)] = s - 1;
+        xc.next[static_cast<size_t>(s)] = s + 1 < xc.n_slots ? s + 1 : -1;
+    }
+    xc.head = 0;
+    xc.tail = xc.n_slots - 1;
+    xc.seen.assign(static_cast<size_t>(n), 0);
+    return true;
+}
+
 } // namespace
 
 void free_card(card_ctx & c) {
@@ -500,6 +600,10 @@ void free_card(card_ctx & c) {
         cublasDestroy(static_cast<cublasHandle_t>(c.blas));
         c.blas = nullptr;
     }
+    if (c.ev_done != nullptr) {
+        (void) cudaEventDestroy(static_cast<cudaEvent_t>(c.ev_done));
+        c.ev_done = nullptr;
+    }
     if (c.stream != nullptr) {
         (void) cudaStreamDestroy(static_cast<cudaStream_t>(c.stream));
         c.stream = nullptr;
@@ -512,6 +616,7 @@ void free_card(card_ctx & c) {
         (void) cudaFreeHost(p);
     }
     c.host_allocs.clear();
+    c.xcache = exp_cache{};
     c.k_cache.clear();
     c.v_cache.clear();
     c.layers.clear();
@@ -986,10 +1091,25 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
         return false;
     }
     lr.n_ctx = n_ctx;
-    const size_t exp_budget = opt.experts_host ? 0 : min_free - static_cast<size_t>(n_ctx) * full_tok;
+    const size_t avail      = min_free - static_cast<size_t>(n_ctx) * full_tok;
+    size_t       exp_budget = opt.experts_host ? 0 : avail;
     // the CPU host-expert path: on, off, or auto (on when some card's experts overflow its budget); it places each
     // layer's experts whole (all on the card or all in host memory), the mapped path tensor by tensor
     const bool cpu_exp = opt.cpu_experts > 0 || (opt.cpu_experts < 0 && exp_max > exp_budget);
+    // the LRU device cache of host experts (mapped path only): only when the experts overflow the cards (the all-host
+    // test mode: an explicit size only), so a model that fits is never affected. Auto: k_exp_cache_auto_mib, at most half the expert
+    // budget; an explicit size: at most the whole budget. The rest of the budget keeps its static layer placement.
+    size_t cache_bytes = 0;
+    if (!cpu_exp && opt.exp_cache_mib != 0 && exp_max > exp_budget) {
+        const bool   autosz = opt.exp_cache_mib < 0;
+        const size_t want   = static_cast<size_t>(autosz ? k_exp_cache_auto_mib : opt.exp_cache_mib) * k_mib;
+        if (opt.experts_host) {
+            cache_bytes = autosz ? 0 : std::min(want, avail); // the all-host test mode: only an explicit size
+        } else {
+            cache_bytes = std::min(want, autosz ? exp_budget / 2 : exp_budget);
+            exp_budget -= cache_bytes;
+        }
+    }
 
     // ---- allocate and upload each card ----
     for (int32_t c = 0; c < n_cards; ++c) {
@@ -999,7 +1119,9 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             return false;
         }
         if (!cuda_ok(cudaStreamCreateWithFlags(reinterpret_cast<cudaStream_t *>(&cc.stream), cudaStreamNonBlocking),
-                     "cudaStreamCreate", err)) {
+                     "cudaStreamCreate", err) ||
+            !cuda_ok(cudaEventCreateWithFlags(reinterpret_cast<cudaEvent_t *>(&cc.ev_done), cudaEventDisableTiming),
+                     "cudaEventCreate", err)) {
             return false;
         }
         if (cublasCreate(reinterpret_cast<cublasHandle_t *>(&cc.blas)) != CUBLAS_STATUS_SUCCESS ||
@@ -1036,6 +1158,7 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
         cc.cpu_experts = cpu_exp;
         size_t      used  = 0;
         const auto & plans = eplans[static_cast<size_t>(c)];
+        std::vector<host_place> hplaces; // the host-placed tensors (the expert cache's tables)
         auto place = [&](const exp_plan & ep, bool on_dev) {
             const size_t    bytes = static_cast<size_t>(ep.ebytes) * cc.exp_n;
             const uint8_t * src   = ep.t->base + static_cast<size_t>(ep.ebytes) * cc.exp_off;
@@ -1060,6 +1183,7 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                 }
                 base             = static_cast<uint8_t *>(dptr);
                 ep.dst->host     = static_cast<const uint8_t *>(h);
+                hplaces.push_back({ep.layer, ep.dst, base});
                 cc.host_expert_bytes += bytes;
                 cc.experts_host += 1;
             }
@@ -1101,6 +1225,9 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                 cc.layers_host += 1;
             }
             i = j;
+        }
+        if (cache_bytes > 0 && !hplaces.empty() && !build_exp_cache(cc, hp.n_layer, cache_bytes, hplaces, err)) {
+            return false;
         }
 
         // caches

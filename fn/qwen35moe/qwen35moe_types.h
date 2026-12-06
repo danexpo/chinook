@@ -303,11 +303,19 @@ constexpr int32_t k_prefill_chunk = 512; // prefill chunk size (rows)
 constexpr int32_t k_max_expert = 1024;
 constexpr int32_t k_max_top_k  = 16;
 constexpr int32_t k_moe_nb     = 8;
+// tile width cap of decode / verify passes (T <= k_max_verify): B = 5..8 rows over top_k of 256 experts give 1-2 tokens
+// an expert, so 8-wide tiles are mostly empty slots and cost 8-row register sets; 4-wide tiles (an expert may take 2)
+constexpr int32_t k_moe_nb_decode = 4;
 constexpr int32_t k_tile_ints  = 2 + 2 * k_moe_nb;
 
 // tokens a tile of a T-row pass holds (decode B: the smallest power of two >= B; prefill: k_moe_nb)
 inline int32_t moe_nb_for(int32_t T) {
     return T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : k_moe_nb;
+}
+// decode / verify passes: capped at k_moe_nb_decode (a token's sums do not depend on the tile width)
+inline int32_t moe_nb_decode(int32_t T) {
+    const int32_t nb = moe_nb_for(T);
+    return nb < k_moe_nb_decode ? nb : k_moe_nb_decode;
 }
 // an upper bound of the tiles of T rows (sum over experts of ceil(n_e / nb))
 inline int32_t moe_max_tiles(int32_t T, int32_t top_k, int32_t n_expert, int32_t nb) {
@@ -319,7 +327,7 @@ inline int32_t moe_max_tiles(int32_t T, int32_t top_k, int32_t n_expert, int32_t
 // P2P exchange state between 2 cards (zero-copy direct peer reads/writes, or both cards' buffers in mapped pinned
 // host memory when the GPUs cannot reach each other: the same kernels then exchange through host RAM)
 struct p2p_card {
-    float *    send_buf    = nullptr; // 2 ping-pong slots [2 * slot_stride]
+    float *    send_buf    = nullptr; // 4 slots [4 * slot_stride]: 0/1 multi-block all-reduce, 2/3 flag lane 0
     float *    peer_buf    = nullptr; // peer card's send_buf
     uint32_t * flag_loc    = nullptr; // local [ready_seq, done_seq] flags (uncached / coherent)
     uint32_t * flag_rem    = nullptr; // peer card's flags

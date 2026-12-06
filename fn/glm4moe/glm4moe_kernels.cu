@@ -267,6 +267,54 @@ template <qfmt F> __host__ __device__ constexpr int32_t blk_bytes() {
          : F == qfmt::iq2_xxs ? 66 : F == qfmt::f32 ? 4 : 2;
 }
 
+// quarter q (0..3) of 32-weight sub-block t (0..7) of an IQ grid superblock bp: weights 8q .. 8q + 7 as 2 int8 words
+// (iq_sub's words 2q, 2q + 1) and their scale. 4 lanes share a sub-block, so a warp's loads are adjacent bytes (the
+// coalesced decode GEMV / MoE layout)
+template <qfmt F>
+__device__ __forceinline__ void iq_quarter(const uint8_t * bp, int32_t t, int32_t q, const uint32_t * gtab,
+                                           int32_t & w0, int32_t & w1, float & sc) {
+    const float d = half_to_f32(ld_u16(bp));
+    if constexpr (F == qfmt::iq3_s) {
+        const uint32_t qs2 = ld_u16(bp + 2 + 8 * t + 2 * q); // qs bytes 2q, 2q + 1
+        const uint32_t qh  = static_cast<uint32_t>(bp[66 + t]) >> (2 * q);
+        const uint32_t sb  = bp[74 + 4 * t + q]; // sign byte (2q) / 2
+        const uint32_t nib = (bp[106 + (t >> 1)] >> (4 * (t & 1))) & 0xFu;
+        w0 = signed_grid(gtab[(qs2 & 0xffu) | ((qh & 1u) << 8)], sb);
+        w1 = signed_grid(gtab[(qs2 >> 8) | (((qh >> 1) & 1u) << 8)], sb >> 4);
+        sc = d * static_cast<float>(1 + 2 * static_cast<int32_t>(nib));
+    } else if constexpr (F == qfmt::iq3_xxs) {
+        const uint32_t qs2 = ld_u16(bp + 2 + 8 * t + 2 * q);
+        const uint32_t aux = ld_u32_2aligned(bp + 66 + 4 * t);
+        const uint32_t s   = ksigns((aux >> (7 * q)) & 127u);
+        w0 = signed_grid(gtab[qs2 & 0xffu], s);
+        w1 = signed_grid(gtab[qs2 >> 8], s >> 4);
+        sc = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+    } else if constexpr (F == qfmt::iq2_xxs) {
+        const uint32_t idx = bp[2 + 8 * t + q];
+        const uint32_t aux = ld_u32_2aligned(bp + 6 + 8 * t);
+        const uint32_t s   = ksigns((aux >> (7 * q)) & 127u);
+        w0 = signed_grid(gtab[2 * idx], s);
+        w1 = signed_grid(gtab[2 * idx + 1], s >> 4);
+        sc = d * (0.5f + static_cast<float>(aux >> 28)) * 0.25f;
+    } else if constexpr (F == qfmt::iq2_xs) {
+        const uint32_t v   = ld_u16(bp + 2 + 8 * t + 2 * q);
+        const uint32_t idx = v & 511u;
+        const uint32_t s   = ksigns(v >> 9);
+        const uint32_t s4  = q < 2 ? (bp[66 + t] & 0xFu) : (bp[66 + t] >> 4);
+        w0 = signed_grid(gtab[2 * idx], s);
+        w1 = signed_grid(gtab[2 * idx + 1], s >> 4);
+        sc = d * (0.5f + static_cast<float>(s4)) * 0.25f;
+    } else { // iq2_s
+        const uint32_t qh  = bp[66 + t];
+        const uint32_t idx = bp[2 + 4 * t + q] | ((qh << (8 - 2 * q)) & 0x300u);
+        const uint32_t s   = bp[34 + 4 * t + q];
+        const uint32_t s4  = q < 2 ? (bp[74 + t] & 0xFu) : (bp[74 + t] >> 4);
+        w0 = signed_grid(gtab[2 * idx], s);
+        w1 = signed_grid(gtab[2 * idx + 1], s >> 4);
+        sc = d * (0.5f + static_cast<float>(s4)) * 0.25f;
+    }
+}
+
 template <qfmt F> struct is_iq_grid {
     static constexpr bool value =
         F == qfmt::iq3_s || F == qfmt::iq3_xxs || F == qfmt::iq2_s || F == qfmt::iq2_xs || F == qfmt::iq2_xxs;
@@ -321,9 +369,11 @@ __device__ __forceinline__ void p2p_store_f4(float4 * p, float4 val) {
 #endif
 }
 
-// a poll of the peer's flag until it reaches target (a short sleep between reads: the flag may sit across PCIe)
+// a poll of the peer's flag until it reaches target (a short sleep between reads: the flag may sit across PCIe).
+// Wrap-safe: the 32-bit round counters wrap after 2^32 exchanges (weeks of serving); a plain `<` then passes on stale
+// flags. The first rounds' targets (seq - 2 = 0xFFFFFFFF, 0) pass against the zeroed flags.
 __device__ __forceinline__ void wait_flag(const uint32_t * f, uint32_t target) {
-    while (p2p_load_u32(f) < target) {
+    while (static_cast<int32_t>(p2p_load_u32(f) - target) < 0) {
         fnfl_nanosleep(32);
     }
 }
@@ -490,7 +540,7 @@ __device__ float decode_elem(const uint8_t * row, qfmt f, int32_t col, const uin
 template <qfmt F, int NB, int R>
 __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32_t n_valid, int32_t K,
                                          const float * const (&xf)[NB], const q8a_blk * const (&xq)[NB],
-                                         int32_t lane, const uint32_t * gtab, float (&acc)[R][NB]) {
+                                         int32_t nact, int32_t lane, const uint32_t * gtab, float (&acc)[R][NB]) {
     const int32_t nblk = K >> 5;
     if constexpr (F == qfmt::q4_k || F == qfmt::q5_k) {
         constexpr int32_t bb    = F == qfmt::q5_k ? 176 : 144;
@@ -506,6 +556,9 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
             float         xd0[NB], xd1[NB], xs0[NB], xs1[NB];
 #pragma unroll
             for (int b = 0; b < NB; ++b) {
+                if (b >= nact) {
+                    break;
+                }
                 const q8a_blk & x0 = xq[b][blk0];
                 const q8a_blk & x1 = xq[b][blk0 + 1];
                 xv0[b] = reinterpret_cast<const uint2 *>(x0.qs)[i2];
@@ -545,6 +598,9 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
                 }
 #pragma unroll
                 for (int b = 0; b < NB; ++b) {
+                    if (b >= nact) {
+                        break;
+                    }
                     const int32_t dp0 = __dp4a(w0a, static_cast<int32_t>(xv0[b].x),
                                                __dp4a(w0b, static_cast<int32_t>(xv0[b].y), 0));
                     const int32_t dp1 = __dp4a(w1a, static_cast<int32_t>(xv1[b].x),
@@ -574,6 +630,9 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
             float         xdA[NB], xdB[NB];
 #pragma unroll
             for (int b = 0; b < NB; ++b) {
+                if (b >= nact) {
+                    break;
+                }
                 xvA[b] = reinterpret_cast<const uint2 *>(xq[b][blkA].qs)[i2];
                 xvB[b] = reinterpret_cast<const uint2 *>(xq[b][blkB].qs)[i2];
                 xdA[b] = xq[b][blkA].d;
@@ -597,6 +656,9 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
                 const int32_t   wBb = q6_signed4(((u.y >> 4) & 0x0f0f0f0fu) | (((h.y >> shB) & 0x03030303u) << 4));
 #pragma unroll
                 for (int b = 0; b < NB; ++b) {
+                    if (b >= nact) {
+                        break;
+                    }
                     const int32_t dpA = __dp4a(wAa, static_cast<int32_t>(xvA[b].x),
                                                __dp4a(wAb, static_cast<int32_t>(xvA[b].y), 0));
                     const int32_t dpB = __dp4a(wBa, static_cast<int32_t>(xvB[b].x),
@@ -617,6 +679,9 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
             float         xd[NB];
 #pragma unroll
             for (int b = 0; b < NB; ++b) {
+                if (b >= nact) {
+                    break;
+                }
                 const uint2 * xw = reinterpret_cast<const uint2 *>(xq[b][blk].qs);
                 x0[b]            = xw[i2];
                 x1[b]            = xw[i2 + 2];
@@ -640,6 +705,9 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
                 const int32_t   w1b = static_cast<int32_t>(iq4_nibbles_hi(u.y));
 #pragma unroll
                 for (int b = 0; b < NB; ++b) {
+                    if (b >= nact) {
+                        break;
+                    }
                     int32_t dp = __dp4a(w0a, static_cast<int32_t>(x0[b].x), __dp4a(w0b, static_cast<int32_t>(x0[b].y), 0));
                     dp         = __dp4a(w1a, static_cast<int32_t>(x1[b].x), __dp4a(w1b, static_cast<int32_t>(x1[b].y), dp));
                     acc[rr][b] = fmaf(dl * xd[b], static_cast<float>(dp), acc[rr][b]);
@@ -647,42 +715,41 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
             }
         }
     } else if constexpr (is_iq_grid<F>::value) {
-        // 8 lanes a superblock, one lane a 32-weight sub-block (4 superblocks a warp step)
+        // 4 lanes a 32-weight sub-block (8 weights = 2 grid words and 8 B of the q8a block a lane), one 256-weight
+        // superblock a warp step: a step's weight bytes and x blocks are contiguous across the warp (the old
+        // lane-a-sub-block layout strided every load by the block size: 4-5x L1 sector amplification on Volta)
         constexpr int32_t bb  = blk_bytes<F>();
         const int32_t     nsb = nblk >> 3;
-        const int32_t     t   = lane & 7;
-        for (int32_t sb = lane >> 3; sb < nsb; sb += 4) {
+        const int32_t     t   = lane >> 2;
+        const int32_t     q   = lane & 3;
+        for (int32_t sb = 0; sb < nsb; ++sb) {
             const int32_t blk = sb * 8 + t;
-            uint4         xa[NB], xb[NB];
+            uint2         xv[NB];
             float         xd[NB];
 #pragma unroll
             for (int b = 0; b < NB; ++b) {
-                // sizeof(q8a_blk) == 40 and offsetof(qs) == 8: qs is 8-byte aligned (not 16 on CUDA)
-                const uint2 * xw = reinterpret_cast<const uint2 *>(xq[b][blk].qs);
-                xa[b]            = make_uint4(xw[0].x, xw[0].y, xw[1].x, xw[1].y);
-                xb[b]            = make_uint4(xw[2].x, xw[2].y, xw[3].x, xw[3].y);
-                xd[b]            = xq[b][blk].d;
+                if (b >= nact) {
+                    break;
+                }
+                xv[b] = reinterpret_cast<const uint2 *>(xq[b][blk].qs)[q];
+                xd[b] = xq[b][blk].d;
             }
 #pragma unroll
             for (int rr = 0; rr < R; ++rr) {
                 if (rr >= n_valid) {
                     break;
                 }
-                int32_t w[8];
-                float   sc0, sc1;
-                iq_sub<F>(rows[rr] + sb * bb, t, gtab, w, sc0, sc1);
+                int32_t w0, w1;
+                float   sc;
+                iq_quarter<F>(rows[rr] + sb * bb, t, q, gtab, w0, w1, sc);
 #pragma unroll
                 for (int b = 0; b < NB; ++b) {
-                    int32_t dp0 = __dp4a(w[0], static_cast<int32_t>(xa[b].x), 0);
-                    dp0         = __dp4a(w[1], static_cast<int32_t>(xa[b].y), dp0);
-                    dp0         = __dp4a(w[2], static_cast<int32_t>(xa[b].z), dp0);
-                    dp0         = __dp4a(w[3], static_cast<int32_t>(xa[b].w), dp0);
-                    int32_t dp1 = __dp4a(w[4], static_cast<int32_t>(xb[b].x), 0);
-                    dp1         = __dp4a(w[5], static_cast<int32_t>(xb[b].y), dp1);
-                    dp1         = __dp4a(w[6], static_cast<int32_t>(xb[b].z), dp1);
-                    dp1         = __dp4a(w[7], static_cast<int32_t>(xb[b].w), dp1);
-                    acc[rr][b]  = fmaf(xd[b], fmaf(sc0, static_cast<float>(dp0), sc1 * static_cast<float>(dp1)),
-                                       acc[rr][b]);
+                    if (b >= nact) {
+                        break;
+                    }
+                    const int32_t dp = __dp4a(w0, static_cast<int32_t>(xv[b].x),
+                                              __dp4a(w1, static_cast<int32_t>(xv[b].y), 0));
+                    acc[rr][b] = fmaf(sc * xd[b], static_cast<float>(dp), acc[rr][b]);
                 }
             }
         }
@@ -694,6 +761,9 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
             float xd[NB];
 #pragma unroll
             for (int b = 0; b < NB; ++b) {
+                if (b >= nact) {
+                    break;
+                }
                 xv[b] = reinterpret_cast<const uint2 *>(xq[b][blk].qs)[i2];
                 xd[b] = xq[b][blk].d;
             }
@@ -707,6 +777,9 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
                 const uint2     w  = ld_u64_2aligned(bp + 2 + 8 * i2);
 #pragma unroll
                 for (int b = 0; b < NB; ++b) {
+                    if (b >= nact) {
+                        break;
+                    }
                     const int32_t dp = __dp4a(static_cast<int32_t>(w.x), static_cast<int32_t>(xv[b].x),
                                               __dp4a(static_cast<int32_t>(w.y), static_cast<int32_t>(xv[b].y), 0));
                     acc[rr][b] = fmaf(dw * xd[b], static_cast<float>(dp), acc[rr][b]);
@@ -724,6 +797,9 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
             float xd[NB], xs[NB];
 #pragma unroll
             for (int b = 0; b < NB; ++b) {
+                if (b >= nact) {
+                    break;
+                }
                 const uint2 * xw = reinterpret_cast<const uint2 *>(xq[b][blk].qs);
                 x0[b]            = xw[i2];
                 x1[b]            = xw[i2 + 2];
@@ -762,6 +838,9 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
                 }
 #pragma unroll
                 for (int b = 0; b < NB; ++b) {
+                    if (b >= nact) {
+                        break;
+                    }
                     int32_t dp = __dp4a(w0a, static_cast<int32_t>(x0[b].x), __dp4a(w0b, static_cast<int32_t>(x0[b].y), 0));
                     dp         = __dp4a(w1a, static_cast<int32_t>(x1[b].x), __dp4a(w1b, static_cast<int32_t>(x1[b].y), dp));
                     acc[rr][b] = fmaf(dw * xd[b], static_cast<float>(dp), acc[rr][b]);
@@ -785,6 +864,9 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
             int32_t       xsum[NB];
 #pragma unroll
             for (int b = 0; b < NB; ++b) {
+                if (b >= nact) {
+                    break;
+                }
                 xv[b]   = reinterpret_cast<const uint2 *>(xq[b][qb].qs)[i2];
                 xd[b]   = xq[b][qb].d;
                 xsum[b] = __dp4a(0x01010101, static_cast<int32_t>(xv[b].x),
@@ -802,6 +884,9 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
                 const int32_t   wb = static_cast<int32_t>(spread2(c >> 8));
 #pragma unroll
                 for (int b = 0; b < NB; ++b) {
+                    if (b >= nact) {
+                        break;
+                    }
                     const int32_t dp = __dp4a(wa, static_cast<int32_t>(xv[b].x),
                                               __dp4a(wb, static_cast<int32_t>(xv[b].y), 0)) - xsum[b];
                     acc[rr][b] = fmaf(dw * xd[b], static_cast<float>(dp), acc[rr][b]);
@@ -815,6 +900,9 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
             float4 xv[NB];
 #pragma unroll
             for (int b = 0; b < NB; ++b) {
+                if (b >= nact) {
+                    break;
+                }
                 xv[b] = reinterpret_cast<const float4 *>(xf[b])[idx];
             }
 #pragma unroll
@@ -841,6 +929,9 @@ __device__ __forceinline__ void dot_rows(const uint8_t * const (&rows)[R], int32
                 }
 #pragma unroll
                 for (int b = 0; b < NB; ++b) {
+                    if (b >= nact) {
+                        break;
+                    }
                     acc[rr][b] = fmaf(w.x, xv[b].x,
                                       fmaf(w.y, xv[b].y, fmaf(w.z, xv[b].z, fmaf(w.w, xv[b].w, acc[rr][b]))));
                 }
@@ -920,6 +1011,22 @@ template <int NB> __device__ __forceinline__ bool act_real(int32_t b, int32_t nb
     return NB != k_nb_pad || b < nb;
 }
 
+// the activation rows a dense launch computes: NB, a compile-time bound. The padded NB = k_nb_pad launches (B = 6, 7)
+// still compute rows nb.. (copies of row nb - 1, L1 hits, not stored): a runtime bound there costs 10-25 VGPRs at
+// NB = 8 (16 -> 12 waves/SIMD on gfx1030 for the F16 / BF16 / Q8_0 GEMVs), more than the skipped FMAs save
+template <int NB> __device__ __forceinline__ int32_t act_n(int32_t nb) {
+    (void) nb;
+    return NB;
+}
+
+// the token slots a MoE tile launch computes: decode / verify tiles (NB <= k_moe_tb_decode) stop at the tile's n
+// tokens (mostly 1 of 2..4 slots: no loads, no FMAs, no reductions for the empty slots); NB 1 is always full; the
+// prefill tiles (NB = k_moe_tb, nearly always full) keep the compile-time bound (a runtime one costs them occupancy).
+// A token's sums do not depend on the tile width or its slot, so every NB stays bitwise identical per token
+template <int NB> __device__ __forceinline__ int32_t tile_n(int32_t n) {
+    return NB == 1 ? 1 : (NB <= k_moe_tb_decode ? n : NB);
+}
+
 // ---- Dense GEMV: 4 warps x R rows a block ----
 
 template <qfmt F, int NB>
@@ -959,11 +1066,15 @@ __global__ __launch_bounds__(128) void gemv_kernel(qmat w, const float * __restr
             acc[rr][b] = 0.0f;
         }
     }
-    dot_rows<F, NB, R>(rows, n_valid, w.cols, xf, xr, lane, gtab, acc);
+    const int32_t nact = act_n<NB>(nb);
+    dot_rows<F, NB, R>(rows, n_valid, w.cols, xf, xr, nact, lane, gtab, acc);
 #pragma unroll
     for (int rr = 0; rr < R; ++rr) {
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
+            if (b >= nact) {
+                break;
+            }
             const float s = warp_sum(acc[rr][b]);
             if (lane == 0 && rr < n_valid && act_real<NB>(b, nb)) {
                 y[static_cast<int64_t>(b) * ldy + r0 + rr] = s;
@@ -1011,11 +1122,15 @@ __global__ __launch_bounds__(128) void swiglu_kernel(qmat wg, qmat wu, const flo
             acc[rr][b] = 0.0f;
         }
     }
-    dot_rows<F, NB, 2 * P>(rows, 2 * P, wg.cols, xf, xr, lane, gtab, acc);
+    const int32_t nact = act_n<NB>(nb);
+    dot_rows<F, NB, 2 * P>(rows, 2 * P, wg.cols, xf, xr, nact, lane, gtab, acc);
 #pragma unroll
     for (int p = 0; p < P; ++p) {
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
+            if (b >= nact) {
+                break;
+            }
             const float g = warp_sum(acc[2 * p][b]);
             const float u = warp_sum(acc[2 * p + 1][b]);
             if (lane == 0 && r + 4 * p < wg.rows && act_real<NB>(b, nb)) {
@@ -1125,9 +1240,8 @@ __global__ __launch_bounds__(k_red_threads) void fused_reduce_kernel(p2p_card p2
             const uint32_t seq = p2p.seq_dev[blk] + 1u;
             p2p.seq_dev[blk]   = seq;
             s_seq              = seq;
-            if (seq >= 3u) { // the peer is done reading this slot's previous round (seq - 2)
-                wait_flag(p2p.flag_rem + blk * k_flag_stride + 1, seq - 2u);
-            }
+            // the peer is done reading this slot's previous round (seq - 2)
+            wait_flag(p2p.flag_rem + blk * k_flag_stride + 1, seq - 2u);
         }
         __syncthreads();
         const uint32_t seq  = s_seq;
@@ -1561,9 +1675,7 @@ __global__ void argmax_exchange_kernel(p2p_card p2p, int32_t use_p2p, const int3
     if (lane == 0) {
         seq             = p2p.seq_dev[ch] + 1u;
         p2p.seq_dev[ch] = seq;
-        if (seq >= 3u) {
-            wait_flag(p2p.flag_rem + ch * k_flag_stride + 1, seq - 2u);
-        }
+        wait_flag(p2p.flag_rem + ch * k_flag_stride + 1, seq - 2u);
     }
     seq                     = __shfl_sync(0xffffffffu, seq, 0);
     const int32_t    slot   = static_cast<int32_t>(seq & 1u) * 16;
@@ -1792,11 +1904,14 @@ __global__ __launch_bounds__(128) void moe_gate_up_kernel(moe_gu g, const int32_
                 acc[rr][b] = 0.0f;
             }
         }
-        dot_rows<F, NB, 2 * P>(rows, 2 * P, g.cols, xf, xr, lane, gtab, acc);
+        dot_rows<F, NB, 2 * P>(rows, 2 * P, g.cols, xf, xr, tile_n<NB>(n), lane, gtab, acc);
 #pragma unroll
         for (int p = 0; p < P; ++p) {
 #pragma unroll
             for (int b = 0; b < NB; ++b) {
+                if (b >= tile_n<NB>(n)) {
+                    break;
+                }
                 const float gv = warp_sum(acc[2 * p][b]);
                 const float uv = warp_sum(acc[2 * p + 1][b]);
                 if (lane == 0) {
@@ -1867,11 +1982,14 @@ __global__ __launch_bounds__(128) void moe_down_kernel(moe_down dn, const int32_
             acc[rr][b] = 0.0f;
         }
     }
-    dot_rows<F, NB, R>(rows, n_valid, dn.cols, xf, xr, lane, gtab, acc);
+    dot_rows<F, NB, R>(rows, n_valid, dn.cols, xf, xr, tile_n<NB>(n), lane, gtab, acc);
 #pragma unroll
     for (int rr = 0; rr < R; ++rr) {
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
+            if (b >= tile_n<NB>(n)) {
+                break;
+            }
             const float s = warp_sum(acc[rr][b]);
             if (lane == 0 && rr < n_valid && b < n) {
                 const int32_t slot = rec[2 + k_moe_tb + b];

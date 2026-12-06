@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -25,6 +26,45 @@ namespace dk = dspark_kern;
 constexpr int32_t k_ring_margin = 128; // sliding layers: ring cells = W + this
 constexpr int32_t k_frnn_ring   = 32;  // f_rnn rows kept (positions)
 constexpr int32_t k_fold_rows   = 16384;
+constexpr size_t  k_max_fwd_graphs = 32; // forward_block graphs kept (split buckets); beyond: eager
+
+// FNFL_INK_DSPARK_GRAPHS (else FNFL_INK_GRAPHS) = 0 turns the drafter's graphs off
+bool env_graphs() {
+    if (const char * e = std::getenv("FNFL_INK_DSPARK_GRAPHS")) {
+        return std::atoi(e) != 0;
+    }
+    if (const char * e = std::getenv("FNFL_INK_GRAPHS")) {
+        return std::atoi(e) != 0;
+    }
+    return true;
+}
+
+// captures body() on st into exec; false (nothing run, stream left uncapturing): capture or instantiation failed
+template <class Body> bool capture_graph(cudaStream_t st, Body && body, cudaGraphExec_t & exec) {
+    exec = nullptr;
+    if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const bool        ok = body();
+    cudaGraph_t       g  = nullptr;
+    const cudaError_t e  = cudaStreamEndCapture(st, &g);
+    if (!ok || e != cudaSuccess || !g) {
+        if (g) {
+            (void) cudaGraphDestroy(g);
+        }
+        (void) cudaGetLastError();
+        return false;
+    }
+    const cudaError_t ei = cudaGraphInstantiate(&exec, g, 0);
+    (void) cudaGraphDestroy(g);
+    if (ei != cudaSuccess || !exec) {
+        exec = nullptr;
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
 
 // ---- host decoders ----
 float h2f(uint16_t h) {
@@ -684,11 +724,41 @@ struct dspark_drafter::impl {
     float * cm = nullptr, * ck = nullptr, * cv = nullptr; // ingest [8][...]
     float * frnn = nullptr;                               // [k_frnn_ring][C]
     int32_t frnn_pos[k_frnn_ring];
-    float * joint = nullptr, * gj = nullptr, * state = nullptr, * latent = nullptr, * mbias = nullptr;
+    float * joint = nullptr, * gj = nullptr, * state = nullptr, * latent = nullptr;
     float * base = nullptr;
     int64_t base_ld = 0;
     float * am_v = nullptr;
     int32_t * am_i = nullptr, * d_prev = nullptr, * d_tok = nullptr;
+    int32_t * d_meta = nullptr; // [0] block pos, [1] ring_hi (forward_block), [2] f_rnn ring slot (Markov), [3] spare
+
+    // graphs (see inkling2_dspark.h): forward_block per attention split bucket key, Markov per n_draft
+    bool use_graphs   = true;
+    bool graph_warned = false;
+    std::vector<std::pair<uint64_t, cudaGraphExec_t>> g_fwd;
+    cudaGraphExec_t g_mk[9] = {};
+
+    void destroy_graphs() {
+        for (auto & kv : g_fwd) {
+            if (kv.second) {
+                (void) cudaGraphExecDestroy(kv.second);
+            }
+        }
+        g_fwd.clear();
+        for (cudaGraphExec_t & e : g_mk) {
+            if (e) {
+                (void) cudaGraphExecDestroy(e);
+            }
+            e = nullptr;
+        }
+    }
+
+    void graph_failed(const char * what) {
+        use_graphs = false;
+        if (!graph_warned) {
+            graph_warned = true;
+            std::fprintf(stderr, "dspark: %s graph capture failed; running the drafter eagerly\n", what);
+        }
+    }
 
     template <class T> bool alloc(T *& p, size_t n, std::string & err) {
         void * m = nullptr;
@@ -702,6 +772,7 @@ struct dspark_drafter::impl {
     }
 
     void free_all() {
+        destroy_graphs(); // the graphs reference the buffers below
         for (void * m : allocs) {
             (void) cudaFree(m);
         }
@@ -821,6 +892,7 @@ bool dspark_drafter::load(const std::string & path, int32_t device, int32_t n_em
     s.B      = in.block_size;
     s.beg    = in.sample_from_anchor ? 0 : 1;
     s.nd_max = std::min(s.B - s.beg, 8);
+    s.use_graphs = env_graphs();
     for (int32_t & fp : s.frnn_pos) {
         fp = -1;
     }
@@ -936,15 +1008,15 @@ bool dspark_drafter::load(const std::string & path, int32_t device, int32_t n_em
         !s.alloc(s.k, Bz * kn, err) || !s.alloc(s.v, Bz * kn, err) || !s.alloc(s.ao, Bz * qn, err) ||
         !s.alloc(s.a, Bz * C, err) || !s.alloc(s.g, Bz * F, err) || !s.alloc(s.u, Bz * F, err) ||
         !s.alloc(s.hid, Bz * C, err) ||
-        !s.alloc(s.part, static_cast<size_t>(dk::attn_part_floats(s.B, H, hd, dk::attn_splits(max_keys))), err) ||
+        !s.alloc(s.part, static_cast<size_t>(dk::attn_part_floats(s.B, H, hd, dk::attn_splits_pow2(max_keys))), err) ||
         !s.alloc(s.cm, 8u * C, err) || !s.alloc(s.ck, 8u * kn, err) || !s.alloc(s.cv, 8u * kn, err) ||
         !s.alloc(s.frnn, static_cast<size_t>(k_frnn_ring) * C, err) ||
         !s.alloc(s.joint, static_cast<size_t>(2 * R + 2 * C), err) || !s.alloc(s.gj, static_cast<size_t>(3 * R), err) ||
         !s.alloc(s.state, static_cast<size_t>(R), err) || !s.alloc(s.latent, static_cast<size_t>(R), err) ||
-        !s.alloc(s.mbias, static_cast<size_t>(std::max(n_vocab_out, s.w2.rows)), err) ||
         !s.alloc(s.base, static_cast<size_t>(s.nd_max) * s.base_ld, err) ||
-        !s.alloc(s.am_v, 256, err) || !s.alloc(s.am_i, 256, err) || !s.alloc(s.d_prev, 1, err) ||
-        !s.alloc(s.d_tok, 8, err)) {
+        !s.alloc(s.am_v, static_cast<size_t>(std::max(256, dk::gemv_argmax_parts(s.w2))), err) ||
+        !s.alloc(s.am_i, static_cast<size_t>(std::max(256, dk::gemv_argmax_parts(s.w2))), err) ||
+        !s.alloc(s.d_prev, 1, err) || !s.alloc(s.d_tok, 8, err) || !s.alloc(s.d_meta, 4, err)) {
         return fail();
     }
     if (!cu_ok(cudaDeviceSynchronize(), "load", err)) {
@@ -1159,62 +1231,103 @@ bool dspark_drafter::forward_block(int32_t pos, const float * anchor_embd, bool 
     if (anchor_is_raw && !s.tok_norm) {
         return false;
     }
-    dev_guard     dg(s.device);
-    const int32_t C = in.n_embd, H = in.n_head, KV = in.n_head_kv, hd = in.head_dim, F = in.n_ff, B = s.B;
-    const int32_t qn = H * hd, kn = KV * hd;
-    const float   scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    dev_guard          dg(s.device);
+    const int32_t      C = in.n_embd, H = in.n_head, KV = in.n_head_kv, hd = in.head_dim, F = in.n_ff, B = s.B;
+    const int32_t      qn = H * hd, kn = KV * hd;
+    const float        scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    const cudaStream_t st    = static_cast<cudaStream_t>(stream);
 
-    // rows: the anchor, then the mask rows
-    if (anchor_is_raw) {
-        dk::rms_rows(anchor_embd, C, s.tok_norm, in.rms_eps, s.x, C, 1, C, stream);
-    } else {
-        dk::copy_rows(s.x, C, anchor_embd, C, 1, C, stream);
-    }
-    dk::copy_rows(s.x + C, C, s.mask, C, B - 1, C, stream);
-
+    // the step's host rule (also evaluated on the device from d_meta): keys [lo, pos + B) a layer; the attention split
+    // count is the power-of-two bucket of the key count, so one graph serves every position of a bucket
     s.ring_hi = std::max(s.ring_hi, pos + B);
-    for (dspark_layer & dl : s.L) {
-        dk::rms_rows(s.x, C, dl.attn_norm, in.rms_eps, s.nrm, C, B, C, stream);
-        dk::gemv(dl.wq, s.nrm, C, s.q, qn, B, stream);
-        dk::gemv(dl.wk, s.nrm, C, s.k, kn, B, stream);
-        dk::gemv(dl.wv, s.nrm, C, s.v, kn, B, stream);
-        dk::head_args hq;
-        hq.v = s.q; hq.ldv = qn; hq.n_head = H; hq.hd = hd; hq.w = dl.q_norm; hq.eps = in.rms_eps;
-        hq.rope = true; hq.theta = in.rope_theta; hq.pos0 = pos;
-        dk::head_norm_rope(hq, B, stream);
-        dk::head_args hk = hq;
-        hk.v = s.k; hk.ldv = kn; hk.n_head = KV; hk.w = dl.k_norm;
-        hk.cache = dl.kc; hk.cells = dl.cells; hk.ring = dl.ring;
-        dk::head_norm_rope(hk, B, stream);
-        dk::head_args hv = hk;
-        hv.v = s.v; hv.w = nullptr; hv.rope = false; hv.cache = dl.vc;
-        dk::head_norm_rope(hv, B, stream);
-
-        dk::attn_args aa;
-        aa.q = s.q; aa.ldq = qn; aa.kc = dl.kc; aa.vc = dl.vc; aa.cells = dl.cells; aa.ring = dl.ring;
-        aa.n_q = H; aa.n_kv = KV; aa.hd = hd; aa.scale = scale;
-        aa.hi = pos + B;
-        aa.lo = 0;
+    int32_t  n_split[k_dspark_max_layer] = {};
+    uint64_t key                         = 0;
+    for (size_t l = 0; l < s.L.size(); ++l) {
+        const dspark_layer & dl = s.L[l];
+        int32_t              lo = 0;
         if (dl.swa) {
             // block_uniform window of the anchor: keys [pos - W, pos); never below what the ring still holds
-            aa.lo = std::max(pos - in.n_swa, 0);
+            lo = std::max(pos - in.n_swa, 0);
             if (dl.ring) {
-                aa.lo = std::max(aa.lo, s.ring_hi - dl.cells);
+                lo = std::max(lo, s.ring_hi - dl.cells);
             }
         }
-        dk::attention(aa, B, s.part, s.ao, qn, stream);
-        dk::gemv(dl.wo, s.ao, qn, s.a, C, B, stream);
-        dk::add_rows(s.x, s.a, B, C, stream);
-
-        dk::rms_rows(s.x, C, dl.ffn_norm, in.rms_eps, s.nrm, C, B, C, stream);
-        dk::gemv(dl.gate, s.nrm, C, s.g, F, B, stream);
-        dk::gemv(dl.up, s.nrm, C, s.u, F, B, stream);
-        dk::silu_mul(s.g, s.u, B, F, stream);
-        dk::gemv(dl.down, s.g, F, s.a, C, B, stream);
-        dk::add_rows(s.x, s.a, B, C, stream);
+        n_split[l] = dk::attn_splits_pow2(pos + B - lo);
+        int32_t lg = 0;
+        while ((1 << lg) < n_split[l]) {
+            ++lg;
+        }
+        key |= static_cast<uint64_t>(lg) << (3 * l);
     }
-    dk::rms_rows(s.x, C, s.out_norm, in.rms_eps, s.hid, C, B, C, stream);
-    return cudaGetLastError() == cudaSuccess;
+
+    // eager prep: the anchor row (any anchor_embd pointer) and {pos, ring_hi}
+    dk::block_prep(s.x, anchor_embd, anchor_is_raw ? s.tok_norm : nullptr, in.rms_eps, C, s.d_meta, pos, s.ring_hi,
+                   stream);
+
+    // rows 1 .. B - 1: the mask rows; then the layers (every position-dependent value read from d_meta)
+    auto body = [&]() -> bool {
+        bool ok = true;
+        dk::copy_rows(s.x + C, C, s.mask, C, B - 1, C, stream);
+        for (size_t l = 0; l < s.L.size(); ++l) {
+            dspark_layer & dl = s.L[l];
+            dk::rms_rows(s.x, C, dl.attn_norm, in.rms_eps, s.nrm, C, B, C, stream);
+            ok = dk::gemv(dl.wq, s.nrm, C, s.q, qn, B, stream) && ok;
+            ok = dk::gemv(dl.wk, s.nrm, C, s.k, kn, B, stream) && ok;
+            ok = dk::gemv(dl.wv, s.nrm, C, s.v, kn, B, stream) && ok;
+            dk::head_args hq;
+            hq.v = s.q; hq.ldv = qn; hq.n_head = H; hq.hd = hd; hq.w = dl.q_norm; hq.eps = in.rms_eps;
+            hq.rope = true; hq.theta = in.rope_theta; hq.pos0 = 0; hq.d_pos = s.d_meta;
+            dk::head_norm_rope(hq, B, stream);
+            dk::head_args hk = hq;
+            hk.v = s.k; hk.ldv = kn; hk.n_head = KV; hk.w = dl.k_norm;
+            hk.cache = dl.kc; hk.cells = dl.cells; hk.ring = dl.ring;
+            dk::head_norm_rope(hk, B, stream);
+            dk::head_args hv = hk;
+            hv.v = s.v; hv.w = nullptr; hv.rope = false; hv.cache = dl.vc;
+            dk::head_norm_rope(hv, B, stream);
+
+            dk::attn_args aa;
+            aa.q = s.q; aa.ldq = qn; aa.kc = dl.kc; aa.vc = dl.vc; aa.cells = dl.cells; aa.ring = dl.ring;
+            aa.n_q = H; aa.n_kv = KV; aa.hd = hd; aa.scale = scale;
+            aa.d_meta  = s.d_meta;
+            aa.swa_w   = dl.swa ? in.n_swa : 0;
+            aa.n_split = n_split[l];
+            dk::attention(aa, B, s.part, s.ao, qn, stream);
+            ok = dk::gemv(dl.wo, s.ao, qn, s.a, C, B, stream) && ok;
+            dk::add_rows(s.x, s.a, B, C, stream);
+
+            dk::rms_rows(s.x, C, dl.ffn_norm, in.rms_eps, s.nrm, C, B, C, stream);
+            ok = dk::gemv(dl.gate, s.nrm, C, s.g, F, B, stream) && ok;
+            ok = dk::gemv(dl.up, s.nrm, C, s.u, F, B, stream) && ok;
+            dk::silu_mul(s.g, s.u, B, F, stream);
+            ok = dk::gemv(dl.down, s.g, F, s.a, C, B, stream) && ok;
+            dk::add_rows(s.x, s.a, B, C, stream);
+        }
+        dk::rms_rows(s.x, C, s.out_norm, in.rms_eps, s.hid, C, B, C, stream);
+        return ok;
+    };
+
+    if (s.use_graphs) {
+        cudaGraphExec_t exec = nullptr;
+        for (const auto & kv : s.g_fwd) {
+            if (kv.first == key) {
+                exec = kv.second;
+                break;
+            }
+        }
+        if (!exec && s.g_fwd.size() < k_max_fwd_graphs) {
+            if (capture_graph(st, body, exec)) {
+                s.g_fwd.emplace_back(key, exec);
+            } else {
+                s.graph_failed("forward_block");
+            }
+        }
+        if (exec) {
+            return cudaGraphLaunch(exec, st) == cudaSuccess && cudaGetLastError() == cudaSuccess;
+        }
+    }
+    const bool ok = body();
+    return ok && cudaGetLastError() == cudaSuccess;
 }
 
 bool dspark_drafter::markov_draft_async(int32_t anchor_token, int32_t n_draft, const float * logits, int64_t ld,
@@ -1234,34 +1347,52 @@ bool dspark_drafter::markov_draft_async(int32_t anchor_token, int32_t n_draft, c
     if (in.has_markov_context && !f_rnn) {
         return false;
     }
-    const float cap = in.has_markov_context ? in.softcap : 0.0f; // llama.cpp: softcap after the bias with f_rnn only
-    dk::fill_i32(s.d_prev, anchor_token, 1, stream);
-    if (cudaMemsetAsync(s.state, 0, static_cast<size_t>(R) * sizeof(float), static_cast<cudaStream_t>(stream)) !=
-        cudaSuccess) {
-        return false;
-    }
-    const int32_t n_vocab = std::min(s.n_vocab_out, s.w2.rows);
-    for (int32_t j = 0; j < n_draft; ++j) {
-        const int32_t i  = s.beg + j;
-        const float * hi = s.hid + static_cast<int64_t>(i) * C;
-        if (!dk::markov_joint(s.state, s.w1, s.d_prev, hi, f_rnn, R, C, s.joint, stream)) {
-            return false;
-        }
-        const float * lat = s.joint + R; // a plain Markov head: the bias reads markov_w1[prev] itself
-        if (in.rnn_head) {
-            if (!dk::gemv(s.jp, s.joint, s.jp.cols, s.gj, 3 * R, 1, stream)) {
+    const float        cap = in.has_markov_context ? in.softcap : 0.0f; // llama.cpp: softcap after the bias with f_rnn only
+    const cudaStream_t st  = static_cast<cudaStream_t>(stream);
+    const int32_t      n_vocab = std::min(s.n_vocab_out, s.w2.rows);
+    const int32_t      slot    = in.has_markov_context ? (s.kv_pos - 1) % k_frnn_ring : -1;
+    int32_t *          d_slot  = s.d_meta + 2;
+
+    // eager prep: prev = the anchor, state = 0, the f_rnn ring slot of position kv_pos - 1
+    dk::markov_prep(s.d_prev, anchor_token, s.state, R, d_slot, slot, stream);
+
+    auto body = [&]() -> bool {
+        for (int32_t j = 0; j < n_draft; ++j) {
+            const int32_t i  = s.beg + j;
+            const float * hi = s.hid + static_cast<int64_t>(i) * C;
+            if (!dk::markov_joint_ring(s.state, s.w1, s.d_prev, hi, in.has_markov_context ? s.frnn : nullptr, d_slot, R,
+                                       C, s.joint, stream)) {
                 return false;
             }
-            dk::markov_gru(s.gj, s.jp_b, s.state, s.latent, R, stream);
-            lat = s.latent;
+            const float * lat = s.joint + R; // a plain Markov head: the bias reads markov_w1[prev] itself
+            if (in.rnn_head) {
+                if (!dk::gemv(s.jp, s.joint, s.jp.cols, s.gj, 3 * R, 1, stream)) {
+                    return false;
+                }
+                dk::markov_gru(s.gj, s.jp_b, s.state, s.latent, R, stream);
+                lat = s.latent;
+            }
+            // col = softcap(base_j + w2 latent + w2.bias), argmax fused into the w2 GEMV
+            if (!dk::gemv_argmax(s.w2, lat, logits + static_cast<int64_t>(j) * ld, s.w2_b, n_vocab, cap, s.am_v,
+                                 s.am_i, s.d_tok + j, s.d_prev, stream)) {
+                return false;
+            }
         }
-        if (!dk::gemv(s.w2, lat, R, s.mbias, s.w2.rows, 1, stream)) {
-            return false;
+        return true;
+    };
+
+    // the graph bakes the logits pointer: base_logits() only
+    if (s.use_graphs && logits == s.base && ld == s.base_ld) {
+        cudaGraphExec_t & exec = s.g_mk[n_draft];
+        if (!exec && !capture_graph(st, body, exec)) {
+            s.graph_failed("markov_draft");
         }
-        dk::markov_argmax(logits + static_cast<int64_t>(j) * ld, s.mbias, s.w2_b, n_vocab, cap, s.am_v, s.am_i,
-                          s.d_tok + j, s.d_prev, stream);
+        if (exec) {
+            return cudaGraphLaunch(exec, st) == cudaSuccess && cudaGetLastError() == cudaSuccess;
+        }
     }
-    return cudaGetLastError() == cudaSuccess;
+    const bool ok = body();
+    return ok && cudaGetLastError() == cudaSuccess;
 }
 
 bool dspark_drafter::markov_draft(int32_t anchor_token, int32_t n_draft, const float * logits, int64_t ld,
