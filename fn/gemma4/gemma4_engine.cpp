@@ -183,6 +183,143 @@ int32_t sample_from_logits(const float * logits, int32_t V, const fnfl_sampling 
     return cand.back().id;
 }
 
+// 1 when the environment switch is set on, 0 when set off, -1 when unset
+int32_t env_switch(const char * name) {
+    const char * v = std::getenv(name);
+    if (v == nullptr || *v == '\0') {
+        return -1;
+    }
+    const std::string s = v;
+    return s == "0" || s == "off" || s == "false" || s == "no" ? 0 : 1;
+}
+
+// The adaptive MTP chain depth (--fnfl-adaptive-d 1 or FNFL_G4_ADAPTIVE_D=1; FNFL_G4_ADAPTIVE_D=0 forces it off): the
+// inkling2 throughput-aware hysteresis over closed MTP steps. Per depth n it keeps the EMA wall (ms) of a step drafting
+// n rows (the chained drafts + the verify of n + 1 rows) and per draft position j the EMA of P(accepted >= j) (sampled
+// up to the rows drafted); tokens(n) = 1 + sum_{j <= n} reach[j], throughput(n) = tokens(n) / wall(n). Down one at
+// once when two steps in a row accept nothing (high-temperature prose) or the shallower depth's throughput beats the
+// current one by the margin; up one after two full-chain steps in a row unless a fresh reading of the deeper depth says
+// it loses (a reading older than k_stale steps is probed again). A change waits k_cool decided steps. An unmeasured
+// wall extrapolates the measured row cost (k_row_guess of the wall before two depths are measured), an unmeasured reach
+// the last measured ratio. Off: depth() is the fixed spec_d and observe() does nothing, so the step is unchanged.
+struct adapt_depth {
+    static constexpr double  k_w         = 0.125; // EMA weight: a ~8-step memory (fast to react)
+    static constexpr double  k_margin    = 0.03;  // the throughput hysteresis band
+    static constexpr double  k_row_guess = 0.08;  // a draft row's wall share before two depths are measured
+    static constexpr int32_t k_cool      = 3;     // decided steps between changes
+    static constexpr int32_t k_stale     = 64;    // steps after which a depth's reading is re-probed
+    static constexpr int32_t k_n         = k_max_spec_d + 1; // depths 1 .. k_max_spec_d
+
+    bool    on = false;
+    int32_t lo = 1, hi = 1, start = 1, d = 1;
+    int32_t full_run = 0, zero_run = 0, cool = 0;
+    int64_t obs           = 0;
+    double  reach[k_n]    = {};
+    double  wall[k_n]     = {};
+    int64_t wall_obs[k_n] = {};
+    // statistics (kept across resets)
+    int64_t hist[k_n] = {};
+    int64_t ups = 0, downs = 0;
+
+    void arm(int32_t lo_, int32_t hi_, int32_t start_) {
+        on    = true;
+        lo    = std::max(1, lo_);
+        hi    = std::max(lo, std::min(k_n - 1, hi_));
+        start = std::max(lo, std::min(hi, start_));
+        reset();
+    }
+
+    // a new conversation / prefill: the start depth, no readings
+    void reset() {
+        d        = start;
+        full_run = 0;
+        zero_run = 0;
+        cool     = 0;
+        obs      = 0;
+        for (int32_t j = 0; j < k_n; ++j) {
+            reach[j]    = -1.0;
+            wall[j]     = -1.0;
+            wall_obs[j] = 0;
+        }
+    }
+
+    int32_t depth(int32_t fixed) const { return on ? d : fixed; }
+
+    double tokens(int32_t n) const {
+        double t = 1.0, r1 = 1.0, r2 = 1.0; // r1: reach[j - 1], r2: reach[j - 2] (reach[0] = 1)
+        for (int32_t j = 1; j <= n; ++j) {
+            const double r = reach[j] >= 0.0 ? reach[j] : (r2 > 1e-9 ? std::min(1.0, r1 * r1 / r2) : 0.0);
+            t += r;
+            r2 = r1;
+            r1 = r;
+        }
+        return t;
+    }
+
+    // the wall of one more draft row: the slope between the measured depths furthest apart
+    double row_ms() const {
+        int32_t a = -1, b = -1;
+        for (int32_t n = 1; n < k_n; ++n) {
+            if (wall[n] >= 0.0) {
+                a = a < 0 ? n : a;
+                b = n;
+            }
+        }
+        if (a >= 0 && b > a) {
+            return std::max(0.0, (wall[b] - wall[a]) / static_cast<double>(b - a));
+        }
+        return a >= 0 ? k_row_guess * wall[a] : 0.0;
+    }
+
+    double tput(int32_t n) const {
+        const double w = wall[n] >= 0.0 ? wall[n] : wall[d] + static_cast<double>(n - d) * row_ms();
+        return w > 1e-6 ? tokens(n) / w : 0.0;
+    }
+
+    // one closed MTP step: n rows drafted (the depth asked, fewer near the context or budget end), acc accepted by the
+    // verify (before the think / end-of-generation cuts), the step's wall ms
+    void observe(int32_t n, int32_t acc, double ms) {
+        if (!on || n <= 0 || n >= k_n) {
+            return;
+        }
+        ++obs;
+        ++hist[n];
+        for (int32_t j = 1; j <= n; ++j) {
+            const double r = acc >= j ? 1.0 : 0.0;
+            reach[j]        = reach[j] < 0.0 ? r : reach[j] + k_w * (r - reach[j]);
+        }
+        wall[n]     = wall[n] < 0.0 ? ms : wall[n] + k_w * (ms - wall[n]);
+        wall_obs[n] = obs;
+        if (n != d) {
+            return; // a capped step: sampled, no decision
+        }
+        full_run = acc >= n ? full_run + 1 : 0;
+        zero_run = acc <= 0 ? zero_run + 1 : 0;
+        if (cool > 0) {
+            --cool;
+            return;
+        }
+        const double t_cur = tput(d);
+        int32_t      nd    = d;
+        if (d > lo && (zero_run >= 2 || tput(d - 1) > t_cur * (1.0 + k_margin))) {
+            nd = d - 1;
+        } else if (d < hi && full_run >= 2) {
+            const bool fresh = wall[d + 1] >= 0.0 && obs - wall_obs[d + 1] <= k_stale;
+            if (!fresh || tput(d + 1) >= t_cur * (1.0 - k_margin)) {
+                nd = d + 1;
+            }
+        }
+        if (nd == d) {
+            return;
+        }
+        (nd > d ? ups : downs) += 1;
+        d        = nd;
+        cool     = k_cool;
+        full_run = 0;
+        zero_run = 0;
+    }
+};
+
 constexpr uint32_t k_blob_magic   = 0x47344b56u; // "G4KV"
 constexpr uint32_t k_blob_version = 1u;
 
@@ -217,6 +354,7 @@ struct engine::impl {
     bool                  use_graph = true;
     bool                  use_asst  = false;
     bool                  has_ring  = false;
+    adapt_depth           adapt;             // the adaptive MTP depth in [1, spec_d] (off: spec_d)
     float                 emb_scale = 1.0f;
     std::vector<int32_t>  eog_ids;
     std::vector<card_ctx> cards;
@@ -571,8 +709,12 @@ struct engine::impl {
                     ok[static_cast<size_t>(c)] = 0;
                 }
             }
-            if (ok[static_cast<size_t>(c)] && use_asst) {
-                if (!capture(c, [&]() { enqueue_spec(c, spec_d); }, cc.graph_spec, errs[static_cast<size_t>(c)])) {
+            // the chained drafts + verify: one graph a depth the step can ask for (spec_d only, or the adaptive range
+            // [adapt.lo, adapt.hi]; at most k_max_spec_d graphs a card, the verify graphs above are shared)
+            const int32_t d_lo = adapt.on ? adapt.lo : spec_d;
+            const int32_t d_hi = adapt.on ? adapt.hi : spec_d;
+            for (int32_t d = d_lo; d <= d_hi && ok[static_cast<size_t>(c)] && use_asst; ++d) {
+                if (!capture(c, [&]() { enqueue_spec(c, d); }, cc.graph_spec[d], errs[static_cast<size_t>(c)])) {
                     ok[static_cast<size_t>(c)] = 0;
                 }
             }
@@ -602,8 +744,8 @@ struct engine::impl {
             (void) cudaMemcpyAsync(cc.d_pos, cc.h_meta, sizeof(int32_t), cudaMemcpyHostToDevice, st);
             (void) cudaMemcpyAsync(cc.d_hrow, cc.h_meta + 1, sizeof(int32_t), cudaMemcpyHostToDevice, st);
             if (nd > 0) {
-                if (use_graph && nd == spec_d && cc.graph_spec != nullptr) {
-                    (void) cudaGraphLaunch(static_cast<cudaGraphExec_t>(cc.graph_spec), st);
+                if (use_graph && nd <= k_max_spec_d && cc.graph_spec[nd] != nullptr) {
+                    (void) cudaGraphLaunch(static_cast<cudaGraphExec_t>(cc.graph_spec[nd]), st);
                 } else {
                     enqueue_spec(c, nd);
                 }
@@ -852,6 +994,7 @@ struct engine::impl {
         bootstrap = false;
         tokens.assign(full.begin(), full.begin() + from);
         look_full = false;
+        adapt.reset();
         return FNFL_OK;
     }
 
@@ -887,6 +1030,7 @@ struct engine::impl {
         budget    = 0;
         look_full = false;
         rj        = read_state{};
+        adapt.reset();
     }
 
     // the state blob's layout: the header, then card by card, layer by layer, K then V, head by head, the rows of
@@ -955,6 +1099,26 @@ struct engine::impl {
                      static_cast<long long>(st_look_acc), static_cast<long long>(st_look_prop),
                      static_cast<long long>(st_look_long), static_cast<long long>(st_look_long_acc), pr_gpu_ms / s,
                      pr_host_ms / s);
+        if (adapt.on) {
+            int64_t n = 0, sum = 0;
+            char    hist[160];
+            int     off = 0;
+            for (int32_t j = 1; j < adapt_depth::k_n; ++j) {
+                n += adapt.hist[j];
+                sum += adapt.hist[j] * j;
+                if (adapt.hist[j] > 0 && off < static_cast<int>(sizeof(hist)) - 24) {
+                    off += std::snprintf(hist + off, sizeof(hist) - static_cast<size_t>(off), " d%d=%lld", j,
+                                         static_cast<long long>(adapt.hist[j]));
+                }
+            }
+            hist[off] = '\0';
+            std::fprintf(stderr,
+                         "FNFL gemma4 PROFILE: adaptive d [%d..%d]: avg d=%.2f over %lld MTP steps (%s ) | now d=%d | "
+                         "ups=%lld downs=%lld\n",
+                         adapt.lo, adapt.hi, n > 0 ? static_cast<double>(sum) / static_cast<double>(n) : 0.0,
+                         static_cast<long long>(n), off > 0 ? hist : " -", adapt.d, static_cast<long long>(adapt.ups),
+                         static_cast<long long>(adapt.downs));
+        }
     }
 
     // the n-gram lookup drafter (--fnfl-lookup N): the latest earlier match of the last N tokens; ctx (optional): how
@@ -1076,6 +1240,14 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     p.use_asst  = p.ahp.present;
     p.emb_scale = std::sqrt(static_cast<float>(p.hp.n_embd));
     p.pool.init(n_cards, devices);
+    // the adaptive MTP depth: --fnfl-adaptive-d 1 or FNFL_G4_ADAPTIVE_D=1 adapts within [1, spec_d] from spec_d (the
+    // assistant needed); FNFL_G4_ADAPTIVE_D=0 forces it off
+    {
+        const int32_t env_ad = env_switch("FNFL_G4_ADAPTIVE_D");
+        if (p.use_asst && p.spec_d > 1 && (env_ad == 1 || (env_ad < 0 && params.config.adaptive_d))) {
+            p.adapt.arm(1, p.spec_d, p.spec_d);
+        }
+    }
 
     if (p.use_graph) {
         std::string gerr;
@@ -1120,12 +1292,16 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     std::fprintf(stderr,
                  "FNFL gemma4: loaded %dL (D=%d, %d global + %d SWA [window %d, ring %d cells], %d MoE layers %d x top-%d,"
                  " softcap %.1f) on %d GPU(s) in %.2f s | ctx %d | weights %.2f GiB/card | free %.2f%s GiB | "
-                 "assistant %s (%dL, D=%d) spec_d=%d lookup=%d (bursts <= %d) graphs=%s\n",
+                 "assistant %s (%dL, D=%d) spec_d=%d%s lookup=%d (bursts <= %d) graphs=%s\n",
                  p.hp.n_layer, p.hp.n_embd, n_glob, p.hp.n_layer - n_glob, p.hp.n_swa, p.lr.swa_cells, n_moe,
                  p.hp.n_expert, p.hp.n_expert_used, static_cast<double>(p.hp.softcap), n_cards, ms_since(t0) / 1000.0,
                  p.n_ctx, static_cast<double>(p.cards[0].weight_bytes) / gib, static_cast<double>(free0) / gib,
                  n_cards == 2 ? (" / " + std::to_string(static_cast<double>(free1) / gib).substr(0, 4)).c_str() : "",
-                 p.use_asst ? "on" : "off", p.ahp.n_layer, p.ahp.n_embd, p.spec_d, p.lookup_n, p.look_max,
+                 p.use_asst ? "on" : "off", p.ahp.n_layer, p.ahp.n_embd, p.spec_d,
+                 p.adapt.on ? (" (adaptive [" + std::to_string(p.adapt.lo) + ".." + std::to_string(p.adapt.hi) + "])")
+                                  .c_str()
+                            : "",
+                 p.lookup_n, p.look_max,
                  p.use_graph ? "on" : "off");
     return true;
 }
@@ -1237,6 +1413,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     const auto    t0    = clk::now();
     const int32_t room  = std::min(p.budget - 1, p.n_ctx - 1 - p.pos);
     const int32_t max_d = std::min(p.spec_d, room);
+    const int32_t mtp_d = std::min(p.adapt.depth(p.spec_d), room); // the MTP chain: the adaptive depth (off: spec_d)
     int32_t       drafts[k_max_b] = {};
     int32_t       n_draft         = 0;
     bool          used_lookup     = false;
@@ -1256,8 +1433,9 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     int32_t batch[k_max_b] = {};
     batch[0]               = p.pending;
     int32_t final_ids[k_max_b] = {};
-    if (!used_lookup && max_d > 0 && p.use_asst) {
-        n_draft = max_d;
+    const bool used_mtp = !used_lookup && mtp_d > 0 && p.use_asst;
+    if (used_mtp) {
+        n_draft = mtp_d;
         p.run_step(batch, n_draft + 1, n_draft, final_ids, drafts);
     } else {
         for (int32_t j = 0; j < n_draft; ++j) {
@@ -1288,6 +1466,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         }
         ++accepted;
     }
+    const int32_t verified = accepted; // before the think / end-of-generation cuts (the adaptive depth's reading)
     if (bonus < 0) {
         if (p.samp.temperature <= 0.0f) {
             bonus = final_ids[n_draft];
@@ -1364,6 +1543,9 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         (used_lookup ? p.st_look_acc : p.st_draft_acc) += accepted;
     }
     p.look_full = used_lookup && accepted == n_draft;
+    if (used_mtp) {
+        p.adapt.observe(n_draft, verified, std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
     if (used_lookup) {
         if (n_draft > p.spec_d) {
             p.st_look_long += 1;

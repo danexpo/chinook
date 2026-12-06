@@ -957,6 +957,28 @@ int32_t env_switch(const char * name) {
     return s == "0" || s == "off" || s == "false" || s == "no" ? 0 : 1;
 }
 
+// bytes of a card's Q8_1 scratch (kern::q8_buf): the widest of the dense GEMVs' (k_gemv_jobs distinct x of k_max_b
+// rows, the widest dense K) and the decode MoE's (x [k_max_b, D], then h [k_max_b * top_k, n_ff]); 256-byte slots
+int64_t q8_scratch_bytes(const hparams & hp, const card_ctx & cc) {
+    auto    al = [](int64_t b) { return (b + 255) & ~static_cast<int64_t>(255); };
+    int32_t kd = std::max(hp.n_embd, cc.lm_head.cols);
+    for (const auto & lw : cc.layers) {
+        for (const qmat * m : {&lw.wq, &lw.wk, &lw.wv, &lw.wgate, &lw.wrel, &lw.wsink, &lw.wo, &lw.k_dyn, &lw.v_dyn,
+                               &lw.gate_inp}) {
+            kd = std::max(kd, m->cols);
+        }
+        for (const auto & c : lw.ctrl) {
+            kd = std::max({kd, c.down.cols, c.gain.cols, c.forget.cols});
+        }
+    }
+    kd                  = (kd + 31) & ~31;
+    const int32_t nff   = (hp.n_ff_exp + 31) & ~31;
+    const int64_t dense = kern::k_gemv_jobs * al(kern::q8_bytes(k_max_b, kd));
+    const int64_t moe   = al(kern::q8_bytes(k_max_b, (hp.n_embd + 31) & ~31)) +
+                        al(kern::q8_bytes(k_max_b * std::max(1, hp.n_expert_used), nff));
+    return std::max(dense, moe);
+}
+
 // The adaptive DSpark draft depth (--fnfl-adaptive-d 1 or FNFL_INK_ADAPTIVE_D=1): a throughput-aware hysteresis over
 // closed DSpark steps. It keeps per depth n the EMA wall (ms) of a step drafting n rows (draft + verify) and per draft
 // position j the EMA of P(accepted >= j) (sampled up to the rows drafted); tokens(n) = 1 + sum_{j <= n} reach[j],
@@ -1250,7 +1272,16 @@ struct engine::impl {
         s.w_f16_elems = cc.w_f16_elems;
         s.a_f16       = cc.a_f16;
         s.a_scale     = cc.a_scale;
+        s.q8          = q8_of(cc);
         return s;
+    }
+
+    // the card's Q8_1 scratch of the dp4a decode GEMVs ({}: FNFL_INK_DP4A=0, the exact F32 GEMVs)
+    static kern::q8_buf q8_of(const card_ctx & cc) {
+        kern::q8_buf q;
+        q.p     = cc.xq8;
+        q.bytes = cc.xq8_bytes;
+        return q;
     }
 
     // out = control(cur, msg) with controller j of layer lw (T rows)
@@ -1264,7 +1295,7 @@ struct engine::impl {
         if (T <= k_max_b) {
             const kern::gemv_job jobs[2] = {{&lw.ctrl[j].gain, cc.cdown, cc.cgain, D},
                                             {&lw.ctrl[j].forget, cc.cdown, cc.cforget, D}};
-            kern::gemv_multi(jobs, 2, hp.gate_rank, T, cc.grids, st);
+            kern::gemv_multi(jobs, 2, hp.gate_rank, T, cc.grids, st, q8_of(cc));
         } else {
             kern::matmul(gs, lw.ctrl[j].gain, cc.cdown, hp.gate_rank, cc.cgain, D, T, cc.grids, st);
             kern::matmul(gs, lw.ctrl[j].forget, cc.cdown, hp.gate_rank, cc.cforget, D, T, cc.grids, st);
@@ -1385,7 +1416,7 @@ struct engine::impl {
                                       {&lw.wrel, n0, cc.r, nq * hp.n_rel}, {&lw.wsink, n0, cc.snk, nq},
                                       {&lw.wk, n1, cc.k_pre, kw},       {&lw.wv, n2, cc.v_pre, kw},
                                       {&lw.k_dyn, n1, cc.kd, nkv * L},  {&lw.v_dyn, n2, cc.vd, nkv * L}};
-            kern::gemv_multi(jobs, full ? 8 : 6, D, T, cc.grids, st);
+            kern::gemv_multi(jobs, full ? 8 : 6, D, T, cc.grids, st, q8_of(cc));
         } else {
             kern::matmul(gs, lw.wq, n0, D, cc.q, qw, T, cc.grids, st);
             kern::matmul(gs, lw.wgate, n0, D, cc.gte, qw, T, cc.grids, st);
@@ -1605,6 +1636,9 @@ struct engine::impl {
         ma.y         = cc.moe_y;
         ma.sel_w     = cc.sel_w;
         ma.n_pairs   = T * top_k;
+        if (decode) {
+            ma.q8 = q8_of(cc);
+        }
         kern::moe_experts(ma, decode ? nb_for(dec_tb) : k_moe_tb, cc.grids, st);
         kern::moe_sum(cc.moe_y, cc.sel_e, top_k, cc.exp_off, cc.exp_n, cc.part, T, D, st);
     }
@@ -1873,7 +1907,7 @@ struct engine::impl {
                 kern::copy_rows(d_taps[tap_slot_of_visit[static_cast<size_t>(nv)]], cc.h_out, B, D, st);
             }
         }
-        kern::gemv(cc.lm_head, cc.h_out, D, cc.logits, cc.vocab_n, B, cc.grids, st);
+        kern::gemv(cc.lm_head, cc.h_out, D, cc.logits, cc.vocab_n, B, cc.grids, st, q8_of(cc));
         kern::argmax_softcap(cc.logits, B, cc.vocab_n, cc.vocab_off, hp.n_vocab_out, hp.softcap, cc.d_argmax_id,
                              cc.d_argmax_v, st);
         kern::argmax_exchange(p2p_of(cc), cc.d_argmax_id, cc.d_argmax_v, B, cc.d_final_id, st);
@@ -2400,7 +2434,7 @@ struct engine::impl {
             qmat       lm  = cards[0].lm_head;
             lm.rows        = hp.n_vocab_out;
             kern::gemv(lm, dspark.draft_hidden(), hp.n_embd, dspark.base_logits(),
-                       static_cast<int32_t>(dspark.base_logits_ld()), want, cards[0].grids, st0);
+                       static_cast<int32_t>(dspark.base_logits_ld()), want, cards[0].grids, st0, impl::q8_of(cards[0]));
             if (prof) {
                 (void) cudaStreamSynchronize(st0);
                 pr_ds_lm_ms += ms_since(tl0);
@@ -2432,7 +2466,7 @@ struct engine::impl {
             float *       dst_base = dspark.base_logits();
             const int64_t dst_ld   = dspark.base_logits_ld();
             auto head_slice = [&](card_ctx & cc, const float * hid, cudaStream_t st) {
-                kern::gemv(cc.lm_head, hid, hp.n_embd, cc.logits, cc.vocab_n, want, cc.grids, st);
+                kern::gemv(cc.lm_head, hid, hp.n_embd, cc.logits, cc.vocab_n, want, cc.grids, st, impl::q8_of(cc));
                 const int32_t cols = std::max(0, std::min(cc.vocab_n, hp.n_vocab_out - cc.vocab_off));
                 if (cols > 0) {
                     (void) cudaMemcpy2DAsync(dst_base + cc.vocab_off, static_cast<size_t>(dst_ld) * sizeof(float),
@@ -2578,6 +2612,25 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     p.has_ring = p.lr.swa_cells < p.n_ctx;
     p.build_schedule();
     p.pool.init(n_cards, devices);
+
+    // the dp4a decode / verify GEMVs' Q8_1 activation scratch, a card (FNFL_INK_DP4A=0: none, the exact F32 GEMVs);
+    // fixed device memory before any graph capture, overwritten only on the card's stream
+    if (env_switch("FNFL_INK_DP4A") != 0) {
+        for (auto & cc : p.cards) {
+            const int64_t bytes = q8_scratch_bytes(p.hp, cc);
+            void *        q     = nullptr;
+            (void) cudaSetDevice(cc.device);
+            if (bytes > 0 && cudaMalloc(&q, static_cast<size_t>(bytes)) == cudaSuccess) {
+                cc.dev_allocs.push_back(q);
+                cc.xq8       = static_cast<uint8_t *>(q);
+                cc.xq8_bytes = bytes;
+            } else {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "FNFL inkling2: card %d: no Q8_1 scratch (%lld bytes); F32 GEMVs\n", cc.card_idx,
+                             static_cast<long long>(bytes));
+            }
+        }
+    }
 
     // optional DSpark drafter (-md / auto sibling) on GPU 0
     if (!params.draft_path.empty()) {
@@ -2770,6 +2823,8 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         std::fprintf(stderr, "FNFL inkling2: DSpark drafter on: %s (spec_d=%d, max_d=%d, adaptive d %s)\n",
                      p.dspark.summary().c_str(), p.spec_d, p.dspark_max_d, ad.c_str());
     }
+    std::fprintf(stderr, "FNFL inkling2: dp4a Q8_1 decode GEMVs %s (%.0f KiB scratch a card; FNFL_INK_DP4A=0: F32)\n",
+                 p.cards[0].xq8 != nullptr ? "on" : "off", static_cast<double>(p.cards[0].xq8_bytes) / 1024.0);
     return true;
 }
 

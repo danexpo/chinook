@@ -4,7 +4,8 @@
 // NVIDIA CUDA sm_70+, and Pascal sm_61 (FNFL_PASCAL: every kernel's shared memory <= 48 KiB, no sm_70-only
 // intrinsics). Every decode launcher takes its positions and tokens from device memory, so a captured graph replays
 // them. Activations are F32 throughout; weights stay in their GGUF blocks (decode GEMVs decode them in registers, the
-// prefill GEMMs dequantize to FP16 for BLAS with F32 accumulation).
+// prefill GEMMs dequantize to FP16 for BLAS with F32 accumulation). With a card's Q8_1 scratch (q8_buf; the engine's
+// FNFL_INK_DP4A, default on) the decode GEMVs of the q8_capable formats quantize x per row to Q8_1 and use dp4a.
 
 #include "fn/inkling2/inkling2_types.h"
 
@@ -16,13 +17,32 @@ namespace fn::inkling2::kern {
 // IQ1_S table's checksum does not match ggml's
 bool build_grids(uint8_t * host_out /* k_grid_bytes */);
 
+// ---- Q8_1 activations for the dp4a decode GEMVs (ggml's block_q8_1: 32 int8 codes q = round(x / d), d = amax / 127,
+// with the FP16 pair {d, d * sum(q)}; 36 bytes) ----
+constexpr int32_t k_q8_blk_bytes = 36;
+// a card's Q8_1 scratch (fixed device memory, one stream): nullptr / 0 bytes: the exact F32 path
+struct q8_buf {
+    uint8_t * p     = nullptr;
+    int64_t   bytes = 0;
+};
+// bytes of n rows of K (a multiple of 32) values as Q8_1 blocks
+inline int64_t q8_bytes(int32_t n, int32_t K) {
+    return static_cast<int64_t>(n) * (K / 32) * k_q8_blk_bytes;
+}
+// the weight formats with a Q8_1 x dp4a GEMV (Q8_0, Q4_0, IQ4_NL, IQ4_XS, Q4_K, Q5_K, Q6_K); every other format keeps
+// the exact F32 path
+bool q8_capable(qfmt f);
+
 // ---- Dense products ----
-// y[b * ldy + r] = W[r] . x[b] (* W.scale) for r < W.rows, b < B <= k_max_b (any format; F32 activations)
+// y[b * ldy + r] = W[r] . x[b] (* W.scale) for r < W.rows, b < B <= k_max_b (any format; F32 activations). q8: the
+// card's Q8_1 scratch; when set and the format is q8_capable, x is quantized per row to Q8_1 (row b the same codes for
+// every B) and the products are dp4a dot products (the scratch is overwritten: one stream a card)
 void gemv(const qmat & w, const float * x, int32_t ldx, float * y, int32_t ldy, int32_t B, const uint8_t * grids,
-          void * stream);
+          void * stream, q8_buf q8 = {});
 
 // several GEMVs over the same B (and ldx) in as few launches as their formats allow (one launch per format and
-// width, up to k_gemv_jobs matrices each): every row the bitwise same sums as gemv
+// width, up to k_gemv_jobs matrices each): every row the bitwise same sums as gemv (with the same q8; each distinct x
+// is quantized once, in one launch)
 constexpr int32_t k_gemv_jobs = 8;
 struct gemv_job {
     const qmat *  w   = nullptr;
@@ -30,7 +50,8 @@ struct gemv_job {
     float *       y   = nullptr;
     int32_t       ldy = 0;
 };
-void gemv_multi(const gemv_job * jobs, int32_t n, int32_t ldx, int32_t B, const uint8_t * grids, void * stream);
+void gemv_multi(const gemv_job * jobs, int32_t n, int32_t ldx, int32_t B, const uint8_t * grids, void * stream,
+                q8_buf q8 = {});
 
 struct gemm_scratch {
     void *     blas        = nullptr;
@@ -38,6 +59,7 @@ struct gemm_scratch {
     size_t     w_f16_elems = 0;
     uint16_t * a_f16       = nullptr;
     float *    a_scale     = nullptr;
+    q8_buf     q8;                    // the GEMV path's (T <= k_max_b) Q8_1 scratch
 };
 // T rows: T <= k_max_b the GEMV; else BLAS (quantized / F16 / BF16: dequant to FP16, activation rows scaled into the
 // FP16 range; F32: an F32 GEMM). Never inside a graph capture with T > k_max_b
@@ -169,6 +191,9 @@ struct moe_args {
     float *       y = nullptr;                  // [pairs, D]
     const float * sel_w = nullptr;
     int32_t       n_pairs = 0;                  // T * top_k (rows of h / h2 / y)
+    // decode only: the card's Q8_1 scratch (x [T, D] then h [pairs, n_ff] as Q8_1; each matrix of a q8_capable
+    // format a dp4a product); {}: the exact F32 path
+    q8_buf        q8;
 };
 // nb: tile rows the kernels hold (1, 2, 4 or 8 >= the tiles' pairs)
 void moe_experts(const moe_args & a, int32_t nb, const uint8_t * grids, void * stream);
