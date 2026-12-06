@@ -16,14 +16,29 @@ namespace {
 
 constexpr int32_t C       = prompt_block;
 constexpr int32_t threads = 256;
+#if defined(FNFL_PASCAL) && !defined(FNFL_HIP)
+#    define FNFL_GDN_LDG_K 1  // prep reads K, Q and V through L1/L2 (prep_smem's comment)
+#endif
+#if defined(FNFL_HIP) || defined(FNFL_GDN_LDG_K)
+#    define FNFL_GDN_LDG_QV 1
+#endif
+#ifndef FNFL_GDN_LDG_K
 constexpr int32_t ks      = 132;            // a K, Q or V row's shared stride (16-byte aligned, 4 banks apart)
+#endif
 constexpr int32_t db      = 16;             // the solve's diagonal block
 constexpr int32_t nbd     = C / db;
 constexpr int32_t bs      = db * (db + 1);  // a stored 16 x 16 block, rows padded to 17
 // prep's shared memory: K and Q (then V) [64][132], A and T as the 10 lower 16 x 16 blocks each, the off-diagonal
 // stage's products [3][16][17], G, beta and beta exp(G) [64] each. On HIP, Q/V are read via L1/L2 __ldg so prep_smem
-// stays 58.2 KB (< 64 KB RDNA2 LDS).
-#ifdef FNFL_HIP
+// stays 58.2 KB (< 64 KB RDNA2 LDS). FNFL_PASCAL (sm_61: 48 KiB a block, no opt-in): K as well, so only A, T, the
+// stage's products, G, beta and beta exp(G) stay (25,792 bytes); every value read is the staged one (rows past nt
+// zero), in the same products and order, so the outputs are unchanged.
+#if defined(FNFL_GDN_LDG_K)
+constexpr int32_t pm_a = 0, pm_t = pm_a + 10 * bs, pm_x = pm_t + 10 * bs, pm_g = pm_x + 3 * bs, pm_b = pm_g + C,
+                  pm_sb = pm_b + C, pm_floats = pm_sb + C;
+constexpr int32_t prep_smem = pm_floats * 4;
+static_assert(prep_smem <= 48 * 1024, "prep's shared memory fits Pascal's 48 KiB a block (no opt-in)");
+#elif defined(FNFL_HIP)
 constexpr int32_t pm_k = 0, pm_a = pm_k + C * ks, pm_t = pm_a + 10 * bs, pm_x = pm_t + 10 * bs,
                   pm_g = pm_x + 3 * bs, pm_b = pm_g + C, pm_sb = pm_b + C, pm_floats = pm_sb + C;
 constexpr int32_t prep_smem = pm_floats * 4;
@@ -209,8 +224,10 @@ __device__ __forceinline__ float * blk(float * base, int32_t i, int32_t j) {
 __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
     extern __shared__ float4 smem4[];
     float *                  sm  = reinterpret_cast<float *>(smem4);
+#ifndef FNFL_GDN_LDG_K
     float *                  Ks  = sm + pm_k;
-#ifndef FNFL_HIP
+#endif
+#ifndef FNFL_GDN_LDG_QV
     float *                  QVs = sm + pm_q;
 #endif
     float *                  As  = sm + pm_a;
@@ -222,26 +239,36 @@ __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
     const int32_t bi = static_cast<int32_t>(blockIdx.x), grp = static_cast<int32_t>(blockIdx.y);
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t            t0 = bi * C, nt = min(C, a.rows - t0);
+#ifdef FNFL_GDN_LDG_K
+    // FNFL_PASCAL: K's row t of the group through L1/L2, zeros past nt (the values Ks would hold)
+    const float * const kg = a.conv_out + int64_t(t0) * n_channel + k_first + grp * head_dim;
+    const auto k4_at = [&](int32_t t, int32_t c4) {
+        return t < nt ? __ldg(reinterpret_cast<const float4 *>(kg + int64_t(t) * n_channel) + c4)
+                      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    };
+    const auto k1_at = [&](int32_t t, int32_t c) { return t < nt ? __ldg(kg + int64_t(t) * n_channel + c) : 0.0f; };
+#endif
 
     // 1. K and Q of the group; rows past the run zero. PB3: a thread's loads issued together, then stored
     constexpr int32_t per = C * head_dim / 4 / threads; // float4s a thread stages from a [64][128] tile
     static_assert(per * threads == C * head_dim / 4, "the tile's float4s split evenly over the threads");
+#ifndef FNFL_GDN_LDG_K
     {
         float4 kv[per];
-#ifndef FNFL_HIP
+#ifndef FNFL_GDN_LDG_QV
         float4 qv[per];
 #endif
 #pragma unroll
         for (int32_t q = 0; q < per; ++q) {
             const int32_t e = tid + q * threads, t = e / (head_dim / 4), c4 = e % (head_dim / 4);
             kv[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#ifndef FNFL_HIP
+#ifndef FNFL_GDN_LDG_QV
             qv[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #endif
             if (t < nt) {
                 const float * row = a.conv_out + int64_t(t0 + t) * n_channel;
                 kv[q] = __ldg(reinterpret_cast<const float4 *>(row + k_first + grp * head_dim) + c4);
-#ifndef FNFL_HIP
+#ifndef FNFL_GDN_LDG_QV
                 qv[q] = __ldg(reinterpret_cast<const float4 *>(row + q_first + grp * head_dim) + c4);
 #endif
             }
@@ -250,11 +277,12 @@ __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
         for (int32_t q = 0; q < per; ++q) {
             const int32_t e = tid + q * threads, t = e / (head_dim / 4), c4 = e % (head_dim / 4);
             reinterpret_cast<float4 *>(Ks + t * ks)[c4] = kv[q];
-#ifndef FNFL_HIP
+#ifndef FNFL_GDN_LDG_QV
             reinterpret_cast<float4 *>(QVs + t * ks)[c4] = qv[q];
 #endif
         }
     }
+#endif
     __syncthreads();
 
     // 2. the raw Grams Q K^T and K K^T: thread (ty, tx) rows ty + 16 i, columns tx + 16 j
@@ -265,15 +293,20 @@ __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
         float4 qr[4], kr[4], kc[4];
 #pragma unroll
         for (int32_t i = 0; i < 4; ++i) {
-#ifdef FNFL_HIP
+#ifdef FNFL_GDN_LDG_QV
             const int32_t qt = ty + 16 * i;
             qr[i] = qt < nt ? __ldg(reinterpret_cast<const float4 *>(a.conv_out + int64_t(t0 + qt) * n_channel + q_first + grp * head_dim) + k4)
                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #else
             qr[i] = reinterpret_cast<const float4 *>(QVs + (ty + 16 * i) * ks)[k4];
 #endif
+#ifdef FNFL_GDN_LDG_K
+            kr[i] = k4_at(ty + 16 * i, k4);
+            kc[i] = k4_at(tx + 16 * i, k4);
+#else
             kr[i] = reinterpret_cast<const float4 *>(Ks + (ty + 16 * i) * ks)[k4];
             kc[i] = reinterpret_cast<const float4 *>(Ks + (tx + 16 * i) * ks)[k4];
+#endif
         }
 #pragma unroll
         for (int32_t i = 0; i < 4; ++i) {
@@ -298,7 +331,7 @@ __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
 #pragma unroll 1
         for (int32_t r = 0; r < 8; ++r) {
             const int32_t t = 8 * w + r;
-#ifdef FNFL_HIP
+#ifdef FNFL_GDN_LDG_QV
             const float4 qv4 = t < nt ? __ldg(reinterpret_cast<const float4 *>(a.conv_out + int64_t(t0 + t) * n_channel + q_first + grp * head_dim) + lane)
                                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             const float qs = sc_row128(qv4, q16 + t * head_dim, lane);
@@ -312,7 +345,11 @@ __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
         uint32_t * kt = reinterpret_cast<uint32_t *>(gi + wg_kt);
         for (int32_t e = tid; e < head_dim * C / 2; e += threads) {
             const int32_t c = e / (C / 2), sp = e % (C / 2);
+#ifdef FNFL_GDN_LDG_K
+            kt[e] = fn::tc::pack2(k1_at(2 * sp, c), k1_at(2 * sp + 1, c));
+#else
             kt[e] = fn::tc::pack2(Ks[2 * sp * ks + c], Ks[(2 * sp + 1) * ks + c]);
+#endif
         }
     }
 
@@ -397,7 +434,7 @@ __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
 
         // 3. V of the head over Q or the previous head's V (rows past nt zero); the diagonal blocks' inverses, a warp
         // each, lane c (< 16) column c by forward substitution
-#ifndef FNFL_HIP
+#ifndef FNFL_GDN_LDG_QV
         {
             float4 vv[per]; // PB3: a thread's loads issued together, then stored
 #pragma unroll
@@ -480,9 +517,14 @@ __global__ void __launch_bounds__(threads, 1) wy_kernel(const prompt_args a) {
 #pragma unroll 4
                 for (int32_t q = 0; q < db; ++q) {
                     const int32_t s = db * sb + q;
+#ifdef FNFL_GDN_LDG_K
+                    const float4 k0 = k4_at(s, tx);
+                    const float4 k1 = k4_at(s, tx + 16);
+#else
                     const float4 k0 = reinterpret_cast<const float4 *>(Ks + s * ks)[tx];
                     const float4 k1 = reinterpret_cast<const float4 *>(Ks + s * ks)[tx + 16];
-#ifdef FNFL_HIP
+#endif
+#ifdef FNFL_GDN_LDG_QV
                     const float4 v0 = s < nt ? __ldg(reinterpret_cast<const float4 *>(a.conv_out + int64_t(t0 + s) * n_channel + v_first + h * head_dim) + tx)
                                              : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     const float4 v1 = s < nt ? __ldg(reinterpret_cast<const float4 *>(a.conv_out + int64_t(t0 + s) * n_channel + v_first + h * head_dim) + tx + 16)
@@ -943,9 +985,15 @@ bool smem_once(std::atomic<uint32_t> & done) {
     if ((done.load() & bit) != 0u) {
         return true;
     }
+#ifdef FNFL_GDN_LDG_K
+    // FNFL_PASCAL: prep_smem (25,792 bytes) and scan_smem are within the default 48 KiB, so no attribute (Pascal has
+    // no opt-in past it)
+    static_assert(prep_smem <= 48 * 1024 && scan_smem <= 48 * 1024, "prep and scan launch without the attribute");
+#else
     if (cudaFuncSetAttribute(wy_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, prep_smem) != cudaSuccess) {
         return false;
     }
+#endif
     done.fetch_or(bit);
     return true;
 }

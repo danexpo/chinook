@@ -420,11 +420,22 @@ constexpr int32_t pq_bn      = 32;
 constexpr int32_t pq_bm      = 64;
 constexpr int32_t pq_threads = 128;
 
+#ifdef FNFL_PASCAL
+// Pascal: 48 KB a block, static and dynamic together, with no opt-in past it. Two DP2 stages are 48 KB alone (and
+// IQ3_S's 2 KB grid table is static), so pq_kernel and pqb_kernel keep one stage: the next stage is stored after
+// every warp's reads of this one (the same K order, so the same outputs)
+__host__ __device__ constexpr int32_t pq_smem(int32_t sk) {
+    return (pq_bm + pq_bn) * sk * 2;
+}
+
+static_assert(pq_smem(dp2_stage) + 512 * 4 <= 48 * 1024, "one stage and IQ3_S's grid table in Pascal's 48 KB");
+#else
 __host__ __device__ constexpr int32_t pq_smem(int32_t sk) {
     return 2 * (pq_bm + pq_bn) * sk * 2;
 }
 
 static_assert(pq_smem(dp2_stage) <= 48 * 1024, "two stages in the default shared memory");
+#endif
 
 struct pq_kargs {
     pt_kargs        e;        // the activation operand, rows, n, k and pd_tc's epilogue
@@ -646,6 +657,22 @@ template <fmt F, pd_layout L> __global__ void __launch_bounds__(pq_threads) pq_k
     pq_store_a<SK>(abuf(0), ar);
     pq_decode<F, L>(k, colt0, 0, bbuf(0), kv, grid_s);
     __syncthreads();
+#ifdef FNFL_PASCAL
+#pragma unroll 1
+    for (int32_t s = 0; s < k.steps; ++s) {  // one stage (pq_smem)
+        const bool more = s + 1 < k.steps;
+        if (more) {
+            pq_load_a<SK>(k, row0, s + 1, ar);
+        }
+        pq_mma<SK>(abuf(0), bbuf(0), acc);
+        if (more) {
+            __syncthreads();  // every warp's reads of the stage before it is rewritten
+            pq_store_a<SK>(abuf(0), ar);
+            pq_decode<F, L>(k, colt0, s + 1, bbuf(0), kv, grid_s);
+        }
+        __syncthreads();
+    }
+#else
 #pragma unroll 1
     for (int32_t s = 0; s < k.steps; ++s) {
         const int32_t b    = s & 1;
@@ -660,6 +687,7 @@ template <fmt F, pd_layout L> __global__ void __launch_bounds__(pq_threads) pq_k
         }
         __syncthreads();
     }
+#endif
     pq_epilogue(k, row0, colt0, acc);
 }
 
@@ -691,6 +719,23 @@ __global__ void __launch_bounds__(pq_threads) pqb_kernel(const pq_kargs k) {
     pq_store_a<SK>(abuf(0), ar);
     pq_store_b16(bbuf(0), br);
     __syncthreads();
+#ifdef FNFL_PASCAL
+#pragma unroll 1
+    for (int32_t s = 0; s < k.steps; ++s) {  // one stage (pq_smem)
+        const bool more = s + 1 < k.steps;
+        if (more) {
+            pq_load_a<SK>(k, row0, s + 1, ar);
+            pq_load_b16(k, colt0, s + 1, br);
+        }
+        pq_mma<SK>(abuf(0), bbuf(0), acc);
+        if (more) {
+            __syncthreads();  // every warp's reads of the stage before it is rewritten
+            pq_store_a<SK>(abuf(0), ar);
+            pq_store_b16(bbuf(0), br);
+        }
+        __syncthreads();
+    }
+#else
 #pragma unroll 1
     for (int32_t s = 0; s < k.steps; ++s) {
         const int32_t b    = s & 1;
@@ -706,6 +751,7 @@ __global__ void __launch_bounds__(pq_threads) pqb_kernel(const pq_kargs k) {
         }
         __syncthreads();
     }
+#endif
     pq_epilogue(k, row0, colt0, acc);
 }
 

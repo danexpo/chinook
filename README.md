@@ -12,7 +12,7 @@
 
 <p align="center">
   <strong>Run Qwen4-35B-A3B (200–380 t/s), Gemma 4 26B-A4B (164–322 t/s), and Qwen3.8-27B (85–145 t/s) on used workhorse GPUs.</strong><br>
-  A drop-in <code>llama-server</code> replacement for standard GGUF models supporting zero-flag auto-configuration, single-GPU (<code>--fnfl-single-card</code>), dual-GPU tensor/expert parallelism, and multi-node split stages — pushing <strong>2.1–5.6× stock <code>llama.cpp</code></strong> on <strong>NVIDIA Tesla V100</strong> and <strong>AMD RX 6900 XT</strong> (plus experimental <strong>Tesla P40 <code>sm_61</code></strong> support for <code>qwen35</code> &amp; <code>gemma4</code>) with <strong>100% lossless greedy parity</strong>.
+  A drop-in <code>llama-server</code> replacement for standard GGUF models supporting zero-flag auto-configuration, single-GPU (<code>--fnfl-single-card</code>), dual-GPU tensor/expert parallelism, and multi-node split stages — pushing <strong>2.1–5.6× stock <code>llama.cpp</code></strong> on <strong>NVIDIA Tesla V100</strong> and <strong>AMD RX 6900 XT</strong> (plus experimental <strong>Tesla P40 <code>sm_61</code></strong> 30-SM / 48 KiB support across <code>qwen4exp</code>, <code>qwen35</code>, and <code>gemma4</code>) with <strong>100% lossless greedy parity</strong>.
 </p>
 
 <p align="center">
@@ -33,7 +33,7 @@ Older workhorse GPUs like used **Tesla V100 32GB** and **Radeon RX 6900 XT 16GB*
 - **Drop-in `llama-server` replacement:** Speaks the same OpenAI and Anthropic APIs with Jinja tool calling and multi-slot serving, auto-dispatching **Qwen4-35B-A3B**, **Gemma 4 26B-A4B (+ `-md` MTP)**, **Qwen3.8-27B / Qwen3.5**, and **Qwen3.8-Flash-Next Coder** straight from standard GGUF files with zero model conversion.
 - **2.1–5.6× lossless speedups on older workhorse silicon:** Hand-tuned CUDA and ROCm HIP kernels paired with built-in speculative decoding (bundled MTP, 6-gram lookup, and native Q8 **DFlash2** block drafting) scale from single-card (`--fnfl-single-card`) to dual-GPU parallelism — hitting **286–380 t/s** on Qwen4-35B-A3B (**6,316 t/s** prefill), **164–277 t/s** on Gemma 4 26B-A4B, and **110–145 t/s** on dense Qwen3.8-27B on 2× Tesla V100, plus **200–322 t/s** on Gemma 4 26B-A4B, **204–238 t/s** on Qwen4-35B-A3B, and **85–110 t/s** on dense Qwen3.8-27B on 2× RX 6900 XT.
 - **Built for real multi-user & coding-agent workloads:** Simultaneous multi-slot serving with live 2 MiB VMM KV reclaim, instant host-RAM prompt restore (**11.9 ms** on 2.2K Qwen3.8-27B turns, **~123 ms** on evicted 12K Qwen4 conversations with 0 ms/turn steady-state tax), shared-prefix checkpoints & in-flight prefill coalescing, `/proc/meminfo` host-RAM admission, structured `context_over_budget` errors, and 0 GiB VRAM host-CPU vision (`mmproj-BF16.gguf`).
-- **One unified codebase across NVIDIA and AMD:** Over **97% shared** across NVIDIA Volta (`sm_70`), AMD RDNA2 (`gfx1030`), and Pascal (`sm_61` for `qwen35` & `gemma4`) — **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, and **Qwen3.8-27B** are all verified live on both 2× Tesla V100 (CUDA) and 2× RX 6900 XT (ROCm HIP) — and pairs naturally with [Tarmac](https://github.com/danexpo/tarmac) when pooling mixed NVIDIA, AMD, and Intel Arc machines behind one local endpoint.
+- **One unified codebase across NVIDIA and AMD:** Over **97% shared** across NVIDIA Volta (`sm_70`), AMD RDNA2 (`gfx1030`), and NVIDIA Pascal (`sm_61` via auto-enabled `-DFNFL_PASCAL=ON`: 30 SMs, ≤48 KiB shared memory, native GP102 `dp4a`, FP32 MMA emulation) — **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, and **Qwen3.8-27B** are all verified live on both 2× Tesla V100 (CUDA) and 2× RX 6900 XT (ROCm HIP) — and pairs naturally with [Tarmac](https://github.com/danexpo/tarmac) when pooling mixed NVIDIA, AMD, and Intel Arc machines behind one local endpoint.
 
 ---
 
@@ -193,13 +193,13 @@ flowchart LR
 # Explicit target overrides:
 ./tools/install.sh --hip --arch gfx1030     # AMD RX 6900 XT (ROCm)
 ./tools/install.sh --cuda --arch 70         # NVIDIA Tesla V100 (Volta)
-./tools/install.sh --cuda --arch 61         # NVIDIA Tesla P40 (Pascal — experimental, qwen35 + gemma4)
+./tools/install.sh --cuda --arch 61         # NVIDIA Tesla P40 (Pascal — auto-enables -DFNFL_PASCAL=ON: 30-SM / <=48 KiB)
 
 # Preview Chinook's zero-flag auto-config plan without loading weights:
 CHINOOK_EXPLAIN=1 ./build-chinook-*/bin/llama-server -m /path/to/model.gguf
 ```
 
-> **Tesla P40 (`sm_61` Pascal) note:** Full `llama-server` compiles cleanly for `-DCMAKE_CUDA_ARCHITECTURES=61` (CUDA 12.x) using native GP102 `dp4a` INT8 kernels + FP32 MMA emulation (`fn/kernels/mma_sm61.cuh`). On Pascal, **`qwen35` (Qwen3.5/Qwen3.8-27B + DFlash2)** and **`gemma4` (Gemma 4 26B-A4B / 31B + MTP)** run natively with ≤48 KiB shared memory and plain `cudaMalloc`. The persistent `qwen4exp` kernels currently require `sm_70+` (>48 KiB dynamic shared memory) and fail fast with a diagnostic on `< sm_70`.
+> **Tesla P40 (`sm_61` Pascal) note:** Building with `--arch 61` (CUDA 12.x) automatically enables `-DFNFL_PASCAL=ON` (30-SM grids, ≤48 KiB shared memory across every kernel, non-cooperative HC launches, capped cooperative attention grids, `%globaltimer` poll deadlines, native GP102 `dp4a` INT8 dot products, and FP32 FMA MMA emulation in `fn/kernels/mma_sm61.cuh`). Supports **Qwen4-35B-A3B (`UD-Q4_K_XL` / `UD-Q8_K_XL`)**, **Gemma 4 26B-A4B / 31B (+ MTP)**, and **Qwen3.5/Qwen3.8-27B (+ MTP / DFlash2)**. Verified end-to-end in Pascal mode (`-np 1` and `-np 4`) on 2× V100; pass `-np 1` on `qwen4exp` if your driver does not expose CUDA VMM (`cuMemCreate`).
 
 ### Option A: Build & Run on 2× AMD RX 6900 XT (ROCm HIP)
 

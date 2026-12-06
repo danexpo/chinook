@@ -19,6 +19,8 @@ namespace {
 
 #ifdef FNFL_HIP
 constexpr int32_t n_sm = 80; // RX 6900 XT (gfx1030): 80 CUs
+#elif defined(FNFL_PASCAL)
+constexpr int32_t n_sm = 30; // Tesla P40 (sm_61): 30 SMs
 #else
 constexpr int32_t n_sm = 72; // the PG500-216 (GUIDE section 1)
 #endif
@@ -456,17 +458,21 @@ struct select_kargs {
 
 #ifdef FNFL_HIP
 constexpr int32_t top_bits = 14;          // 16K bins = 32 KB hist so sel_smem (50.5 KB) fits RDNA2 64 KB LDS
+#elif defined(FNFL_PASCAL)
+constexpr int32_t top_bits = 13;          // 8K bins = 16 KB hist so sel_smem (34.3 KB) fits Pascal's 48 KB a block
 #else
 constexpr int32_t top_bits = 15;          // the first digit: a key's top 15 bits
 #endif
-constexpr int32_t n_bins = 1 << top_bits; // 16-bit counts, two a word: 64 KB (CUDA) or 32 KB (HIP) of shared memory
+constexpr int32_t n_bins = 1 << top_bits; // 16-bit counts, two a word: 64 KB (CUDA), 32 KB (HIP), 16 KB (Pascal)
 constexpr int32_t bins_per_thread = n_bins / sel_threads;
 constexpr int32_t fine_bits = 9;          // the digits after it, only for a bin over fin_cap (ties)
 constexpr int32_t fin_cap = 128;          // a bin one warp finishes: four order values a lane
 constexpr int32_t fail_regs = 8;          // failing tiles a warp keeps in registers (256 a CTA)
 constexpr int32_t fail_packed_max = 2000; // up to this many failing tiles no 16-bit count can wrap
 constexpr int32_t order_bits = 48;        // an order value: the key, then the inverted block ID
-static_assert(bins_per_thread == 32 || bins_per_thread == 16, "find_top walks 8 or 16 count words a thread");
+static_assert(bins_per_thread == 32 || bins_per_thread == 16 || bins_per_thread == 8,
+              "find_top walks 4, 8 or 16 count words a thread");
+static_assert((1 << fine_bits) <= n_bins / 2, "a fine pass's 32-bit counts fit the histogram's words");
 static_assert(2 * sel_threads == max_tiles, "a thread owns two tiles");
 static_assert(2 * max_tiles + (tile_blocks - 2) * fail_packed_max < 65536, "16-bit counts");
 static_assert((1 << fine_bits) <= sel_threads, "find_small: a bin a thread");
@@ -494,6 +500,14 @@ struct sel_smem {
     int bin, rank, cnt, total; // find_top and find_small
     uint64_t tv;               // the 512th order value
 };
+#ifdef FNFL_PASCAL
+// Pascal (sm_6x): 48 KB of shared memory a block at most, no opt-in above it (select_kernel and select_lanes_kernel
+// have no static shared memory). Exact either way: a coarser top digit only widens the threshold bin, which the
+// fine passes narrow
+static_assert(sizeof(sel_smem) <= 48 * 1024, "sel_smem fits Pascal's 48 KB a block");
+#endif
+// the opt-in above 48 KB of dynamic shared memory (cudaFuncSetAttribute) is needed only past it
+constexpr bool sel_opt_in = sizeof(sel_smem) > 48 * 1024;
 
 __device__ __forceinline__ int warp_incl_scan(int v, const int lane) {
 #pragma unroll
@@ -1233,12 +1247,14 @@ bool select(int32_t rows, const select_args & a, void * stream) {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
         return false;
     }
-    if ((smem_done.load(std::memory_order_acquire) >> dev & 1u) == 0u) {
-        if (cudaFuncSetAttribute(select_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(sizeof(sel_smem))) != cudaSuccess) {
-            return false;
+    if constexpr (sel_opt_in) { // Pascal: sel_smem fits 48 KB, no opt-in (sm_6x has none above it)
+        if ((smem_done.load(std::memory_order_acquire) >> dev & 1u) == 0u) {
+            if (cudaFuncSetAttribute(select_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(sizeof(sel_smem))) != cudaSuccess) {
+                return false;
+            }
+            smem_done.fetch_or(1u << dev, std::memory_order_release);
         }
-        smem_done.fetch_or(1u << dev, std::memory_order_release);
     }
     select_kernel<<<rows, sel_threads, sizeof(sel_smem), st>>>(k);
     return cudaPeekAtLastError() == cudaSuccess;
@@ -1355,12 +1371,14 @@ bool select_lanes(int32_t lanes, int32_t rows, const select_args * a, void * str
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
         return false;
     }
-    if ((smem_done.load(std::memory_order_acquire) >> dev & 1u) == 0u) {
-        if (cudaFuncSetAttribute(select_lanes_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(sizeof(sel_smem))) != cudaSuccess) {
-            return false;
+    if constexpr (sel_opt_in) {
+        if ((smem_done.load(std::memory_order_acquire) >> dev & 1u) == 0u) {
+            if (cudaFuncSetAttribute(select_lanes_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(sizeof(sel_smem))) != cudaSuccess) {
+                return false;
+            }
+            smem_done.fetch_or(1u << dev, std::memory_order_release);
         }
-        smem_done.fetch_or(1u << dev, std::memory_order_release);
     }
     select_lanes_kernel<<<dim3(rows, lanes), sel_threads, sizeof(sel_smem), st>>>(k);
     return cudaPeekAtLastError() == cudaSuccess;

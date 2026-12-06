@@ -2207,10 +2207,19 @@ constexpr int32_t rtc_part_floats = rtc_slices * rtc_cols * rtc_row_slots;
 constexpr int32_t rtc_cnt_words = 16;
 constexpr int32_t rtc_hi_bytes = rtc_slice * 2;                            // a staged row's hi halves: 512
 constexpr int32_t rtc_stage = 2 * rtc_hi_bytes + 32; // a staged row: hi, lo, 32 bytes so a step's reads miss no bank
+#ifdef FNFL_PASCAL
+// Pascal: 30 SMs, fewer than the router's 40 blocks. Its blocks wait on nothing of each other (the row groups' and the
+// router's last-arriver counters; X-HMIX's poll waits on the peer card's writes), so the blocks past the SMs run as
+// blocks retire: the outputs are the same, only the one-wave timing is lost
+static_assert(route_experts == (rtc_groups - 1) * 64 && rtc_half % 32 == 0 && rtc_cols >= lane_rows * max_lanes &&
+                  fn::xchg::words_hmix % rtc_slice == 0 && fn::xchg::hmix_layout::width == rtc_k,
+              "the tensor-core router's layout");
+#else
 static_assert(rtc_blocks <= n_sm && route_experts == (rtc_groups - 1) * 64 &&
                   rtc_half % 32 == 0 && rtc_cols >= lane_rows * max_lanes && fn::xchg::words_hmix % rtc_slice == 0 &&
                   fn::xchg::hmix_layout::width == rtc_k,
               "the tensor-core router's layout");
+#endif
 
 // a word of two BF16 (k even low, k odd high) as two FP16: BF16 to F32 is exact, F32 to FP16 rounds to nearest
 __device__ __forceinline__ uint32_t rtc_f16(uint32_t v) {
@@ -2677,10 +2686,18 @@ template <int B> bool launch(launch_desc & L, fset fs, const stage_steps * M, cu
     for (int32_t i = 0; i < L.n_mats; ++i) {
         w32 = w32 || static_cast<fmt>(L.mats[i].f) == fmt::f32;
     }
+#ifdef FNFL_PASCAL
+    // Pascal: 48 KB a block is the hardware's most (no opt-in past it, and no attribute is set): a launch past it (B 5
+    // .. 8 at K 3,072 with the router's rows; no Qwen4 site) is rejected
+    const auto opt_smem = [&](const void *) -> bool {
+        return smem <= 48 * 1024 || reject("dynamic shared memory past Pascal's 48 KB", -1);
+    };
+#else
     const auto opt_smem = [&](const void * fn) -> bool {
         return smem <= 48 * 1024 ||
                cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) == cudaSuccess;
     };
+#endif
     if (static_cast<fmt>(L.mats[0].f) == fmt_q8_0f) {  // TTTS3: describe holds such a launch to Q8_0F matrices
         product_q8f_kernel<B><<<n_sm, n_threads, 0, st>>>(L);
     } else if (fs == fset::q8) {                       // TTTS6
@@ -3136,6 +3153,13 @@ bool launch_joint_k(const joint_desc & J, const stage_steps * M, cudaStream_t st
     // run_q_joint's conv scratch (the integer step at up to 10 rows, FMS3 item 1, needs none)
     smem += R > 10 && L.conv_w != nullptr ? size_t(n_warps) * tile_q * R * sizeof(float) : 0;
     smem = L.route_cnt != nullptr ? std::max(smem, route_smem(R)) : smem;
+#ifdef FNFL_PASCAL
+    // Pascal: 48 KB a block, no opt-in past it (so no attribute below is ever set): at K 2,048 up to 16 rows (15 with
+    // IQ3_S's grid table, 13 with the convolution's scratch), at K 3,072 up to 10
+    if (smem > 48 * 1024) {
+        return reject("joint: dynamic shared memory past Pascal's 48 KB (fewer lanes or rows)", -1);
+    }
+#endif
     if (smem > 96 * 1024) {
         return reject("joint: dynamic shared memory past 96 KB", -1);
     }
@@ -3187,6 +3211,13 @@ template <int U, int LR> bool launch_router_tc(const joint_desc & J, cudaStream_
     const size_t smem = std::max(size_t(NT) * 8 * rtc_stage + size_t(8) * NT * 64 * sizeof(float), route_smem(R));
     static_assert(size_t(rtc_cols) * rtc_stage + size_t(8) * (rtc_cols / 8) * 64 * sizeof(float) <= 96 * 1024,
                   "the tensor-core router's shared memory");
+#ifdef FNFL_PASCAL
+    // Pascal: 48 KB a block, no opt-in past it (Qwen4's most, 20 rows: 31,488 B of staging and sums, 30,720 B of
+    // route rows; Flash-Next's 20 route rows, 51,200 B, are rejected)
+    if (smem > 48 * 1024) {
+        return reject("joint: the tensor-core router's shared memory past Pascal's 48 KB", -1);
+    }
+#endif
     if (smem > 48 * 1024 && cudaFuncSetAttribute(router_tc_kernel<U, LR>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                  static_cast<int>(smem)) != cudaSuccess) {
         return false;

@@ -108,6 +108,15 @@ __host__ __device__ constexpr grid_spec grid_of(fmt f) {
            : f == fmt::iq3_xxs ? grid_spec{256, 4, 32, grid_off_iq3xxs}
            : f == fmt::iq3_s   ? grid_spec{512, 4, 16, grid_off_iq3s}
                                : grid_spec{0, 0, 0, 0};
+#elif defined(FNFL_PASCAL)
+    // Pascal 48 KiB a block: 16 KiB a table (eb x rep: 64, 32, 16, 64, 32 bytes an index; fewer bank-private copies,
+    // the same values), so every table fits beside the 20 KiB of tiles and offsets
+    return f == fmt::iq2_xxs   ? grid_spec{256, 8, 8, grid_off_iq2xxs}
+           : f == fmt::iq2_xs  ? grid_spec{512, 8, 4, grid_off_iq2xs}
+           : f == fmt::iq2_s   ? grid_spec{1024, 8, 2, grid_off_iq2s}
+           : f == fmt::iq3_xxs ? grid_spec{256, 4, 16, grid_off_iq3xxs}
+           : f == fmt::iq3_s   ? grid_spec{512, 4, 8, grid_off_iq3s}
+                               : grid_spec{0, 0, 0, 0};
 #else
     return f == fmt::iq2_xxs   ? grid_spec{256, 8, 16, grid_off_iq2xxs}
            : f == fmt::iq2_xs  ? grid_spec{512, 8, 16, grid_off_iq2xs}
@@ -121,6 +130,9 @@ __host__ __device__ constexpr int32_t table_bytes(fmt f) {
     return grid_of(f).entries * grid_of(f).eb * grid_of(f).rep;
 }
 constexpr int32_t gu_tiles = 4; // gate/up's activation ring (PB3): tile j & 3 for step j, staged two steps ahead
+#ifdef FNFL_PASCAL
+constexpr int32_t ep_pascal_smem_max = 48 * 1024; // Pascal: a block's shared memory, no opt-in above it
+#endif
 __host__ __device__ constexpr int32_t gu_smem(fmt f) {
     return gu_tiles * a_tile + 16 * nt_threads + table_bytes(f);
 }
@@ -128,6 +140,14 @@ __host__ __device__ constexpr int32_t gu_smem(fmt f) {
 static_assert(gu_smem(fmt::iq2_s) <= 64 * 1024 && gu_smem(fmt::iq3_s) <= 64 * 1024 &&
                   gu_smem(fmt::iq2_xs) <= 64 * 1024,
               "tables fit beside the tiles in RDNA2 64 KB LDS");
+#elif defined(FNFL_PASCAL)
+static_assert(gu_smem(fmt::iq2_xxs) <= ep_pascal_smem_max && gu_smem(fmt::iq2_xs) <= ep_pascal_smem_max &&
+                  gu_smem(fmt::iq2_s) <= ep_pascal_smem_max && gu_smem(fmt::iq3_xxs) <= ep_pascal_smem_max &&
+                  gu_smem(fmt::iq3_s) <= ep_pascal_smem_max && gu_smem(fmt::q8_0) <= ep_pascal_smem_max &&
+                  gu_smem(fmt::q2_0) <= ep_pascal_smem_max && gu_smem(fmt::q4_k) <= ep_pascal_smem_max &&
+                  gu_smem(fmt::q5_k) <= ep_pascal_smem_max,
+              "every format's table fits beside the tiles in Pascal's 48 KiB");
+static_assert((n_ff_card / ks) * a_tile <= ep_pascal_smem_max, "down's GLU tiles fit Pascal's 48 KiB");
 #else
 static_assert(gu_smem(fmt::iq2_s) <= 96 * 1024 && gu_smem(fmt::iq3_s) <= 96 * 1024, "tables fit beside the tiles");
 #endif
@@ -231,8 +251,8 @@ __device__ __forceinline__ int32_t asw(int32_t row) {
 __device__ __forceinline__ void mma884(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
 #ifdef FNFL_HIP
     fnfl_hip_mma884(d, a0, a1, b0, b1);
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-    fnfl_sm61_mma884(d, a0, a1, b0, b1);  // Pascal: no tensor cores
+#elif (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700) || defined(FNFL_PASCAL)
+    fnfl_sm61_mma884(d, a0, a1, b0, b1);  // Pascal: no tensor cores (FNFL_PASCAL: the same path on sm_70 too)
 #else
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, "
                  "{%10, %11}, {%0, %1, %2, %3, %4, %5, %6, %7};"

@@ -15,10 +15,16 @@
 
 namespace {
 
+#ifdef FNFL_PASCAL
+constexpr int32_t n_sm = 30;              // Tesla P40 (sm_61)
+constexpr int32_t dyn_smem = 44 * 1024;   // Pascal: within its 48 KiB a block (C1's tables are at most 8 KB)
+static_assert(dyn_smem <= 48 * 1024, "Pascal: no opt-in above 48 KiB a block");
+#else
 constexpr int32_t n_sm = 72;
+constexpr int32_t dyn_smem = 50 * 1024;
+#endif
 constexpr int32_t n_threads = 1024;
 constexpr int32_t n_warps = n_threads / 32;
-constexpr int32_t dyn_smem = 50 * 1024;
 constexpr int32_t n_words = 8;   // C1: index words a thread, 4 lookups each, so 32 lookups an iteration
 constexpr int32_t n_chain = 8;   // C2/C3: independent dependency chains a thread and opcode
 constexpr int32_t per_it = 512;  // C2/C3: instructions an iteration (both opcodes together for a pair)

@@ -26,7 +26,7 @@ __device__ __forceinline__ uint64_t globaltimer() {
 __device__ __forceinline__ uint64_t load_acquire_sys(const uint64_t * p) {
 #ifdef FNFL_HIP
     return __hip_atomic_load(const_cast<uint64_t *>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#elif defined(FNFL_SM61)
     const uint64_t v = *reinterpret_cast<const volatile uint64_t *>(p);  // Pascal: volatile load + system fence
     __threadfence_system();
     return v;

@@ -15,16 +15,38 @@
 #include <atomic>
 #include <cstring>
 #include <type_traits>
+#include <utility>
 
 namespace fn::experts {
 namespace {
 
 // ---- down -------------------------------------------------------------------------------------------------------
+#ifdef FNFL_PASCAL
+// Pascal (48 KiB a block): a down launch's output rows split over dn_vgrid virtual blocks, dn_vpb of them a block of the
+// n_sm grid run in turn (down_kernel_vb), so a block's partials (dn_smem::part, R <= max_rows_block rows) fit at every B
+#ifdef FNFL_MODEL_FN
+constexpr int32_t dn_vgrid = 5 * n_sm; // 150: R 17 or 18 of D = 2560
+#else
+constexpr int32_t dn_vgrid = 4 * n_sm; // 120: R 17 or 18 of D = 2048
+#endif
+constexpr int32_t dn_vpb = dn_vgrid / n_sm;
+static_assert(dn_vpb * n_sm == dn_vgrid && dn_vgrid % 2 == 0, "whole virtual blocks a block; the halves split at a vb");
+constexpr int32_t max_rows_block = (D + dn_vgrid - 1) / dn_vgrid;
+#else
 constexpr int32_t max_rows_block = (D + (n_sm < n_sm_lanes3 ? n_sm : n_sm_lanes3) - 1) /
                                    (n_sm < n_sm_lanes3 ? n_sm : n_sm_lanes3);
+#endif
 constexpr int32_t dn_threads = dn_fixed_threads; // 544 FN, 352 Qwen4
 // TTTS3: each format's walk, threads and depth are its codec's (codec.cuh dn_codec)
 constexpr int32_t dn_threads_strided = 512;
+// the fixed walk's unit groups (units g, g + dn_groups, ...): three at one block an SM; Pascal's shorter virtual blocks
+// (R <= max_rows_block) take as many groups of n_item_k R item threads as dn_threads hold
+#ifdef FNFL_PASCAL
+constexpr int32_t dn_groups = dn_threads / (n_item_k * max_rows_block);
+static_assert(dn_groups >= 3, "at least the three groups of one block an SM");
+#else
+constexpr int32_t dn_groups = 3;
+#endif
 
 // SP2: C, the routing capacity (cap_of(B)): capacity 4 is the layout B <= 4 had before SP2
 template <int C> struct dn_smem {
@@ -35,6 +57,8 @@ template <int C> struct dn_smem {
         uint8_t raw[glu_codes_c<C> + glu_scales_c<C>];
         float part[gs][n_item_k][max_rows_block];
     };
+#elif defined(FNFL_PASCAL)
+    // Pascal: no raw staging; down_kernel_vb converts the GLU slots straight from global memory (dn_convert_slots)
 #else
     uint8_t raw[glu_codes_c<C> + glu_scales_c<C>]; // the GLU slots as gate_up wrote them, staged once (R3): codes,
                                                    // then {d, s}
@@ -51,6 +75,12 @@ template <int C> struct dn_smem {
 };
 #ifdef FNFL_HIP
 static_assert(sizeof(dn_smem<4>) <= 64 * 1024 && sizeof(dn_smem<max_rows>) <= 64 * 1024, "down's shared memory fits 64 KB LDS");
+#elif defined(FNFL_PASCAL)
+template <int... K> constexpr bool dn_smem_fit_all(std::integer_sequence<int, K...>) {
+    return ((sizeof(dn_smem<K + 4>) <= size_t(pascal_smem_max)) && ...);
+}
+static_assert(dn_smem_fit_all(std::make_integer_sequence<int, max_rows - 3>{}),
+              "down's shared memory fits Pascal's 48 KiB at every capacity C = 4 .. max_rows");
 #else
 static_assert(sizeof(dn_smem<4>) <= 96 * 1024 && sizeof(dn_smem<max_rows>) <= 96 * 1024, "down's shared memory [C]");
 #endif
@@ -88,15 +118,15 @@ template <fmt F, int DEPTH, int C> struct dn_fixed_walk {
                                              int32_t tid)
         : m(m_) {
         const int32_t per_u = n_item_k * R;
-        g = tid / per_u; // 3: past the groups
+        g = tid / per_u; // dn_groups: past the groups
         const int32_t r = tid - g * per_u;
         sh_j5 = r / R;
         sh_n = r - sh_j5 * R;
-        n_mine = g < 3 ? (m.n_u - g + 2) / 3 : 0;
-        u_last = g + 3 * (n_mine - 1);
+        n_mine = g < dn_groups ? (m.n_u - g + (dn_groups - 1)) / dn_groups : 0;
+        u_last = g + dn_groups * (n_mine - 1);
         pc = a.w + dn_code_off<F>(sh_j5, n0 + sh_n);
         pd = a.w + dn_d_off<F>(sh_j5, n0 + sh_n);
-        has_sh = g == m.n_u % 3;
+        has_sh = g == m.n_u % dn_groups;
     }
     __device__ __forceinline__ dn_slot<F> load(int32_t u, uint32_t z) const {
         const int64_t eo = int64_t(m.e[u]) * dn_codec<F>::expert_bytes;
@@ -108,7 +138,7 @@ template <fmt F, int DEPTH, int C> struct dn_fixed_walk {
         if (n_mine > 0) {
 #pragma unroll
             for (int32_t q = 0; q < DEPTH; ++q) {
-                rg[q] = load(min(g + 3 * q, u_last), 0u);
+                rg[q] = load(min(g + dn_groups * q, u_last), 0u);
             }
         }
     }
@@ -116,17 +146,17 @@ template <fmt F, int DEPTH, int C> struct dn_fixed_walk {
     template <int B>
     __device__ __forceinline__ void run(dn_smem<C> & s, dn_slot<F> (&rg)[DEPTH], const uint32_t (&kv)[4],
                                         uint32_t mz) const {
-        int32_t ul = g + 3 * DEPTH; // next unit to load
+        int32_t ul = g + dn_groups * DEPTH; // next unit to load
         for (int32_t k0 = 0; k0 < n_mine; k0 += DEPTH) {
 #pragma unroll
             for (int32_t q = 0; q < DEPTH; ++q) {
                 if (k0 + q >= n_mine) {
                     break;
                 }
-                const int32_t u = g + 3 * (k0 + q);
+                const int32_t u = g + dn_groups * (k0 + q);
                 const dn_slot<F> v = rg[q];
                 rg[q] = load(min(ul, u_last), order_after(v.c[0].x, mz));
-                ul += 3;
+                ul += dn_groups;
                 dn_codec<F>::template item<B, false>(s, v, sh_j5, sh_n, m.mask[u], m.slot_base[u], kv);
             }
         }
@@ -235,15 +265,15 @@ template <fmt F, int DEPTH, int C> struct dn_fixed_walk_x {
                                                int32_t tid, uint64_t ext_)
         : m(m_), wt(a.wt), ext(ext_) {
         const int32_t per_u = n_item_k * R;
-        g = tid / per_u; // 3: past the groups
+        g = tid / per_u; // dn_groups: past the groups
         const int32_t r = tid - g * per_u;
         sh_j5 = r / R;
         sh_n = r - sh_j5 * R;
-        n_mine = g < 3 ? (m.n_u - g + 2) / 3 : 0;
-        u_last = g + 3 * (n_mine - 1);
+        n_mine = g < dn_groups ? (m.n_u - g + (dn_groups - 1)) / dn_groups : 0;
+        u_last = g + dn_groups * (n_mine - 1);
         co = dn_code_off<F>(sh_j5, n0 + sh_n);
         dof = dn_d_off<F>(sh_j5, n0 + sh_n);
-        has_sh = g == m.n_u % 3;
+        has_sh = g == m.n_u % dn_groups;
     }
     __device__ __forceinline__ bool on_cpu(int32_t u) const {
         return ((ext >> m.slot_base[u]) & 1u) != 0;
@@ -259,24 +289,24 @@ template <fmt F, int DEPTH, int C> struct dn_fixed_walk_x {
         if (n_mine > 0) {
 #pragma unroll
             for (int32_t q = 0; q < DEPTH; ++q) {
-                rg[q] = load(min(g + 3 * q, u_last), 0u);
+                rg[q] = load(min(g + dn_groups * q, u_last), 0u);
             }
         }
     }
     template <int B>
     __device__ __forceinline__ void run(dn_smem<C> & s, dn_slot<F> (&rg)[DEPTH], const uint32_t (&kv)[4],
                                         uint32_t mz) const {
-        int32_t ul = g + 3 * DEPTH; // next unit to load
+        int32_t ul = g + dn_groups * DEPTH; // next unit to load
         for (int32_t k0 = 0; k0 < n_mine; k0 += DEPTH) {
 #pragma unroll
             for (int32_t q = 0; q < DEPTH; ++q) {
                 if (k0 + q >= n_mine) {
                     break;
                 }
-                const int32_t u = g + 3 * (k0 + q);
+                const int32_t u = g + dn_groups * (k0 + q);
                 const dn_slot<F> v = rg[q];
                 rg[q] = load(min(ul, u_last), order_after(v.c[0].x, mz));
-                ul += 3;
+                ul += dn_groups;
                 if (!on_cpu(u)) {
                     dn_codec<F>::template item<B, false>(s, v, sh_j5, sh_n, m.mask[u], m.slot_base[u], kv);
                 }
@@ -714,6 +744,236 @@ __global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes(
     }
 }
 
+#ifdef FNFL_PASCAL
+// ---- Pascal (FNFL_PASCAL): down on n_sm (30) blocks within 48 KiB ------------------------------------------------
+// The GLU slots converted as down_kernel converts its staged copy (act, da, asum), read straight from global memory:
+// the same bytes (codes [slot][n_ff_card], then the {d, s} pairs), so the same values, without the raw staging region
+template <fmt F, fmt FS, int B, int C, int NT>
+__device__ __forceinline__ void dn_convert_slots(dn_smem<C> & s, const down_args & a, const meta_c<C> & m,
+                                                 int32_t tid) {
+    const uint4 * codes = reinterpret_cast<const uint4 *>(a.glu.codes);
+    const float * scales = reinterpret_cast<const float *>(a.glu.scales);
+    for (int32_t t = tid; t < (m.n_slots + B) * n_group; t += NT) {
+        const int32_t slot = t / n_group;
+        const int32_t blk = t - slot * n_group;
+        const uint4 c0 = __ldg(codes + 2 * t), c1 = __ldg(codes + 2 * t + 1);
+        const uint32_t qw[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+        int32_t sum = 0;
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+            sum = __dp4a(static_cast<int32_t>(qw[i]), 0x01010101, sum);
+        }
+        s.da[slot][blk] = __ldg(scales + 2 * t); // d of {d, s}
+        s.asum[slot][blk] = sum;
+        uint4 * dst = reinterpret_cast<uint4 *>(s.act + slot * act_stride + blk * 32);
+        if (slot < m.n_slots ? dn_codec<F>::transposed : dn_codec<FS>::transposed) {
+            dst[0] = transpose16(qw[0], qw[1], qw[2], qw[3]);
+            dst[1] = transpose16(qw[4], qw[5], qw[6], qw[7]);
+        } else {
+            dst[0] = make_uint4(qw[0], qw[1], qw[2], qw[3]);
+            dst[1] = make_uint4(qw[4], qw[5], qw[6], qw[7]);
+        }
+    }
+    __syncthreads();
+}
+
+// One virtual block vb of dn_vgrid (output rows n0 .. n0 + R - 1): down_kernel's walk, shared item and weighted sum
+// at that partition, a barrier before the sum and one after it (the next vb's items overwrite the partials). out_row(b,
+// n, y) takes output row b's element n0 + n.
+template <bool X, fmt F, fmt FS, int B, int DEPTH, int NT, int C, typename OUT>
+__device__ __forceinline__ void dn_run_vb(dn_smem<C> & s, const down_args & a, const meta_c<C> & m,
+                                          const uint32_t (&kv)[4], uint64_t ext, uint32_t mz, int32_t tid, int32_t vb,
+                                          OUT && out_row) {
+    const int32_t n0 = static_cast<int32_t>((int64_t(D) * vb) / dn_vgrid);
+    const int32_t R = static_cast<int32_t>((int64_t(D) * (vb + 1)) / dn_vgrid) - n0;
+    using walk_r = std::conditional_t<NT == dn_threads, dn_fixed_walk<F, DEPTH, C>, dn_strided_walk<F, DEPTH, NT, C>>;
+    using walk_c =
+        std::conditional_t<NT == dn_threads, dn_fixed_walk_x<F, DEPTH, C>, dn_strided_walk_x<F, DEPTH, NT, C>>;
+    using walk_t = std::conditional_t<X, walk_c, walk_r>;
+    const walk_t walk = [&]() {
+        if constexpr (X) {
+            return walk_t(a, m, n0, R, tid, ext);
+        } else {
+            return walk_t(a, m, n0, R, tid);
+        }
+    }();
+    dn_slot<F> rg[DEPTH] = {};
+    walk.prime(rg);
+    dn_slot<FS> shv = {};
+    if (walk.has_sh) {
+        shv = dn_codec<FS>::load(a.sh_w + dn_code_off<FS>(walk.sh_j5, n0 + walk.sh_n),
+                                 a.sh_w + dn_d_off<FS>(walk.sh_j5, n0 + walk.sh_n), 0u);
+    }
+    walk.template run<B>(s, rg, kv, mz);
+    if (walk.has_sh) {
+        dn_codec<FS>::template item<B, true>(s, shv, walk.sh_j5, walk.sh_n, (1u << B) - 1u, m.n_slots, kv);
+    }
+    __syncthreads();
+    // the weighted sum, route order, then the shared expert's term; ME3: without the CPU's slots (X)
+    for (int32_t t = tid; t < B * R; t += NT) {
+        const int32_t b = t / R;
+        const int32_t n = t - b * R;
+        float acc = 0.0f;
+#pragma unroll
+        for (int32_t k = 0; k < n_used; ++k) {
+            const int32_t slot = slot_of(m, m.u_of[b * n_used + k], b);
+            if (X && ((ext >> slot) & 1u) != 0) {
+                continue;
+            }
+            float ds = s.part[slot][0][n];
+#pragma unroll
+            for (int32_t j5 = 1; j5 < n_item_k; ++j5) {
+                ds += s.part[slot][j5][n];
+            }
+            acc = fmaf(s.wts[b * n_used + k], ds, acc);
+        }
+        const int32_t ss = m.n_slots + b;
+        float dsh = s.part[ss][0][n];
+#pragma unroll
+        for (int32_t j5 = 1; j5 < n_item_k; ++j5) {
+            dsh += s.part[ss][j5][n];
+        }
+        out_row(b, n0 + n, fmaf(s.sg[b], dsh, acc));
+    }
+    __syncthreads();
+}
+
+// down_kernel on Pascal: n_sm blocks, block i runs virtual blocks dn_vpb i .. dn_vpb i + dn_vpb - 1 of dn_vgrid in turn
+// (dn_run_vb), after one conversion of the GLU slots (dn_convert_slots). Every item, partial and sum is down_kernel's
+// arithmetic (which block runs an item changes no result), so out is bitwise down_kernel's. Shared memory
+// sizeof(dn_smem) (dynamic, <= 48 KiB); __launch_bounds__(NT, 1).
+template <bool X, fmt F, fmt FS, int B, int DEPTH, int NT>
+__global__ void __launch_bounds__(NT, 1) down_kernel_vb(down_args a) {
+    static_assert(NT == dn_threads_strided || dn_groups * n_item_k * max_rows_block <= NT,
+                  "dn_groups groups of n_item_k R item threads fit");
+    constexpr int32_t C = cap_of(B); // SP2: the routing capacity (experts.h)
+    extern __shared__ uint4 smem_u4[];
+    dn_smem<C> & s = *reinterpret_cast<dn_smem<C> *>(smem_u4);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const uint32_t mz = gridDim.x == n_sm ? 0u : ~0u;
+    uint32_t kv[4] = {0, 0, 0, 0};
+    if (dn_codec<F>::kvalues || dn_codec<FS>::kvalues) {
+        const uint4 t = __ldg(reinterpret_cast<const uint4 *>(a.grids + kvalues_off));
+        kv[0] = t.x;
+        kv[1] = t.y;
+        kv[2] = t.z;
+        kv[3] = t.w;
+    }
+    if (tid < 32) {
+        load_meta(a.meta, s.m, tid, 32); // XB2: the meta gate_up wrote (experts_meta.cuh)
+    } else if (tid < 32 + B * n_used) {
+        s.wts[tid - 32] = __ldg(a.wts + tid - 32);
+    } else if (tid < 32 + B * n_used + B) {
+        s.sg[tid - 32 - B * n_used] = __ldg(a.sg + tid - 32 - B * n_used);
+    }
+    __syncthreads();
+    const meta_c<C> & m = s.m;
+    if (m.bad != 0) {
+        if (tid == 0 && blockIdx.x == 0 && a.status != nullptr) {
+            *a.status = 1u;
+        }
+        return;
+    }
+    const uint64_t ext = X ? (a.ext_slots_d != nullptr ? __ldg(a.ext_slots_d) : a.ext_slots) : 0u;
+    dn_convert_slots<F, FS, B, C, NT>(s, a, m, tid);
+#pragma unroll 1
+    for (int32_t v = 0; v < dn_vpb; ++v) {
+        dn_run_vb<X, F, FS, B, DEPTH, NT, C>(s, a, m, kv, ext, mz, tid,
+                                             static_cast<int32_t>(blockIdx.x) * dn_vpb + v,
+                                             [&](int32_t b, int32_t n, float y) { a.out[b * D + n] = y; });
+    }
+}
+
+// down_kernel_lanes on Pascal: NGRID = NB x lanes blocks; block i runs lane k = i / NB on its arguments p.s[k] and,
+// in it, virtual blocks VPB (i % NB) .. of the lane's dn_vgrid (VPB = ceil(dn_vgrid / NB); the last block fewer), each
+// as down_kernel_vb runs it, so the lane's out is bitwise its own down launch's; FMS2 items 6 and 7 (the peer's half)
+// as down_kernel_lanes sends them.
+template <fmt F, fmt FS, int B, int DEPTH, int NB, int NGRID>
+__global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes_vb(
+    const FNFL_GRID_CONSTANT down_lanes_kargs p) {
+    constexpr int32_t NT = dn_codec<F>::threads;
+    constexpr int32_t L = NGRID / NB;
+    constexpr int32_t VPB = (dn_vgrid + NB - 1) / NB;
+    static_assert(L * NB == NGRID && L >= 2 && L <= max_lanes, "whole lanes of NB blocks");
+    static_assert(NT == dn_threads_strided || dn_groups * n_item_k * max_rows_block <= NT,
+                  "dn_groups groups of n_item_k R item threads fit");
+    constexpr int32_t C = cap_of(B);
+    const int32_t ln = static_cast<int32_t>(blockIdx.x) / NB;
+    const down_lane_karg & l = p.s[ln];
+    const down_args & a = l.a;
+    const int32_t vb0 = (static_cast<int32_t>(blockIdx.x) - ln * NB) * VPB;
+    const int32_t vb1 = vb0 + VPB < dn_vgrid ? vb0 + VPB : dn_vgrid;
+    extern __shared__ uint4 smem_u4[];
+    dn_smem<C> & s = *reinterpret_cast<dn_smem<C> *>(smem_u4);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const uint32_t mz = gridDim.x == NGRID ? 0u : ~0u;
+    uint32_t kv[4] = {0, 0, 0, 0};
+    if (dn_codec<F>::kvalues || dn_codec<FS>::kvalues) {
+        const uint4 t = __ldg(reinterpret_cast<const uint4 *>(a.grids + kvalues_off));
+        kv[0] = t.x;
+        kv[1] = t.y;
+        kv[2] = t.z;
+        kv[3] = t.w;
+    }
+    if (tid < 32) {
+        load_meta(a.meta, s.m, tid, 32);
+    } else if (tid < 32 + B * n_used) {
+        s.wts[tid - 32] = __ldg(a.wts + tid - 32);
+    } else if (tid < 32 + B * n_used + B) {
+        s.sg[tid - 32 - B * n_used] = __ldg(a.sg + tid - 32 - B * n_used);
+    }
+    __syncthreads();
+    const meta_c<C> & m = s.m;
+    constexpr int32_t hw = fn::xchg::words_half;
+    static_assert(D == 2 * hw && (int64_t(D) * (dn_vgrid / 2)) / dn_vgrid == hw, "the halves split at a whole vb");
+    if (m.bad != 0) {
+        if (tid == 0 && vb0 == 0 && a.status != nullptr) {
+            *a.status = 1u;
+        }
+        // FMS2 item 6: the peer's chunks as zeros, so its receive does not wait out the poll (the status fails the
+        // round)
+#pragma unroll 1
+        for (int32_t vb = vb0; l.peer != nullptr && vb < vb1; ++vb) {
+            const int32_t n0 = static_cast<int32_t>((int64_t(D) * vb) / dn_vgrid);
+            const int32_t R = static_cast<int32_t>((int64_t(D) * (vb + 1)) / dn_vgrid) - n0;
+            if (n0 / hw == p.peer_half) {
+                for (int32_t t = tid; t < B * R; t += NT) {
+                    const int32_t b = t / R;
+                    const int32_t q = n0 - p.peer_half * hw + t - b * R;
+                    if (p.x16_err != nullptr) {
+                        reinterpret_cast<uint16_t *>(l.peer)[b * fn::xchg::x16_row_halves + q] = 0u;
+                    } else {
+                        l.peer[b * hw + q] = 0u;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    dn_convert_slots<F, FS, B, C, NT>(s, a, m, tid);
+#pragma unroll 1
+    for (int32_t vb = vb0; vb < vb1; ++vb) {
+        const bool send = l.peer != nullptr && static_cast<int32_t>((int64_t(D) * vb) / dn_vgrid) / hw == p.peer_half;
+        dn_run_vb<false, F, FS, B, DEPTH, NT, C>(s, a, m, kv, 0u, mz, tid, vb, [&](int32_t b, int32_t n, float y) {
+            a.out[b * D + n] = y;
+            if (send) {
+                const int32_t q = n - p.peer_half * hw;
+                if (p.x16_err != nullptr) { // FMS2 item 7: an FP16 half, its own flag (xchg.h)
+                    bool over = false;
+                    uint16_t * const p16 = reinterpret_cast<uint16_t *>(l.peer);
+                    p16[b * fn::xchg::x16_row_halves + q] = fn::xchg::x16_bits(y, over);
+                    if (over) {
+                        atomicOr(p.x16_err, fn::xchg::err_x16_range);
+                    }
+                } else {
+                    l.peer[b * hw + q] = fn::xchg::canonical(y);
+                }
+            }
+        });
+    }
+}
+#endif // FNFL_PASCAL
+
 // XB2: write_meta's launch, one warp: the IDs to shared memory, then the builder (route_meta)
 template <int B>
 __global__ void __launch_bounds__(32, 1) meta_kernel(const int32_t * ids, uint8_t * out, class_table cw) {
@@ -765,6 +1025,17 @@ template <typename V> bool act_ok(const V & v, int32_t rows, int32_t k) {
 template <bool X, fmt F, fmt FS, int B> bool launch_down_x(const down_args & a, cudaStream_t st) {
     constexpr int32_t depth = dn_codec<F>::depth;
     constexpr int32_t smem = static_cast<int32_t>(sizeof(dn_smem<cap_of(B)>));
+#ifdef FNFL_PASCAL
+    static_assert(smem <= pascal_smem_max, "one block's shared memory: Pascal's 48 KiB");
+    static std::atomic<uint32_t> attr_done{0u};
+    constexpr int32_t            nt = dn_codec<F>::threads;
+    if (!detail::smem_attr_once(attr_done, reinterpret_cast<const void *>(down_kernel_vb<X, F, FS, B, depth, nt>),
+                                smem)) {
+        return false;
+    }
+    down_kernel_vb<X, F, FS, B, depth, nt><<<n_sm, nt, smem, st>>>(a);
+    return cudaPeekAtLastError() == cudaSuccess;
+#else
     static_assert(smem <= 96 * 1024, "one block's shared memory");
     static std::atomic<uint32_t> attr_done{0u};
     constexpr int32_t            nt = dn_codec<F>::threads;
@@ -774,6 +1045,7 @@ template <bool X, fmt F, fmt FS, int B> bool launch_down_x(const down_args & a, 
     }
     down_kernel<X, F, FS, B, depth, nt><<<n_sm, nt, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
+#endif
 }
 
 // ME3: the cache's instantiation when the arguments carry its table (down_args::wt), else the resident one
@@ -1556,15 +1828,37 @@ bool launch_down_lanes(const down_lanes_kargs & a, cudaStream_t st) {
     constexpr int32_t            depth = dn_codec<F>::depth;
     constexpr int32_t smem = static_cast<int32_t>(sizeof(dn_smem<cap_of(B)>));
     static std::atomic<uint32_t> attr_done{0u};
+#ifdef FNFL_PASCAL
+    static_assert(smem <= pascal_smem_max, "one block's shared memory: Pascal's 48 KiB");
+    if (!detail::smem_attr_once(attr_done,
+                                reinterpret_cast<const void *>(down_kernel_lanes_vb<F, FS, B, depth, NB, NGRID>), smem)) {
+        return false;
+    }
+    down_kernel_lanes_vb<F, FS, B, depth, NB, NGRID><<<NGRID, dn_codec<F>::threads, smem, st>>>(a);
+#else
     if (!detail::smem_attr_once(attr_done, reinterpret_cast<const void *>(down_kernel_lanes<F, FS, B, depth, NB, NGRID>),
                                 smem)) {
         return false;
     }
     down_kernel_lanes<F, FS, B, depth, NB, NGRID><<<NGRID, dn_codec<F>::threads, smem, st>>>(a);
+#endif
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 template <fmt F, fmt FS, int B> bool down_lanes_b(int32_t lanes, const down_lanes_kargs & a, cudaStream_t st) {
+#ifdef FNFL_PASCAL
+    // Pascal: NB = n_sm / lanes blocks a lane (15, 10, 7), the grid whole lanes (30, 30, 28)
+    switch (lanes) {
+        case 2:
+            return launch_down_lanes<F, FS, B, n_sm / 2, n_sm / 2 * 2>(a, st);
+        case 3:
+            return launch_down_lanes<F, FS, B, n_sm / 3, n_sm / 3 * 3>(a, st);
+        case 4:
+            return launch_down_lanes<F, FS, B, n_sm / 4, n_sm / 4 * 4>(a, st);
+        default:
+            return false;
+    }
+#else
     switch (lanes) {
         case 2:
             return launch_down_lanes<F, FS, B, n_sm / 2, n_sm>(a, st);
@@ -1575,6 +1869,7 @@ template <fmt F, fmt FS, int B> bool down_lanes_b(int32_t lanes, const down_lane
         default:
             return false;
     }
+#endif
 }
 
 // FMS13: the lone down launch's body at B = rows, the round's R

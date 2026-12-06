@@ -715,18 +715,36 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             params.config.single_card >= 0 ? params.config.single_card : 1,
         };
         const int32_t n_check = params.config.single_card >= 0 ? 1 : 2;
+#ifdef FNFL_PASCAL
+        // a Pascal build (sm_61 or -DFNFL_PASCAL=ON): 48 KiB shared-memory selects, cooperative grids capped at the
+        // device's resident CTAs (at most 30 SMs), wall-clock poll timeouts; sm_60+ runs it
+        for (int32_t i = 0; i < n_check; ++i) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, check_devs[i]) == cudaSuccess && prop.major < 6) {
+                err = std::string("qwen4exp: device ") + std::to_string(check_devs[i]) + " (" + prop.name +
+                      ", sm_" + std::to_string(prop.major) + std::to_string(prop.minor) +
+                      ") is older than Pascal; the Qwen4 kernels need sm_60+ (this build is the Pascal one).";
+                return nullptr;
+            }
+            (void) cudaGetLastError();
+        }
+        fprintf(stderr, "FNFL: Pascal (sm_61) 30-SM / 48 KiB mode active\n");
+#else
         for (int32_t i = 0; i < n_check; ++i) {
             cudaDeviceProp prop{};
             if (cudaGetDeviceProperties(&prop, check_devs[i]) == cudaSuccess && prop.major < 7) {
                 err = std::string("qwen4exp: device ") + std::to_string(check_devs[i]) + " (" + prop.name +
                       ", sm_" + std::to_string(prop.major) + std::to_string(prop.minor) +
                       ") has 48 KiB max shared memory per block and " + std::to_string(prop.multiProcessorCount) +
-                      " SMs; the Qwen4 persistent kernels currently require sm_70+ (>=64 KiB dynamic shared memory). "
-                      "On Pascal (sm_61), Chinook supports Qwen3.5/Qwen3.8 (qwen35 + DFlash2) and Gemma 4 (gemma4 + MTP).";
+                      " SMs; this build's Qwen4 persistent kernels require sm_70+ (>=64 KiB dynamic shared memory). "
+                      "To run qwen4exp on Pascal, rebuild with ./tools/install.sh --cuda --arch 61 (or cmake "
+                      "-DFNFL_PASCAL=ON). On Pascal, Chinook also supports Qwen3.5/Qwen3.8 (qwen35 + DFlash2) and "
+                      "Gemma 4 (gemma4 + MTP).";
                 return nullptr;
             }
             (void) cudaGetLastError();
         }
+#endif
     }
 #endif
     meta = fnfl_model_meta();
@@ -1397,7 +1415,16 @@ fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t
         return FNFL_BAD_REQUEST;
     }
     fn::runtime::joint_step_out out[4];
+#ifdef FNFL_PASCAL
+    // Pascal 48 KiB shared-memory cap: dense joint_kernel fits <= 2 lanes (R <= 10 at K <= 3072).
+    // Step 3-4 active slots in chunks of <= 2 so -np 4 works seamlessly on Pascal.
+    for (int32_t off = 0; off < n; off += 2) {
+        const int32_t cnt = std::min<int32_t>(2, n - off);
+        engine->rt.step_joint(slots + off, cnt, out + off);
+    }
+#else
     engine->rt.step_joint(slots, n, out);
+#endif
     for (int32_t k = 0; k < n; ++k) {
         results[k] = fnfl_step_result();
         for (int32_t j = 0; j < out[k].n_out; ++j) {

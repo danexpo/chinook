@@ -1743,14 +1743,27 @@ struct sub_params {
     float * land_src = nullptr;
 };
 
+#ifdef FNFL_PASCAL
+// FNFL_PASCAL (P40: 30 SMs, fewer than the 52 blocks a grid): no launch waits on a block of its own grid, so the fused
+// sublayer and the joint launch run as non-cooperative launches, mode 1 (down: sends only) then mode 2 (up: polls the
+// finished launch's and the peer's words). With mode 2, mode_land_only runs only the landers (--fnfl-hc-route pull
+// or host) and mode_up_only only the up phase, so the up blocks never wait on landers that are not yet resident.
+constexpr int32_t mode_land_only = 4, mode_up_only = 8;
+#endif
+
 template <int B, bool H>
 __global__ void __launch_bounds__(n_thread_up, 1) hc_sub_kernel(const sub_params p, int32_t mode) {
     HC_TL(0);
+#ifdef FNFL_PASCAL
+    const bool land_on = (mode & mode_up_only) == 0, up_on = (mode & mode_land_only) == 0;
+#else
+    constexpr bool land_on = true, up_on = true;
+#endif
     if ((mode & 1) != 0) {
         down_phase<B, shipped_depth_down, true, H, false, true, n_thread_up>(p.d, p.own, blockIdx.x);
     }
     if constexpr (!H) {
-        if ((mode & 2) != 0 && blockIdx.x >= n_up_block && (p.u.hc_packed & 6) != 0) {
+        if (land_on && (mode & 2) != 0 && blockIdx.x >= n_up_block && (p.u.hc_packed & 6) != 0) {
             // --fnfl-hc-route pull or host: blocks 40..71 (idle in the up phase) land the peer's moments, the joint
             // layout's rows 0 .. B - 1 (the v words, then each down block's run of 18 B words), from land_src into
             // this card's slot, one 8-byte pair a thread, coalesced; the up phase polls them there as before. Pull
@@ -1785,7 +1798,7 @@ __global__ void __launch_bounds__(n_thread_up, 1) hc_sub_kernel(const sub_params
 #endif
         }
     }
-    if ((mode & 2) != 0 && blockIdx.x < n_up_block) {
+    if (up_on && (mode & 2) != 0 && blockIdx.x < n_up_block) {
         up_phase<B, H, true>(p.u, p.hres, p.hx, p.hpost, p.own, blockIdx.x, gridDim.x == n_block ? 0u : ~0u);
     }
 }
@@ -2533,8 +2546,14 @@ template <int U, int LR, bool H, bool Q = false> __device__ __forceinline__ void
     }
     typename w_slot<Q>::type wq[up_rows] = {};  // the held run's packed weights
     int32_t held = -1;
+#ifdef FNFL_PASCAL
+    // U = 1 (only FNFL_PASCAL's lane-chunked joint launch instantiates it): group B has no rows, so only group A runs
+    constexpr int32_t n_grps = group_rows<U, LR>(1) == 0 ? 1 : 2;
+#else
+    constexpr int32_t n_grps = 2;
+#endif
 #pragma unroll 1
-    for (int32_t grp = 0; grp < 2; ++grp) {
+    for (int32_t grp = 0; grp < n_grps; ++grp) {
         const up_seg seg = up_seg_of<U, LR>(grp, fresh_block());
         up_moments<U, LR, H>(jp, seg, su, grp);
         __syncthreads();
@@ -2610,6 +2629,11 @@ template <int U, int LR, bool H, bool Q = false> __device__ __forceinline__ void
 template <int U, int LR, bool H>
 __global__ void __launch_bounds__(n_thread_up, 1) hc_sub_joint_kernel(const FNFL_GRID_CONSTANT sub_joint_params p,
                                                                       int32_t                                  mode) {
+#ifdef FNFL_PASCAL
+    const bool land_on = (mode & mode_up_only) == 0, up_on = (mode & mode_land_only) == 0;
+#else
+    constexpr bool land_on = true, up_on = true;
+#endif
     if ((mode & 1) != 0) {
         down_wide<U, LR, H>(p);
     }
@@ -2618,7 +2642,7 @@ __global__ void __launch_bounds__(n_thread_up, 1) hc_sub_joint_kernel(const FNFL
             __syncthreads(); // the down phase's finish reads of the region before the up phase's stores
         }
         if constexpr (!H) {
-            if ((p.p[0].u.hc_packed & 4) != 0) {
+            if (land_on && (p.p[0].u.hc_packed & 4) != 0) {
                 // --fnfl-hc-route host: the peer's down phase wrote every lane's moments (the joint layout, rows
                 // 0 .. LR - 1: the v words, then each down block's run of 18 LR words) into this card's host slots.
                 // Every block lands its share of every lane's 8-byte pairs into the lane's device slot, where the up
@@ -2648,7 +2672,9 @@ __global__ void __launch_bounds__(n_thread_up, 1) hc_sub_joint_kernel(const FNFL
                 }
             }
         }
-        up_wide<U, LR, H>(p);
+        if (up_on) {
+            up_wide<U, LR, H>(p);
+        }
     }
 }
 
@@ -2809,6 +2835,42 @@ __global__ void __launch_bounds__(n_thread_up, 1) hc_pair_kernel(const FNFL_GRID
                                    b + n_block - n_up_block, mz, pp.common);
     }
 }
+
+#ifdef FNFL_PASCAL
+// FNFL_PASCAL (P40: 30 SMs, fewer than the paired grid's 52 blocks, so no cooperative launch of it): hc_pair_kernel's
+// three stages as three launches in stream order, each grid barrier a launch boundary (the launch's completion publishes
+// what the barrier did): the down tasks of both shards (n_block blocks), pair_common (one block), the up tasks
+// (n_block blocks). Every task's code and order is hc_pair_kernel's, so the outputs are its.
+template <int B, bool H>
+__global__ void __launch_bounds__(n_thread_up, 1) hc_pair_down_kernel(const FNFL_GRID_CONSTANT pair_params pp) {
+    const int32_t b = blockIdx.x;
+    down_phase<B, shipped_depth_down, true, H, false, true, n_thread_up, true>(pp.p[0].d, pp.p[0].own, b);
+    __syncthreads();
+    down_phase<B, shipped_depth_down, true, H, false, true, n_thread_up, true>(pp.p[1].d, pp.p[1].own, b);
+}
+
+template <int B, bool H>
+__global__ void __launch_bounds__(n_thread_up, 1) hc_pair_common_kernel(const FNFL_GRID_CONSTANT pair_params pp) {
+    pair_common<B, H>(pp);
+}
+
+template <int B, bool H>
+__global__ void __launch_bounds__(n_thread_up, 1) hc_pair_up_kernel(const FNFL_GRID_CONSTANT pair_params pp) {
+    const int32_t b = blockIdx.x;
+    const uint32_t mz = gridDim.x == n_block ? 0u : ~0u;
+    if (b < n_up_block) {
+        up_phase<B, H, true, true>(pp.p[0].u, pp.p[0].hres, pp.p[0].hx, pp.p[0].hpost, pp.p[0].own, b, mz, pp.common);
+    } else {
+        up_phase<B, H, true, true>(pp.p[1].u, pp.p[1].hres, pp.p[1].hx, pp.p[1].hpost, pp.p[1].own, b - n_up_block, mz,
+                                   pp.common);
+    }
+    if (b < 2 * n_up_block - n_block) {
+        __syncthreads();
+        up_phase<B, H, true, true>(pp.p[1].u, pp.p[1].hres, pp.p[1].hx, pp.p[1].hpost, pp.p[1].own,
+                                   b + n_block - n_up_block, mz, pp.common);
+    }
+}
+#endif
 
 // The X-HMIX stand-in consumer (hc.h ready_args): block b, thread t polls 16-byte group t of the peer half of row b's
 // F32 values (t < 80 also its codes, t < 20 its scales), reads the same groups of the own half, and writes the full
@@ -2980,7 +3042,25 @@ template <int B, bool H> bool launch_up2_q8(const up2_q8_args & a, cudaStream_t 
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
+#ifdef FNFL_PASCAL
+// FNFL_PASCAL (48 KiB a block, no opt-in): arm A only where its static arrays and the 40,960 staged bytes fit (B <= 3
+// by ptxas); elsewhere arm 0, whose outputs are bitwise arm A's (hc.h up_arm)
+template <int B> bool up2_staged_fits() {
+    static const bool fits = [] {
+        cudaFuncAttributes fa = {};
+        return cudaFuncGetAttributes(&fa, hc_up2_kernel<B, 1>) == cudaSuccess &&
+               fa.sharedSizeBytes + static_cast<size_t>(up2_smem) <= 48 * 1024;
+    }();
+    return fits;
+}
+#endif
+
 template <int B> bool launch_up2(up_arm arm, const up2_args & a, cudaStream_t stream) {
+#ifdef FNFL_PASCAL
+    if (arm != up_arm::ring && !up2_staged_fits<B>()) {
+        arm = up_arm::ring;
+    }
+#endif
     if (arm == up_arm::ring) {
         hc_up3_kernel<B, false><<<n_up_block, n_thread_up, 0, stream>>>(a);
     } else {
@@ -3037,9 +3117,33 @@ template <int B, bool H> bool launch_sub(const sub_params & p, int32_t mode, cud
         }
     }
 #endif
+#ifdef FNFL_PASCAL
+    // P40: 30 SMs < n_block, so never the cooperative launch (cudaErrorCooperativeLaunchTooLarge) nor a direct mode 3
+    // (blocks past the resident wave would leave their moments unsent while the up blocks poll them): mode 1, then
+    // the landers alone (pull or host route), then the up blocks alone, each launch's blocks waiting only on words a
+    // finished launch or the peer card sends
+    static_assert(sub_dyn_bytes<hc_max_b>() <= 48 * 1024, "the fused launch's dynamic region fits 48 KiB");
+    const auto launch_mode = [&](int32_t sub_mode) {
+        hc_sub_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), sub_dyn_bytes<B>(), stream>>>(q, sub_mode);
+        return cudaPeekAtLastError() == cudaSuccess;
+    };
+    if ((m & 1) != 0 && !launch_mode(1)) {
+        return false;
+    }
+    if ((m & 2) != 0) {
+        if (!H && (q.u.hc_packed & 6) != 0 && !launch_mode(2 | mode_land_only)) {
+            return false;
+        }
+        if (!launch_mode(2 | mode_up_only)) {
+            return false;
+        }
+    }
+    return true;
+#else
     void * args[] = {&q, &m};
     return cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(hc_sub_kernel<B, H>), dim3(n_block),
                                        dim3(n_thread_up), args, sub_dyn_bytes<B>(), stream) == cudaSuccess;
+#endif
 }
 
 bool sub_ok(int32_t rows, int32_t mode, const sub_args & a, const void * stream, bool head) {
@@ -3069,9 +3173,23 @@ sub_params sub_of(const sub_args & a) {
 // ME12: the paired launch, through the same cooperative launch (and so the same captured node kind) as launch_sub
 template <int B, bool H> bool launch_pair(const pair_params & p, cudaStream_t stream) {
     pair_params q = p;
+#ifdef FNFL_PASCAL
+    // P40: hc_pair_kernel's three stages as three launches (hc_pair_down_kernel's comment), never cooperative
+    hc_pair_down_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), pair_dyn_bytes<B>(), stream>>>(q);
+    if (cudaPeekAtLastError() != cudaSuccess) {
+        return false;
+    }
+    hc_pair_common_kernel<B, H><<<dim3(1), dim3(n_thread_up), pair_dyn_bytes<B>(), stream>>>(q);
+    if (cudaPeekAtLastError() != cudaSuccess) {
+        return false;
+    }
+    hc_pair_up_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), pair_dyn_bytes<B>(), stream>>>(q);
+    return cudaPeekAtLastError() == cudaSuccess;
+#else
     void * args[] = {&q};
     return cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(hc_pair_kernel<B, H>), dim3(n_block),
                                        dim3(n_thread_up), args, pair_dyn_bytes<B>(), stream) == cudaSuccess;
+#endif
 }
 
 // shard s's resets touch neither shard's current slot (the X-HC and X-HMIX slots the grid writes; null: no reset)
@@ -3131,6 +3249,24 @@ template <bool H> bool launch_pair_rows(int32_t rows, const pair_params & p, cud
 
 // one instance co-resident at n_block blocks of n_thread_up on this device (the occupancy API with its dynamic
 // shared memory), and its resources within the launch's (no local memory)
+#ifdef FNFL_PASCAL
+// FNFL_PASCAL: each of the three launches (launch_pair) at its dynamic region within 48 KiB and at least one block an
+// SM; the grid need not be co-resident (no launch waits on a block of its own grid)
+template <typename K> bool pair_stage_fits(K * kern, int32_t dyn) {
+    int32_t per_sm = 0;
+    cudaFuncAttributes fa = {};
+    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kern, n_thread_up, dyn) == cudaSuccess &&
+           cudaFuncGetAttributes(&fa, kern) == cudaSuccess && per_sm >= 1 &&
+           fa.sharedSizeBytes + static_cast<size_t>(dyn) <= 48 * 1024 && fa.maxThreadsPerBlock >= n_thread_up;
+}
+
+template <int B, bool H> bool pair_fits(int32_t sms) {
+    (void) sms;
+    return pair_stage_fits(hc_pair_down_kernel<B, H>, pair_dyn_bytes<B>()) &&
+           pair_stage_fits(hc_pair_common_kernel<B, H>, pair_dyn_bytes<B>()) &&
+           pair_stage_fits(hc_pair_up_kernel<B, H>, pair_dyn_bytes<B>());
+}
+#else
 template <int B, bool H> bool pair_fits(int32_t sms) {
     int32_t per_sm = 0;
     cudaFuncAttributes fa = {};
@@ -3139,6 +3275,7 @@ template <int B, bool H> bool pair_fits(int32_t sms) {
            cudaFuncGetAttributes(&fa, hc_pair_kernel<B, H>) == cudaSuccess && per_sm >= 1 &&
            int64_t(per_sm) * sms >= n_block && fa.localSizeBytes == 0 && fa.maxThreadsPerBlock >= n_thread_up;
 }
+#endif
 
 bool down2_ok(const down2_args & a, const void * stream, const void * w) {
     return down_ok(a.d, stream, w) && aligned16(a.hc_peer) && (a.hc_reset == nullptr || aligned16(a.hc_reset)) &&
@@ -3220,6 +3357,10 @@ bool up_variant(int32_t depth, int32_t rows, const up_args & a, void * stream) {
 }
 
 bool prepare2() {
+#ifdef FNFL_PASCAL
+    // FNFL_PASCAL: arm A launches only where it fits the default 48 KiB (up2_staged_fits), so no attribute
+    return true;
+#endif
     bool ok = true;
     ok = ok && cudaFuncSetAttribute(hc_up2_kernel<1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, up2_smem) ==
                    cudaSuccess;
@@ -3712,9 +3853,83 @@ bool sub_joint_ok(int32_t lanes, int32_t rows, int32_t mode, const sub_args * a,
     return true;
 }
 
+#ifdef FNFL_PASCAL
+// FNFL_PASCAL (P40: 30 SMs, 48 KiB a block, no opt-in): the joint launch as non-cooperative launches (no launch waits
+// on a block of its own grid: mode 1, then the landers alone on the host route, then the up phase alone; hc_sub_kernel's
+// mode bits), its lanes in chunks whose region fits 48 KiB. A lane's rows, sends, polls and outputs are its own (its
+// ring; the joint X-HC layout depends on the rows alone; up_wide's slots only spread a chunk's rows over the blocks),
+// so each lane's outputs are the U-lane launch's. Down: 3 lanes a chunk at most (wide_down<4>: 49,280 bytes, so 4 is
+// 2 + 2). Up: U lanes where wide_up<U, LR> fits at U <= 3, else 2 a chunk (wide_up<3, 5> and <4, 5>: 58,576 bytes),
+// the last of 3 lanes at 5 rows alone (U = 1: up_wide's group A only). The joint kernels have no static shared memory.
+template <int U, int LR, bool H, bool Q>
+bool pascal_joint_chunk(const sub_args * a, int32_t sub_mode, size_t smem, cudaStream_t stream) {
+    sub_joint_params q = {};
+    bool host = !H && !Q; // as launch_sub_joint_ur: the layer sets every lane's host slots or none
+    for (int32_t k = 0; k < U; ++k) {
+        host = host && a[k].hc_host_peer != nullptr && a[k].hc_host_in != nullptr;
+    }
+    for (int32_t k = 0; k < U; ++k) {
+        q.p[k] = sub_of(a[k]);
+        q.p[k].u.hc_packed = 0;
+        q.p[k].d.hc_packed = 0;
+        if (host) {
+            q.p[k].d.hc_peer = a[k].hc_host_peer;
+            q.p[k].land_src = a[k].hc_host_in;
+            q.p[k].u.hc_packed = 4;
+        }
+        if (H) {
+            q.p[k].u.inject = nullptr;
+        }
+    }
+    if (sub_mode == (2 | mode_land_only) && !host) {
+        return true; // nothing to land
+    }
+    if constexpr (Q) {
+        hc_sub_joint_q8_kernel<U, LR><<<dim3(n_block), dim3(n_thread_up), smem, stream>>>(q, sub_mode);
+    } else {
+        hc_sub_joint_kernel<U, LR, H><<<dim3(n_block), dim3(n_thread_up), smem, stream>>>(q, sub_mode);
+    }
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+template <int U, int LR, bool H, bool Q> bool pascal_joint(int32_t mode, const sub_args * a, cudaStream_t stream) {
+    constexpr size_t  lim = 48 * 1024;
+    constexpr int32_t DU  = U <= 3 ? U : 2;                                   // the down chunks' lanes
+    constexpr int32_t UU  = U <= 3 && sizeof(wide_up<U, LR>) <= lim ? U : 2; // the up chunks' lanes
+    static_assert(U % DU == 0 && (U % UU == 0 || U - UU == 1), "whole down chunks; up chunks, one lone lane at most");
+    static_assert(sizeof(wide_down<DU>) <= lim && sizeof(wide_up<UU, LR>) <= lim, "the chunks' regions fit 48 KiB");
+    if ((mode & 1) != 0) {
+        for (int32_t k0 = 0; k0 < U; k0 += DU) {
+            if (!pascal_joint_chunk<DU, LR, H, Q>(a + k0, 1, sizeof(wide_down<DU>), stream)) {
+                return false;
+            }
+        }
+    }
+    if ((mode & 2) != 0) {
+        for (int32_t k0 = 0; k0 + UU <= U; k0 += UU) {
+            if (!pascal_joint_chunk<UU, LR, H, Q>(a + k0, 2 | mode_land_only, 0, stream) ||
+                !pascal_joint_chunk<UU, LR, H, Q>(a + k0, 2 | mode_up_only, sizeof(wide_up<UU, LR>), stream)) {
+                return false;
+            }
+        }
+        if constexpr (U % UU != 0) {
+            static_assert(sizeof(wide_up<1, LR>) <= lim && group_rows<1, LR>(1) == 0, "the lone lane: group A only");
+            if (!pascal_joint_chunk<1, LR, H, Q>(a + U - 1, 2 | mode_land_only, 0, stream) ||
+                !pascal_joint_chunk<1, LR, H, Q>(a + U - 1, 2 | mode_up_only, sizeof(wide_up<1, LR>), stream)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+#endif
+
 // Q (TTTS4 item 3): hc_sub_joint_q8_kernel, a[k].w_down and w_up the Q8_0 weights (sub_joint_q8)
 template <int U, int LR, bool H, bool Q>
 bool launch_sub_joint_ur(int32_t mode, const sub_args * a, cudaStream_t stream) {
+#ifdef FNFL_PASCAL
+    return pascal_joint<U, LR, H, Q>(mode, a, stream);
+#else
     sub_joint_params q = {};
     // --fnfl-hc-route host: every lane's host slots set (the layer sets all or none), not the head form, not Q8_0
     bool host = !H && !Q;
@@ -3792,6 +4007,7 @@ bool launch_sub_joint_ur(int32_t mode, const sub_args * a, cudaStream_t stream) 
 #endif
     return cudaLaunchCooperativeKernel(kern, dim3(n_block), dim3(n_thread_up), args, wide_dyn_bytes<U, LR>(), stream) ==
            cudaSuccess;
+#endif
 }
 
 template <int U, bool H, bool Q>
@@ -3857,12 +4073,20 @@ bool sub_joint_q8(int32_t          lanes,
 }
 
 bool pair_prepare() {
+#ifdef FNFL_PASCAL
+    int32_t dev = -1, sms = 0; // FNFL_PASCAL: launch_pair's three launches are not cooperative
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+        return false;
+    }
+#else
     int32_t dev = -1, coop = 0, sms = 0;
     if (cudaGetDevice(&dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || coop == 0) {
         return false;
     }
+#endif
     return pair_fits<1, false>(sms) && pair_fits<2, false>(sms) && pair_fits<3, false>(sms) &&
            pair_fits<4, false>(sms) && pair_fits<5, false>(sms) && pair_fits<1, true>(sms) && pair_fits<2, true>(sms) &&
            pair_fits<3, true>(sms) && pair_fits<4, true>(sms) && pair_fits<5, true>(sms);

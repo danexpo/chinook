@@ -20,9 +20,17 @@ namespace {
 #ifdef FNFL_HIP
 constexpr int32_t n_sm = 80;        // RX 6900 XT (gfx1030): 80 CUs, one block a CU
 constexpr int32_t n_sm_lanes3 = 72; // 3-lane joint rounds divide 72 evenly (24 blocks a lane)
+#elif defined(FNFL_PASCAL)
+constexpr int32_t n_sm = 30;        // Tesla P40 (sm_61): 30 SMs, one block an SM
+constexpr int32_t n_sm_lanes3 = 30; // 2- and 3-lane joint rounds divide 30 evenly (15 or 10 blocks a lane)
 #else
 constexpr int32_t n_sm = 72;        // the PG500-216 (GUIDE section 1); both kernels launch one block an SM
 constexpr int32_t n_sm_lanes3 = 72;
+#endif
+#ifdef FNFL_PASCAL
+// Pascal (sm_6x): a block's static plus dynamic shared memory may not pass 48 KiB (no opt-in above it); every experts
+// launch of a Pascal build fits it or refuses the launch (returns false, nothing enqueued)
+constexpr int32_t pascal_smem_max = 48 * 1024;
 #endif
 constexpr int32_t D = fn::n_embd; // 2560
 constexpr int32_t n_used = fn::n_expert_used;

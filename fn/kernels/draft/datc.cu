@@ -194,7 +194,7 @@ __device__ __noinline__ void mma_rc(float (&c)[8], uint2 a, uint2 b) {
 }
 #else
 __device__ __forceinline__ void mma_rc(float (&c)[8], uint2 a, uint2 b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#if defined(FNFL_SM61)
     fnfl_sm61_mma884(c, a.x, a.y, b.x, b.y);  // Pascal: no tensor cores
 #else
     asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
@@ -212,7 +212,7 @@ __device__ __noinline__ void mma_rr(float (&c)[8], uint2 a, uint2 b) {
 }
 #else
 __device__ __forceinline__ void mma_rr(float (&c)[8], uint2 a, uint2 b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#if defined(FNFL_SM61)
     fnfl_sm61_mma884_rr(c, a.x, a.y, b.x, b.y);  // Pascal: no tensor cores
 #else
     asm("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
@@ -512,9 +512,21 @@ int32_t ctas_per_sm(int32_t device, bool h = false) {
     return cache[h][device];
 }
 
+#ifdef FNFL_PASCAL
+constexpr int32_t pascal_sms = 30; // Tesla P40 (sm_61): 30 SMs
+#endif
+
 int32_t sm_count(int32_t device) {
     int v = 0;
+#ifdef FNFL_PASCAL
+    // Pascal: at most the P40's 30 (on a V100 built with FNFL_PASCAL, for testing, the P40's grid)
+    if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+        return 0;
+    }
+    return v < pascal_sms ? v : pascal_sms;
+#else
     return cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, device) == cudaSuccess ? v : 0;
+#endif
 }
 
 } // namespace
@@ -580,10 +592,22 @@ bool datc_attend(const attend_args & a, void * stream, const int64_t * shift) {
     if (cudaGetDevice(&device) != cudaSuccess) {
         return false;
     }
+#ifdef FNFL_PASCAL
+    // Pascal: n_cta (144) and sparse_cta (33) are past 30 SMs' residency at 2 CTAs an SM (60), so the grid is what is
+    // resident (a CTA's tiles are t0 .. t1 of n_tiles over ka.grid, and the fold reads ka.grid partials: any grid
+    // from 1 to n_cta is the same attention, its partials summed in CTA order); still at least n_fold / n_warp CTAs
+    const int32_t max_resident = ctas_per_sm(device, shift != nullptr) * sm_count(device);
+    const int32_t want = sp ? sparse_cta : n_cta;
+    const int32_t grid = want < max_resident ? want : max_resident;
+    if (grid < 1 || grid * n_warp < n_fold) {
+        return false; // the grid barrier needs every CTA co-resident, and n_fold fold warps
+    }
+#else
     const int32_t grid = sp ? sparse_cta : n_cta;
     if (ctas_per_sm(device, shift != nullptr) * sm_count(device) < grid || grid * n_warp < n_fold) {
         return false; // the grid barrier needs every CTA co-resident
     }
+#endif
     kargs k = {a, grid, shift};
     void * params[] = {&k};
     const void * f = shift != nullptr ? reinterpret_cast<const void *>(attend_kernel<true, true>)

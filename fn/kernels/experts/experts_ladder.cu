@@ -33,6 +33,11 @@ constexpr int32_t el_dn_ct   = D / el_bn;              // 20
 static_assert(el_gu_ct * el_bn == 2 * n_ff_card && el_dn_ct * el_bn == D, "the column tiles cover the products");
 
 template <int32_t BM> constexpr int32_t el_smem = fn::tc::ltile<BM, el_bn>::smem;
+// the launches set no opt-in, so every tile's dynamic shared memory is within the default 48 KiB (Pascal's ceiling);
+// el_with_tile's largest, BM 128: 32 KiB
+static_assert(el_smem<8> <= 48 * 1024 && el_smem<16> <= 48 * 1024 && el_smem<32> <= 48 * 1024 &&
+                  el_smem<64> <= 48 * 1024 && el_smem<128> <= 48 * 1024,
+              "every ladder tile's shared memory within 48 KiB");
 
 // ---- gate/up ------------------------------------------------------------------------------------------------------
 // A: the task's activation rows (sorted pair first + r: row sorted / 10), zero past the task's pairs

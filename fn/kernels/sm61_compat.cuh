@@ -1,13 +1,15 @@
 #pragma once
 
-// Pascal (sm_6x) stand-ins for the sm_70+ features the kernels use, chosen in the device pass only
-// (`__CUDA_ARCH__ < 700`): on sm_70+ every name below expands or inlines to exactly the code it replaced, and under
-// FNFL_HIP to the HIP shim's definitions (fn/hip_shim/cuda_runtime.h), so neither changes. The m8n8k4 tensor-core
-// product is fn/kernels/mma_sm61.cuh.
+// Pascal (sm_6x) stand-ins for the sm_70+ features the kernels use, chosen in the device pass for `__CUDA_ARCH__ <
+// 700`, or in every pass of a FNFL_PASCAL build (fn/CMakeLists.txt: CMAKE_CUDA_ARCHITECTURES 60/61, or
+// -DFNFL_PASCAL=ON, which on sm_70 runs the whole Pascal path on a V100 for testing). Without FNFL_PASCAL, on sm_70+
+// every name below expands or inlines to exactly the code it replaced, and under FNFL_HIP to the HIP shim's
+// definitions (fn/hip_shim/cuda_runtime.h), so neither changes. The m8n8k4 tensor-core product is
+// fn/kernels/mma_sm61.cuh.
 
 #include <cstdint>
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700 && !defined(FNFL_HIP)
+#if !defined(FNFL_HIP) && ((defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700) || defined(FNFL_PASCAL))
 #    define FNFL_SM61 1
 #endif
 
@@ -42,6 +44,17 @@ __device__ __forceinline__ void fnfl_nanosleep(uint32_t ns) {
     __nanosleep(ns);
 #endif
 }
+
+#ifdef FNFL_SM61
+// %globaltimer in ns (every sm_30+; on Pascal it ticks in about 1 us steps): the polls that would sleep with
+// __nanosleep spin on Pascal, so their timeouts are wall-clock deadlines on this clock, not spin counts (a spin is
+// some 10x shorter than a 64-100 ns sleep, which would shrink a count's timeout as much)
+__device__ __forceinline__ uint64_t fnfl_sm61_clock_ns() {
+    uint64_t t = 0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+#endif
 
 // __match_any_sync (sm_70+) on a 32-bit value: on Pascal, peel off one value class a round (a leader's value by
 // shuffle, its class by ballot); every lane of mask must call it, as for the intrinsic

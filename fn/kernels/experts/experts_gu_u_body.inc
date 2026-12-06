@@ -22,10 +22,10 @@
     };
     extern __shared__ uint4 smem_u4[];
     uint8_t * smem = reinterpret_cast<uint8_t *>(smem_u4);
-    constexpr int32_t xs_off = U ? FAM::table + gu_u_sgrid_bytes : gu_grid_len<F, FG, FU>();
+    constexpr int32_t xs_off = U ? FAM::table + gu_u_sgrid_of<FAM> : gu_grid_len<F, FG, FU>();
     constexpr int32_t xm_off = xs_off + B * x_codes;
     constexpr int32_t red_off = xm_off + B * x_meta;
-    constexpr int32_t meta_off = red_off + 2 * B * 64 * red_stride * 4;
+    constexpr int32_t meta_off = red_off + red_bufs * B * 64 * red_stride * 4;
     static_assert(xs_off % 16 == 0 && xm_off % 16 == 0 && red_off % 16 == 0 && meta_off % 16 == 0,
                   "16-byte aligned shared regions");
     const gu_smem_view<C> sv = {smem,
@@ -50,7 +50,7 @@
     // the routed table (run-time data in the IQ2 body): a signed table is copied after the ring is primed
     const gu_layout gl = gu_layout_of(U ? static_cast<fmt>(a.u_f) : F);
     const bool ex_iq3s =
-        U ? (gu_u_sgrid_bytes > 0 && (a.u_fg == int32_t(dfmt::iq3_s) || a.u_fu == int32_t(dfmt::iq3_s)))
+        U ? (gu_u_sgrid_of<FAM> > 0 && (a.u_fg == int32_t(dfmt::iq3_s) || a.u_fu == int32_t(dfmt::iq3_s)))
           : extra_iq3s<F, FG, FU>();
     const int32_t n_grid16 = gl.grid_len / 16;
     const int32_t n_sgrid16 = ex_iq3s ? 2048 / 16 : 0;
@@ -225,7 +225,7 @@
                 const uint32_t mask = m.mask[unit_at(i) / n_group];
                 const int32_t tn = unit_at(i + 1);
                 const uint8_t * tile_next = tn >= 0 ? tile_of(fc, tn) : tile;
-                float * red_buf = sv.red + buf * B * 64 * red_stride;
+                float * red_buf = sv.red + (red_bufs == 1 ? 0 : buf * B * 64 * red_stride);
 
                 // the d chunk: rows 0..7's d, converted where the chunk is taken (XB2 (c): held as words, it compiled
                 // to a copy right after the next unit's load, a wait long before the data was used)
@@ -417,6 +417,9 @@
                     glu_out<gu_warps, red_stride>(a, red_buf + w * 64 * red_stride, slot_of(m, u, w), t - u * n_group,
                                                   lane);
                 }
+#ifdef FNFL_PASCAL
+                __syncthreads();
+#endif
             };
             // the ring's phase is a compile-time constant (R12): when a unit's chunks are a multiple of DEPTH every
             // unit starts at phase 0, so one copy of the unit body serves them all (EX2 B3: the executed code a launch

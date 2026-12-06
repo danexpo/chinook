@@ -825,6 +825,9 @@ template <bool X, fmt F> bool gate_up_attr() {
 
 template <bool X, fmt F> bool launch_gate_up_x(const ep_gate_up_args & a, cudaStream_t st) {
     constexpr int32_t smem = gu_smem(F);
+#ifdef FNFL_PASCAL
+    static_assert(smem <= ep_pascal_smem_max, "Pascal: the block's shared memory within 48 KiB");
+#endif
     if (!gate_up_attr<X, F>()) {
         return false;
     }
@@ -845,6 +848,9 @@ template <bool X, fmt F> bool down_attr() {
 
 template <bool X, fmt F> bool launch_down_x(const ep_down_args & a, cudaStream_t st) {
     constexpr int32_t smem = (n_ff_card / ks) * a_tile; // every step's GLU tile
+#ifdef FNFL_PASCAL
+    static_assert(smem <= ep_pascal_smem_max, "Pascal: the block's shared memory within 48 KiB");
+#endif
     if (!down_attr<X, F>()) {
         return false;
     }

@@ -25,10 +25,16 @@ constexpr int32_t in_flight = 4;           // K or V cells a warp has in flight 
 constexpr int32_t chunk_pad = 88;          // chunk rounded up to a multiple of 8 (one column a cell group)
 constexpr int32_t n_task_row = n_head + 1; // a row's prepare tasks: 12 query heads, then its new cell's k and v
 constexpr int32_t n_stamp = 10;            // diagnostic stamps a CTA
-#ifndef FNFL_HIP
+#if defined(FNFL_PASCAL) && !defined(FNFL_HIP)
+constexpr int32_t n_sm = 30;               // Tesla P40 (sm_61): 30 SMs (coop_sms: at most the device's own count)
+#elif !defined(FNFL_HIP)
 constexpr int32_t n_sm = 72;               // the PG500-216 (GUIDE section 1)
 #endif
+#ifdef FNFL_SM61
+constexpr uint64_t poll_ns = 400000000ull; // Pascal: no __nanosleep, so poll_limit's timeout as a %globaltimer deadline
+#else
 constexpr uint32_t poll_limit = 1u << 22;  // about 0.3 s of 64 ns sleeps: a timeout, never a wait in a valid launch
+#endif
 
 static_assert(head_dim == 32 * 8, "a lane holds 8 dims of a K, V or q row (16 bytes of BF16, 32 of F32)");
 static_assert(in_flight == 4, "a pass 1 batch is the 4 cells in flight: a cell's slot k % 4 is a compile-time index");
@@ -275,11 +281,16 @@ template <bool Q8> __device__ void prepare(const kargs & a, const plan & pl, int
 __device__ void acquire(const kargs & a) {
     if (threadIdx.x == 0) {
         const uint32_t target = static_cast<uint32_t>(n_task_row * a.rows);
+#ifdef FNFL_SM61
+        const uint64_t t0 = fnfl_sm61_clock_ns();
+        uint32_t v = 0;
+#else
         uint32_t n = 0, v = 0;
+#endif
         for (;;) {
 #ifdef FNFL_HIP
             v = __hip_atomic_load(a.ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#elif defined(FNFL_SM61)
             v = *reinterpret_cast<const volatile uint32_t *>(a.ready);  // Pascal: volatile load + device fence
             __threadfence();
 #else
@@ -288,7 +299,11 @@ __device__ void acquire(const kargs & a) {
             if (v >= target) {
                 break;
             }
+#ifdef FNFL_SM61
+            if (fnfl_sm61_clock_ns() - t0 > poll_ns) {
+#else
             if (++n == poll_limit) {
+#endif
                 atomicOr(a.error, 1u);
                 break;
             }
@@ -875,7 +890,7 @@ int32_t ctas_per_sm(int32_t device, int32_t variant = 0) {
 }
 
 int32_t coop_sms(int32_t device) {
-#ifdef FNFL_HIP
+#if defined(FNFL_HIP) || defined(FNFL_PASCAL)
     // ROCm reports WGP count (40 on gfx1030), matching hipOccupancyMaxActiveBlocksPerMultiprocessor's unit.
     // Using a hardcoded SM count > WGP count oversubscribes hipLaunchCooperativeKernel and deadlocks grid.sync().
     static int32_t cache[16] = {};
@@ -887,6 +902,12 @@ int32_t coop_sms(int32_t device) {
         if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || v <= 0) {
             return 0;
         }
+#ifdef FNFL_PASCAL
+        // Pascal: the device's own count, at most n_sm (30, a P40; a 28-SM card gets 28), so the cooperative grid
+        // (ctas_per_sm x this) is always resident: never cudaErrorCooperativeLaunchTooLarge, never a grid.sync() hang.
+        // On a V100 built with FNFL_PASCAL (testing), 30 of its SMs: the P40's grid
+        v = v < n_sm ? v : n_sm;
+#endif
         cache[device] = v;
     }
     return cache[device];

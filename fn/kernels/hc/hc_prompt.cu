@@ -1575,6 +1575,15 @@ void launch_up(const hcp_args & a, const hct_weights & w, const hct_scr & sc, cu
 #endif
 }
 
+#if defined(FNFL_PASCAL) && !defined(FNFL_HIP)
+// FNFL_PASCAL (sm_61: 48 KiB a block, no opt-in): the retained route's dynamic regions launch without an attribute
+// (the kernels' static bytes: 0 by ptxas; 1 KiB kept)
+static_assert(fn::tc::shape<64, 4>::smem + 1024 <= 48 * 1024 && fn::tc::shape<64, 2>::smem + 1024 <= 48 * 1024 &&
+                  fn::tc::shape<128, 4, 4>::smem + 1024 <= 48 * 1024 &&
+                  fn::tc::shape<128, 2, 4>::smem + 1024 <= 48 * 1024 && upe::smem + 1024 <= 48 * 1024,
+              "hct_down, hct_up and hct_upe fit Pascal's 48 KiB");
+#endif
+
 template <int32_t MODE, int32_t MI>
 void launch_mix(const hcp_args & a, const hct_combine & cb, const hct_weights & w, const hct_scr & sc, cudaStream_t s) {
     const uint32_t rows = static_cast<uint32_t>(a.rows);
@@ -1585,14 +1594,32 @@ void launch_mix(const hcp_args & a, const hct_combine & cb, const hct_weights & 
 }
 
 #ifndef FNFL_HIP
+#ifdef FNFL_PASCAL
+// FNFL_PASCAL (sm_61: 48 KiB of shared memory a block, no opt-in past it): a ladder tile launches only when its two
+// stages and the kernels' static bytes (16 by ptxas; 1 KiB kept) fit, so the 128 x 256 tile (49,152 bytes) is not
+// built: hcl_with gives false for it (hcl_resources: no CTA, so the routes never pick it; hcl_fits rejects it)
+constexpr int32_t hcl_static_reserve = 1024;
+constexpr bool    hcl_tile_fits(int32_t bm, int32_t bn) {
+    return 2 * (bm + bn) * fn::tc::bk * 2 + hcl_static_reserve <= 48 * 1024;
+}
+#endif
+
 // APF2: the ladder's products. hcl_with(t, product, run): run(kernel, ltile, column tiles of the launch's grid y)
 template <int32_t MODE, typename Fn> bool hcl_with(int32_t t, int32_t product, Fn && run) {
     return fn::tc::lad_with_tile(t, [&](auto sh) {
         using T = decltype(sh);
-        if (product == 0) {
-            return run(hcl_down_kernel<MODE, T::bm, T::bn>, sh, 4 * ((n_down + T::bn - 1) / T::bn));
+#ifdef FNFL_PASCAL
+        static_assert(T::smem == 2 * (T::bm + T::bn) * fn::tc::bk * 2, "hcl_tile_fits' count of a tile's stages");
+        if constexpr (!hcl_tile_fits(T::bm, T::bn)) {
+            return false;
+        } else
+#endif
+        {
+            if (product == 0) {
+                return run(hcl_down_kernel<MODE, T::bm, T::bn>, sh, 4 * ((n_down + T::bn - 1) / T::bn));
+            }
+            return run(hcl_up_kernel<MODE, T::bm, T::bn>, sh, NB / T::bn);
         }
-        return run(hcl_up_kernel<MODE, T::bm, T::bn>, sh, NB / T::bn);
     });
 }
 #endif
@@ -1608,6 +1635,11 @@ bool hcl_fits(int32_t product, int32_t rows, int32_t t, int32_t splits, const fn
         return false;
     }
     const fn::tc::lad_tile & tl = fn::tc::lad_tiles[t];
+#if defined(FNFL_PASCAL) && !defined(FNFL_HIP)
+    if (!hcl_tile_fits(tl.bm, tl.bn)) {
+        return false;
+    }
+#endif
     return fn::tc::lad_ws_fits(ws, hcl_tile_count(product, rows, t), splits, tl.bm, tl.bn);
 }
 
@@ -1780,7 +1812,9 @@ bool hc_up_staged() {
 }
 
 bool hcl_attributes() {
-#ifdef FNFL_HIP
+#if defined(FNFL_HIP) || defined(FNFL_PASCAL)
+    // FNFL_PASCAL: every tile hcl_with builds fits the default 48 KiB (hcl_tile_fits), so no attribute is set (and
+    // Pascal has no opt-in past 48 KiB)
     return true;
 #else
     return hcl_attr_mode<1>() && hcl_attr_mode<2>();

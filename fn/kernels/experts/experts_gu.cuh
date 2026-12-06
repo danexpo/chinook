@@ -22,6 +22,11 @@ using dfmt = fn::dense::fmt;
 
 // ---- gate/up ----------------------------------------------------------------------------------------------------
 constexpr int32_t x_meta = n_sub * 16; // bytes of a row's staged run meta {d, s, sum of codes 0..15, 16..31}
+#ifdef FNFL_PASCAL
+constexpr int32_t red_bufs = 1; // Pascal (48 KiB cap): single-buffered partials + sync after glu_out; B=1..5 fit 48 KiB
+#else
+constexpr int32_t red_bufs = 2; // Volta / RDNA2: double-buffered partials (next unit overlaps glu_out)
+#endif
 constexpr int32_t gu_depth = 2;        // 16-byte loads a thread in flight: 640 x 2 x 16 = 20 KB an SM
 constexpr int32_t iq3s_off = 15360;    // the IQ3_S grid in the grid buffer (gu_layout_of(fmt::iq3_s).grid_off)
 static_assert(gu_layout_of(fmt::iq3_s).grid_off == iq3s_off && gu_layout_of(fmt::iq3_s).grid_len == 2048, "IQ3_S grid");
@@ -58,7 +63,7 @@ static_assert(gu_list_bytes<4> <= 32 && gu_list_bytes<5> <= 32 && gu_list_bytes<
 template <int C> constexpr int32_t gu_meta_bytes = static_cast<int32_t>(sizeof(meta_c<C>));
 static_assert(gu_meta_bytes<4> % 16 == 0 && gu_meta_bytes<5> % 16 == 0, "16-byte aligned list region");
 template <fmt F, dfmt FG, dfmt FU, int B> __host__ __device__ constexpr int32_t gu_smem_bytes() {
-    return gu_grid_len<F, FG, FU>() + B * (x_codes + x_meta) + 2 * B * 64 * red_stride * 4 +
+    return gu_grid_len<F, FG, FU>() + B * (x_codes + x_meta) + red_bufs * B * 64 * red_stride * 4 +
            gu_meta_bytes<cap_of(B)> + gu_list_bytes<cap_of(B)>; // the meta and the block's units (XB2, XB3)
 }
 
@@ -361,9 +366,14 @@ __device__ __forceinline__ void glu_out(const gate_up_args & a, const float * rb
 // routed unit's channels; the whole partials region, sh_stride floats a row): no shuffles, whose divergent-path calls
 // spilled at B = 4. The GLU warp sums the 40 in (step, quarter) order.
 constexpr int32_t sh_steps = D / fn::dense::step_k;
-constexpr int32_t sh_parts = 4 * sh_steps;  // a shared unit's partials a (row, channel): sh_steps x 4 quarter lanes
+#ifdef FNFL_PASCAL
+constexpr int32_t sh_parts  = sh_steps;     // Pascal: warp-reduce the 4 quarter lanes before storing so sh_stride <= red_stride
+constexpr int32_t sh_stride = sh_parts + 1;
+#else
+constexpr int32_t sh_parts  = 4 * sh_steps; // a shared unit's partials a (row, channel): sh_steps x 4 quarter lanes
 constexpr int32_t sh_stride = sh_parts + 1; // floats a row: odd, so the GLU warp's column reads are conflict-free
-static_assert(sh_stride <= 2 * red_stride, "the shared unit's partials fit the double-buffered region");
+#endif
+static_assert(sh_stride <= red_bufs * red_stride, "the shared unit's partials fit the partials region");
 
 template <dfmt FD> __device__ __forceinline__ const uint8_t * sh_step(const uint8_t * w, int32_t tile, int32_t s) {
     return w + (int64_t(tile) * (D / fn::dense::step_k) + s) * fn::dense::step_bytes(FD, 4);
@@ -402,10 +412,22 @@ __device__ __forceinline__ void sh_item(const fn::dense::raw<FD> & v, int32_t s,
         acc[b] = 0.0f;
     }
     fn::dense::dots<FD, B>(o, s, q, x, acc);
+#ifdef FNFL_PASCAL
+#pragma unroll
+    for (int32_t b = 0; b < B; ++b) {
+        float v = acc[b];
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        if (q == 0) {
+            red[(b * 64 + row) * sh_stride + s] = v;
+        }
+    }
+#else
 #pragma unroll
     for (int32_t b = 0; b < B; ++b) {
         red[(b * 64 + row) * sh_stride + 4 * s + q] = acc[b];
     }
+#endif
 }
 
 template <dfmt FG, dfmt FU, int B>
@@ -703,8 +725,24 @@ constexpr int32_t gu_u_sgrid_bytes = 0;
 #else
 constexpr int32_t gu_u_sgrid_bytes = 2048;
 #endif
+// a family body's region for the IQ3_S grid of a shared matrix (after its routed table)
+#ifdef FNFL_PASCAL
+// Pascal (48 KiB): held only by a family one of whose shared pairs reads it (the K-quant and Q8_0 families' shared
+// experts are Q8_0: none), so their B = 4 fits
+template <typename FAM> constexpr bool gu_family_reads_iq3s() {
+    for (int32_t i = 0; i < FAM::pairs.n; ++i) {
+        if (FAM::pairs.g[i] == dfmt::iq3_s || FAM::pairs.u[i] == dfmt::iq3_s) {
+            return true;
+        }
+    }
+    return false;
+}
+template <typename FAM> constexpr int32_t gu_u_sgrid_of = gu_family_reads_iq3s<FAM>() ? gu_u_sgrid_bytes : 0;
+#else
+template <typename FAM> constexpr int32_t gu_u_sgrid_of = gu_u_sgrid_bytes;
+#endif
 template <int B, typename FAM = gu_iq2, int NB = n_sm> __host__ __device__ constexpr int32_t gu_u_smem_bytes() {
-    return FAM::table + gu_u_sgrid_bytes + B * (x_codes + x_meta) + 2 * B * 64 * red_stride * 4 +
+    return FAM::table + gu_u_sgrid_of<FAM> + B * (x_codes + x_meta) + red_bufs * B * 64 * red_stride * 4 +
            gu_meta_bytes<cap_of(B)> + gu_list_bytes<cap_of(B), NB>;
 }
 template <bool U, fmt F, dfmt FG, dfmt FU> __host__ __device__ constexpr int32_t gu_grid_region() {
@@ -744,7 +782,7 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel(gate_up_args a) 
     constexpr int32_t xs_off = gu_grid_len<F, FG, FU>();
     constexpr int32_t xm_off = xs_off + B * x_codes;
     constexpr int32_t red_off = xm_off + B * x_meta;
-    constexpr int32_t meta_off = red_off + 2 * B * 64 * red_stride * 4;
+    constexpr int32_t meta_off = red_off + red_bufs * B * 64 * red_stride * 4;
     static_assert(xs_off % 16 == 0 && xm_off % 16 == 0 && red_off % 16 == 0 && meta_off % 16 == 0,
                   "16-byte aligned shared regions");
     const gu_smem_view<C> sv   = { smem,
@@ -929,7 +967,7 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel(gate_up_args a) 
             const uint32_t mask = m.mask[unit_at(i) / n_group];
             const int32_t tn = unit_at(i + 1);
             const uint8_t * tile_next = tn >= 0 ? tile_of(tn) : tile;
-            float * red_buf = sv.red + buf * B * 64 * red_stride;
+            float * red_buf = sv.red + (red_bufs == 1 ? 0 : buf * B * 64 * red_stride);
 
             // the d chunk: rows 0..7's d (the K-quants: then their scales)
             float dh8[8];
@@ -1087,6 +1125,9 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel(gate_up_args a) 
                 glu_out<gu_warps, red_stride>(a, red_buf + w * 64 * red_stride, slot_of(m, u, w), t - u * n_group,
                                               lane);
             }
+#ifdef FNFL_PASCAL
+            __syncthreads();
+#endif
         };
         // the ring's phase is a compile-time constant (R12): when a unit's chunks are a multiple of DEPTH every unit
         // starts at phase 0, so one copy of the unit body serves them all (EX2 B3: the executed code a launch fetches
@@ -1254,7 +1295,7 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
     constexpr int32_t xs_off = gu_grid_region<U, F, FG, FU>();
     constexpr int32_t xm_off = xs_off + B * x_codes;
     constexpr int32_t red_off = xm_off + B * x_meta;
-    constexpr int32_t meta_off = red_off + 2 * B * 64 * red_stride * 4;
+    constexpr int32_t meta_off = red_off + red_bufs * B * 64 * red_stride * 4;
     static_assert(xs_off % 16 == 0 && xm_off % 16 == 0 && red_off % 16 == 0 && meta_off % 16 == 0,
                   "16-byte aligned shared regions");
     const gu_smem_view<C> sv = {
@@ -1456,7 +1497,7 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
                 const uint32_t mask = m.mask[unit_at(i) / n_group];
                 const int32_t tn = unit_at(i + 1);
                 const uint8_t * tile_next = tn >= 0 ? tile_of(fc, tn) : tile;
-                float * red_buf = sv.red + buf * B * 64 * red_stride;
+                float * red_buf = sv.red + (red_bufs == 1 ? 0 : buf * B * 64 * red_stride);
 
                 // the unit's active rows' fragments, once: slot k the k-th active row
                 const int32_t n_act = __popc(mask);
@@ -1517,6 +1558,9 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
                     glu_out<gp_parts, red_stride>(a, red_buf + w * 64 * red_stride, slot_of(m, u, w),
                                                   t - u * n_group, lane);
                 }
+#ifdef FNFL_PASCAL
+                __syncthreads();
+#endif
             };
             // a unit is 2 CC chunks: when that is a multiple of gp_depth every unit starts at phase 0 (one copy of
             // the body), else two units a trip, one copy a phase
@@ -1590,6 +1634,19 @@ template <bool X, bool U, fmt F, dfmt FG, dfmt FU, int B>
 bool launch_gate_up_px(const gate_up_args & a, cudaStream_t st) {
     constexpr int32_t smem = U ? gu_u_smem_bytes<B>() : gu_smem_bytes<F, FG, FU, B>();
     static_assert(smem <= 96 * 1024, "one block's shared memory");
+#ifdef FNFL_PASCAL
+    if constexpr (smem > pascal_smem_max) {
+        return false; // Pascal: past 48 KiB a block (no opt-in above it); the caller's B is refused
+    } else {
+        static std::atomic<uint32_t> attr_done{0u};
+        const void * k = reinterpret_cast<const void *>(gate_up_kernel_p<X, U, F, FG, FU, B>);
+        if (!detail::smem_attr_once(attr_done, k, smem)) {
+            return false;
+        }
+        gate_up_kernel_p<X, U, F, FG, FU, B><<<n_sm, gp_threads, smem, st>>>(a);
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
+#else
 #ifdef FNFL_HIP
     if constexpr (smem > 64 * 1024) {
         return false;
@@ -1602,6 +1659,7 @@ bool launch_gate_up_px(const gate_up_args & a, cudaStream_t st) {
     }
     gate_up_kernel_p<X, U, F, FG, FU, B><<<n_sm, gp_threads, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
+#endif
 }
 
 // ME3: the cache's instantiation when the arguments carry its table (gate_up_args::wt), else the resident one
@@ -1613,6 +1671,19 @@ template <bool U, fmt F, dfmt FG, dfmt FU, int B> bool launch_gate_up_p(const ga
 template <bool X, fmt F, dfmt FG, dfmt FU, int B> bool launch_gate_up_x(const gate_up_args & a, cudaStream_t st) {
     constexpr int32_t smem = gu_smem_bytes<F, FG, FU, B>();
     static_assert(smem <= 96 * 1024, "one block's shared memory");
+#ifdef FNFL_PASCAL
+    if constexpr (smem > pascal_smem_max) {
+        return false; // Pascal: past 48 KiB a block (no opt-in above it); the caller's B is refused
+    } else {
+        static std::atomic<uint32_t> attr_done{0u};
+        if (!detail::smem_attr_once(attr_done,
+                                    reinterpret_cast<const void *>(gate_up_kernel<X, F, FG, FU, B, gu_depth>), smem)) {
+            return false;
+        }
+        gate_up_kernel<X, F, FG, FU, B, gu_depth><<<n_sm, gu_threads, smem, st>>>(a);
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
+#else
 #ifdef FNFL_HIP
     if constexpr (smem > 64 * 1024) {
         return false;
@@ -1625,6 +1696,7 @@ template <bool X, fmt F, dfmt FG, dfmt FU, int B> bool launch_gate_up_x(const ga
     }
     gate_up_kernel<X, F, FG, FU, B, gu_depth><<<n_sm, gu_threads, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
+#endif
 }
 
 // ME3: as launch_gate_up_p
@@ -1674,6 +1746,19 @@ template <fmt F, dfmt FG, dfmt FU> bool gate_up_rows(int32_t rows, const gate_up
 template <bool X, int B, typename FAM> bool launch_gate_up_ux(const gate_up_args & a, cudaStream_t st) {
     constexpr int32_t smem = gu_u_smem_bytes<B, FAM>();
     static_assert(smem <= 96 * 1024, "one block's shared memory");
+#ifdef FNFL_PASCAL
+    if constexpr (smem > pascal_smem_max) {
+        return false; // Pascal: past 48 KiB a block (no opt-in above it); the caller's B is refused
+    } else {
+        static std::atomic<uint32_t> attr_done{0u};
+        if (!detail::smem_attr_once(attr_done,
+                                    reinterpret_cast<const void *>(gate_up_kernel_u<X, FAM, B, gu_depth>), smem)) {
+            return false;
+        }
+        gate_up_kernel_u<X, FAM, B, gu_depth><<<n_sm, gu_threads, smem, st>>>(a);
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
+#else
 #ifdef FNFL_HIP
     if constexpr (smem > 64 * 1024) {
         return false;
@@ -1686,6 +1771,7 @@ template <bool X, int B, typename FAM> bool launch_gate_up_ux(const gate_up_args
     }
     gate_up_kernel_u<X, FAM, B, gu_depth><<<n_sm, gu_threads, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
+#endif
 }
 
 // ME3: as launch_gate_up_p
@@ -1702,6 +1788,19 @@ constexpr bool is_iq2(fmt f) {
 template <int B, typename FAM> bool launch_gate_up_pair(const gate_up_pair_args & a, cudaStream_t st) {
     constexpr int32_t smem = gu_u_smem_bytes<B, FAM, n_sm / 2>();
     static_assert(smem <= 96 * 1024, "one block's shared memory");
+#ifdef FNFL_PASCAL
+    if constexpr (smem > pascal_smem_max) {
+        return false; // Pascal: past 48 KiB a block (no opt-in above it); the caller's B is refused
+    } else {
+        static std::atomic<uint32_t> attr_done{0u};
+        const void * k = reinterpret_cast<const void *>(gate_up_kernel_u_pair<true, FAM, B, gu_depth>);
+        if (!detail::smem_attr_once(attr_done, k, smem)) {
+            return false;
+        }
+        gate_up_kernel_u_pair<true, FAM, B, gu_depth><<<n_sm, gu_threads, smem, st>>>(a);
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
+#else
 #ifdef FNFL_HIP
     if constexpr (smem > 64 * 1024) {
         return false;
@@ -1714,6 +1813,7 @@ template <int B, typename FAM> bool launch_gate_up_pair(const gate_up_pair_args 
     }
     gate_up_kernel_u_pair<true, FAM, B, gu_depth><<<n_sm, gu_threads, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
+#endif
 }
 
 template <typename FAM>
@@ -1730,10 +1830,31 @@ bool gate_up_pair_u(fmt f, dfmt fg, dfmt fu, int32_t rows, const gate_up_pair_ar
 // FMU2 (build item 1): a joint round's lanes' gate/up in one launch (gate_up_lanes) at B rows a lane (FMS13: the
 // round's R; 5 before), NB = 72 / lanes blocks a lane; the caller (experts.cu gate_up_lanes) has checked the lanes, the
 // rows and the triple
+#ifdef FNFL_PASCAL
+// Pascal: 2 and 3 lanes (15 or 10 blocks a lane) at the B that fit 48 KiB (capacity 4: B <= 4); 4 lanes (7 blocks)
+// would hold more ranks than a warp's lanes, so gate_up_lanes_b refuses them
+static_assert(gu_list_ok<4, n_sm / 2>() && gu_list_ok<4, n_sm_lanes3 / 3>(), "a lane's units over 15 or 10 blocks: one warp");
+#else
 static_assert(gu_list_ok<5, n_sm_lanes3 / 3>() && gu_list_ok<5, n_sm / 4>(), "a lane's units over 24 or 18-20 blocks: one warp");
+#endif
 
 template <typename FAM, int B, int NB, int NGRID = n_sm>
 bool launch_gate_up_lanes(const gate_up_lanes_args & a, cudaStream_t st) {
+#ifdef FNFL_PASCAL
+    constexpr int32_t smem = gu_u_smem_bytes<B, FAM, NB>();
+    static_assert(NGRID % NB == 0 && NGRID / NB >= 2 && NGRID / NB <= max_lanes, "whole lanes of NB blocks");
+    if constexpr (smem > pascal_smem_max || !gu_list_ok<cap_of(B), NB>()) {
+        return false; // Pascal: past 48 KiB a block, or more ranks a block than a warp's lanes
+    } else {
+        static std::atomic<uint32_t> attr_done{0u};
+        const void * k = reinterpret_cast<const void *>(gate_up_kernel_u_lanes<FAM, B, gu_depth, NB, NGRID>);
+        if (!detail::smem_attr_once(attr_done, k, smem)) {
+            return false;
+        }
+        gate_up_kernel_u_lanes<FAM, B, gu_depth, NB, NGRID><<<NGRID, gu_threads, smem, st>>>(a);
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
+#else
     static_assert(gu_list_ok<cap_of(B), NB>(), "a lane's units over NB blocks: one warp");
     constexpr int32_t smem = gu_u_smem_bytes<B, FAM, NB>();
     static_assert(smem <= 96 * 1024, "one block's shared memory");
@@ -1749,9 +1870,21 @@ bool launch_gate_up_lanes(const gate_up_lanes_args & a, cudaStream_t st) {
     }
     gate_up_kernel_u_lanes<FAM, B, gu_depth, NB, NGRID><<<NGRID, gu_threads, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
+#endif
 }
 
 template <typename FAM, int B> bool gate_up_lanes_b(int32_t lanes, const gate_up_lanes_args & u, cudaStream_t st) {
+#ifdef FNFL_PASCAL
+    // Pascal: 2 or 3 lanes (15 or 10 blocks a lane); 4 lanes refused (the caller launches each lane alone)
+    switch (lanes) {
+        case 2:
+            return launch_gate_up_lanes<FAM, B, n_sm / 2, n_sm>(u, st);
+        case 3:
+            return launch_gate_up_lanes<FAM, B, n_sm_lanes3 / 3, n_sm_lanes3>(u, st);
+        default:
+            return false;
+    }
+#else
     switch (lanes) {
         case 2:
             return launch_gate_up_lanes<FAM, B, n_sm / 2, n_sm>(u, st);
@@ -1762,6 +1895,7 @@ template <typename FAM, int B> bool gate_up_lanes_b(int32_t lanes, const gate_up
         default:
             return false;
     }
+#endif
 }
 
 // FMS13: the lone launch's body at B = rows: the IQ2 body at 2 .. 5; the IQ3 body is B = 4 and 5 only (at B <= 3 the
