@@ -608,9 +608,22 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     // FMU2: the joint round's frame on resident TP with two or more slots (eager: enqueued in phases, no graphs);
     // JF1 (PR E): one device's single resident too (one stream, one graph a joint step holding both cards' lanes)
     if (n > 1 && c_.joint && c_.experts == nullptr && !m_->kv_host) {
+        // JF4 (PR E): on one device every 2..4-slot membership keeps its graphs (11 at 4 slots; the cache churned at
+        // 2 pairs), and the A/B switches: FNFL_JOINT_CACHE N (1 .. 16), FNFL_JOINT_ROUTER_TC=0 and
+        // FNFL_JOINT_DENSE_F16=0 (every lane bitwise its lone round)
+        int32_t jcache = m_->single ? std::max(c_.joint_cache, 11) : c_.joint_cache;
+        bool    jrtc = c_.joint_router_tc, jdf16 = c_.joint_dense_f16;
+        if (const char * v = std::getenv("FNFL_JOINT_CACHE")) {
+            jcache = std::atoi(v);
+        }
+        if (const char * v = std::getenv("FNFL_JOINT_ROUTER_TC")) {
+            jrtc = std::string(v) != "0";
+        }
+        if (const char * v = std::getenv("FNFL_JOINT_DENSE_F16")) {
+            jdf16 = std::string(v) != "0";
+        }
         joint_ = std::make_unique<joint_frame>();
-        if (!joint_->init(*m_, st_, c_.joint_cache, c_.eager, c_.joint_x16, c_.joint_router_tc, c_.joint_dense_f16,
-                          err)) {
+        if (!joint_->init(*m_, st_, jcache, c_.eager, c_.joint_x16, jrtc, jdf16, err)) {
             return false;
         }
     }
@@ -666,7 +679,7 @@ std::string engine::settings() const {
                          "; joint decode on (FMU2: frame %.1f / %.1f MiB on cards 0 / 1, %d graph "
                          "pairs kept; X-A/X-F 16-bit %s; router on the tensor cores %s (FMS5); dense FP16 at U 3, "
                          "4 %s (FMS6); dense Q8_0 instances %s (TTTS6))",
-                         double(joint_->bytes(0)) / 1048576.0, double(joint_->bytes(1)) / 1048576.0, c_.joint_cache,
+                         double(joint_->bytes(0)) / 1048576.0, double(joint_->bytes(1)) / 1048576.0, joint_->cache_max(),
                          joint_->x16() ? "on" : "off", joint_->router_tc() ? "on" : "off",
                          joint_->dense_f16() ? "on" : "off", joint_->q8() ? "on" : "off");
             }

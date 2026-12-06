@@ -454,7 +454,8 @@ struct common_params_fnfl {
     int32_t              small_read_rows = 512;   // MUP1: beside writers a read of at most N rows runs in one step
     // APF1 (--fnfl-writer-pause-ms P, 10 .. 1,000; live through POST /props tu.writer_pause_ms): beside writers each
     // box runs read units only before the latest start that keeps every writer group's next step within P ms
-    int32_t              writer_pause_ms = 100;
+    // WP1 (PR E): 0 = auto (100 ms; on one card's single resident, the one-card default, tools/server)
+    int32_t              writer_pause_ms = 0;
     std::string          draft_attention;        // SP2's switch: dense or sparse; empty: dense
     std::string          hmix_route;             // --fnfl-hmix-route peer|host; empty: peer
     bool                 hc_packed      = false; // --fnfl-hc-packed on|off

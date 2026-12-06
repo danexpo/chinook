@@ -52,6 +52,7 @@ class joint_frame {
     bool x16() const { return x16_; }
     bool router_tc() const { return router_tc_; }
     bool dense_f16() const { return dense_f16_; }
+    int32_t cache_max() const { return cache_max_; }  // JF4 (PR E): graph pairs kept
 
     bool q8() const { return q8_; }
     // JF1 (PR E): the graph launches a joint step makes: one on one device (card 0's graph holds both cards' lanes)

@@ -1264,7 +1264,15 @@ private:
 
         // (MU1) two-user scheduling: engaged with more than one slot; the engine's group is the policy's
         tu_engaged = params_base.n_parallel > 1;
-        tu_policy.writer_pause_ms = params_base.fnfl.writer_pause_ms;  // APF1
+        // APF1; WP1 (PR E): unset (0) takes 100 ms, or on one card's single resident (one stream, decode and reads
+        // interleaved on it) the one-card default, measured on GPU 0 at 229k / 4 slots
+        {
+            constexpr int32_t one_card_pause_ms = 20;
+            const bool one_card = params_base.fnfl.single_card >= 0 && params_base.fnfl.single_resident != 0;
+            tu_policy.writer_pause_ms = params_base.fnfl.writer_pause_ms > 0 ? params_base.fnfl.writer_pause_ms
+                                        : one_card                           ? one_card_pause_ms
+                                                                             : 100;
+        }
         if (!fnfl_set_writer_pause(engine, tu_policy.writer_pause_ms)) {
             SRV_ERR("FNFL refused the writer pause of %d ms (10 .. 1000)\n", tu_policy.writer_pause_ms);
             return false;

@@ -103,7 +103,7 @@ bool joint_frame::init(model::model & m,
     q8_        = model::dense_q8_of(m);  // TTTS6
     st_[0] = streams[0];
     st_[1] = streams[1];
-    cache_max_ = std::clamp(cache, 1, 8);
+    cache_max_ = std::clamp(cache, 1, 16);  // JF4 (PR E): up to 16 (one device keeps every membership)
     // JF1 (PR E): on one device (m.single) both logical cards share the engine's one stream, and each joint graph
     // is one graph holding both cards' lanes in the pair order (as ME3's target graphs); two cards keep two streams
     if (m.kv_host || st_[0] == nullptr || st_[1] == nullptr || (m.single ? st_[0] != st_[1] : st_[0] == st_[1])) {
