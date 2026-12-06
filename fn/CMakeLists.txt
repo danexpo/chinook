@@ -433,6 +433,23 @@ add_library(fnfl-kernels-experts STATIC
     kernels/experts/experts_prompt.cu
     kernels/experts/experts_prompt.h
     kernels/experts/experts_prompt_dev.cuh
+    kernels/experts/experts_prompt_inst.h
+    kernels/experts/experts_prompt_gu.cuh
+    kernels/experts/experts_prompt_dn.cuh
+    kernels/experts/experts_prompt_gu_iq2_xxs.cu
+    kernels/experts/experts_prompt_gu_iq2_xs.cu
+    kernels/experts/experts_prompt_gu_iq2_s.cu
+    kernels/experts/experts_prompt_gu_iq3_xxs.cu
+    kernels/experts/experts_prompt_gu_iq3_s.cu
+    kernels/experts/experts_prompt_gu_q4_k.cu
+    kernels/experts/experts_prompt_gu_q5_k.cu
+    kernels/experts/experts_prompt_gu_q8_0.cu
+    kernels/experts/experts_prompt_dn_q2_0.cu
+    kernels/experts/experts_prompt_dn_iq4_nl.cu
+    kernels/experts/experts_prompt_dn_q5_1.cu
+    kernels/experts/experts_prompt_dn_q5_k.cu
+    kernels/experts/experts_prompt_dn_q6_k.cu
+    kernels/experts/experts_prompt_dn_q8_0.cu
     kernels/experts/experts_share.cu
     kernels/experts/experts_share.h
     kernels/experts/experts_cpu.cpp
@@ -475,6 +492,17 @@ add_library(fnfl-kernels-dense STATIC
     kernels/gdn/gdn_conv.cuh
     kernels/dense/dense.cu
     kernels/dense/dense.h
+    kernels/dense/dense_inst.h
+    kernels/dense/dense_dev.cuh
+    kernels/dense/dense_prod_lo.cu
+    kernels/dense/dense_prod_hi.cu
+    kernels/dense/dense_joint_u2.cu
+    kernels/dense/dense_joint_u3_lo.cu
+    kernels/dense/dense_joint_u3_hi.cu
+    kernels/dense/dense_joint_u4_lo.cu
+    kernels/dense/dense_joint_u4_hi_i.cu
+    kernels/dense/dense_joint_u4_hi_f.cu
+    kernels/dense/dense_router_tc.cu
     kernels/dense/dense_steps.h
     kernels/dense/dense_dec.cuh
     kernels/dense/dense_prompt.cu
