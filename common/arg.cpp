@@ -4212,6 +4212,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--fnfl-single-resident"}, "on|off|auto",
+        "FNFL (SR1, with --fnfl-single-card): every routed expert resident on the device (no expert cache, no "
+        "pinned host copy of the experts) when the model fits one card; off: the expert cache; auto (default): "
+        "resident when the plan's estimate fits the card",
+        [](common_params & params, const std::string & value) {
+            if (value != "on" && value != "off" && value != "auto") {
+                throw std::invalid_argument("--fnfl-single-resident is on, off or auto");
+            }
+            params.fnfl.single_resident = value == "on" ? 1 : value == "off" ? 0 : -1;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--fnfl-expert-pool-mib"}, "N",
         "FNFL (ME1): the expert cache's GPU pool in MiB (default: the free memory after load less 768 MiB)",
         [](common_params & params, int value) { params.fnfl.expert_pool_mib = value; }

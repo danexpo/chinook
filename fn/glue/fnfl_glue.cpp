@@ -2,6 +2,7 @@
 // drives the runtime's engine (fn/runtime/runtime.h, SV1).
 
 #include "fn/borrowed/gguf_meta.h"
+#include "fn/borrowed/gguf_tensors.h"
 #include "fn/fnfl.h"
 #include "fn/kernels/qsa/qsa.h"
 #include "fn/loader/run_load.h"
@@ -13,6 +14,7 @@
 #include "fn/model/model.h"
 #include "fn/model/prompt.h"
 #include "fn/model/shapes.h"
+#include "fn/model/state.h"
 #include "fn/qwen35/qwen35.h"
 #include "fn/qwen35moe/qwen35moe.h"
 #include "fn/gemma4/gemma4.h"
@@ -211,7 +213,7 @@ bool fnfl_settings(const fnfl_config & c, fn::settings::values & v, std::string 
             return false;
         }
     }
-    const bool cached = c.single_card >= 0 || c.cached_tp;
+    const bool cached = (c.single_card >= 0 && c.single_resident != 1) || c.cached_tp;
     if ((!cached && v.any(1)) || (!c.kv_host && v.any(2))) {
         err = "an expert cache setting needs --fnfl-single-card or --fnfl-cached-tp, a K/V one --fnfl-kv-host";
         return false;
@@ -445,6 +447,44 @@ std::string find_inkling2_dspark(const std::filesystem::path & model) {
     return found.empty() ? std::string() : found.front().string();
 }
 
+// SR1's estimate of the device bytes one card holds with every routed expert resident, or -1 (err set) when a GGUF
+// cannot be read. The terms: every tensor of the model's shards but the host token table (per_layer_token_embd, read
+// on the host from the file mapping); the routed down held Q5_K where the file has Q4_K (src_conv::q4_k_q5_k, 176
+// bytes a block for 144); a separate draft file as stored; the KV at the context (fn::model::bytes_per_cell of both
+// logical cards: the target K/V, the draft's KV and the index keys); and sr1_work_bytes for the CUDA context, the
+// graphs, the prompt arena, the recurrent state, the checkpoints' device side and the scratch.
+constexpr int64_t  sr1_work_bytes   = 3ll << 30;   // context, graphs, prompt arena, state, scratch
+constexpr uint64_t sr1_margin_bytes = 1ull << 30;  // left free on the card at the estimate
+
+int64_t sr1_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g, bool kv_q8, std::string & err) {
+    std::vector<std::string> shards;
+    if (!fnfl_gguf_shard_paths(p.model_path, shards, err)) {
+        return -1;
+    }
+    int64_t bytes = 0;
+    for (const std::string & path : shards) {
+        fnfl_gguf_dir dir;
+        if (!fnfl_gguf_read_dir(path, dir, err)) {
+            return -1;
+        }
+        for (const fnfl_gguf_tensor & t : dir.tensors) {
+            if (t.name == "per_layer_token_embd.weight") {
+                continue;
+            }
+            const bool q4k_down = t.type_name == "q4_K" && t.name.find("ffn_down_exps") != std::string::npos;
+            bytes += int64_t(q4k_down ? t.bytes / 144 * 176 : t.bytes);
+        }
+    }
+    if (!p.draft_path.empty()) {
+        std::error_code ec;
+        const auto n = std::filesystem::file_size(std::filesystem::path(p.draft_path), ec);
+        bytes += ec ? 0 : int64_t(n);
+    }
+    const int64_t n_ctx = p.n_ctx > 0 ? p.n_ctx : std::max<int64_t>(g.n_ctx_train, 0);
+    const int64_t cell  = fn::model::bytes_per_cell(0, kv_q8) + fn::model::bytes_per_cell(1, kv_q8);
+    return bytes + n_ctx * cell + sr1_work_bytes;
+}
+
 // the plan's adjustments on a copy of the launch parameters; false (err set) only when the GGUF cannot be read
 bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     namespace fs = std::filesystem;
@@ -499,6 +539,33 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     if (auto_on && core && n_dev == 1 && c.single_card < 0 && !c.cached_tp && c.split_layer == 0) {
         c.single_card = 0;
         why += " single_card=0 (one visible GPU);";
+    }
+    // SR1: one card with every routed expert resident (no expert cache) when the estimate fits the card: the weights
+    // the device holds (the GGUF's tensors less the host token table, the routed Q4_K down widened to Q5_K, the draft)
+    // + the KV and state at the context + the engine's workspace, against the card's total less a margin
+    std::string sr1_txt = "n/a";
+    if (core && c.single_card >= 0) {
+        const int64_t est = sr1_device_estimate(p, g, /*kv_q8=*/false, err);
+        if (est < 0) {
+            return false;
+        }
+        const uint64_t t     = c.single_card < n_dev ? total[size_t(c.single_card)] : 0;
+        const bool     fits  = t > 0 && uint64_t(est) + sr1_margin_bytes <= t;
+        char           buf[192];
+        std::snprintf(buf, sizeof(buf), "%s est=%.2fGiB of %.1fGiB",
+                      c.single_resident == 1 ? "on" : c.single_resident == 0 ? "off" : fits ? "on (auto)" : "off (auto)",
+                      double(est) / 1073741824.0, double(t) / 1073741824.0);
+        sr1_txt = buf;
+        if (c.single_resident < 0) {
+            if (c.kv_host || !auto_on) {
+                c.single_resident = 0;
+                sr1_txt = c.kv_host ? "off (--fnfl-kv-host)" : "off (autoconfig off)";
+            } else {
+                c.single_resident = fits ? 1 : 0;
+                why += fits ? " single_resident (the estimate fits the card);"
+                            : " expert cache (the resident estimate does not fit the card);";
+            }
+        }
     }
     bool md_auto = false;
     if (auto_on && g4 && p.draft_path.empty()) {
@@ -653,7 +720,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
 
     const char * engine = q35 ? "qwen35" : q35m ? "qwen35moe" : g4 ? "gemma4" : glm4 ? "glm4moe" :
                           bm3 ? "bailingmoe3" : ink2 ? g.arch.c_str() : !core ? "unsupported" :
-                          c.single_card >= 0 ? "core single-card" : c.cached_tp ? "core cached-TP" :
+                          c.single_card >= 0 ? (c.single_resident == 1 ? "core single-card resident" : "core single-card") : c.cached_tp ? "core cached-TP" :
                           c.split_layer != 0 ? "core split" : "core resident-TP";
     std::string subset = c.draft_subset;
     if (no_mtp_subset) {
@@ -668,7 +735,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
                                            : std::string(lookup_env ? "FNFL_LOOKUP" : "engine default");
     std::fprintf(stderr,
                  "CHINOOK_PLAN: gpus=%d [%s] arch=%s ftype=%s size=%.1fGiB engine=%s%s spec_d=%d (%s) lookup=%s "
-                 "host_embd=%s md=%s%s mmproj=%s%s draft_subset=%s host_avail=%s autoconfig=%s\n",
+                 "host_embd=%s md=%s%s mmproj=%s%s draft_subset=%s single_resident=%s host_avail=%s autoconfig=%s\n",
                  n_dev, gpus.c_str(), g.arch.c_str(), g.format_name.c_str(), double(g.size) / 1073741824.0, engine,
                  c.single_card >= 0 ? (" card " + std::to_string(c.single_card)).c_str() : "", c.spec_d,
                  c.spec_d_explicit ? "explicit" : spec_d_df2 ? "auto: dflash2" : auto_on ? "auto" : "default",
@@ -677,7 +744,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
                  p.draft_path.empty() ? (no_mtp_subset ? "none" : "bundled/none") : p.draft_path.c_str(),
                  md_auto ? " (auto)" : "",
                  c.mmproj.empty() ? "none" : c.mmproj.c_str(), mmproj_auto ? " (auto, vision_host)" : "",
-                 subset.c_str(), host_txt.c_str(), auto_on ? "on" : "off");
+                 subset.c_str(), sr1_txt.c_str(), host_txt.c_str(), auto_on ? "on" : "off");
     if (env_is("CHINOOK_EXPLAIN", "1")) {
         std::fprintf(stderr, "CHINOOK_EXPLAIN: auto changes:%s\n", why.empty() ? " none" : why.c_str());
         std::fprintf(stderr, "CHINOOK_EXPLAIN: dry run, exiting before any weight is loaded\n");
@@ -706,6 +773,18 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         err = "FNFL serves 1 to " + std::to_string(max_slots) + " slots" + (split_k != 0 ? " on the split" : "") +
               ": the slot count is " + std::to_string(params.n_parallel) + " (-np / --parallel)";
         return nullptr;
+    }
+    // SR1: one card with the experts resident serves one slot, with the device's KV (no host tier)
+    if (params.config.single_card >= 0 && params.config.single_resident == 1) {
+        if (params.config.kv_host) {
+            err = "--fnfl-single-resident on keeps the KV on the device: not with --fnfl-kv-host";
+            return nullptr;
+        }
+        if (params.n_parallel > 1) {
+            err = "FNFL serves one slot on one card with the experts resident (--fnfl-single-resident); launch it "
+                  "with -np 1";
+            return nullptr;
+        }
     }
     // MXMU1: two slots on one card with the host-backed KV; every other cached or host-KV launch serves one slot
     if (params.n_parallel > 1 && cached_cfg) {
@@ -907,7 +986,9 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     fn::runtime::engine_config c;
     c.model_path = params.model_path;
     const int32_t one = params.config.single_card;
-    const bool cached = one >= 0 || params.config.cached_tp;
+    // SR1: one card with the routed experts resident (both logical cards on the device, no expert cache)
+    const bool resident_one = one >= 0 && params.config.single_resident == 1;
+    const bool cached = (one >= 0 && !resident_one) || params.config.cached_tp;
     // ME3: the settings table (fn/cache_settings.h), as the driver parses it, read back at startup
     fn::settings::values sv;
     std::string sv_text;

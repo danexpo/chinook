@@ -84,6 +84,10 @@ struct fnfl_config {
     int32_t test_fail_step = 0;    // TEST (--fnfl-test-fail-step K): step K of the next request fails once; 0 off
     // ME1 (--fnfl-single-card N): both logical cards on device N with the expert cache; -1 off
     int32_t single_card = -1;
+    // SR1 (--fnfl-single-resident on|off|auto): with single_card, the routed experts resident on the device (resident
+    // TP's experts, both logical cards on the one device, no expert cache, no pinned host backing) rather than the
+    // expert cache. -1 auto: resident when the plan's estimate fits the card (chinook_autoconfig), else the cache
+    int32_t single_resident = -1;
     int32_t expert_pool_mib = -1; // ME1 (--fnfl-expert-pool-mib): the cache's GPU pool; -1: free less the reserve
     int32_t expert_cpu = -1;      // ME1 (--fnfl-expert-cpu): the CPU expert workers; -1: physical cores less one
     bool cached_tp = false;       // ME1 (--fnfl-cached-tp): the two cards with the routed experts from the cache
