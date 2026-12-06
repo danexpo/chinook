@@ -1057,7 +1057,12 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
             } else if (std::strcmp(tp.format, "F16") == 0 && !f32) {
                 // the readers of an F16-placed tensor take F16 bits or (ple_conv32_of) F32 only: refuse, not misread
                 return refuse("an F16-placed tensor is read as F16 or F32");
-            } else if (q8 && placed_bf16 && (ends_with(".ssm_alpha.weight") || ends_with(".ssm_beta.weight"))) {
+            } else if (q8 && placed_bf16 &&
+                       (ends_with(".ssm_alpha.weight") || ends_with(".ssm_beta.weight") ||
+                        ends_with(".indexer.q_proj.weight") || ends_with(".indexer.k_proj.weight"))) {
+                // a Q8_0 GDN alpha/beta or QSA indexer projection (plain llama-quantize Q8_0 GGUFs, e.g. fine-tunes):
+                // their readers take BF16 bits (bmat), so widen to BF16; left Q8_0 the indexer scored garbage and QSA
+                // selected the wrong blocks once a prompt passed indexer_top_k (2,048) cells
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::q8_bf16;
             } else if (kq && placed_bf16 && !is_ple_kv) {
                 // ggml-org Q4_K_M: a K-quant tensor placed BF16 (GDN alpha and beta, the indexer projections) is read
