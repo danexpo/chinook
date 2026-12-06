@@ -1416,6 +1416,19 @@ fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t
     }
     fn::runtime::joint_step_out out[4];
 #ifdef FNFL_PASCAL
+    // Check duplicate slots across the whole call before chunking (matches step_joint_body's non-Pascal contract).
+    for (int32_t k = 0; k < n; ++k) {
+        for (int32_t q = 0; q < k; ++q) {
+            if (slots[q] == slots[k]) {
+                for (int32_t i = 0; i < n; ++i) {
+                    results[i] = fnfl_step_result();
+                    status[i]  = FNFL_BAD_REQUEST;
+                    errors[i]  = "step_joint: duplicate slot " + std::to_string(slots[k]);
+                }
+                return FNFL_BAD_REQUEST;
+            }
+        }
+    }
     // Pascal 48 KiB shared-memory cap: dense joint_kernel fits <= 2 lanes (R <= 10 at K <= 3072).
     // Step 3-4 active slots in chunks of <= 2 so -np 4 works seamlessly on Pascal.
     for (int32_t off = 0; off < n; off += 2) {

@@ -50,10 +50,9 @@ constexpr size_t rd_pool_bytes = size_t(256) << 20;
 constexpr int64_t max_bytes = int64_t(16) << 20;
 constexpr uint32_t err_poll_px1 = 1u << 8;
 constexpr uint32_t err_gate = 1u << 9;
+constexpr uint32_t gate_budget = 1u << 22; // polls of the gate flag (~100 ns sleep each: ~0.4 s)
 #ifdef FNFL_SM61
 constexpr uint64_t gate_ns = 400000000ull; // Pascal: no __nanosleep, so gate_budget's ~0.4 s as a %globaltimer deadline
-#else
-constexpr uint32_t gate_budget = 1u << 22; // polls of the gate flag (~100 ns sleep each: ~0.4 s)
 #endif
 constexpr double host_timeout_s = 10.0;
 constexpr int32_t n_unit = 16; // EP1 units (routing windows) the gate/up graph cycles through
@@ -113,7 +112,7 @@ __global__ void __launch_bounds__(32) gate_kernel(volatile uint32_t * arrive, co
     __threadfence_system();
 #ifdef FNFL_SM61
     const uint64_t t0 = fnfl_sm61_clock_ns();
-    for (;;) {
+    for (uint32_t n = 0; n < gate_budget * 16; ++n) {
         if (*flag == want) {
             st[s_gate] = gtime();
             return;

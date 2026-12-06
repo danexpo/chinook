@@ -223,13 +223,20 @@ int32_t lookup_propose(const std::vector<int32_t> & tok, int32_t m, int32_t max_
     return 0;
 }
 
+#ifdef FNFL_PASCAL
+// Pascal 48 KiB smem cap: Qwen4 gate_up fits B <= 6 (45.4-47.4 KiB), so DFlash2/lookup cap at d = 5.
+constexpr int32_t max_spec_d_eff = 5;
+#else
+constexpr int32_t max_spec_d_eff = max_spec_d;
+#endif
+
 bool step_propose(target & t, int32_t budget, int32_t d_max, std::chrono::steady_clock::time_point t0, step_info & s,
                   std::string & err, const after_draft_fn * after_draft, bool lookup, bool allow_trunc,
                   int32_t prefer_drafter) {
     round_result r;
     const bool use_df2 = t.dflash2_on() && (prefer_drafter == 2 || (prefer_drafter == 0 && !t.mtp_on()));
-    const int32_t lookup_cap = t.dflash2_on() ? max_spec_d : model::draft_max_steps;
-    const int32_t cap_d = use_df2 ? max_spec_d : model::draft_max_steps;
+    const int32_t lookup_cap = t.dflash2_on() ? max_spec_d_eff : model::draft_max_steps;
+    const int32_t cap_d = use_df2 ? max_spec_d_eff : model::draft_max_steps;
     const int32_t d = std::min(std::min(d_max, cap_d), budget - 1);
     const int32_t m = lookup ? lookup_min_match() : 0;
     const fn::samp::options & so = t.sampling();
@@ -1123,7 +1130,7 @@ run_status engine::set_draft(int32_t d, bool sparse) {
     for (slot_rt & x : s_) {
         finish(x, "the draft setting");
     }
-    const int32_t cap_d = df2_ != nullptr ? max_spec_d : model::draft_max_steps;
+    const int32_t cap_d = df2_ != nullptr ? max_spec_d_eff : model::draft_max_steps;
     if (d < 1 || d > cap_d) {
         return failed(run_status::bad_request, "set_draft: d " + std::to_string(d) + " outside 1 .. " + std::to_string(cap_d));
     }
@@ -1251,7 +1258,7 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
         fnfl_arm_adaptive(x.adapt_d, unused_c, arm_adapt, c_.adaptive_window,
                           c_.adaptive_cooldown, c_.adaptive_margin, false,
                           df2_only ? adaptive_depth::k_delta_ms_dflash2 : adaptive_depth::k_delta_ms_qwen4,
-                          df2_only ? max_spec_d : model::draft_max_steps);
+                          df2_only ? max_spec_d_eff : model::draft_max_steps);
     }
     int32_t prefer_drafter = 0;
     int32_t spec_d = x.adapt_d.depth_or(c_.spec_d);
@@ -1259,7 +1266,7 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
         const int32_t arm = x.hpick.choose(x.t->slot().n);
         if (arm == 1) {
             prefer_drafter = 2;
-            spec_d = max_spec_d;
+            spec_d = max_spec_d_eff;
         } else {
             prefer_drafter = 1;
             const int32_t mtp_base = std::min(c_.spec_d, 2);
@@ -1649,7 +1656,7 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
             const int32_t arm = x.hpick.choose(x.t->slot().n);
             if (arm == 1) {
                 prefer_drafter = 2;
-                dk = max_spec_d;
+                dk = max_spec_d_eff;
             } else {
                 prefer_drafter = 1;
                 const int32_t mtp_base = std::min(c_.spec_d, 2);

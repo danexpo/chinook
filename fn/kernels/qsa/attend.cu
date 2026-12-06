@@ -30,10 +30,9 @@ constexpr int32_t n_sm = 30;               // Tesla P40 (sm_61): 30 SMs (coop_sm
 #elif !defined(FNFL_HIP)
 constexpr int32_t n_sm = 72;               // the PG500-216 (GUIDE section 1)
 #endif
+constexpr uint32_t poll_limit = 1u << 22;  // about 0.3 s of 64 ns sleeps: a timeout, never a wait in a valid launch
 #ifdef FNFL_SM61
 constexpr uint64_t poll_ns = 400000000ull; // Pascal: no __nanosleep, so poll_limit's timeout as a %globaltimer deadline
-#else
-constexpr uint32_t poll_limit = 1u << 22;  // about 0.3 s of 64 ns sleeps: a timeout, never a wait in a valid launch
 #endif
 
 static_assert(head_dim == 32 * 8, "a lane holds 8 dims of a K, V or q row (16 bytes of BF16, 32 of F32)");
@@ -283,10 +282,8 @@ __device__ void acquire(const kargs & a) {
         const uint32_t target = static_cast<uint32_t>(n_task_row * a.rows);
 #ifdef FNFL_SM61
         const uint64_t t0 = fnfl_sm61_clock_ns();
-        uint32_t v = 0;
-#else
-        uint32_t n = 0, v = 0;
 #endif
+        uint32_t n = 0, v = 0;
         for (;;) {
 #ifdef FNFL_HIP
             v = __hip_atomic_load(a.ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
@@ -300,7 +297,7 @@ __device__ void acquire(const kargs & a) {
                 break;
             }
 #ifdef FNFL_SM61
-            if (fnfl_sm61_clock_ns() - t0 > poll_ns) {
+            if (fnfl_sm61_clock_ns() - t0 > poll_ns || ++n == poll_limit * 16) {
 #else
             if (++n == poll_limit) {
 #endif

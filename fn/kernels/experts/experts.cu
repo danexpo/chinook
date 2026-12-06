@@ -1628,6 +1628,13 @@ bool gate_up_lanes_supported(fmt                        f,
         !compiled_gu(f, fg, fu)) {
         return false;
     }
+#ifdef FNFL_PASCAL
+    // Pascal (n_sm = 30): gate_up_lanes_b refuses 4 lanes (7 blocks/lane > 32 ranks/warp) and 3 lanes at R = 5
+    // (33 ranks/block > 32). Report unsupported so layer.cpp falls back cleanly to per-lane gate_up.
+    if (lanes > 3 || (lanes == 3 && rows > 4)) {
+        return false;
+    }
+#endif
     for (int32_t k = 0; k < lanes; ++k) {
         gate_up_args p;
         const gate_up_args & y = a.s[k];

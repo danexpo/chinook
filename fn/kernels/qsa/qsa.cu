@@ -1709,12 +1709,14 @@ bool qsp_select(const qsp_index_args & a, void * stream) {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
         return false;
     }
-    if ((prompt_select_smem.load(std::memory_order_acquire) >> dev & 1u) == 0u) {
-        if (cudaFuncSetAttribute(select_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(sizeof(sel_smem))) != cudaSuccess) {
-            return false;
+    if constexpr (sel_opt_in) {
+        if ((prompt_select_smem.load(std::memory_order_acquire) >> dev & 1u) == 0u) {
+            if (cudaFuncSetAttribute(select_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(sizeof(sel_smem))) != cudaSuccess) {
+                return false;
+            }
+            prompt_select_smem.fetch_or(1u << dev, std::memory_order_release);
         }
-        prompt_select_smem.fetch_or(1u << dev, std::memory_order_release);
     }
     for (int32_t s = 0; s * prompt_slab < a.rows; ++s) {
         const int32_t r0 = s * prompt_slab, n = std::min(prompt_slab, a.rows - r0), pos = a.pos0 + r0;
