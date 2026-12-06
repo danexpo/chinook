@@ -347,7 +347,7 @@ struct engine::impl {
         const int32_t    Dq    = D / 32;
         const uint32_t * grid  = cc.grid;
         const int32_t    top_k = hp.n_expert_used;
-        const int32_t    nb    = B <= 2 ? B : (B <= 4 ? 4 : 8);
+        const int32_t    nb    = B <= 2 ? B : k_moe_tb_decode; // MoE tile width (B > nb: an expert may take 2 tiles)
 
         kern::embed_rows(cc.tok_embd, cc.vocab_off, cc.d_tokens, B, cc.part_a, D, grid, st);
         {
@@ -399,7 +399,8 @@ struct engine::impl {
             // routed experts: the replicated router, then this card's experts' pairs into moe_y
             if (lw.is_moe) {
                 kern::gemv(lw.gate_inp, cc.xn_m, D, cc.q8_m, Dq, cc.rlogits, hp.n_expert, B, grid, st);
-                const int32_t mt = std::min(B * top_k, cc.exp_n);
+                // tiles: at most one a pair, and ceil(B / nb) an expert
+                const int32_t mt = std::min(cc.max_tiles, std::min(B * top_k, cc.exp_n * ((B + nb - 1) / nb)));
                 kern::moe_route(cc.rlogits, B, route_of(cc, lw), nb, mt, cc.sel_e, cc.sel_w, cc.tiles, cc.tiles_n, st);
                 kern::moe_gate_up(lw.exp_gu, cc.tiles, cc.tiles_n, mt, nb, cc.q8_m, Dq, cc.moe_hq, grid, st);
                 kern::moe_down_run(lw.exp_down, cc.tiles, cc.tiles_n, mt, nb, cc.moe_hq, cc.sel_w, cc.moe_y, grid, st);
@@ -1340,6 +1341,16 @@ fnfl_status engine::state_load(int32_t slot, const void * src, int64_t bytes, co
                 }
                 off += len;
             }
+        }
+    }
+    // cudaMemcpy2D from pageable memory may return before its DMA lands, and the card streams are non-blocking (not
+    // ordered after the legacy stream): finish the copies before the next prefill / step launches read the KV rows
+    for (const card_ctx & cc : p.cards) {
+        (void) cudaSetDevice(cc.device);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            p.reset_state();
+            err = "glm4moe: state adopt: a device copy failed";
+            return FNFL_ERROR;
         }
     }
     p.tokens.assign(pfx, pfx + n_pfx);

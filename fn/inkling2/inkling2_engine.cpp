@@ -947,6 +947,142 @@ int32_t nb_for(int32_t B) {
     return B <= 1 ? 1 : (B <= 2 ? 2 : (B <= 4 ? 4 : 8));
 }
 
+// a boolean switch from the environment: -1 unset, 0 (0 / off / false / no), 1 (anything else)
+int32_t env_switch(const char * name) {
+    const char * v = std::getenv(name);
+    if (v == nullptr || *v == '\0') {
+        return -1;
+    }
+    const std::string s = v;
+    return s == "0" || s == "off" || s == "false" || s == "no" ? 0 : 1;
+}
+
+// The adaptive DSpark draft depth (--fnfl-adaptive-d 1 or FNFL_INK_ADAPTIVE_D=1): a throughput-aware hysteresis over
+// closed DSpark steps. It keeps per depth n the EMA wall (ms) of a step drafting n rows (draft + verify) and per draft
+// position j the EMA of P(accepted >= j) (sampled up to the rows drafted); tokens(n) = 1 + sum_{j <= n} reach[j],
+// throughput(n) = tokens(n) / wall(n). Down one when two steps in a row accept nothing or the shallower depth's
+// throughput beats the current one by the margin; up one after two full-block steps in a row unless a fresh reading of
+// the deeper depth says it loses (a reading older than k_stale steps is probed again). A change waits k_cool steps. An
+// unmeasured wall extrapolates the measured row cost (k_row_guess of the wall before two depths are measured), an
+// unmeasured reach the last measured ratio. Off: depth() is the fixed spec_d, observe() does nothing.
+struct adapt_depth {
+    static constexpr double  k_w         = 0.125; // EMA weight: a ~8-step memory (fast to react)
+    static constexpr double  k_margin    = 0.03;  // the throughput hysteresis band
+    static constexpr double  k_row_guess = 0.08;  // a draft row's wall share before two depths are measured
+    static constexpr int32_t k_cool      = 3;     // decided steps between changes
+    static constexpr int32_t k_stale     = 64;    // steps after which a depth's reading is re-probed
+    static constexpr int32_t k_n         = k_max_b; // depths 1 .. k_max_b - 1
+
+    bool    on = false;
+    int32_t lo = 1, hi = 1, start = 1, d = 1;
+    int32_t full_run = 0, zero_run = 0, cool = 0;
+    int64_t obs           = 0;
+    double  reach[k_n]    = {};
+    double  wall[k_n]     = {};
+    int64_t wall_obs[k_n] = {};
+    // statistics (kept across resets)
+    int64_t hist[k_n] = {};
+    int64_t ups = 0, downs = 0;
+
+    void arm(int32_t lo_, int32_t hi_, int32_t start_) {
+        on    = true;
+        lo    = std::max(1, lo_);
+        hi    = std::max(lo, std::min(k_n - 1, hi_));
+        start = std::max(lo, std::min(hi, start_));
+        reset();
+    }
+
+    // a new conversation / prefill: the start depth, no readings
+    void reset() {
+        d        = start;
+        full_run = 0;
+        zero_run = 0;
+        cool     = 0;
+        obs      = 0;
+        for (int32_t j = 0; j < k_n; ++j) {
+            reach[j]    = -1.0;
+            wall[j]     = -1.0;
+            wall_obs[j] = 0;
+        }
+    }
+
+    int32_t depth(int32_t fixed) const { return on ? d : fixed; }
+
+    double tokens(int32_t n) const {
+        double t = 1.0, r1 = 1.0, r2 = 1.0; // r1: reach[j - 1], r2: reach[j - 2] (reach[0] = 1)
+        for (int32_t j = 1; j <= n; ++j) {
+            const double r = reach[j] >= 0.0 ? reach[j] : (r2 > 1e-9 ? std::min(1.0, r1 * r1 / r2) : 0.0);
+            t += r;
+            r2 = r1;
+            r1 = r;
+        }
+        return t;
+    }
+
+    // the wall of one more draft row: the slope between the measured depths furthest apart
+    double row_ms() const {
+        int32_t a = -1, b = -1;
+        for (int32_t n = 1; n < k_n; ++n) {
+            if (wall[n] >= 0.0) {
+                a = a < 0 ? n : a;
+                b = n;
+            }
+        }
+        if (a >= 0 && b > a) {
+            return std::max(0.0, (wall[b] - wall[a]) / static_cast<double>(b - a));
+        }
+        return a >= 0 ? k_row_guess * wall[a] : 0.0;
+    }
+
+    double tput(int32_t n) const {
+        const double w = wall[n] >= 0.0 ? wall[n] : wall[d] + static_cast<double>(n - d) * row_ms();
+        return w > 1e-6 ? tokens(n) / w : 0.0;
+    }
+
+    // one closed DSpark step: n rows drafted (the depth asked, fewer near the context or budget end), acc accepted by
+    // the verify, the step's wall ms
+    void observe(int32_t n, int32_t acc, double ms) {
+        if (!on || n <= 0 || n >= k_n) {
+            return;
+        }
+        ++obs;
+        ++hist[n];
+        for (int32_t j = 1; j <= n; ++j) {
+            const double r = acc >= j ? 1.0 : 0.0;
+            reach[j]        = reach[j] < 0.0 ? r : reach[j] + k_w * (r - reach[j]);
+        }
+        wall[n]     = wall[n] < 0.0 ? ms : wall[n] + k_w * (ms - wall[n]);
+        wall_obs[n] = obs;
+        if (n != d) {
+            return; // a capped step: sampled, no decision
+        }
+        full_run = acc >= n ? full_run + 1 : 0;
+        zero_run = acc <= 0 ? zero_run + 1 : 0;
+        if (cool > 0) {
+            --cool;
+            return;
+        }
+        const double t_cur = tput(d);
+        int32_t      nd    = d;
+        if (d > lo && (zero_run >= 2 || tput(d - 1) > t_cur * (1.0 + k_margin))) {
+            nd = d - 1;
+        } else if (d < hi && full_run >= 2) {
+            const bool fresh = wall[d + 1] >= 0.0 && obs - wall_obs[d + 1] <= k_stale;
+            if (!fresh || tput(d + 1) >= t_cur * (1.0 - k_margin)) {
+                nd = d + 1;
+            }
+        }
+        if (nd == d) {
+            return;
+        }
+        (nd > d ? ups : downs) += 1;
+        d        = nd;
+        cool     = k_cool;
+        full_run = 0;
+        zero_run = 0;
+    }
+};
+
 } // namespace
 
 static_assert(k_max_b <= static_cast<int32_t>(sizeof(fnfl_step_result::tokens) / sizeof(int32_t)),
@@ -1018,12 +1154,19 @@ struct engine::impl {
     dspark_drafter       dspark;
     bool                 has_dspark   = false;
     int32_t              dspark_max_d = 0;
+    adapt_depth          adapt;           // the adaptive DSpark depth (off: spec_d)
+
+    // the LRU device cache of host experts (any card's cache on; decode refills it, eager launches)
+    bool xc_on = false;
     std::vector<int32_t> tap_slot_of_visit; // [n_visits + 1] -> tap index in [0..n_taps) or -1
     float *              d_taps[k_dspark_max_taps] = {};
 
     void free_dspark() {
         if (!cards.empty()) {
             (void) cudaSetDevice(cards[0].device);
+            if (cards[0].stream != nullptr) {
+                (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cards[0].stream));
+            }
         }
         for (int32_t i = 0; i < k_dspark_max_taps; ++i) {
             if (d_taps[i] != nullptr) {
@@ -1404,7 +1547,7 @@ struct engine::impl {
             (void) cudaMemcpyAsync(cc.part, k.h_part, static_cast<size_t>(T) * D * sizeof(float),
                                    cudaMemcpyHostToDevice, cs);
         } else {
-            moe_gpu(c, lw, T, decode);
+            moe_gpu(c, v.phys, lw, T, decode);
         }
         kern::all_reduce(p2p, cc.part, T, D, st);
         {
@@ -1424,7 +1567,7 @@ struct engine::impl {
     }
 
     // the routed experts on the card (device or mapped host memory): part = this card's share of the MoE output
-    void moe_gpu(int32_t c, const layer_weights & lw, int32_t T, bool decode) {
+    void moe_gpu(int32_t c, int32_t phys, const layer_weights & lw, int32_t T, bool decode) {
         card_ctx &    cc  = cards[static_cast<size_t>(c)];
         void *        st  = cc.stream;
         const int32_t D   = hp.n_embd;
@@ -1434,6 +1577,9 @@ struct engine::impl {
         if (decode) {
             kern::route_tiles(cc.rlogits, T, E, top_k, lw.exp_probs_b, hp.w_scale, cc.sel_e, cc.sel_w, cc.exp_off,
                               cc.exp_n, dec_tb, max_tiles, cc.tiles, cc.tiles_n, st);
+            if (xc_on) {
+                exp_cache_fill(c, phys, T);
+            }
         } else {
             kern::route(cc.rlogits, T, E, top_k, lw.exp_probs_b, hp.w_scale, cc.sel_e, cc.sel_w, st);
             kern::build_tiles(cc.sel_e, T * top_k, cc.exp_off, cc.exp_n, k_moe_tb, max_tiles, cc.tiles, cc.tiles_n,
@@ -1461,6 +1607,130 @@ struct engine::impl {
         ma.n_pairs   = T * top_k;
         kern::moe_experts(ma, decode ? nb_for(dec_tb) : k_moe_tb, cc.grids, st);
         kern::moe_sum(cc.moe_y, cc.sel_e, top_k, cc.exp_off, cc.exp_n, cc.part, T, D, st);
+    }
+
+    // the LRU expert cache (exp_cache, inkling2_types.h): slot s to the front of the list, used by request req
+    static void xc_touch(exp_cache & xc, int32_t s, uint64_t req) {
+        xc.stamp[static_cast<size_t>(s)] = req;
+        if (xc.head == s) {
+            return;
+        }
+        const int32_t pv = xc.prev[static_cast<size_t>(s)], nx = xc.next[static_cast<size_t>(s)];
+        if (pv >= 0) {
+            xc.next[static_cast<size_t>(pv)] = nx;
+        }
+        if (nx >= 0) {
+            xc.prev[static_cast<size_t>(nx)] = pv;
+        }
+        if (xc.tail == s) {
+            xc.tail = pv;
+        }
+        xc.prev[static_cast<size_t>(s)] = -1;
+        xc.next[static_cast<size_t>(s)] = xc.head;
+        if (xc.head >= 0) {
+            xc.prev[static_cast<size_t>(xc.head)] = s;
+        }
+        xc.head = s;
+        if (xc.tail < 0) {
+            xc.tail = s;
+        }
+    }
+
+    // A decode / verify step's routed experts of a layer with host-resident experts, before the expert kernels: the
+    // selection (T * top_k ids) to the host, the card's experts looked up in the cache (hits first, so they are never
+    // evicted by this request), each miss copied into the least recently used slot no expert of this request holds
+    // (none left: the expert stays on the mapped host copy, still exact), the evicted expert's table entries back to
+    // its mapped host copy, and the changed pointer tables uploaded. Everything after the host sync is stream ordered
+    // before the layer's kernels (and every earlier reader of a slot or a table has finished at the sync).
+    void exp_cache_fill(int32_t c, int32_t phys, int32_t T) {
+        card_ctx &  cc = cards[static_cast<size_t>(c)];
+        exp_cache & xc = cc.xcache;
+        if (xc.n_slots <= 0 || phys < 0 || phys >= static_cast<int32_t>(xc.layers.size())) {
+            return;
+        }
+        exp_cache_layer & xl = xc.layers[static_cast<size_t>(phys)];
+        if (xl.t.empty()) {
+            return;
+        }
+        const auto         t0    = clk::now();
+        const cudaStream_t st    = static_cast<cudaStream_t>(cc.stream);
+        const int32_t      top_k = hp.n_expert_used;
+        const int32_t      P     = std::min(T * top_k, k_max_b * k_top_k_max);
+        (void) cudaMemcpyAsync(xc.h_sel, cc.sel_e, static_cast<size_t>(P) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                               st);
+        const cudaError_t se = cudaStreamSynchronize(st);
+        if (se != cudaSuccess) {
+            std::fprintf(stderr, "FNFL inkling2: card %d expert cache sync error: %s\n", c, cudaGetErrorString(se));
+            return; // the tables are unchanged: the layer reads its experts where they are
+        }
+        xc.calls += 1;
+        const uint64_t req = ++xc.now;
+        int32_t        miss[k_max_b * k_top_k_max];
+        int32_t        n_miss = 0;
+        for (int32_t p = 0; p < P; ++p) {
+            const int32_t e = xc.h_sel[p] - cc.exp_off;
+            if (e < 0 || e >= cc.exp_n || xc.seen[static_cast<size_t>(e)] == req) {
+                continue;
+            }
+            xc.seen[static_cast<size_t>(e)] = req;
+            const int32_t s                 = xl.slot_of[static_cast<size_t>(e)];
+            if (s >= 0) {
+                xc.hits += 1;
+                xc_touch(xc, s, req);
+            } else {
+                miss[n_miss++] = e;
+            }
+        }
+        int32_t dirty[k_max_b * k_top_k_max + 1];
+        int32_t n_dirty = 0;
+        auto    mark    = [&](int32_t l) {
+            exp_cache_layer & dl = xc.layers[static_cast<size_t>(l)];
+            if (!dl.dirty) {
+                dl.dirty         = true;
+                dirty[n_dirty++] = l;
+            }
+        };
+        for (int32_t i = 0; i < n_miss; ++i) {
+            const int32_t e = miss[i];
+            const int32_t s = xc.tail;
+            if (s < 0 || xc.stamp[static_cast<size_t>(s)] == req) {
+                xc.overflow += 1; // every slot holds an expert of this request
+                continue;
+            }
+            const size_t  si = static_cast<size_t>(s);
+            const int32_t ol = xc.key_layer[si];
+            if (ol >= 0) {
+                exp_cache_layer & ox = xc.layers[static_cast<size_t>(ol)];
+                const size_t      oe = static_cast<size_t>(xc.key_e[si]);
+                ox.slot_of[oe]       = -1;
+                for (exp_cache_tensor & t : ox.t) {
+                    t.htab[oe] = t.mapped[oe];
+                }
+                mark(ol);
+            }
+            xc.key_layer[si]                = phys;
+            xc.key_e[si]                    = e;
+            xl.slot_of[static_cast<size_t>(e)] = s;
+            uint8_t * dst                   = xc.slots + static_cast<size_t>(s) * static_cast<size_t>(xc.slot_bytes);
+            for (exp_cache_tensor & t : xl.t) {
+                (void) cudaMemcpyAsync(dst + t.slot_off, t.host + static_cast<size_t>(e) * static_cast<size_t>(t.ebytes),
+                                       static_cast<size_t>(t.ebytes), cudaMemcpyHostToDevice, st);
+                t.htab[static_cast<size_t>(e)] = reinterpret_cast<uint64_t>(dst + t.slot_off);
+                xc.bytes_in += t.ebytes;
+            }
+            mark(phys);
+            xc.misses += 1;
+            xc_touch(xc, s, req);
+        }
+        for (int32_t i = 0; i < n_dirty; ++i) {
+            exp_cache_layer & dl = xc.layers[static_cast<size_t>(dirty[i])];
+            for (exp_cache_tensor & t : dl.t) {
+                (void) cudaMemcpyAsync(t.dtab + cc.exp_off, t.htab, static_cast<size_t>(cc.exp_n) * sizeof(uint64_t),
+                                       cudaMemcpyHostToDevice, st);
+            }
+            dl.dirty = false;
+        }
+        xc.ms += ms_since(t0);
     }
 
     // the card's (token, expert) pairs of a host-resident layer on its CPU threads: h_x / h_e / h_w in, h_part out
@@ -1883,6 +2153,7 @@ struct engine::impl {
             }
             (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cards[0].stream));
         }
+        adapt.reset();
         drop_ckpts_after(from);
         pos       = from;
         cpos      = from;
@@ -1936,6 +2207,7 @@ struct engine::impl {
             dspark.reset(cards[0].stream);
             (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cards[0].stream));
         }
+        adapt.reset();
     }
 
     // the state blob: the header, then card by card the conv state of every slot and, slot by slot, K then V head by
@@ -2003,6 +2275,42 @@ struct engine::impl {
         if (!cpuc.empty()) {
             std::fprintf(stderr, "FNFL inkling2 PROFILE: CPU experts avg ms/step (card 0) %.2f\n", cpuc[0].ms / s);
         }
+        if (adapt.on) {
+            int64_t n = 0, sum = 0;
+            char    hist[160];
+            int     off = 0;
+            for (int32_t j = 1; j < adapt_depth::k_n; ++j) {
+                n += adapt.hist[j];
+                sum += adapt.hist[j] * j;
+                if (adapt.hist[j] > 0 && off < static_cast<int>(sizeof(hist)) - 24) {
+                    off += std::snprintf(hist + off, sizeof(hist) - static_cast<size_t>(off), " d%d=%lld", j,
+                                         static_cast<long long>(adapt.hist[j]));
+                }
+            }
+            hist[off] = '\0';
+            std::fprintf(stderr,
+                         "FNFL inkling2 PROFILE: adaptive d [%d..%d]: avg d=%.2f over %lld dspark steps (%s ) | now "
+                         "d=%d | ups=%lld downs=%lld\n",
+                         adapt.lo, adapt.hi, n > 0 ? static_cast<double>(sum) / static_cast<double>(n) : 0.0,
+                         static_cast<long long>(n), off > 0 ? hist : " -", adapt.d, static_cast<long long>(adapt.ups),
+                         static_cast<long long>(adapt.downs));
+        }
+        if (xc_on) {
+            for (const card_ctx & cc : cards) {
+                const exp_cache & xc  = cc.xcache;
+                const int64_t     ref = xc.hits + xc.misses + xc.overflow;
+                if (xc.n_slots <= 0) {
+                    continue;
+                }
+                std::fprintf(stderr,
+                             "FNFL inkling2 PROFILE: expert cache card %d: %d slots | hits=%lld misses=%lld overflow=%lld "
+                             "(hit rate %.1f%%) | %.1f MiB in | host ms/step %.2f\n",
+                             cc.card_idx, xc.n_slots, static_cast<long long>(xc.hits),
+                             static_cast<long long>(xc.misses), static_cast<long long>(xc.overflow),
+                             ref > 0 ? 100.0 * static_cast<double>(xc.hits) / static_cast<double>(ref) : 0.0,
+                             static_cast<double>(xc.bytes_in) / (1024.0 * 1024.0), xc.ms / s);
+            }
+        }
     }
 
     // the n-gram lookup drafter (--fnfl-lookup N): the latest earlier match of the last N tokens
@@ -2053,7 +2361,8 @@ struct engine::impl {
         if (want <= 0) {
             return 0;
         }
-        // 1. Anchor normed embedding on card 0 (replicated across cards under TP=2)
+        // 1. Anchor normed embedding on card 0 (replicated across cards under TP=2). No host sync: everything after it
+        //    is ordered on the cards' streams (card 0: forward_block on the same stream; card 1: behind card 0's event)
         const auto te0 = prof ? clk::now() : clk::time_point{};
         pool.run([&](int32_t c) {
             card_ctx &         cc = cards[static_cast<size_t>(c)];
@@ -2062,16 +2371,26 @@ struct engine::impl {
             cc.h_tokens[0] = anchor;
             (void) cudaMemcpyAsync(cc.d_tokens, cc.h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, st);
             embed(c, cc.d_tokens, 1);
-            (void) cudaStreamSynchronize(st);
+            if (prof) {
+                (void) cudaStreamSynchronize(st);
+            }
         });
         if (prof) pr_ds_emb_ms += ms_since(te0);
+        // a draft that cannot run: the queued work done before the host reuses the pinned token staging
+        auto give_up = [&]() {
+            for (card_ctx & cc : cards) {
+                (void) cudaSetDevice(cc.device);
+                (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cc.stream));
+            }
+            return 0;
+        };
         dspark_draft_out dout;
         if (n_cards == 1) {
             (void) cudaSetDevice(cards[0].device);
             const cudaStream_t st0 = static_cast<cudaStream_t>(cards[0].stream);
             const auto         tf0 = prof ? clk::now() : clk::time_point{};
             if (!dspark.forward_block(pos, cards[0].x, false, want, st0)) {
-                return 0;
+                return give_up();
             }
             if (prof) {
                 (void) cudaStreamSynchronize(st0);
@@ -2088,28 +2407,31 @@ struct engine::impl {
             }
             const auto tm0 = prof ? clk::now() : clk::time_point{};
             if (!dspark.markov_draft(anchor, want, dspark.base_logits(), dspark.base_logits_ld(), dout, st0)) {
-                return 0;
+                return give_up();
             }
             if (prof) pr_ds_mk_ms += ms_since(tm0);
         } else {
-            (void) cudaSetDevice(cards[0].device);
-            const cudaStream_t st0 = static_cast<cudaStream_t>(cards[0].stream);
-            const auto         tf0 = prof ? clk::now() : clk::time_point{};
-            if (!dspark.forward_block(pos, cards[0].x, false, want, st0)) {
-                return 0;
+            // TP=2 without host round trips: card 0's block forward, its event; card 1 waits on it, pulls the draft
+            // rows (peer copy on its stream), its vocabulary slice of the head into card 0's base logits, its event;
+            // card 0 its own slice, waits on card 1's event, then the Markov draft (whose readback is the one sync)
+            card_ctx &         c0  = cards[0];
+            card_ctx &         c1  = cards[1];
+            const cudaStream_t st0 = static_cast<cudaStream_t>(c0.stream);
+            const cudaStream_t st1 = static_cast<cudaStream_t>(c1.stream);
+            (void) cudaSetDevice(c0.device);
+            const auto tf0 = prof ? clk::now() : clk::time_point{};
+            if (!dspark.forward_block(pos, c0.x, false, want, st0)) {
+                return give_up();
             }
-            const size_t hbytes = static_cast<size_t>(want) * static_cast<size_t>(hp.n_embd) * sizeof(float);
-            (void) cudaStreamSynchronize(st0);
-            if (prof) pr_ds_fwd_ms += ms_since(tf0);
-            const auto tl0 = prof ? clk::now() : clk::time_point{};
-            (void) cudaMemcpyPeer(cards[1].h_out, cards[1].device, dspark.draft_hidden(), cards[0].device, hbytes);
+            if (prof) {
+                (void) cudaStreamSynchronize(st0);
+                pr_ds_fwd_ms += ms_since(tf0);
+            }
+            const auto    tl0      = prof ? clk::now() : clk::time_point{};
+            const size_t  hbytes   = static_cast<size_t>(want) * static_cast<size_t>(hp.n_embd) * sizeof(float);
             float *       dst_base = dspark.base_logits();
             const int64_t dst_ld   = dspark.base_logits_ld();
-            pool.run([&](int32_t c) {
-                card_ctx &         cc  = cards[static_cast<size_t>(c)];
-                const cudaStream_t st  = static_cast<cudaStream_t>(cc.stream);
-                const float *      hid = c == 0 ? dspark.draft_hidden() : cc.h_out;
-                (void) cudaSetDevice(cc.device);
+            auto head_slice = [&](card_ctx & cc, const float * hid, cudaStream_t st) {
                 kern::gemv(cc.lm_head, hid, hp.n_embd, cc.logits, cc.vocab_n, want, cc.grids, st);
                 const int32_t cols = std::max(0, std::min(cc.vocab_n, hp.n_vocab_out - cc.vocab_off));
                 if (cols > 0) {
@@ -2118,13 +2440,23 @@ struct engine::impl {
                                              static_cast<size_t>(cols) * sizeof(float), static_cast<size_t>(want),
                                              cudaMemcpyDefault, st);
                 }
-                (void) cudaStreamSynchronize(st);
-            });
-            if (prof) pr_ds_lm_ms += ms_since(tl0);
-            (void) cudaSetDevice(cards[0].device);
+            };
+            (void) cudaEventRecord(static_cast<cudaEvent_t>(c0.ev_done), st0);
+            (void) cudaSetDevice(c1.device);
+            (void) cudaStreamWaitEvent(st1, static_cast<cudaEvent_t>(c0.ev_done), 0);
+            (void) cudaMemcpyPeerAsync(c1.h_out, c1.device, dspark.draft_hidden(), c0.device, hbytes, st1);
+            head_slice(c1, c1.h_out, st1);
+            (void) cudaEventRecord(static_cast<cudaEvent_t>(c1.ev_done), st1);
+            (void) cudaSetDevice(c0.device);
+            head_slice(c0, dspark.draft_hidden(), st0);
+            (void) cudaStreamWaitEvent(st0, static_cast<cudaEvent_t>(c1.ev_done), 0);
+            if (prof) {
+                (void) cudaStreamSynchronize(st0);
+                pr_ds_lm_ms += ms_since(tl0);
+            }
             const auto tm0 = prof ? clk::now() : clk::time_point{};
             if (!dspark.markov_draft(anchor, want, dst_base, dst_ld, dout, st0)) {
-                return 0;
+                return give_up();
             }
             if (prof) pr_ds_mk_ms += ms_since(tm0);
         }
@@ -2218,6 +2550,13 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
             opt.cpu_experts = -1;
         }
     }
+    // FNFL_INK_EXP_CACHE_MIB: the LRU device cache of host experts, MiB a card (0: off; unset: auto, only when the
+    // experts overflow the cards and the CPU host-expert path is off)
+    if (const char * xm = std::getenv("FNFL_INK_EXP_CACHE_MIB")) {
+        if (*xm != '\0') {
+            opt.exp_cache_mib = std::max(0, std::atoi(xm));
+        }
+    }
     if (!params.draft_path.empty()) {
         std::error_code ec;
         const auto      fsz = std::filesystem::file_size(params.draft_path, ec);
@@ -2294,6 +2633,13 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         }
         p.has_dspark   = true;
         p.dspark_max_d = std::min(k_max_b - 1, p.dspark.max_draft());
+        // the adaptive depth: --fnfl-adaptive-d 1 adapts within [1, min(spec_d, max_d)]; FNFL_INK_ADAPTIVE_D=1 within
+        // [1, max_d] from spec_d (the graphs cover B = 1 .. max_d + 1 either way); FNFL_INK_ADAPTIVE_D=0 forces it off
+        const int32_t env_ad = env_switch("FNFL_INK_ADAPTIVE_D");
+        if (p.dspark_max_d > 0 && (env_ad == 1 || (env_ad < 0 && params.config.adaptive_d))) {
+            const int32_t hi = env_ad == 1 ? p.dspark_max_d : std::min(p.spec_d, p.dspark_max_d);
+            p.adapt.arm(1, hi, std::min(p.spec_d, hi));
+        }
     }
 
     // the CPU host-expert path: when a layer's experts sit in host memory (the cards' share of the CPU threads each,
@@ -2338,6 +2684,14 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
             k.h_w    = reinterpret_cast<float *>(b + 2 * xs + ks * sizeof(int32_t));
             k.pool   = std::make_unique<cpu_pool>(std::max(1, total / n_cards));
         }
+        p.use_graph = false;
+    }
+
+    // the expert cache refills its slots mid-step from the host (a sync a host-expert layer): eager launches
+    for (const auto & cc : p.cards) {
+        p.xc_on = p.xc_on || cc.xcache.n_slots > 0;
+    }
+    if (p.xc_on) {
         p.use_graph = false;
     }
 
@@ -2394,9 +2748,27 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     } else if (host_gib > 0.0) {
         std::fprintf(stderr, "FNFL inkling2: host experts read by the GPU over the bus (mapped)\n");
     }
+    for (const auto & cc : p.cards) {
+        const exp_cache & xc = cc.xcache;
+        if (xc.n_slots <= 0) {
+            continue;
+        }
+        int32_t n_host_layers = 0;
+        for (const auto & xl : xc.layers) {
+            n_host_layers += xl.t.empty() ? 0 : 1;
+        }
+        std::fprintf(stderr,
+                     "FNFL inkling2: expert cache on card %d: %d slots x %.1f MiB (%.0f MiB) over %d host-expert layers, "
+                     "eager decode (FNFL_INK_EXP_CACHE_MIB=0: off)\n",
+                     cc.card_idx, xc.n_slots, static_cast<double>(xc.slot_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(xc.slot_bytes) * xc.n_slots / (1024.0 * 1024.0), n_host_layers);
+    }
     if (p.has_dspark) {
-        std::fprintf(stderr, "FNFL inkling2: DSpark drafter on: %s (spec_d=%d, max_d=%d)\n",
-                     p.dspark.summary().c_str(), p.spec_d, p.dspark_max_d);
+        const std::string ad = p.adapt.on ? "[" + std::to_string(p.adapt.lo) + ".." + std::to_string(p.adapt.hi) +
+                                                "] from " + std::to_string(p.adapt.start)
+                                          : std::string("off");
+        std::fprintf(stderr, "FNFL inkling2: DSpark drafter on: %s (spec_d=%d, max_d=%d, adaptive d %s)\n",
+                     p.dspark.summary().c_str(), p.spec_d, p.dspark_max_d, ad.c_str());
     }
     return true;
 }
@@ -2508,6 +2880,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     const auto    t0          = clk::now();
     const int32_t room        = std::min(p.budget - 1, p.n_ctx - 1 - p.pos);
     const int32_t max_d       = std::min(p.spec_d, room);
+    const int32_t ds_d        = std::min(p.adapt.depth(p.spec_d), room); // DSpark: the adaptive depth (off: spec_d)
     int32_t       drafts[k_max_b] = {};
     int32_t       n_draft     = 0;
     bool          used_lookup = false;
@@ -2523,8 +2896,8 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         }
         used_lookup = n_draft > 0;
     }
-    if (n_draft == 0 && max_d > 0 && p.has_dspark) {
-        n_draft     = p.try_dspark(p.pending, max_d, drafts);
+    if (n_draft == 0 && ds_d > 0 && p.has_dspark) {
+        n_draft     = p.try_dspark(p.pending, ds_d, drafts);
         used_dspark = n_draft > 0;
     }
     int32_t batch[k_max_b] = {};
@@ -2556,6 +2929,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         }
         ++accepted;
     }
+    const int32_t verified = accepted; // the drafts the target agreed with (before the think / EOG / budget cuts)
     if (bonus < 0) {
         if (p.samp.temperature <= 0.0f) {
             bonus = final_ids[n_draft];
@@ -2611,8 +2985,12 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         const auto ti0 = p.prof ? clk::now() : clk::time_point{};
         (void) cudaSetDevice(p.cards[0].device);
         (void) p.dspark.ingest_context(p.pos, accepted + 1, p.d_taps, p.hp.n_embd, p.cards[0].stream);
-        (void) cudaStreamSynchronize(static_cast<cudaStream_t>(p.cards[0].stream));
-        if (p.prof) p.pr_ingest_ms += ms_since(ti0);
+        // no host sync: the next draft or verify runs on cards[0].stream behind it (reset / truncate / prefill / the
+        // state blob sync themselves); profiling syncs so the ingest time is its own
+        if (p.prof) {
+            (void) cudaStreamSynchronize(static_cast<cudaStream_t>(p.cards[0].stream));
+            p.pr_ingest_ms += ms_since(ti0);
+        }
     }
 
     // the KV of rows 0..accepted is kept; their conv inputs are committed at the start of the next step
@@ -2650,6 +3028,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         if (used_dspark) {
             p.st_dspark_prop += n_draft;
             p.st_dspark_acc += accepted;
+            p.adapt.observe(n_draft, verified, std::chrono::duration<double, std::milli>(t1 - t0).count());
         }
     }
     p.pr_gpu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();

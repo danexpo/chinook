@@ -70,7 +70,14 @@
 //              (or ingest all 1 + n verify rows, then truncate(P + 1 + m))
 //   truncate:  truncate(n_keep) when the target truncates / a prompt-cache prefix is reused.
 //   draft_block() bundles 1-3 when a single LM head on the drafter's device covers the whole vocabulary.
-//   Drafting reads host positions (not graph-replay safe); the target's decode graphs are unaffected.
+//   Graphs: forward_block and markov_draft(_async) replay CUDA / HIP graphs of their launch sequences. Every
+//   step-varying value (the anchor position, the sliding rings' high-water mark, the f_rnn ring slot, the anchor
+//   token) goes through a tiny device metadata buffer written by one eager prep kernel (by-value arguments: no host
+//   buffer to race on) right before the graph launch; the anchor row is copied by that kernel too, so any
+//   anchor_embd pointer is safe. forward_block keeps one graph per attention split bucket (n_split rounded to a power
+//   of two: a few graphs per conversation), markov_draft one per n_draft when the logits are base_logits().
+//   FNFL_INK_DSPARK_GRAPHS=0 (else FNFL_INK_GRAPHS=0) runs the same kernels eagerly; a failed capture falls back to
+//   eager with one warning. The target's decode graphs are unaffected.
 
 #include "fn/inkling2/inkling2_types.h"
 
@@ -203,8 +210,15 @@ namespace dspark_kern {
 
 // y[b * ldy + r] = W[r] . x[b * ldx ...] for r < w.rows, b < B <= 8. Formats: F32, F16, BF16, Q8_0, Q4_0, Q4_K,
 // Q5_K, Q6_K (w.cols a multiple of the block). False: format not handled.
+// 4 lanes a 32-weight sub-block (8 contiguous weights a lane: coalesced W and float4 x reads) when the format's
+// alignment holds, else one lane a sub-block.
 bool gemv(const qmat & w, const float * x, int32_t ldx, float * y, int32_t ldy, int32_t B, void * stream);
 bool gemv_supported(qfmt f);
+// the fused Markov output: token = argmax_v softcap(base[v] + (W x)[v] + bias2[v]) over v < n <= w.rows (lowest v on
+// ties, NaN loses); *d_tok_out = *d_prev = it. part_v / part_i hold >= gemv_argmax_parts(w) entries. One vector x.
+bool    gemv_argmax(const qmat & w, const float * x, const float * base, const float * bias2, int32_t n, float cap,
+                    float * part_v, int32_t * part_i, int32_t * d_tok_out, int32_t * d_prev, void * stream);
+int32_t gemv_argmax_parts(const qmat & w);
 
 // out[t][c] = rms(sum_i mix[i] * taps[i][t * ld + c]) * g[c] (g nullptr: unweighted), t < T
 struct mix_args {
@@ -227,7 +241,8 @@ void copy_rows(float * dst, int32_t ldd, const float * src, int32_t lds, int32_t
 void silu_mul(float * g, const float * u, int32_t B, int32_t n, void * stream);
 
 // per head: v = rms_head(v) * w (w nullptr: none), then NeoX RoPE (rope: false: none) at position pos0 + b
-// (or pos_list[b]); then (cache != nullptr) store F16 at cache[h][cell(pos)][hd] with cell = ring ? pos % cells : pos
+// (+ *d_pos when d_pos != nullptr: graph-replay safe); then (cache != nullptr) store F16 at cache[h][cell(pos)][hd]
+// with cell = ring ? pos % cells : pos
 struct head_args {
     float *       v      = nullptr; int32_t ldv = 0;
     int32_t       n_head = 0, hd = 128;
@@ -237,11 +252,14 @@ struct head_args {
     float         theta  = 1e6f;
     int32_t       pos0   = 0;
     uint16_t *    cache  = nullptr; int32_t cells = 0; bool ring = false;
+    const int32_t * d_pos = nullptr;
 };
 void head_norm_rope(const head_args & a, int32_t B, void * stream);
 
 // the block attention: queries q [B][n_q * hd] (all B rows at positions pos0 .. pos0 + B - 1, non-causal), keys /
 // values the FP16 caches [n_kv][cells][hd] at positions [lo, pos0 + B) (the block's own rows stored there already).
+// d_meta != nullptr (graph-replay safe): the key range comes from the device block metadata {pos, ring_hi}:
+// hi = pos + B, lo = swa_w > 0 ? max(pos - swa_w, 0) : 0, on a ring also >= ring_hi - cells; n_split must be set.
 struct attn_args {
     const float *    q = nullptr; int32_t ldq = 0;
     const uint16_t * kc = nullptr; const uint16_t * vc = nullptr;
@@ -249,8 +267,12 @@ struct attn_args {
     int32_t          n_q = 0, n_kv = 0, hd = 128;
     int32_t          lo = 0, hi = 0; // key positions [lo, hi)
     float            scale = 1.0f;
+    const int32_t *  d_meta  = nullptr;
+    int32_t          swa_w   = 0;
+    int32_t          n_split = 0;    // 0: attn_splits(hi - lo)
 };
 int32_t attn_splits(int32_t n_keys);
+int32_t attn_splits_pow2(int32_t n_keys); // attn_splits rounded up to a power of two (the graph buckets)
 int64_t attn_part_floats(int32_t B, int32_t n_q, int32_t hd, int32_t n_split);
 void    attention(const attn_args & a, int32_t B, float * part, float * out, int32_t ldo, void * stream);
 
@@ -258,6 +280,10 @@ void    attention(const attn_args & a, int32_t B, float * part, float * out, int
 // joint = [state (R); w1[prev] (R); hidden (D); f_rnn (D, optional)]; prev = *d_prev
 bool markov_joint(const float * state, const qmat & w1, const int32_t * d_prev, const float * hidden,
                   const float * f_rnn, int32_t R, int32_t D, float * joint, void * stream);
+// the same with f_rnn = frnn_ring + *d_slot * D (*d_slot < 0: no f_rnn): graph-replay safe
+bool markov_joint_ring(const float * state, const qmat & w1, const int32_t * d_prev, const float * hidden,
+                       const float * frnn_ring, const int32_t * d_slot, int32_t R, int32_t D, float * joint,
+                       void * stream);
 // g (3R) += b; state = cand + sigmoid(g0) (state - cand), cand = tanh(g1); latent = tanh(g2)
 void markov_gru(float * g, const float * b, float * state, float * latent, int32_t R, void * stream);
 // token = argmax_v softcap(base[v] + bias[v] + bias2[v]) over v < n (lowest v on ties); *d_tok_out = *d_prev = it
@@ -269,6 +295,14 @@ int32_t argmax_parts(int32_t n);
 void transpose_to_bf16(const float * src, int64_t ld, int32_t R, int32_t rows, uint16_t * dst, void * stream);
 // dst[i] = v (int32)
 void fill_i32(int32_t * dst, int32_t v, int32_t n, void * stream);
+
+// ---- Graph prep (eager, right before a graph launch; by-value arguments) ----
+// x row 0 = anchor (g != nullptr: rms(anchor) * g); d_meta[0] = pos, d_meta[1] = ring_hi
+void block_prep(float * x, const float * anchor, const float * g, float eps, int32_t C, int32_t * d_meta, int32_t pos,
+                int32_t ring_hi, void * stream);
+// *d_prev = anchor, state[0, R) = 0, *d_slot = slot
+void markov_prep(int32_t * d_prev, int32_t anchor, float * state, int32_t R, int32_t * d_slot, int32_t slot,
+                 void * stream);
 
 } // namespace dspark_kern
 } // namespace fn::inkling2

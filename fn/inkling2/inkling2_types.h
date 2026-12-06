@@ -364,6 +364,45 @@ struct p2p_card {
     int64_t    slot_stride = 0;
 };
 
+// ---- the LRU device cache of host-resident experts (FNFL_INK_EXP_CACHE_MIB; the mapped GPU path only) ----
+// A slot holds one (physical layer, expert)'s host-resident tensors (gate, up, down; those of the layer the card
+// keeps in pinned host memory). The layer tensors' device pointer tables (exp_mat::ptr) point at the slot while it
+// holds the expert and at the mapped host copy otherwise, so every reader (prefill, decode) stays exact; decode
+// refills the slots (inkling2_engine.cpp moe_gpu) and the tables follow.
+struct exp_cache_tensor {
+    uint64_t *            dtab     = nullptr; // the tensor's device pointer table [n_expert] (exp_mat::ptr)
+    uint64_t *            htab     = nullptr; // pinned shadow of the card's entries [exp_n] (dtab + exp_off)
+    std::vector<uint64_t> mapped;             // the mapped host addresses of the card's experts [exp_n]
+    const uint8_t *       host     = nullptr; // the pinned host copy (expert e_local at host + e_local * ebytes)
+    int64_t               ebytes   = 0;
+    int64_t               slot_off = 0;       // byte offset inside a slot
+};
+
+struct exp_cache_layer {
+    std::vector<exp_cache_tensor> t;       // empty: the layer's experts are all on the card
+    std::vector<int32_t>          slot_of; // [exp_n] the slot holding the expert, -1: mapped host memory
+    bool                          dirty = false;
+};
+
+struct exp_cache {
+    int32_t   n_slots    = 0; // 0: off (exact fallback: every host expert read over the bus)
+    int64_t   slot_bytes = 0;
+    uint8_t * slots      = nullptr; // device [n_slots][slot_bytes]
+    std::vector<exp_cache_layer> layers; // [n_layer] physical layers
+    // the LRU: a doubly linked list over the slots (head: most recent), the slot's key, the request stamp it was
+    // last used by (a slot touched by the current request is never evicted by it)
+    std::vector<int32_t>  prev, next, key_layer, key_e;
+    std::vector<uint64_t> stamp;
+    int32_t               head = -1, tail = -1;
+    uint64_t              now  = 0;
+    int32_t *             h_sel = nullptr; // pinned [k_max_b * k_top_k_max] the routed experts of a decode step
+    std::vector<uint64_t> seen;            // [exp_n] the request stamp an expert was last listed by (dedupe)
+    // statistics (profile)
+    int64_t hits = 0, misses = 0, overflow = 0, calls = 0;
+    int64_t bytes_in = 0;
+    double  ms = 0.0; // host-side time in the cache path (sync wait + LRU)
+};
+
 struct card_ctx {
     int32_t device   = 0;
     int32_t card_idx = 0;
@@ -459,8 +498,11 @@ struct card_ctx {
 
     p2p_card p2p;
 
-    void * stream = nullptr;
-    void * blas   = nullptr;
+    exp_cache xcache; // the LRU device cache of host-resident experts (n_slots 0: off)
+
+    void * stream  = nullptr;
+    void * ev_done = nullptr; // a timing-free event (two cards: cross-card stream ordering without host syncs)
+    void * blas    = nullptr;
     void * graph_target[k_max_b + 1] = {};
 };
 
@@ -479,7 +521,14 @@ struct load_options {
     bool    experts_host = false; // every expert in pinned host memory (testing)
     int32_t cpu_experts  = 0;     // 0: off (default: GPU-mapped host experts + graphs), 1: on, -1: auto (on when experts overflow)
                                   // experts are placed whole (device or host) so the CPU path can run it
+    // the LRU device cache of host experts (FNFL_INK_EXP_CACHE_MIB), MiB a card taken from the expert budget when the
+    // experts overflow the cards (experts_host: an explicit size only); -1: auto (k_exp_cache_auto_mib = 2048 MiB,
+    // capped at half the expert budget — proven 2.1x faster on 594B Inkling-2-Small), 0: off. Never used with the CPU
+    // host-expert path or when every expert fits on the cards.
+    int32_t exp_cache_mib = -1;
 };
+
+constexpr int32_t k_exp_cache_auto_mib = 2048;
 
 bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t * devices, const load_options & opt,
                   hparams & hp, std::vector<card_ctx> & cards, load_result & lr, std::string & err);

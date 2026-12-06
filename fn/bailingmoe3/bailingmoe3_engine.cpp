@@ -317,7 +317,7 @@ struct engine::impl {
         const int32_t    Dq    = D / 32;
         const uint32_t * grid  = cc.grid;
         const int32_t    top_k = hp.n_expert_used;
-        const int32_t    nb    = B <= 2 ? B : (B <= 4 ? 4 : 8);
+        const int32_t    nb    = B <= 2 ? B : k_moe_tb_decode; // MoE tile width (B > nb: an expert may take 2 tiles)
         const int32_t    n_h   = cc.n_h;
         const int32_t    qkh   = hp.qk_head;
         const int32_t    nope  = hp.qk_nope;
@@ -423,7 +423,8 @@ struct engine::impl {
             } else {
                 // the replicated router, then this card's experts' pairs into moe_y
                 kern::gemv(lw.gate_inp, cc.xm, D, nullptr, 0, cc.rlogits, hp.n_expert, B, grid, st);
-                const int32_t     mt = std::min(B * top_k, cc.exp_n);
+                // tiles: at most one a pair, and ceil(B / nb) an expert
+                const int32_t     mt = std::min(cc.max_tiles, std::min(B * top_k, cc.exp_n * ((B + nb - 1) / nb)));
                 kern::route_args ra;
                 ra.n_exp        = hp.n_expert;
                 ra.top_k        = top_k;
@@ -1544,22 +1545,25 @@ fnfl_status engine::state_load(int32_t slot, const void * src, int64_t bytes, co
         err = "bailingmoe3: state adopt: the blob is not this engine's state of these tokens";
         return FNFL_BAD_REQUEST;
     }
-    p.commit_n             = 0; // the blob replaces the states
     const int32_t keep_pos = p.pos;
     p.pos                  = h.pos;
     if (p.blob_bytes() != bytes) {
-        p.pos = keep_pos;
+        p.pos = keep_pos; // the live slot stays as it was, its pending KDA commit included
         err   = "bailingmoe3: state adopt: the blob's size does not match its header";
         return FNFL_BAD_REQUEST;
     }
+    p.commit_n = 0; // the blob replaces the states (only once it is known to fit)
     const auto * in   = static_cast<const uint8_t *>(src);
     const size_t rows = static_cast<size_t>(h.pos) * k_mla_row * 2;
     size_t       off  = sizeof(h);
     bool         ok   = true;
+    for (const card_ctx & cc : p.cards) {
+        (void) cudaSetDevice(cc.device);
+        (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cc.stream));
+    }
     for (size_t i = 0; i < static_cast<size_t>(h.n_mla) && ok; ++i) {
         for (const card_ctx & cc : p.cards) {
             (void) cudaSetDevice(cc.device);
-            (void) cudaStreamSynchronize(static_cast<cudaStream_t>(cc.stream));
             ok = ok && cudaMemcpy(cc.mla_cache[i], in + off, rows, cudaMemcpyHostToDevice) == cudaSuccess;
         }
         off += rows;
@@ -1573,6 +1577,12 @@ fnfl_status engine::state_load(int32_t slot, const void * src, int64_t bytes, co
         ok = (sb == 0 || cudaMemcpy(cc.kda_S, in + off, sb, cudaMemcpyHostToDevice) == cudaSuccess) &&
              (cb == 0 || cudaMemcpy(cc.kda_conv, in + off + sb, cb, cudaMemcpyHostToDevice) == cudaSuccess);
         off += sb + cb;
+    }
+    // cudaMemcpy from pageable memory may return before its DMA lands, and the card streams are non-blocking (not
+    // ordered after the legacy stream): finish the copies before the next prefill / step launches read the states
+    for (const card_ctx & cc : p.cards) {
+        (void) cudaSetDevice(cc.device);
+        ok = cudaDeviceSynchronize() == cudaSuccess && ok;
     }
     if (!ok) {
         p.reset_state();

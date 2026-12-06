@@ -602,6 +602,258 @@ __device__ __forceinline__ void dec32(const uint8_t * __restrict__ rw, int32_t s
     }
 }
 
+// ---- Quarter decoders: lane t (0..3) of a sub-block's 4 lanes gets the 8 weights [32 sb + 8 t, 32 sb + 8 t + 8),
+// bit for bit dec32<F>'s w[8 t .. 8 t + 8) (the same expressions), with no 32-float array. Loads stay coalesced: the 4
+// lanes of a sub-block read adjacent bytes, and the warp's 8 sub-blocks a K-quant / IQ super-block are one block ----
+
+// kvalues_iq4nl[nib] (c_iq4nl) from two packed int8 octets: ALU only (a divergent __constant__ read serializes)
+__device__ __forceinline__ int32_t iq4nl_value(uint32_t nib) {
+    const uint64_t tab = (nib & 8u) ? 0x7159453526190D01ull : 0xF6EADDCFBFAD9881ull;
+    return static_cast<int8_t>(static_cast<uint32_t>(tab >> (8u * (nib & 7u))) & 0xffu);
+}
+
+// the IQ grid tables through the read-only data cache
+__device__ __forceinline__ uint32_t grid32(const uint8_t * __restrict__ grids, int32_t off, uint32_t i) {
+    return __ldg(reinterpret_cast<const unsigned int *>(grids + off) + i);
+}
+
+__device__ __forceinline__ uint64_t grid64(const uint8_t * __restrict__ grids, int32_t off, uint32_t i) {
+    return __ldg(reinterpret_cast<const unsigned long long *>(grids + off) + i);
+}
+
+// 4 bytes at a 4-byte aligned address: the blocks of 144 (Q4_K), 176 (Q5_K), 136 (IQ4_XS) and 36 (NVFP4) bytes in
+// rows of whole blocks from 256-byte aligned allocations
+__device__ __forceinline__ uint32_t ld32a4(const uint8_t * p) {
+    return *reinterpret_cast<const uint32_t *>(p);
+}
+
+// 8 grid-signed values: w[k] = dl * (bit k of s ? -v : v), v byte k of g (IQ2 / IQ3 layouts)
+__device__ __forceinline__ void signed8(uint64_t g, uint32_t s, float dl, float (&w)[8]) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const float v = static_cast<float>(static_cast<uint32_t>(g >> (8 * k)) & 0xffu);
+        w[k]          = dl * ((s >> k) & 1u ? -v : v);
+    }
+}
+
+template <qfmt F>
+__device__ __forceinline__ void dec8(const uint8_t * __restrict__ rw, int32_t sb, int32_t t,
+                                     const uint8_t * __restrict__ grids, float (&w)[8]) {
+    if constexpr (F == qfmt::f32) {
+        const float4 * p  = reinterpret_cast<const float4 *>(rw) + sb * 8 + 2 * t;
+        const float4   v0 = p[0];
+        const float4   v1 = p[1];
+        w[0] = v0.x; w[1] = v0.y; w[2] = v0.z; w[3] = v0.w;
+        w[4] = v1.x; w[5] = v1.y; w[6] = v1.z; w[7] = v1.w;
+    } else if constexpr (F == qfmt::f16 || F == qfmt::bf16) {
+        const uint4    v    = reinterpret_cast<const uint4 *>(rw)[sb * 4 + t];
+        const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint16_t lo = static_cast<uint16_t>(u[k] & 0xffffu);
+            const uint16_t hi = static_cast<uint16_t>(u[k] >> 16);
+            if constexpr (F == qfmt::f16) {
+                w[2 * k]     = half_to_f32(lo);
+                w[2 * k + 1] = half_to_f32(hi);
+            } else {
+                w[2 * k]     = bf16_to_f32(lo);
+                w[2 * k + 1] = bf16_to_f32(hi);
+            }
+        }
+    } else if constexpr (F == qfmt::q8_0) {
+        const uint8_t * b = rw + sb * 34;
+        const float     d = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        const uint8_t * q = b + 2 + 8 * t;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t u = ld16(q + 2 * i);
+            w[2 * i]         = d * static_cast<float>(static_cast<int8_t>(u & 0xffu));
+            w[2 * i + 1]     = d * static_cast<float>(static_cast<int8_t>(u >> 8));
+        }
+    } else if constexpr (F == qfmt::q4_0 || F == qfmt::iq4_nl) {
+        // lanes 0, 1: the low nibbles of qs[8 t ..], lanes 2, 3: the high nibbles of qs[8 (t - 2) ..]
+        const uint8_t * b  = rw + sb * 18;
+        const float     d  = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        const uint8_t * q  = b + 2 + 8 * (t & 1);
+        const int32_t   sh = 4 * (t >> 1);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t u = ld16(q + 2 * i) >> sh;
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const uint32_t nib = (u >> (8 * k)) & 0xFu;
+                if constexpr (F == qfmt::q4_0) {
+                    w[2 * i + k] = d * static_cast<float>(static_cast<int32_t>(nib) - 8);
+                } else {
+                    w[2 * i + k] = d * static_cast<float>(iq4nl_value(nib));
+                }
+            }
+        }
+    } else if constexpr (F == qfmt::q2_0) {
+        const uint8_t * b = rw + (sb >> 1) * 18;
+        const float     d = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        const uint32_t  u = ld16(b + 2 + 8 * (sb & 1) + 2 * t);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            w[k] = d * static_cast<float>(static_cast<int32_t>((u >> (2 * k)) & 3u) - 1);
+        }
+    } else if constexpr (F == qfmt::q4_k || F == qfmt::q5_k) {
+        constexpr bool  q5   = F == qfmt::q5_k;
+        const uint8_t * b    = rw + (sb >> 3) * (q5 ? 176 : 144);
+        const int32_t   j    = sb & 7;
+        const float     d    = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        const float     dmin = half_to_f32(static_cast<uint16_t>(ld16(b + 2)));
+        uint32_t        sc, m;
+        get_scale_min_k4(j, b + 4, sc, m);
+        const float     d1 = d * static_cast<float>(sc);
+        const float     m1 = dmin * static_cast<float>(m);
+        const uint8_t * qs = b + (q5 ? 48 : 16) + 32 * (j >> 1) + 8 * t;
+        const int32_t   sh = (j & 1) ? 4 : 0;
+        const uint32_t  u[2] = {ld32a4(qs), ld32a4(qs + 4)};
+        uint32_t        h[2] = {0u, 0u};
+        if constexpr (q5) {
+            h[0] = ld32a4(b + 16 + 8 * t) >> j;
+            h[1] = ld32a4(b + 20 + 8 * t) >> j;
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            uint32_t q = (u[k >> 2] >> (8 * (k & 3) + sh)) & 0xFu;
+            if constexpr (q5) {
+                q |= ((h[k >> 2] >> (8 * (k & 3))) & 1u) << 4;
+            }
+            w[k] = d1 * static_cast<float>(q) - m1;
+        }
+    } else if constexpr (F == qfmt::q6_k) {
+        const uint8_t * b  = rw + (sb >> 3) * 210;
+        const int32_t   j  = sb & 7;
+        const int32_t   n  = j >> 2, k = j & 3;
+        const float     d  = half_to_f32(static_cast<uint16_t>(ld16(b + 208)));
+        const uint8_t * ql = b + 64 * n + 32 * (k & 1) + 8 * t;
+        const uint8_t * qh = b + 128 + 32 * n + 8 * t;
+        const int8_t *  sc = reinterpret_cast<const int8_t *>(b + 192) + 8 * n + 2 * k;
+        const float     dl = d * static_cast<float>(sc[t >> 1]); // weights < 16: sc[0], else sc[1]
+        const int32_t   sl = (k >= 2) ? 4 : 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t ul = ld16(ql + 2 * i) >> sl;
+            const uint32_t uh = ld16(qh + 2 * i) >> (2 * k);
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int32_t q = static_cast<int32_t>(((ul >> (8 * e)) & 0xFu) | (((uh >> (8 * e)) & 3u) << 4)) - 32;
+                w[2 * i + e]    = dl * static_cast<float>(q);
+            }
+        }
+    } else if constexpr (F == qfmt::iq4_xs) {
+        const uint8_t * b  = rw + (sb >> 3) * 136;
+        const int32_t   j  = sb & 7;
+        const float     d  = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        const uint32_t  sh = ld16(b + 2);
+        const uint32_t  ls = ((b[4 + (j >> 1)] >> (4 * (j & 1))) & 0xFu) | (((sh >> (2 * j)) & 3u) << 4);
+        const float     dl = d * static_cast<float>(static_cast<int32_t>(ls) - 32);
+        const uint8_t * qs = b + 8 + 16 * j + 8 * (t & 1);
+        const int32_t   ns = 4 * (t >> 1);
+        const uint32_t  u[2] = {ld32a4(qs) >> ns, ld32a4(qs + 4) >> ns};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            w[k] = dl * static_cast<float>(iq4nl_value((u[k >> 2] >> (8 * (k & 3))) & 0xFu));
+        }
+    } else if constexpr (F == qfmt::iq3_s) {
+        // lane t: grid pair l = t (qs[2 t], qs[2 t + 1]) with the signs sg[t]
+        const uint8_t * b  = rw + (sb >> 3) * 110;
+        const int32_t   j  = sb & 7;
+        const float     d  = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        const float     db = d * static_cast<float>(1 + 2 * ((b[106 + (j >> 1)] >> (4 * (j & 1))) & 0xF));
+        const uint32_t  qq = ld16(b + 2 + 8 * j + 2 * t);
+        const uint32_t  qh = b[66 + j];
+        const uint32_t  i1 = (qq & 0xffu) | ((qh << (8 - 2 * t)) & 256u);
+        const uint32_t  i2 = (qq >> 8) | ((qh << (7 - 2 * t)) & 256u);
+        const uint64_t  g  = static_cast<uint64_t>(grid32(grids, k_grid_iq3s, i1)) |
+                            (static_cast<uint64_t>(grid32(grids, k_grid_iq3s, i2)) << 32);
+        signed8(g, b[74 + 4 * j + t], db, w);
+    } else if constexpr (F == qfmt::iq3_xxs) {
+        const uint8_t * b   = rw + (sb >> 3) * 98;
+        const int32_t   j   = sb & 7;
+        const float     d   = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        const uint32_t  aux = ld32a2(b + 66 + 4 * j);
+        const float     db  = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+        const uint32_t  qq  = ld16(b + 2 + 8 * j + 2 * t);
+        const uint64_t  g   = static_cast<uint64_t>(grid32(grids, k_grid_iq3xxs, qq & 0xffu)) |
+                            (static_cast<uint64_t>(grid32(grids, k_grid_iq3xxs, qq >> 8)) << 32);
+        signed8(g, ksigns((aux >> (7 * t)) & 127u), db, w);
+    } else if constexpr (F == qfmt::iq2_xxs) {
+        const uint8_t * b  = rw + (sb >> 3) * 66;
+        const int32_t   j  = sb & 7;
+        const float     d  = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        const uint32_t  a1 = ld32a2(b + 6 + 8 * j);
+        const float     db = d * (0.5f + static_cast<float>(a1 >> 28)) * 0.25f;
+        signed8(grid64(grids, k_grid_iq2xxs, b[2 + 8 * j + t]), ksigns((a1 >> (7 * t)) & 127u), db, w);
+    } else if constexpr (F == qfmt::iq2_xs) {
+        const uint8_t * b  = rw + (sb >> 3) * 74;
+        const int32_t   j  = sb & 7;
+        const float     d  = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        const uint32_t  sc = b[66 + j];
+        const float     db = d * (0.5f + static_cast<float>((sc >> (4 * (t >> 1))) & 0xFu)) * 0.25f;
+        const uint32_t  q  = ld16(b + 2 + 2 * (4 * j + t));
+        signed8(grid64(grids, k_grid_iq2xs, q & 511u), ksigns(q >> 9), db, w);
+    } else if constexpr (F == qfmt::iq2_s) {
+        const uint8_t * b   = rw + (sb >> 3) * 82;
+        const int32_t   j   = sb & 7;
+        const float     d   = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        const uint32_t  sc  = b[74 + j];
+        const uint32_t  qh  = b[66 + j];
+        const float     db  = d * (0.5f + static_cast<float>((sc >> (4 * (t >> 1))) & 0xFu)) * 0.25f;
+        const uint32_t  idx = b[2 + 4 * j + t] | ((qh << (8 - 2 * t)) & 0x300u);
+        signed8(grid64(grids, k_grid_iq2s, idx), b[34 + 4 * j + t], db, w);
+    } else if constexpr (F == qfmt::iq1_s || F == qfmt::iq1_m) {
+        const int32_t j = sb & 7;
+        uint32_t      idx;
+        float         dl, delta;
+        if constexpr (F == qfmt::iq1_s) {
+            const uint8_t * b  = rw + (sb >> 3) * 50;
+            const float     d  = half_to_f32(static_cast<uint16_t>(ld16(b)));
+            const uint32_t  qh = ld16(b + 34 + 2 * j);
+            dl    = d * static_cast<float>(2 * ((qh >> 12) & 7u) + 1);
+            delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+            idx   = b[2 + 4 * j + t] | (((qh >> (3 * t)) & 7u) << 8);
+        } else {
+            const uint8_t * b  = rw + (sb >> 3) * 56;
+            const uint32_t  s0 = ld16(b + 48), s1 = ld16(b + 50), s2 = ld16(b + 52), s3 = ld16(b + 54);
+            const uint32_t  du = (s0 >> 12) | ((s1 >> 8) & 0x00f0u) | ((s2 >> 4) & 0x0f00u) | (s3 & 0xf000u);
+            const float     d  = half_to_f32(static_cast<uint16_t>(du));
+            const uint32_t  sc = ld16(b + 48 + 2 * (j >> 1));
+            const uint32_t  h  = b[32 + 2 * j + (t >> 1)];
+            dl    = d * static_cast<float>(2 * ((sc >> (6 * (j & 1) + 3 * (t >> 1))) & 7u) + 1);
+            delta = (h & (0x08u << (4 * (t & 1)))) ? -0.125f : 0.125f;
+            idx   = b[4 * j + t] | ((h << (8 - 4 * (t & 1))) & 0x700u);
+        }
+        const uint64_t g = grid64(grids, k_grid_iq1s, idx);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float v = static_cast<float>(static_cast<int8_t>((g >> (8 * k)) & 0xffu));
+            w[k]          = dl * (v + delta);
+        }
+    } else if constexpr (F == qfmt::nvfp4) {
+        // half sb & 1 of block sb >> 1; lane t: 16-weight sub-block t >> 1, the low (t even) or high nibbles of its
+        // 8 code bytes (4-byte aligned: blocks of 36 bytes, rows of whole blocks)
+        const uint8_t * b   = rw + (sb >> 1) * k_nvfp4_block;
+        const int32_t   h   = sb & 1;
+        const int32_t   sub = t >> 1;
+        const float     d   = ue4m3_to_f32(b[2 * h + sub]);
+        const uint8_t * q   = b + 4 + 16 * h + 8 * sub;
+        const int32_t   sh  = 4 * (t & 1);
+        const uint32_t  u[2] = {ld32a4(q), ld32a4(q + 4)};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            w[k] = static_cast<float>(e2m1_value((u[k >> 2] >> (8 * (k & 3) + sh)) & 0xFu)) * d;
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            w[k] = 0.0f;
+        }
+    }
+}
+
 template <class Fn> bool with_fmt(qfmt f, Fn && fn) {
     switch (f) {
         case qfmt::f32:     fn(std::integral_constant<qfmt, qfmt::f32>{}); return true;
@@ -639,61 +891,24 @@ template <class Fn> void with_nb(int32_t nb, Fn && fn) {
     }
 }
 
-// ---- The GEMV core: 8 warps a block, one weight row a warp; lane j decodes sub-blocks j, j + 32, ... of the row
-// and keeps one partial sum, the row's sum the warp's butterfly of them. Every NB (1, 2, 4, 8) reads x directly from
-// global memory via 128-bit float4 loads (L1 / L2-resident: <= 72 KiB for decode/verify), with zero shared memory and
-// zero block barriers. Each sub-block's 32 FMAs start from 0 and are added to the lane's sum in K order, so every path
+// ---- The GEMV core: 8 warps a block, one weight row a warp; every format 4 lanes a 32-weight sub-block: lane
+// (g, t) = (lane >> 2, lane & 3) decodes the 8 weights [8 t, 8 t + 8) of sub-blocks g, g + 8, ... (dec8, no 32-float
+// array) and keeps one partial sum, the row's sum the warp's butterfly of them. Every NB (1, 2, 4, 8) reads x directly
+// from global memory via two 128-bit float4 loads a lane (adjacent lanes adjacent 32 bytes; L1 / L2-resident: <= 72 KiB
+// for decode/verify), with zero shared memory and zero block barriers. Each sub-block quarter's 8 FMAs start from 0
+// and are added to the lane's sum in K order, the same lanes and order for every NB and every x row, so every path
 // gives the bitwise same row sums ----
 
 constexpr int32_t k_gv_threads = 256;
 constexpr int32_t k_gv_rows    = k_gv_threads / 32;
 
-// sub-block sb against n <= NB rows via row_ptr(b) -> const float4 * pointing to row b's sub-block sb
+// lane t's quarter of sub-block sb against n <= NB rows of x via row_ptr(b, sb) -> const float4 * to row b's
+// sub-block sb
 template <qfmt F, int NB, class RowPtr>
-__device__ __forceinline__ void gv_acc_direct(const uint8_t * wr, int32_t sb, int32_t n, const uint8_t * grids,
-                                              RowPtr && row_ptr, float (&acc)[NB]) {
-    float w[32];
-    dec32<F>(wr, sb, grids, w);
-#pragma unroll
-    for (int b = 0; b < NB; ++b) {
-        if (b >= n) {
-            break;
-        }
-        const float4 * xp = row_ptr(b);
-        float          s  = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float4 v = xp[i];
-            s              = fmaf(w[4 * i], v.x, s);
-            s              = fmaf(w[4 * i + 1], v.y, s);
-            s              = fmaf(w[4 * i + 2], v.z, s);
-            s              = fmaf(w[4 * i + 3], v.w, s);
-        }
-        acc[b] += s;
-    }
-}
-
-// one row of W (and of W2 when PAIR) against n <= NB rows of x: acc0 (acc1) the warp's full sums on every lane.
-// Q8_0 and NVFP4 use 4 lanes per 32-element sub-block (8 contiguous weights per lane) so both W and x float4 loads
-// coalesce across adjacent lanes within a single L1 cache line / sector and never hold a 32-float w[] array.
-template <int NB, class RowPtr>
-__device__ __forceinline__ void gv_q8_quarter(const uint8_t * wr, int32_t sb, int32_t t, int32_t n, RowPtr && row_ptr,
-                                              float (&acc)[NB]) {
-    const uint8_t * blk = wr + sb * 34;
-    const float     d   = half_to_f32(ld16(blk));
-    const uint8_t * qp  = blk + 2 + 8 * t;
-    const uint32_t  u0  = ld16(qp);
-    const uint32_t  u1  = ld16(qp + 2);
-    const uint32_t  u2  = ld16(qp + 4);
-    const uint32_t  u3  = ld16(qp + 6);
-    const float     w0  = d * static_cast<float>(static_cast<int8_t>(u0 & 0xffu));
-    const float     w1  = d * static_cast<float>(static_cast<int8_t>(u0 >> 8));
-    const float     w2  = d * static_cast<float>(static_cast<int8_t>(u1 & 0xffu));
-    const float     w3  = d * static_cast<float>(static_cast<int8_t>(u1 >> 8));
-    const float     w4  = d * static_cast<float>(static_cast<int8_t>(u2 & 0xffu));
-    const float     w5  = d * static_cast<float>(static_cast<int8_t>(u2 >> 8));
-    const float     w6  = d * static_cast<float>(static_cast<int8_t>(u3 & 0xffu));
-    const float     w7  = d * static_cast<float>(static_cast<int8_t>(u3 >> 8));
+__device__ __forceinline__ void gv_quarter(const uint8_t * wr, int32_t sb, int32_t t, int32_t n,
+                                           const uint8_t * grids, RowPtr && row_ptr, float (&acc)[NB]) {
+    float w[8];
+    dec8<F>(wr, sb, t, grids, w);
 #pragma unroll
     for (int b = 0; b < NB; ++b) {
         if (b >= n) {
@@ -702,58 +917,19 @@ __device__ __forceinline__ void gv_q8_quarter(const uint8_t * wr, int32_t sb, in
         const float4 * xp = row_ptr(b, sb) + 2 * t;
         const float4   v0 = xp[0];
         const float4   v1 = xp[1];
-        float          s  = fmaf(w0, v0.x, 0.0f);
-        s                 = fmaf(w1, v0.y, s);
-        s                 = fmaf(w2, v0.z, s);
-        s                 = fmaf(w3, v0.w, s);
-        s                 = fmaf(w4, v1.x, s);
-        s                 = fmaf(w5, v1.y, s);
-        s                 = fmaf(w6, v1.z, s);
-        s                 = fmaf(w7, v1.w, s);
+        float          s  = fmaf(w[0], v0.x, 0.0f);
+        s                 = fmaf(w[1], v0.y, s);
+        s                 = fmaf(w[2], v0.z, s);
+        s                 = fmaf(w[3], v0.w, s);
+        s                 = fmaf(w[4], v1.x, s);
+        s                 = fmaf(w[5], v1.y, s);
+        s                 = fmaf(w[6], v1.z, s);
+        s                 = fmaf(w[7], v1.w, s);
         acc[b] += s;
     }
 }
 
-template <int NB, class RowPtr>
-__device__ __forceinline__ void gv_nvfp4_quarter(const uint8_t * wr, int32_t sb, int32_t t, int32_t n, RowPtr && row_ptr,
-                                                 float (&acc)[NB]) {
-    const uint8_t *  blk = wr + (sb >> 1) * k_nvfp4_block;
-    const int32_t    h   = sb & 1;
-    const int32_t    sub = t >> 1;
-    const int32_t    hi  = t & 1;
-    const float      d   = ue4m3_to_f32(blk[2 * h + sub]);
-    const uint32_t * q   = reinterpret_cast<const uint32_t *>(blk + 4 + 16 * h);
-    const uint32_t   u0  = q[2 * sub];
-    const uint32_t   u1  = q[2 * sub + 1];
-    const int32_t    sh  = 4 * hi;
-    const float      w0  = static_cast<float>(e2m1_value((u0 >> (0 + sh)) & 0xFu)) * d;
-    const float      w1  = static_cast<float>(e2m1_value((u0 >> (8 + sh)) & 0xFu)) * d;
-    const float      w2  = static_cast<float>(e2m1_value((u0 >> (16 + sh)) & 0xFu)) * d;
-    const float      w3  = static_cast<float>(e2m1_value((u0 >> (24 + sh)) & 0xFu)) * d;
-    const float      w4  = static_cast<float>(e2m1_value((u1 >> (0 + sh)) & 0xFu)) * d;
-    const float      w5  = static_cast<float>(e2m1_value((u1 >> (8 + sh)) & 0xFu)) * d;
-    const float      w6  = static_cast<float>(e2m1_value((u1 >> (16 + sh)) & 0xFu)) * d;
-    const float      w7  = static_cast<float>(e2m1_value((u1 >> (24 + sh)) & 0xFu)) * d;
-#pragma unroll
-    for (int b = 0; b < NB; ++b) {
-        if (b >= n) {
-            break;
-        }
-        const float4 * xp = row_ptr(b, sb) + 2 * t;
-        const float4   v0 = xp[0];
-        const float4   v1 = xp[1];
-        float          s  = fmaf(w0, v0.x, 0.0f);
-        s                 = fmaf(w1, v0.y, s);
-        s                 = fmaf(w2, v0.z, s);
-        s                 = fmaf(w3, v0.w, s);
-        s                 = fmaf(w4, v1.x, s);
-        s                 = fmaf(w5, v1.y, s);
-        s                 = fmaf(w6, v1.z, s);
-        s                 = fmaf(w7, v1.w, s);
-        acc[b] += s;
-    }
-}
-
+// one row of W (and of W2 when PAIR) against n <= NB rows of x: acc0 (acc1) the warp's full sums on every lane
 template <qfmt F, int NB, bool PAIR, class RowPtr>
 __device__ __forceinline__ void gv_rows(const uint8_t * w0, const uint8_t * w1, bool row_ok, int32_t K, int32_t n,
                                         RowPtr && row_ptr, const uint8_t * grids, float (&acc0)[NB],
@@ -766,33 +942,12 @@ __device__ __forceinline__ void gv_rows(const uint8_t * w0, const uint8_t * w1, 
     }
     if (row_ok) {
         const int32_t nsb = K >> 5;
-        if constexpr (F == qfmt::q8_0) {
-            (void) grids;
-            const int32_t g = lane >> 2;
-            const int32_t t = lane & 3;
-            for (int32_t sb = g; sb < nsb; sb += 8) {
-                gv_q8_quarter<NB>(w0, sb, t, n, row_ptr, acc0);
-                if constexpr (PAIR) {
-                    gv_q8_quarter<NB>(w1, sb, t, n, row_ptr, acc1);
-                }
-            }
-        } else if constexpr (F == qfmt::nvfp4) {
-            (void) grids;
-            const int32_t g = lane >> 2;
-            const int32_t t = lane & 3;
-            for (int32_t sb = g; sb < nsb; sb += 8) {
-                gv_nvfp4_quarter<NB>(w0, sb, t, n, row_ptr, acc0);
-                if constexpr (PAIR) {
-                    gv_nvfp4_quarter<NB>(w1, sb, t, n, row_ptr, acc1);
-                }
-            }
-        } else {
-            for (int32_t sb = lane; sb < nsb; sb += 32) {
-                auto rp = [&](int b) { return row_ptr(b, sb); };
-                gv_acc_direct<F, NB>(w0, sb, n, grids, rp, acc0);
-                if constexpr (PAIR) {
-                    gv_acc_direct<F, NB>(w1, sb, n, grids, rp, acc1);
-                }
+        const int32_t g   = lane >> 2;
+        const int32_t t   = lane & 3;
+        for (int32_t sb = g; sb < nsb; sb += 8) {
+            gv_quarter<F, NB>(w0, sb, t, n, grids, row_ptr, acc0);
+            if constexpr (PAIR) {
+                gv_quarter<F, NB>(w1, sb, t, n, grids, row_ptr, acc1);
             }
         }
     }

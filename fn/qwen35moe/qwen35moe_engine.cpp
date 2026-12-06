@@ -538,7 +538,7 @@ struct engine::impl {
     void enqueue_moe(card_ctx & cc, const layer_weights & lw, int32_t T, bool prefill, void * st) {
         const int32_t D        = hp.n_embd;
         const int32_t top_k    = hp.n_expert_used;
-        const int32_t nb       = moe_nb_for(T);
+        const int32_t nb       = prefill ? moe_nb_for(T) : moe_nb_decode(T);
         const int32_t mt       = moe_max_tiles(T, top_k, hp.n_expert, nb);
         const int32_t n_ff_c   = lw.exp_gate.rows;
         const bool    has_sh   = lw.has_shexp;

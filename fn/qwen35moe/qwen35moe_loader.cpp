@@ -1156,7 +1156,7 @@ bool load_weights(const std::string & model_path,
             if (host_xchg) {
                 void * sb_h = nullptr;
                 void * fl_h = nullptr;
-                if (!cuda_ok(cudaHostAlloc(&sb_h, 2 * mr * D * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped),
+                if (!cuda_ok(cudaHostAlloc(&sb_h, 4 * mr * D * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped),
                              "cudaHostAlloc p2p.send_buf", err) ||
                     !cuda_ok(cudaHostAlloc(&fl_h, 2048, cudaHostAllocPortable | cudaHostAllocMapped),
                              "cudaHostAlloc p2p.flag_loc", err)) {
@@ -1166,7 +1166,7 @@ bool load_weights(const std::string & model_path,
                 cc.p2p.flag_loc = static_cast<uint32_t *>(fl_h);
                 std::memset(fl_h, 0, 2048);
             } else {
-                if (!alloc(cc.p2p.send_buf, 2 * mr * D, "p2p.send_buf")) return false;
+                if (!alloc(cc.p2p.send_buf, 4 * mr * D, "p2p.send_buf")) return false; // 4 slots (see the kernels)
 #ifdef FNFL_HIP
                 if (!cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&cc.p2p.flag_loc), 2048,
                                                    hipDeviceMallocUncached),
