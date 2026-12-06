@@ -281,11 +281,25 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
                 auto arg_rule = p.rule(rule_name, p.tool_arg(arg_open + arg_value));
                 (param.required ? required_args : optional_args).push_back(arg_rule);
 
-                // lenient: a typed value where the text parses as that JSON, else the string rule (any_arg)
+                // lenient: a typed value where the text parses as that JSON, else the string rule (any_arg).
+                // Qwen often emits Python True/False/None in XML tool args. json_bool/json_null only match
+                // true/false/null, so those fell through to any_arg and became JSON strings ("True").
+                // Stock llama.cpp keeps boolean/null-only parameters on tool_arg_json_value, and
+                // normalize_quotes_to_json rewrites True/False/None. Accept python_bool/python_null here
+                // only when the schema does not include string, so a string param whose text is True stays a string.
                 if (!types.is_only(common_chat_schema::TYPE_STRING)) {
+                    auto lenient_json_value = json_value;
+                    if (!types.has(common_chat_schema::TYPE_STRING)) {
+                        if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
+                            lenient_json_value |= p.python_bool();
+                        }
+                        if (types.has(common_chat_schema::TYPE_NULL)) {
+                            lenient_json_value |= p.python_null();
+                        }
+                    }
                     typed_args |= p.rule("tc1-" + rule_name, p.tool_arg(
                         p.tool_arg_open("<parameter=" + p.tool_arg_name(p.literal(param.name)) + ">") + p.space() +
-                        p.tool_arg_json_value(json_value) + p.space() +
+                        p.tool_arg_json_value(lenient_json_value) + p.space() +
                         ((p.peek(value_close) + p.tool_arg_close(p.literal("</parameter>"))) | p.tool_arg_close(p.end()))));
                 }
             });
