@@ -1061,7 +1061,7 @@ struct __align__(4) q8_1_blk {
 };
 static_assert(sizeof(q8_1_blk) == k_q8_blk_bytes, "q8_1_blk size");
 
-template <qfmt F> constexpr bool q8_fmt() {
+template <qfmt F> __host__ __device__ constexpr bool q8_fmt() {
     return F == qfmt::q8_0 || F == qfmt::q4_0 || F == qfmt::iq4_nl || F == qfmt::iq4_xs || F == qfmt::q4_k ||
            F == qfmt::q5_k || F == qfmt::q6_k;
 }
