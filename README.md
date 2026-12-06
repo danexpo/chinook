@@ -8,12 +8,12 @@
   <img src="https://img.shields.io/badge/Models-Qwen4_%7C_Gemma_4_%7C_Qwen3.5--3.8_%7C_Inkling--2_%7C_GLM--4_%7C_Ling--3.2-283140?style=flat-square&labelColor=171C25" alt="Supported Models">
   <img src="https://img.shields.io/badge/Parity-100%25_Greedy_Exact-283140?style=flat-square&labelColor=171C25" alt="100% Greedy Parity">
   <a href="https://github.com/danexpo/chinook/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/danexpo/chinook/ci.yml?branch=main&style=flat-square&label=CI&labelColor=171C25" alt="CI Status"></a>
-  <a href="https://github.com/danexpo/chinook/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Release-v0.2.0-283140?style=flat-square&labelColor=171C25" alt="Release v0.2.0"></a>
+  <a href="https://github.com/danexpo/chinook/releases/tag/v0.3.0"><img src="https://img.shields.io/badge/Release-v0.3.0-283140?style=flat-square&labelColor=171C25" alt="Release v0.3.0"></a>
   <img src="https://img.shields.io/badge/License-MIT-283140?style=flat-square&labelColor=171C25" alt="MIT License">
 </p>
 
 <p align="center">
-  <strong>Run Qwen4-35B-A3B (200–380 t/s), Gemma 4 26B-A4B (164–322 t/s), Qwen3.8-27B (85–145 t/s), Qwen3.6-35B-A3B (105 t/s), and Inkling-2-Mini + DSpark (70–99 t/s) on used workhorse GPUs.</strong><br>
+  <strong>Run Qwen4-35B-A3B (200–380 t/s), Gemma 4 26B-A4B (164–322 t/s), Qwen3.8-27B (85–145 t/s), Qwen3.6-35B-A3B (105 t/s), and Inkling-2-Mini + DSpark (92–111 t/s) on used workhorse GPUs.</strong><br>
   A drop-in <code>llama-server</code> replacement for standard GGUF models supporting zero-flag auto-configuration, single-GPU (<code>--fnfl-single-card</code>), dual-GPU tensor/expert parallelism, and multi-node split stages — pushing <strong>2.1–5.6× stock <code>llama.cpp</code></strong> on <strong>NVIDIA Tesla V100</strong> and <strong>AMD RX 6900 XT</strong> (plus <strong>experimental Tesla P40 <code>sm_61</code></strong> 30-SM / 48 KiB support) with <strong>100% lossless greedy parity</strong>.
 </p>
 
@@ -42,7 +42,7 @@ Older workhorse GPUs like used **Tesla V100 32GB** and **Radeon RX 6900 XT 16GB*
 ## Performance
 
 <p align="center">
-  <img src="media/chinook-v020-infographic.png" alt="Chinook v0.2.0 Full-Lineup Speculative LLM Performance on 2x NVIDIA Tesla V100 32GB (CUDA) and 2x AMD RX 6900 XT 16GB (HIP)" width="100%">
+  <img src="media/chinook-v030-infographic.png" alt="Chinook v0.3.0 Full-Lineup Speculative LLM Performance on 2x NVIDIA Tesla V100 32GB (CUDA) and 2x AMD RX 6900 XT 16GB (HIP)" width="100%">
 </p>
 
 ### AMD RDNA2 — 2× Radeon RX 6900 XT 16GB (`UD-Q4_K_XL`, `-DFNFL_HIP=ON`)
@@ -107,7 +107,7 @@ Dynamic-GGUF dense-hybrid engine (64L `D=5120`, `FFN=17408`, 48 GDN + 16 Full At
 
 | Model (2× RX 6900 XT, ROCm HIP) | No Draft | **With Auto DSpark (`d=3`)** | Speedup | Verification |
 |---|---:|---:|---:|---|
-| **`Inkling-2-Mini` (`GSQ-RCO-IQ3_S`)** | `52.0 t/s` | **`74.9 t/s`** *(`2.74 tok/step`, `fwd 1.57 ms`)* | **1.44×** | **100% exact** *(with `dspark-Caveling-2-Mini-Q8_0`)* |
+| **`Inkling-2-Mini` (`GSQ-RCO-IQ3_S`)** | `57.0 t/s` *(`17.5 ms/step`)* | **`108.2 t/s`** *(fact, `3.17 tok/step`)* / **`92.1 t/s`** *(code, `fwd 1.56 ms`)* | **1.90×** | **100% exact** *(with `dspark-Caveling-2-Mini-Q8_0`; 4.24× LRU cache on host overflow)* |
 | **`Qwen3.6-35B-A3B` (`UD-IQ3_XXS`)** | **`104.7 t/s`** | — *(supports bundled MTP & `--fnfl-dflash2`)* | — | Verified TP=2 |
 
 ### NVIDIA Volta — 2× Tesla V100 32GB PCIe (`UD-Q8_K_XL`, `-DFNFL_HIP=OFF`)
@@ -154,13 +154,13 @@ Measured on 2× Tesla V100 32GB PCIe (`sm_70`, CUDA 12.9, `Swift-1.5-Qwen3.8-27B
 
 #### Inkling-2-Mini (Q8_0 & Native NVFP4 + DSpark) & Inkling-2-Small (594B) on 2× Tesla V100
 
-Measured on 2× Tesla V100 32GB PCIe (`sm_70`, CUDA 12.9, auto-discovered sibling `dspark-Inkling-2-Mini-Q8_0.gguf`, 4-lanes/block coalesced `Q8_0` & `NVFP4`, zero-LDS direct `float4` GEMV/MoE):
+Measured on 2× Tesla V100 32GB PCIe (`sm_70`, CUDA 12.9, auto-discovered sibling `dspark-Inkling-2-Mini-Q8_0.gguf`, 4-lanes/sub-block coalesced `dec8` across all 18 quant formats, DSpark CUDA graph capture + fused `k_gemv_am`, adaptive `spec_d`, and auto 2 GiB GPU LRU expert cache):
 
-| Model (2× Tesla V100, CUDA) | No Draft | **With Auto DSpark / MTP (`d=4`)** | Speedup | Verification |
+| Model (2× Tesla V100, CUDA) | No Draft | **With Auto DSpark / LRU Cache (`d=4`)** | Speedup | Verification |
 |---|---:|---:|---:|---|
-| **`Inkling-2-Mini-Q8_0`** | `63.2 t/s` *(`15.8 ms/step`)* | **`99.1 t/s`** *(fact, `3.96 tok/step`)* / **`64.6 t/s`** *(code)* | **1.57×** | **100% exact** |
-| **`Inkling-2-Mini-UD-Q8_K_XL` (Native NVFP4 + `.scale`)** | `50.3 t/s` *(`19.9 ms/step`)* | **`70.6 t/s`** *(fact, `3.80 tok/step`)* | **1.40×** | **100% exact** |
-| **`Inkling-2-Small-IQ2_XXS-mix` (594B, 139.7 GiB)** | `4.4 t/s` *(mapped PCIe + graphs)* | `4.4 t/s` *(`3.32 tok/step`, `58.7%` acc, `MTP-BF16`)* | Exact parity | **100% exact** *(5L folded head)* |
+| **`Inkling-2-Mini-Q8_0`** | `67.6 t/s` *(`14.8 ms/step`)* | **`111.1 t/s`** *(fact, `3.96 tok/step`, `mk 0.58 ms`)* / **`72.5 t/s`** *(code; **`77.3 t/s`** adaptive)* | **1.64×** | **100% exact** |
+| **`Inkling-2-Mini-UD-Q8_K_XL` (Native NVFP4 + `.scale`)** | `58.0 t/s` *(`17.2 ms/step`)* | **`99.9 t/s`** *(fact, `3.80 tok/step`, +41.5% vs v0.2)* / **`68.2 t/s`** *(code)* | **1.72×** | **100% exact** |
+| **`Inkling-2-Small-IQ2_XXS-mix` (594B, 139.7 GiB)** | `3.7 t/s` *(mapped PCIe)* | **`7.9 t/s`** *(auto 2 GiB LRU cache, `49.1%` hit, `MTP-BF16 fwd 11.86 ms` — 3.77×)* | **2.1×** | **100% exact** *(5L folded head)* |
 | **`Qwen4-35B-A3B-UD-Q6_K_XL`** | — | **`266.6 t/s`** *(bundled MTP + lookup)* | — | Verified TP=2 |
 
 ---
@@ -193,9 +193,9 @@ flowchart LR
 ### Additional Auto-Dispatched Model Engines
 - **Gemma 4 MoE + MTP Assistant (`fn/gemma4/`):** Automatically handles `general.architecture == "gemma4"` from the same `llama-server` binary on 1 or 2 GPUs (CUDA + ROCm HIP). Combines expert-parallel (`EP=2`) top-8 MoE (`IQ3_S`/`IQ4_XS`/`IQ4_NL`/`Q8_0`) with tensor-parallel shared MLP and fused `2·D` P2P AllReduce, ring-buffered SWA-1024 KV (<80 MiB/card at 32K ctx), proportional global RoPE, logit softcapping, and single-graph chained `-md` `gemma4-assistant` MTP drafting (`0.00 ms` host overhead).
 - **Qwen3.8-27B / Qwen3.5 Dense-Hybrid (`fn/qwen35/`):** Automatically handles `general.architecture == "qwen35"` across the full 2B / 9B / 27B lineup and quant formats (`Q2_0`–`Q8_0`, `Q4_K`/`Q5_K`/`Q6_K`/`Q6_K_L`, `IQ4_NL`/`IQ4_XS`, `BF16`, `F32`) on 1 or 2 GPUs, with tied-head support, 16-lane/superblock `uint2` coalesced GEMV + fused SwiGLU, modulo-striped lossless TP=2 GDN sharding, bundled `blk.64` MTP, native DFlash2, and `--fnfl-lookup`.
-- **Qwen3.5 / 3.6 MoE (`fn/qwen35moe/`):** Dedicated TP1/TP2 engine for `Qwen3.5/3.6-35B-A3B` and `122B-A10B` with bundled MTP and external DFlash2 (`--fnfl-dflash2`, automatically skipping unused MTP VRAM upload).
-- **Thinking Machines Inkling-2 (`fn/inkling2/`, `inkling2` & `inkling2_loop`):** Dedicated TP1/TP2 engine for **Inkling-2-Mini** (looped 24L → 48 visits) and **Inkling-2-Small** (594B with pinned host-RAM expert overflow and legacy PR #32187 `shortconv_*` unfolding). Features standalone **DSpark** speculative decoding (`fn/inkling2/inkling2_dspark.*`, supporting both `dflash` `dspark-*-Q8_0.gguf` and `inkling2-mtp` `*-MTP-BF16.gguf` folded heads with sibling auto-discovery), native **`NVFP4`** + per-expert `.scale` kernels, zero-LDS direct `float4` GEMV/MoE across `B=1..8`, 4-lanes/block coalesced `Q8_0`/`NVFP4`, and opt-in multi-threaded AVX2/F16C CPU host-expert GEMV (`FNFL_INK_CPU_EXPERTS=1`; defaults to `0` for GPU-mapped PCIe + CUDA graphs).
-- **GLM-4 MoE (`fn/glm4moe/`) & Bailing MoE 3 (`fn/bailingmoe3/`):** Dedicated TP1/TP2 engines for `GLM-4.5 / 4.5-Air / 4.6 / 4.7` and `Ling-3.2-Air` (KDA + absorbed MLA + grouped sigmoid MoE).
+- **Qwen3.5 / 3.6 MoE (`fn/qwen35moe/`):** Dedicated TP1/TP2 engine for `Qwen3.5/3.6-35B-A3B` and `122B-A10B` with coalesced `iq_quarter` IQ2/IQ3 decode, 4-warp `moe_q_kernel` across Q/K/IQ formats, bundled MTP, and external DFlash2 (`--fnfl-dflash2`, automatically skipping unused MTP VRAM upload).
+- **Thinking Machines Inkling-2 (`fn/inkling2/`, `inkling2` & `inkling2_loop`):** Dedicated TP1/TP2 engine for **Inkling-2-Mini** (looped 24L → 48 visits) and **Inkling-2-Small** (594B with pinned host-RAM expert overflow, auto 2 GiB GPU LRU expert cache via `FNFL_INK_EXP_CACHE_MIB`, and legacy PR #32187 `shortconv_*` unfolding). Features standalone **DSpark** speculative decoding (`fn/inkling2/inkling2_dspark.*`, supporting both `dflash` `dspark-*-Q8_0.gguf` and `inkling2-mtp` `*-MTP-BF16.gguf` folded heads with sibling auto-discovery, CUDA/HIP graph capture, fused `k_gemv_am` argmax, coalesced BF16/K GEMV, adaptive `spec_d` via `FNFL_INK_ADAPTIVE_D=1`, and async H2D overlap), native **`NVFP4`** + per-expert `.scale` kernels, zero-LDS direct `float4` GEMV/MoE across `B=1..8`, unified 4-lanes/sub-block `dec8` coalesced decode across all 18 quant formats, and opt-in multi-threaded AVX2/F16C CPU host-expert GEMV (`FNFL_INK_CPU_EXPERTS=1`).
+- **GLM-4 MoE (`fn/glm4moe/`) & Bailing MoE 3 (`fn/bailingmoe3/`):** Dedicated TP1/TP2 engines for `GLM-4.5 / 4.5-Air / 4.6 / 4.7` and `Ling-3.2-Air` (KDA + absorbed MLA + grouped sigmoid MoE) with coalesced `Q8_0` / `Q4_0` / `IQ4_NL` / `Q4_K`–`Q6_K` GEMV kernels.
 
 ### Qwen4-35B-A3B Core, Speculation & Multi-Slot Features
 - **Full 40-layer Qwen4 architecture:** `n_layer=40`, `D=2048`, `route_used=8`, `n_qsa=10`, `n_gdn=30`, PLE/engram, and MTP layer 40 (`UD-Q8_K_XL` and `UD-Q4_K_XL`).
