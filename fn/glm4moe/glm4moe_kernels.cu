@@ -320,21 +320,21 @@ template <qfmt F> struct is_iq_grid {
         F == qfmt::iq3_s || F == qfmt::iq3_xxs || F == qfmt::iq2_s || F == qfmt::iq2_xs || F == qfmt::iq2_xxs;
 };
 
-// ---- Coherent cross-card access (RDNA2 glc slc dlc: past the local caches; CUDA volatile) ----
+// ---- Coherent cross-card access (RDNA2/3/4 bypasses local caches; CUDA volatile) ----
 
 __device__ __forceinline__ uint32_t p2p_load_u32(const uint32_t * p) {
-    uint32_t v;
 #ifdef FNFL_HIP
-    asm volatile("global_load_dword %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)" : "=v"(v) : "v"(p) : "memory");
+    return fnfl_hip_load_u32_coherent(p);
 #else
+    uint32_t v;
     asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-#endif
     return v;
+#endif
 }
 
 __device__ __forceinline__ void p2p_store_u32(uint32_t * p, uint32_t v) {
 #ifdef FNFL_HIP
-    asm volatile("global_store_dword %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)" ::"v"(p), "v"(v) : "memory");
+    fnfl_hip_store_u32_coherent(p, v);
 #else
     asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 #endif
@@ -343,7 +343,7 @@ __device__ __forceinline__ void p2p_store_u32(uint32_t * p, uint32_t v) {
 __device__ __forceinline__ float4 p2p_load_f4(const float4 * p) {
     uint4 v;
 #ifdef FNFL_HIP
-    asm volatile("global_load_dwordx4 %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)" : "=v"(v) : "v"(p) : "memory");
+    v = fnfl_hip_load_u128_coherent(p);
 #else
     asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
@@ -355,13 +355,7 @@ __device__ __forceinline__ float4 p2p_load_f4(const float4 * p) {
 
 __device__ __forceinline__ void p2p_store_f4(float4 * p, float4 val) {
 #ifdef FNFL_HIP
-    const uint64_t lo = static_cast<uint64_t>(__float_as_uint(val.x)) |
-                        (static_cast<uint64_t>(__float_as_uint(val.y)) << 32);
-    const uint64_t hi = static_cast<uint64_t>(__float_as_uint(val.z)) |
-                        (static_cast<uint64_t>(__float_as_uint(val.w)) << 32);
-    uint64_t * p64 = reinterpret_cast<uint64_t *>(p);
-    asm volatile("global_store_dwordx2 %0, %1, off glc slc dlc" ::"v"(p64), "v"(lo) : "memory");
-    asm volatile("global_store_dwordx2 %0, %1, off glc slc dlc" ::"v"(p64 + 1), "v"(hi) : "memory");
+    fnfl_hip_store_f4_coherent(p, val);
 #else
     asm volatile("st.volatile.global.v4.f32 [%0], {%1, %2, %3, %4};" ::"l"(p), "f"(val.x), "f"(val.y), "f"(val.z),
                  "f"(val.w)
@@ -1348,6 +1342,9 @@ __global__ __launch_bounds__(k_red_threads) void fused_reduce_kernel(p2p_card p2
                 p2p_store_f4(dst + i4, reduce_local(a, b, i4));
             }
         }
+#ifdef FNFL_HIP
+        fnfl_hip_store_fence();
+#endif
         __threadfence_system();
         __syncthreads();
         if (tid == 0) {
@@ -1779,6 +1776,9 @@ __global__ void argmax_exchange_kernel(p2p_card p2p, int32_t use_p2p, const int3
         p2p_store_u32(mine + 2 * lane, __float_as_uint(d_val[lane]));
         p2p_store_u32(mine + 2 * lane + 1, static_cast<uint32_t>(d_id[lane]));
     }
+#ifdef FNFL_HIP
+    fnfl_hip_store_fence();
+#endif
     __threadfence_system();
     __syncthreads();
     if (lane == 0) {

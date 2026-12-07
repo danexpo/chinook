@@ -92,10 +92,7 @@ __device__ __forceinline__ bool landed(uint4 v, uint32_t sent = sentinel) {
 // one poll: a volatile 16-byte load (bypasses L1, so a later poll sees the peer's store)
 __device__ __forceinline__ uint4 load_poll(const uint4 * p) {
 #ifdef FNFL_HIP
-    uint4 v;
-    asm volatile("global_load_dwordx4 %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)"
-                 : "=v"(v) : "v"(p) : "memory");
-    return v;
+    return fnfl_hip_load_u128_coherent(p);
 #else
     uint4 v;
     asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -228,9 +225,9 @@ __device__ __forceinline__ void put_words(uint32_t * local, uint32_t * peer, int
             const uint32_t w1 = img[i0 + lo + 1];
 #ifdef FNFL_HIP
             const uint2 w = make_uint2(w0, w1);
-            asm volatile("global_store_dwordx2 %0, %1, off glc slc dlc" :: "v"(peer + g0 + lo), "v"(w) : "memory");
+            fnfl_hip_store_u64_coherent(peer + g0 + lo, w);
             if (local != nullptr) {
-                asm volatile("global_store_dwordx2 %0, %1, off glc slc dlc" :: "v"(local + g0 + lo), "v"(w) : "memory");
+                fnfl_hip_store_u64_coherent(local + g0 + lo, w);
             }
 #else
             asm volatile("st.global.v2.u32 [%0], {%1, %2};" ::"l"(peer + g0 + lo), "r"(w0), "r"(w1) : "memory");
@@ -259,10 +256,7 @@ __device__ __forceinline__ int32_t hcp_at(int32_t s, int32_t j, int32_t b) {
 // one poll of an 8-byte word pair (T-GREEDY), as load_poll
 __device__ __forceinline__ uint2 load_poll2(const uint2 * p) {
 #ifdef FNFL_HIP
-    uint2 v;
-    asm volatile("global_load_dwordx2 %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)"
-                 : "=v"(v) : "v"(p) : "memory");
-    return v;
+    return fnfl_hip_load_u64_coherent(p);
 #else
     uint2 v;
     asm volatile("ld.volatile.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");

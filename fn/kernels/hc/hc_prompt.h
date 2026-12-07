@@ -192,4 +192,8 @@ struct hcp_resources {
 // 14 down (Q8_0, small tile), 15 up (BF16), 16 up (Q8_0), 17 up (Q8_0, small tile)
 bool hcp_kernel_resources(int32_t which, hcp_resources & r);
 
+// BLAS prefill fast path (HIP on RDNA2/3/4, cuBLAS on CUDA sm_75+): suspended automatically during graph capture/update
+void set_blas_graph_suspend(bool on);
+bool blas_prefill_enabled(int32_t dev);
+
 }  // namespace fn::hc

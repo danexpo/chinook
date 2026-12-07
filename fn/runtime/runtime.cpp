@@ -423,9 +423,9 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         return fail(err, "engine: the proposal count d " + std::to_string(c.spec_d) + " is outside 1 .. " +
                              std::to_string(max_spec_d));
     }
-#if defined(FNFL_HIP) && defined(FNFL_MODEL_FN)
+#if (defined(FNFL_HIP) || defined(FNFL_SMEM_64K)) && defined(FNFL_MODEL_FN)
     if (c.spec_d > 2) {
-        return fail(err, "engine: Flash-Next on RDNA2 (64 KiB LDS) supports --fnfl-spec-d 1..2 (got " +
+        return fail(err, "engine: Flash-Next on 64 KiB shared-memory targets supports --fnfl-spec-d 1..2 (got " +
                              std::to_string(c.spec_d) + ")");
     }
 #endif

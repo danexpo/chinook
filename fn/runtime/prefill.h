@@ -542,7 +542,7 @@ class prefiller {
     std::vector<int32_t> helper_cpus_;         // ME3: its mask (the expert service's; empty: inherited)
     uint64_t gather_mask_ = 0;                 // ME3: its affinity read back (CPUs 0..63), the last chunk's
     bool legacy_ = false;                      // ME3's base arm (set_legacy)
-    int32_t short_read_ = 0, chunk_rows_ = pf_chunk_rows; // ME3 (set_options)
+    int32_t short_read_ = 0, chunk_rows_ = pf_chunk_rows, max_chunk_rows_ = pf_chunk_rows; // ME3 (set_options), HR1
     std::atomic<bool> gathered_{false};
     bool gather_ok_ = false;
     double gather_s_ = 0;

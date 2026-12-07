@@ -7,11 +7,20 @@
 namespace fn::dense {
 namespace {
 
+constexpr int32_t poison_bytes =
+#ifdef FNFL_PASCAL
+    48 * 1024;
+#elif defined(FNFL_SMEM_64K)
+    64 * 1024;
+#else
+    96 * 1024;
+#endif
+
 // TTTS6: poison_smem's fill (volatile: the stores have no reader in this kernel)
 __global__ void poison_kernel() {
     extern __shared__ uint4 poison[];
     volatile uint4 *        p = poison;
-    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < 96 * 1024 / 16; i += static_cast<int32_t>(blockDim.x)) {
+    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < poison_bytes / 16; i += static_cast<int32_t>(blockDim.x)) {
         p[i].x = 0xffffffffu;
         p[i].y = 0xffffffffu;
         p[i].z = 0xffffffffu;
@@ -158,8 +167,9 @@ bool l2keep_walk(const uint32_t * keep, int32_t n_walks, int32_t n_steps, uint32
 }
 
 bool poison_smem(void * stream) {
-    constexpr int32_t bytes = 96 * 1024;
-    if (cudaFuncSetAttribute(poison_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+    constexpr int32_t bytes = poison_bytes;
+    if (bytes > 48 * 1024 &&
+        cudaFuncSetAttribute(poison_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
         return false;
     }
     poison_kernel<<<72, 1024, bytes, static_cast<cudaStream_t>(stream)>>>();

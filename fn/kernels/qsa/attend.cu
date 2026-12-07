@@ -887,9 +887,8 @@ int32_t ctas_per_sm(int32_t device, int32_t variant = 0) {
 }
 
 int32_t coop_sms(int32_t device) {
-#if defined(FNFL_HIP) || defined(FNFL_PASCAL)
-    // ROCm reports WGP count (40 on gfx1030), matching hipOccupancyMaxActiveBlocksPerMultiprocessor's unit.
-    // Using a hardcoded SM count > WGP count oversubscribes hipLaunchCooperativeKernel and deadlocks grid.sync().
+    // Query the device's actual SM/WGP count dynamically so narrower CUDA GPUs (T4 40 SM, A4000 48 SM, A30 56 SM,
+    // A5000 64 SM, 2080 Ti 68 SM, 4060 Ti 34 SM) and RDNA2/3/4 GPUs (20-48 WGPs) never oversubscribe cooperative launches.
     static int32_t cache[16] = {};
     if (device < 0 || device >= 16) {
         return 0;
@@ -900,18 +899,12 @@ int32_t coop_sms(int32_t device) {
             return 0;
         }
 #ifdef FNFL_PASCAL
-        // Pascal: the device's own count, at most n_sm (30, a P40; a 28-SM card gets 28), so the cooperative grid
-        // (ctas_per_sm x this) is always resident: never cudaErrorCooperativeLaunchTooLarge, never a grid.sync() hang.
-        // On a V100 built with FNFL_PASCAL (testing), 30 of its SMs: the P40's grid
+        // Pascal: at most n_sm (30, a P40; a 28-SM card gets 28). On a V100 built with FNFL_PASCAL (testing), 30 SMs.
         v = v < n_sm ? v : n_sm;
 #endif
         cache[device] = v;
     }
     return cache[device];
-#else
-    (void) device;
-    return n_sm;
-#endif
 }
 
 } // namespace

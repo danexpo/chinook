@@ -25,6 +25,17 @@ constexpr int32_t k_far_max_chunks   = k_far_capacity / k_far_chunk;
 constexpr int32_t k_far_max_select   = 32;
 constexpr int32_t k_prompt_tap_rows  = 8192;
 
+// Source weight format for building a compact draft-only Q4_0 lm_head copy.
+enum class lm_head_src_fmt : int32_t {
+    dp2_q8_0 = 0, // DP2-packed GPU Q8_0 (fn::dense::pack)
+    dp2_q6_k = 1, // DP2-packed GPU Q6_K (fn::dense::pack)
+    dp2_q5_k = 2, // DP2-packed GPU Q5_K (fn::dense::pack)
+    raw_q8_0 = 3, // Standard GGUF Q8_0 rows on device
+    raw_q6_k = 4, // Standard GGUF Q6_K rows on device
+    raw_q5_k = 5, // Standard GGUF Q5_K rows on device
+    f32      = 6, // Dense F32 [n_vocab][k] rows on device
+};
+
 struct config {
     int32_t n_layers        = 5;
     int32_t hidden_size     = 2048;
@@ -181,6 +192,33 @@ public:
                              float * out_vals_dev, int32_t * out_ids_dev, void * stream, std::string & err);
     static bool embed_gather_q8(const uint8_t * table_q8, int32_t tok, int32_t n_own, float * dst_f32,
                                 void * stream, std::string & err);
+
+    // Part A: Lossless draft-only Q4_0 lm_head + fused per-CTA top-16 reduction (inspired by sunjeewa/amperegen).
+    // Builds compact block-32 symmetric Q4_0 copies (18 B / 32 weights) of target lm_head on Card 0 (and Card 1 when
+    // w_dev1 != nullptr). Opt-in via CHINOOK_DFLASH2_Q4_HEAD=1 (default 0; clean fallback on OOM).
+    bool init_draft_lm_head_q4(int32_t n_vocab_card, int32_t k, lm_head_src_fmt fmt,
+                               const uint8_t * w_dev0, const uint8_t * w_dev1,
+                               void * stream0, void * stream1, std::string & err);
+    bool draft_lm_head_ready() const;
+    bool draft_lm_head_top16(int32_t card, int32_t rows, const int8_t * x_codes, const float * x_scales,
+                             int32_t id_offset, float * out_vals_dev, int32_t * out_ids_dev,
+                             void * stream, std::string & err) const;
+    static bool q4_lm_head_top16(const uint8_t * q4_qs, const uint16_t * q4_d, int32_t n_vocab, int32_t k,
+                                 int32_t rows, const int8_t * x_codes, const float * x_scales,
+                                 int32_t id_offset, float * out_vals_dev, int32_t * out_ids_dev,
+                                 void * stream, std::string & err);
+
+    // Part B: Zero-VRAM pinned-mapped host-RAM GPU CandidateSelector walk + TP2 top-16 merge
+    // (inspired by sunjeewa/amperegen). Controlled by CHINOOK_DFLASH2_GPU_SEL=1/0 (default 1 when mapped pointers work).
+    bool gpu_selector_ready() const;
+    bool merge_and_select_greedy_gpu(int32_t anchor_tok, int32_t d_want, bool two_cards,
+                                     const float * top16_v0_dev, const int32_t * top16_i0_dev,
+                                     const float * top16_v1_dev, const int32_t * top16_i1_dev,
+                                     void * stream0, void * stream1,
+                                     int32_t * prop_out, float * probs_out, std::string & err) const;
+    bool select_tokens_greedy_gpu(int32_t anchor_tok, int32_t d_want,
+                                  const float * top16_vals_dev, const int32_t * top16_ids_dev,
+                                  void * stream0, int32_t * prop_out, float * probs_out, std::string & err) const;
 
     // Qwen4 only: gather 1 full token embedding [2048] F32 onto Card 0 dst_dev from Card 0 & Card 1 Q8_0 halves.
     bool gather_full_embd_q8(const uint8_t * embd0, const uint8_t * embd1, int32_t tok, float * dst_dev0,

@@ -51,8 +51,9 @@ constexpr int32_t dn_groups = 3;
 // SP2: C, the routing capacity (cap_of(B)): capacity 4 is the layout B <= 4 had before SP2
 template <int C> struct dn_smem {
     static constexpr int32_t gs = glu_slots_c<C>;
-#ifdef FNFL_HIP
-    // raw is staged & unpacked before walk.run ever writes part; union keeps dn_smem<8> (58.6 KB) within RDNA2 64 KB LDS
+#if defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
+    // raw is staged & unpacked before walk.run ever writes part; union keeps dn_smem<8> (58.6 KB) within 64 KiB
+    // (RDNA2-4 LDS and Turing sm_75 max dynamic shared memory per block)
     union {
         uint8_t raw[glu_codes_c<C> + glu_scales_c<C>];
         float part[gs][n_item_k][max_rows_block];
@@ -66,15 +67,15 @@ template <int C> struct dn_smem {
     uint8_t act[gs * act_stride];
     float da[gs][n_group];
     int32_t asum[gs][n_group];
-#ifndef FNFL_HIP
+#if !defined(FNFL_HIP) && !defined(FNFL_SMEM_64K)
     float part[gs][n_item_k][max_rows_block];
 #endif
     float wts[meta_c<C>::slots]; // the router weights [B][10], read in the final sum
     float sg[C];                 // the shared expert's weights [B]
     meta_c<C> m;
 };
-#ifdef FNFL_HIP
-static_assert(sizeof(dn_smem<4>) <= 64 * 1024 && sizeof(dn_smem<max_rows>) <= 64 * 1024, "down's shared memory fits 64 KB LDS");
+#if defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
+static_assert(sizeof(dn_smem<4>) <= 64 * 1024 && sizeof(dn_smem<max_rows>) <= 64 * 1024, "down's shared memory fits 64 KiB");
 #elif defined(FNFL_PASCAL)
 template <int... K> constexpr bool dn_smem_fit_all(std::integer_sequence<int, K...>) {
     return ((sizeof(dn_smem<K + 4>) <= size_t(pascal_smem_max)) && ...);

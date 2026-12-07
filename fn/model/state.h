@@ -102,6 +102,7 @@ struct state_params {
     // ME1: both logical cards on one device (model::single): the "HC and PLE replicas (PB1)" class holds the draft's
     // full norms only (the prompt path reads the peer's HC and PLE tensors where they are resident)
     bool single = false;
+    bool expert_cache = false; // HR1: FNFL_SINGLE_CHUNK applies to single-card resident only (not the expert cache)
     // KV8 (--fnfl-kv-format q8; the switch ends at KV8's disposition): "target KV (K0)" in the 8-bit format: each
     // QSA layer's K and V int8 codes [cells][256], then the parts "K scales" and "V scales", FP16 [cells][64], cell-major
     // (cell c, QSA layer o, group g at [c * 64 + 4 o + g]; fn/kernels/qsa/kv_q8.cuh). Two devices, resident only
@@ -112,8 +113,9 @@ struct state_params {
     bool            head_q6_k  = false;
     // TTTS3: the PLE key and value's format (UD-Q4_K_XL: Q8_0 as stored) and TTTS2's F32 taps: their prompt replicas'
     // bytes (prompt_replica_bytes)
-    fn::ple::kv_fmt ple_kv     = fn::ple::kv_fmt::bf16;
-    bool            ple_conv32 = false;
+    fn::ple::kv_fmt ple_kv      = fn::ple::kv_fmt::bf16;
+    bool            ple_conv32  = false;
+    bool            host_staged = false;  // TP=2 peer access unavailable: disallow P2P-direct replicas
 };
 
 // TG1: the parts of the "round and pass (TG1)" class whose layout fn/model/pass.cpp carves (256-byte aligned pieces)

@@ -266,8 +266,8 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
             }
             // the staging part is pf_chunk_rows x 2,560 F32, 256-byte aligned (state.cpp)
             dev_[s][c] = reinterpret_cast<float *>(st->part_ptr(s, c));
-            if (dev_[s][c] == nullptr ||
-                st->plan.parts[s].bytes[c] < int64_t(model::one_card_prompt_rows(m.single)) * E * 4) {  // HR1
+            const int32_t stage_rows = model::one_card_prompt_rows(m.single && !m.expert_cache);  // HR1
+            if (dev_[s][c] == nullptr || st->plan.parts[s].bytes[c] < int64_t(stage_rows) * E * 4) {
                 return fail(err, "prefill: staging slot " + std::to_string(s) + " is not reserved");
             }
         }
@@ -312,8 +312,9 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
     if (x != nullptr && x->helper_cpus() != nullptr) {
         helper_cpus_ = *x->helper_cpus();
     }
-    // HR1 (PR E): one device's chunk (FNFL_SINGLE_CHUNK), the arena carved for it
-    const int32_t rows = model::one_card_prompt_rows(m.single);
+    // HR1 (PR E): one device's single-resident chunk (FNFL_SINGLE_CHUNK), the arena carved for it
+    const int32_t rows = model::one_card_prompt_rows(m.single && !m.expert_cache);
+    max_chunk_rows_    = rows;
     if (rows != pf_chunk_rows) {
         chunk_rows_ = rows;
         fprintf(stderr, "FNFL HR1: one-card prompt chunk %d rows (FNFL_SINGLE_CHUNK)\n", rows);
@@ -323,9 +324,10 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
 }
 
 bool prefiller::set_options(int32_t short_read, int32_t chunk_rows, std::string & err) {
-    if (short_read < 0 || short_read > pf_chunk_rows || chunk_rows < 256 || chunk_rows > pf_chunk_rows ||
+    if (short_read < 0 || short_read > pf_chunk_rows || chunk_rows < 256 || chunk_rows > max_chunk_rows_ ||
         chunk_rows % 256 != 0) {
-        return fail(err, "prefill: a short read outside 0 .. 8,192 or a chunk outside 256 .. 8,192 in 256s");
+        return fail(err, "prefill: a short read outside 0 .. 8,192 or a chunk outside 256 .. " +
+                             std::to_string(max_chunk_rows_) + " in 256s");
     }
     short_read_ = short_read;
     chunk_rows_ = chunk_rows;

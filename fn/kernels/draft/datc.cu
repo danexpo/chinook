@@ -592,22 +592,15 @@ bool datc_attend(const attend_args & a, void * stream, const int64_t * shift) {
     if (cudaGetDevice(&device) != cudaSuccess) {
         return false;
     }
-#ifdef FNFL_PASCAL
-    // Pascal: n_cta (144) and sparse_cta (33) are past 30 SMs' residency at 2 CTAs an SM (60), so the grid is what is
-    // resident (a CTA's tiles are t0 .. t1 of n_tiles over ka.grid, and the fold reads ka.grid partials: any grid
-    // from 1 to n_cta is the same attention, its partials summed in CTA order); still at least n_fold / n_warp CTAs
+    // Clamp the cooperative grid to max_resident so narrower GPUs (Pascal 30 SMs, Turing/Ampere/Ada 28-68 SMs,
+    // RDNA2/3/4 20-32 WGPs) never exceed cooperative residency; a CTA's tiles are t0..t1 of n_tiles over ka.grid and
+    // the fold reads ka.grid partials in CTA order. On 72+ SM / 40+ WGP cards want <= max_resident so grid == want.
     const int32_t max_resident = ctas_per_sm(device, shift != nullptr) * sm_count(device);
     const int32_t want = sp ? sparse_cta : n_cta;
     const int32_t grid = want < max_resident ? want : max_resident;
     if (grid < 1 || grid * n_warp < n_fold) {
         return false; // the grid barrier needs every CTA co-resident, and n_fold fold warps
     }
-#else
-    const int32_t grid = sp ? sparse_cta : n_cta;
-    if (ctas_per_sm(device, shift != nullptr) * sm_count(device) < grid || grid * n_warp < n_fold) {
-        return false; // the grid barrier needs every CTA co-resident
-    }
-#endif
     kargs k = {a, grid, shift};
     void * params[] = {&k};
     const void * f = shift != nullptr ? reinterpret_cast<const void *>(attend_kernel<true, true>)

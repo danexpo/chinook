@@ -19,7 +19,7 @@ constexpr int32_t threads = 256;
 #if defined(FNFL_PASCAL) && !defined(FNFL_HIP)
 #    define FNFL_GDN_LDG_K 1  // prep reads K, Q and V through L1/L2 (prep_smem's comment)
 #endif
-#if defined(FNFL_HIP) || defined(FNFL_GDN_LDG_K)
+#if defined(FNFL_HIP) || defined(FNFL_SMEM_64K) || defined(FNFL_GDN_LDG_K)
 #    define FNFL_GDN_LDG_QV 1
 #endif
 #ifndef FNFL_GDN_LDG_K
@@ -38,11 +38,11 @@ constexpr int32_t pm_a = 0, pm_t = pm_a + 10 * bs, pm_x = pm_t + 10 * bs, pm_g =
                   pm_sb = pm_b + C, pm_floats = pm_sb + C;
 constexpr int32_t prep_smem = pm_floats * 4;
 static_assert(prep_smem <= 48 * 1024, "prep's shared memory fits Pascal's 48 KiB a block (no opt-in)");
-#elif defined(FNFL_HIP)
+#elif defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
 constexpr int32_t pm_k = 0, pm_a = pm_k + C * ks, pm_t = pm_a + 10 * bs, pm_x = pm_t + 10 * bs,
                   pm_g = pm_x + 3 * bs, pm_b = pm_g + C, pm_sb = pm_b + C, pm_floats = pm_sb + C;
 constexpr int32_t prep_smem = pm_floats * 4;
-static_assert(prep_smem <= 64 * 1024, "prep's shared memory fits RDNA2 64 KiB LDS");
+static_assert(prep_smem <= 64 * 1024, "prep's shared memory fits 64 KiB (RDNA2-4 LDS / Turing sm_75)");
 #else
 constexpr int32_t pm_k = 0, pm_q = pm_k + C * ks, pm_a = pm_q + C * ks, pm_t = pm_a + 10 * bs, pm_x = pm_t + 10 * bs,
                   pm_g = pm_x + 3 * bs, pm_b = pm_g + C, pm_sb = pm_b + C, pm_floats = pm_sb + C;

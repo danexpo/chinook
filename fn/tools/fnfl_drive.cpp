@@ -467,18 +467,21 @@ static int settings_test() {
         const char * name;
         const char * val;
         bool cache, kv;
+        int32_t single_resident;
     };
     const refusal rs[] = {
-        {"a cache setting without the cache", "--fnfl-expert-short-read", "64", false, false},
-        {"a K/V setting without --fnfl-kv-host", "--fnfl-kv-window", "32768", true, false},
-        {"a value out of range", "--fnfl-expert-swap-decay", "1.5", true, true},
-        {"a chunk not a multiple of 256", "--fnfl-expert-prompt-chunk", "1000", true, true},
-        {"an unknown name", "--fnfl-expert-nothing", "1", true, true},
+        {"a cache setting without the cache", "--fnfl-expert-short-read", "64", false, false, 0},
+        {"a cache setting with --fnfl-single-resident on", "--fnfl-expert-short-read", "64", true, false, 1},
+        {"a K/V setting without --fnfl-kv-host", "--fnfl-kv-window", "32768", true, false, 0},
+        {"a value out of range", "--fnfl-expert-swap-decay", "1.5", true, true, 0},
+        {"a chunk not a multiple of 256", "--fnfl-expert-prompt-chunk", "1000", true, true, 0},
+        {"an unknown name", "--fnfl-expert-nothing", "1", true, true, 0},
     };
     int32_t n_ref = 0;
     for (const refusal & r : rs) {
         fnfl_config c;
         c.single_card = r.cache ? 0 : -1;
+        c.single_resident = r.single_resident;
         c.kv_host = r.kv;
         c.settings.emplace_back(r.name, r.val);
         fn::settings::values v;

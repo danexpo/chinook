@@ -703,9 +703,9 @@ __device__ __forceinline__ void family_shared_unit(int32_t                key,
     }
 }
 // ME10: NB, the blocks a shard (72; 36 in gate_up_kernel_u_pair)
-// RDNA2 (64 KiB LDS): coder-IQ1_M converts all shared experts to Q8_0 (no IQ3_S shared grid needed), freeing 2 KiB
-// so B = 4 (spec_d = 3) fits comfortably in 64 KiB LDS.
-#if defined(FNFL_HIP) && defined(FNFL_MODEL_FLASH_NEXT_CODER)
+// 64 KiB shared-memory targets (RDNA2-4 / Turing sm_75): coder-IQ1_M converts all shared experts to Q8_0 (no IQ3_S
+// shared grid needed), freeing 2 KiB so B = 4 (spec_d = 3) fits comfortably in 64 KiB.
+#if (defined(FNFL_HIP) || defined(FNFL_SMEM_64K)) && defined(FNFL_MODEL_FLASH_NEXT_CODER)
 constexpr int32_t gu_u_sgrid_bytes = 0;
 #else
 constexpr int32_t gu_u_sgrid_bytes = 2048;

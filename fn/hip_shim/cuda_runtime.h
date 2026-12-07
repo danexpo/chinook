@@ -269,9 +269,9 @@ inline hipError_t cudaKernelSetAttributeForDevice(cudaKernel_t, hipFuncAttribute
     return hipErrorNotSupported;
 }
 
-// --- Wave32 Device Intrinsics (gfx1030 native warpSize == 32) ---
+// --- Wave32 Device Intrinsics (RDNA2/RDNA3/RDNA4 native warpSize == 32) ---
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE != 32)
-#error "FNFL HIP requires a Wave32 architecture (e.g. gfx1030)"
+#error "FNFL HIP requires a Wave32 architecture (e.g. gfx1030, gfx1100, gfx1201)"
 #endif
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC__)
 #define __shfl_sync(mask, ...)      __shfl(__VA_ARGS__)
@@ -290,7 +290,81 @@ __device__ __forceinline__ void __nanosleep(unsigned ns) {
     __builtin_amdgcn_s_sleep(1);
 }
 __device__ __forceinline__ int __dp4a(int a, int b, int c) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#else
     return __builtin_amdgcn_sdot4(a, b, c, false);
+#endif
+}
+// Coherent cross-card global loads/stores (bypass local caches so P2P/mapped-host polls see peer writes).
+// RDNA2/RDNA3 (gfx10/gfx11): glc slc dlc + s_waitcnt vmcnt(0) / s_waitcnt_vscnt null, 0x0.
+// RDNA4 (gfx12): __hip_atomic_{load,store}(..., __HIP_MEMORY_SCOPE_SYSTEM) so LLVM emits every required GFX12
+// waitcnt, global_wb/global_inv, and hazard barrier; 128-bit load uses global_load_b128 + s_wait_loadcnt 0.
+__device__ __forceinline__ uint32_t fnfl_hip_load_u32_coherent(const uint32_t * p) {
+#if defined(__GFX12__)
+    return __hip_atomic_load(const_cast<uint32_t *>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    uint32_t v;
+    asm volatile("global_load_dword %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)"
+                 : "=v"(v) : "v"(p) : "memory");
+    return v;
+#endif
+}
+__device__ __forceinline__ void fnfl_hip_store_u32_coherent(uint32_t * p, uint32_t v) {
+#if defined(__GFX12__)
+    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    asm volatile("global_store_dword %0, %1, off glc slc dlc\n\ts_waitcnt_vscnt null, 0x0"
+                 :: "v"(p), "v"(v) : "memory");
+#endif
+}
+__device__ __forceinline__ uint2 fnfl_hip_load_u64_coherent(const uint2 * p) {
+#if defined(__GFX12__)
+    const uint64_t u = __hip_atomic_load(reinterpret_cast<uint64_t *>(const_cast<uint2 *>(p)),
+                                         __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return make_uint2(static_cast<uint32_t>(u), static_cast<uint32_t>(u >> 32));
+#else
+    uint2 v;
+    asm volatile("global_load_dwordx2 %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)"
+                 : "=v"(v) : "v"(p) : "memory");
+    return v;
+#endif
+}
+__device__ __forceinline__ void fnfl_hip_store_u64_coherent(void * p, uint2 v) {
+#if defined(__GFX12__)
+    const uint64_t u = static_cast<uint64_t>(v.x) | (static_cast<uint64_t>(v.y) << 32);
+    __hip_atomic_store(reinterpret_cast<uint64_t *>(p), u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    asm volatile("global_store_dwordx2 %0, %1, off glc slc dlc"
+                 :: "v"(p), "v"(v) : "memory");
+#endif
+}
+__device__ __forceinline__ uint4 fnfl_hip_load_u128_coherent(const void * p) {
+    uint4 v;
+#if defined(__GFX12__)
+    asm volatile("global_load_b128 %0, %1, off scope:SCOPE_SYS th:TH_LOAD_BYPASS\n\ts_wait_loadcnt 0"
+                 : "=v"(v) : "v"(p) : "memory");
+#else
+    asm volatile("global_load_dwordx4 %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)"
+                 : "=v"(v) : "v"(p) : "memory");
+#endif
+    return v;
+}
+__device__ __forceinline__ uint4 fnfl_hip_load_u128_coherent_nowait(const void * p) {
+    // Always wait on the load counter so callers never rely on an unrelated load to inject a waitcnt.
+    return fnfl_hip_load_u128_coherent(p);
+}
+__device__ __forceinline__ void fnfl_hip_store_fence() {
+#if defined(__GFX12__)
+    asm volatile("s_wait_storecnt 0" ::: "memory");
+#else
+    asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void fnfl_hip_store_f4_coherent(float4 * p, float4 val) {
+    auto * p64 = reinterpret_cast<uint2 *>(p);
+    fnfl_hip_store_u64_coherent(p64,     make_uint2(__float_as_uint(val.x), __float_as_uint(val.y)));
+    fnfl_hip_store_u64_coherent(p64 + 1, make_uint2(__float_as_uint(val.z), __float_as_uint(val.w)));
 }
 template <typename T>
 __device__ __forceinline__ T __ldcs(const T * p) { return *p; }

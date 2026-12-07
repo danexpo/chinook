@@ -1743,22 +1743,15 @@ struct sub_params {
     float * land_src = nullptr;
 };
 
-#ifdef FNFL_PASCAL
-// FNFL_PASCAL (P40: 30 SMs, fewer than the 52 blocks a grid): no launch waits on a block of its own grid, so the fused
-// sublayer and the joint launch run as non-cooperative launches, mode 1 (down: sends only) then mode 2 (up: polls the
-// finished launch's and the peer's words). With mode 2, mode_land_only runs only the landers (--fnfl-hc-route pull
-// or host) and mode_up_only only the up phase, so the up blocks never wait on landers that are not yet resident.
+// Non-cooperative split mode flags for GPUs where resident blocks < n_block (Pascal 30 SMs, narrower Turing/Ampere/Ada
+// GPUs like T4/A4000/4060 Ti/2080 Ti, or narrower RDNA2/3/4 GPUs): mode 1 (down: sends only) then mode 2 (up: polls).
+// With mode 2, mode_land_only runs only the landers (--fnfl-hc-route pull/host) and mode_up_only only the up phase.
 constexpr int32_t mode_land_only = 4, mode_up_only = 8;
-#endif
 
 template <int B, bool H>
 __global__ void __launch_bounds__(n_thread_up, 1) hc_sub_kernel(const sub_params p, int32_t mode) {
     HC_TL(0);
-#ifdef FNFL_PASCAL
     const bool land_on = (mode & mode_up_only) == 0, up_on = (mode & mode_land_only) == 0;
-#else
-    constexpr bool land_on = true, up_on = true;
-#endif
     if ((mode & 1) != 0) {
         down_phase<B, shipped_depth_down, true, H, false, true, n_thread_up>(p.d, p.own, blockIdx.x);
     }
@@ -2629,11 +2622,7 @@ template <int U, int LR, bool H, bool Q = false> __device__ __forceinline__ void
 template <int U, int LR, bool H>
 __global__ void __launch_bounds__(n_thread_up, 1) hc_sub_joint_kernel(const FNFL_GRID_CONSTANT sub_joint_params p,
                                                                       int32_t                                  mode) {
-#ifdef FNFL_PASCAL
     const bool land_on = (mode & mode_up_only) == 0, up_on = (mode & mode_land_only) == 0;
-#else
-    constexpr bool land_on = true, up_on = true;
-#endif
     if ((mode & 1) != 0) {
         down_wide<U, LR, H>(p);
     }
@@ -2836,11 +2825,10 @@ __global__ void __launch_bounds__(n_thread_up, 1) hc_pair_kernel(const FNFL_GRID
     }
 }
 
-#ifdef FNFL_PASCAL
-// FNFL_PASCAL (P40: 30 SMs, fewer than the paired grid's 52 blocks, so no cooperative launch of it): hc_pair_kernel's
-// three stages as three launches in stream order, each grid barrier a launch boundary (the launch's completion publishes
-// what the barrier did): the down tasks of both shards (n_block blocks), pair_common (one block), the up tasks
-// (n_block blocks). Every task's code and order is hc_pair_kernel's, so the outputs are its.
+// Non-cooperative 3-stage fallback for hc_pair_kernel when resident blocks < n_block (Pascal 30 SMs, narrower
+// Turing/Ampere/Ada GPUs, or narrower RDNA2/3/4 GPUs): hc_pair_kernel's three stages as three launches in stream order,
+// each grid barrier a launch boundary (the launch's completion publishes what the barrier did): down of both shards
+// (n_block blocks), pair_common (one block), up of both shards (n_block blocks). Outputs are identical.
 template <int B, bool H>
 __global__ void __launch_bounds__(n_thread_up, 1) hc_pair_down_kernel(const FNFL_GRID_CONSTANT pair_params pp) {
     const int32_t b = blockIdx.x;
@@ -2870,7 +2858,6 @@ __global__ void __launch_bounds__(n_thread_up, 1) hc_pair_up_kernel(const FNFL_G
                                    b + n_block - n_up_block, mz, pp.common);
     }
 }
-#endif
 
 // The X-HMIX stand-in consumer (hc.h ready_args): block b, thread t polls 16-byte group t of the peer half of row b's
 // F32 values (t < 80 also its codes, t < 20 its scales), reads the same groups of the own half, and writes the full
@@ -3100,24 +3087,29 @@ template <int B, bool H> bool launch_sub(const sub_params & p, int32_t mode, cud
             hc_sub_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), sub_dyn_bytes<B>(), stream>>>(q, m);
             return cudaPeekAtLastError() == cudaSuccess;
         }
-        if ((q.u.hc_packed & 6) == 0) {
-            if ((m & 1) != 0) {
-                hc_sub_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), sub_dyn_bytes<B>(), stream>>>(q, 1);
-                if (cudaPeekAtLastError() != cudaSuccess) {
-                    return false;
-                }
-            }
-            if ((m & 2) != 0) {
-                hc_sub_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), sub_dyn_bytes<B>(), stream>>>(q, 2);
-                if (cudaPeekAtLastError() != cudaSuccess) {
-                    return false;
-                }
-            }
-            return true;
+        // Fewer than n_block blocks fit co-resident (e.g. 20-30 WGP RDNA2/3/4 cards): split into non-cooperative
+        // launches (mode 1, then landers if pull/host route, then up) so no block waits on a non-resident block.
+        const auto launch_mode = [&](int32_t sub_mode) {
+            hc_sub_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), sub_dyn_bytes<B>(), stream>>>(q, sub_mode);
+            return cudaPeekAtLastError() == cudaSuccess;
+        };
+        if ((m & 1) != 0 && !launch_mode(1)) {
+            return false;
         }
+        if ((m & 2) != 0) {
+            if (!H && (q.u.hc_packed & 6) != 0 && !launch_mode(2 | mode_land_only)) {
+                return false;
+            }
+            if (!launch_mode(2 | mode_up_only)) {
+                return false;
+            }
+        }
+        return true;
     }
-#endif
-#ifdef FNFL_PASCAL
+    void * args[] = {&q, &m};
+    return cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(hc_sub_kernel<B, H>), dim3(n_block),
+                                       dim3(n_thread_up), args, sub_dyn_bytes<B>(), stream) == cudaSuccess;
+#elif defined(FNFL_PASCAL)
     // P40: 30 SMs < n_block, so never the cooperative launch (cudaErrorCooperativeLaunchTooLarge) nor a direct mode 3
     // (blocks past the resident wave would leave their moments unsent while the up blocks poll them): mode 1, then
     // the landers alone (pull or host route), then the up blocks alone, each launch's blocks waiting only on words a
@@ -3140,6 +3132,43 @@ template <int B, bool H> bool launch_sub(const sub_params & p, int32_t mode, cud
     }
     return true;
 #else
+    // CUDA sm_70+: check co-residency once per device. On >= n_block SMs (V100, 3090, A6000, 4090, 2080 Ti/A5000 on
+    // qwen4) run the single cooperative launch; on narrower GPUs (T4 40 SM, A4000 48 SM, 4060 Ti 34 SM, or <72 SM on
+    // flash_next) split into non-cooperative mode 1 -> landers -> up launches.
+    static std::atomic<uint32_t> coop_known{0u};
+    static std::atomic<uint32_t> coop_ok{0u};
+    int dev = -1;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 32) {
+        const uint32_t bit = 1u << dev;
+        if ((coop_known.load(std::memory_order_acquire) & bit) == 0u) {
+            int n_cu = 0, bps = 0;
+            if (cudaDeviceGetAttribute(&n_cu, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, hc_sub_kernel<B, H>, n_thread_up,
+                                                              sub_dyn_bytes<B>()) == cudaSuccess &&
+                int64_t(bps) * n_cu >= n_block) {
+                coop_ok.fetch_or(bit, std::memory_order_relaxed);
+            }
+            coop_known.fetch_or(bit, std::memory_order_release);
+        }
+        if ((coop_ok.load(std::memory_order_acquire) & bit) == 0u) {
+            const auto launch_mode = [&](int32_t sub_mode) {
+                hc_sub_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), sub_dyn_bytes<B>(), stream>>>(q, sub_mode);
+                return cudaPeekAtLastError() == cudaSuccess;
+            };
+            if ((m & 1) != 0 && !launch_mode(1)) {
+                return false;
+            }
+            if ((m & 2) != 0) {
+                if (!H && (q.u.hc_packed & 6) != 0 && !launch_mode(2 | mode_land_only)) {
+                    return false;
+                }
+                if (!launch_mode(2 | mode_up_only)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
     void * args[] = {&q, &m};
     return cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(hc_sub_kernel<B, H>), dim3(n_block),
                                        dim3(n_thread_up), args, sub_dyn_bytes<B>(), stream) == cudaSuccess;
@@ -3170,6 +3199,29 @@ sub_params sub_of(const sub_args & a) {
     return p;
 }
 
+#ifndef FNFL_PASCAL
+template <int B, bool H> bool pair_coop_ok(int32_t dev) {
+    static std::atomic<uint32_t> known{0u};
+    static std::atomic<uint32_t> ok{0u};
+    if (dev < 0 || dev >= 32) {
+        return false;
+    }
+    const uint32_t bit = 1u << dev;
+    if ((known.load(std::memory_order_acquire) & bit) == 0u) {
+        int coop = 0, n_cu = 0, bps = 0;
+        if (cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) == cudaSuccess && coop != 0 &&
+            cudaDeviceGetAttribute(&n_cu, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, hc_pair_kernel<B, H>, n_thread_up,
+                                                          pair_dyn_bytes<B>()) == cudaSuccess &&
+            int64_t(bps) * n_cu >= n_block) {
+            ok.fetch_or(bit, std::memory_order_relaxed);
+        }
+        known.fetch_or(bit, std::memory_order_release);
+    }
+    return (ok.load(std::memory_order_acquire) & bit) != 0u;
+}
+#endif
+
 // ME12: the paired launch, through the same cooperative launch (and so the same captured node kind) as launch_sub
 template <int B, bool H> bool launch_pair(const pair_params & p, cudaStream_t stream) {
     pair_params q = p;
@@ -3186,6 +3238,19 @@ template <int B, bool H> bool launch_pair(const pair_params & p, cudaStream_t st
     hc_pair_up_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), pair_dyn_bytes<B>(), stream>>>(q);
     return cudaPeekAtLastError() == cudaSuccess;
 #else
+    int dev = -1;
+    if (cudaGetDevice(&dev) == cudaSuccess && !pair_coop_ok<B, H>(dev)) {
+        hc_pair_down_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), pair_dyn_bytes<B>(), stream>>>(q);
+        if (cudaPeekAtLastError() != cudaSuccess) {
+            return false;
+        }
+        hc_pair_common_kernel<B, H><<<dim3(1), dim3(n_thread_up), pair_dyn_bytes<B>(), stream>>>(q);
+        if (cudaPeekAtLastError() != cudaSuccess) {
+            return false;
+        }
+        hc_pair_up_kernel<B, H><<<dim3(n_block), dim3(n_thread_up), pair_dyn_bytes<B>(), stream>>>(q);
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
     void * args[] = {&q};
     return cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(hc_pair_kernel<B, H>), dim3(n_block),
                                        dim3(n_thread_up), args, pair_dyn_bytes<B>(), stream) == cudaSuccess;
@@ -3249,17 +3314,21 @@ template <bool H> bool launch_pair_rows(int32_t rows, const pair_params & p, cud
 
 // one instance co-resident at n_block blocks of n_thread_up on this device (the occupancy API with its dynamic
 // shared memory), and its resources within the launch's (no local memory)
-#ifdef FNFL_PASCAL
-// FNFL_PASCAL: each of the three launches (launch_pair) at its dynamic region within 48 KiB and at least one block an
-// SM; the grid need not be co-resident (no launch waits on a block of its own grid)
+// Non-cooperative 3-stage check: stage kernels do not opt in past 48 KiB dynamic shared memory, so each stage must
+// fit 48 KiB with >= 1 active block per SM/WGP (and no local spills on CUDA); the grid need not be co-resident.
 template <typename K> bool pair_stage_fits(K * kern, int32_t dyn) {
+    constexpr size_t smem_lim = 48 * 1024;
     int32_t per_sm = 0;
     cudaFuncAttributes fa = {};
     return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kern, n_thread_up, dyn) == cudaSuccess &&
            cudaFuncGetAttributes(&fa, kern) == cudaSuccess && per_sm >= 1 &&
-           fa.sharedSizeBytes + static_cast<size_t>(dyn) <= 48 * 1024 && fa.maxThreadsPerBlock >= n_thread_up;
+#ifndef FNFL_HIP
+           fa.localSizeBytes == 0 &&
+#endif
+           fa.sharedSizeBytes + static_cast<size_t>(dyn) <= smem_lim && fa.maxThreadsPerBlock >= n_thread_up;
 }
 
+#ifdef FNFL_PASCAL
 template <int B, bool H> bool pair_fits(int32_t sms) {
     (void) sms;
     return pair_stage_fits(hc_pair_down_kernel<B, H>, pair_dyn_bytes<B>()) &&
@@ -3270,10 +3339,17 @@ template <int B, bool H> bool pair_fits(int32_t sms) {
 template <int B, bool H> bool pair_fits(int32_t sms) {
     int32_t per_sm = 0;
     cudaFuncAttributes fa = {};
-    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, hc_pair_kernel<B, H>, n_thread_up,
-                                                         pair_dyn_bytes<B>()) == cudaSuccess &&
-           cudaFuncGetAttributes(&fa, hc_pair_kernel<B, H>) == cudaSuccess && per_sm >= 1 &&
-           int64_t(per_sm) * sms >= n_block && fa.localSizeBytes == 0 && fa.maxThreadsPerBlock >= n_thread_up;
+    const bool coop_fits =
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, hc_pair_kernel<B, H>, n_thread_up,
+                                                      pair_dyn_bytes<B>()) == cudaSuccess &&
+        cudaFuncGetAttributes(&fa, hc_pair_kernel<B, H>) == cudaSuccess && per_sm >= 1 &&
+        int64_t(per_sm) * sms >= n_block && fa.localSizeBytes == 0 && fa.maxThreadsPerBlock >= n_thread_up;
+    if (coop_fits) {
+        return true;
+    }
+    return pair_stage_fits(hc_pair_down_kernel<B, H>, pair_dyn_bytes<B>()) &&
+           pair_stage_fits(hc_pair_common_kernel<B, H>, pair_dyn_bytes<B>()) &&
+           pair_stage_fits(hc_pair_up_kernel<B, H>, pair_dyn_bytes<B>());
 }
 #endif
 
@@ -3950,7 +4026,6 @@ bool launch_sub_joint_ur(int32_t mode, const sub_args * a, cudaStream_t stream) 
         }
     }
     int32_t m = mode;
-    void * args[] = {&q, &m};
     const void *                 kern   = Q ? reinterpret_cast<const void *>(hc_sub_joint_q8_kernel<U, LR>) :
                                               reinterpret_cast<const void *>(hc_sub_joint_kernel<U, LR, H>);
     static std::atomic<uint32_t> attr_done{0u};
@@ -3995,18 +4070,59 @@ bool launch_sub_joint_ur(int32_t mode, const sub_args * a, cudaStream_t stream) 
     if ((direct_ok.load(std::memory_order_acquire) & bit) != 0u) {
         return launch_direct(m, wide_dyn_bytes<U, LR>());
     }
-    if (!host) {
+    if ((m & 1) != 0 && !launch_direct(1, sizeof(wide_down<U>))) {
+        return false;
+    }
+    if ((m & 2) != 0) {
+        if (host) {
+            if (!launch_direct(2 | mode_land_only, 0) || !launch_direct(2 | mode_up_only, sizeof(wide_up<U, LR>))) {
+                return false;
+            }
+        } else if (!launch_direct(2, sizeof(wide_up<U, LR>))) {
+            return false;
+        }
+    }
+    return true;
+#else
+    static std::atomic<uint32_t> coop_known{0u};
+    static std::atomic<uint32_t> coop_ok{0u};
+    if ((coop_known.load(std::memory_order_acquire) & bit) == 0u) {
+        int n_cu = 0, bps = 0;
+        if (cudaDeviceGetAttribute(&n_cu, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, kern, n_thread_up, wide_dyn_bytes<U, LR>()) ==
+                cudaSuccess &&
+            int64_t(bps) * n_cu >= n_block) {
+            coop_ok.fetch_or(bit, std::memory_order_relaxed);
+        }
+        coop_known.fetch_or(bit, std::memory_order_release);
+    }
+    if ((coop_ok.load(std::memory_order_acquire) & bit) == 0u) {
+        const auto launch_direct = [&](int32_t sub_mode, size_t smem) -> bool {
+            if constexpr (Q) {
+                hc_sub_joint_q8_kernel<U, LR><<<dim3(n_block), dim3(n_thread_up), smem, stream>>>(q, sub_mode);
+            } else {
+                hc_sub_joint_kernel<U, LR, H><<<dim3(n_block), dim3(n_thread_up), smem, stream>>>(q, sub_mode);
+            }
+            return cudaPeekAtLastError() == cudaSuccess;
+        };
         if ((m & 1) != 0 && !launch_direct(1, sizeof(wide_down<U>))) {
             return false;
         }
-        if ((m & 2) != 0 && !launch_direct(2, sizeof(wide_up<U, LR>))) {
-            return false;
+        if ((m & 2) != 0) {
+            if (host) {
+                if (!launch_direct(2 | mode_land_only, 0) || !launch_direct(2 | mode_up_only, sizeof(wide_up<U, LR>))) {
+                    return false;
+                }
+            } else if (!launch_direct(2, sizeof(wide_up<U, LR>))) {
+                return false;
+            }
         }
         return true;
     }
-#endif
+    void * args[] = {&q, &m};
     return cudaLaunchCooperativeKernel(kern, dim3(n_block), dim3(n_thread_up), args, wide_dyn_bytes<U, LR>(), stream) ==
            cudaSuccess;
+#endif
 #endif
 }
 
@@ -4073,20 +4189,11 @@ bool sub_joint_q8(int32_t          lanes,
 }
 
 bool pair_prepare() {
-#ifdef FNFL_PASCAL
-    int32_t dev = -1, sms = 0; // FNFL_PASCAL: launch_pair's three launches are not cooperative
+    int32_t dev = -1, sms = 0; // GPUs with resident < n_block automatically use the non-cooperative 3-stage fallback
     if (cudaGetDevice(&dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
         return false;
     }
-#else
-    int32_t dev = -1, coop = 0, sms = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || coop == 0) {
-        return false;
-    }
-#endif
     return pair_fits<1, false>(sms) && pair_fits<2, false>(sms) && pair_fits<3, false>(sms) &&
            pair_fits<4, false>(sms) && pair_fits<5, false>(sms) && pair_fits<1, true>(sms) && pair_fits<2, true>(sms) &&
            pair_fits<3, true>(sms) && pair_fits<4, true>(sms) && pair_fits<5, true>(sms);

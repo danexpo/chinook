@@ -23,6 +23,7 @@ using cublasGemmAlgo_t      = hipblasGemmAlgo_t;
 #define cublasDestroy                 hipblasDestroy
 #define cublasSetStream               hipblasSetStream
 #define cublasGemmEx                  hipblasGemmEx
+#define cublasGemmStridedBatchedEx    hipblasGemmStridedBatchedEx
 
 inline hipblasStatus_t cublasSetMathMode(hipblasHandle_t, int) {
     return HIPBLAS_STATUS_SUCCESS;

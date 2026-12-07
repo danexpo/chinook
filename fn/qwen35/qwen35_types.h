@@ -269,6 +269,17 @@ constexpr int32_t k_max_b = 5;
 constexpr int32_t k_max_verify = 8;
 static_assert(k_max_verify >= k_max_b, "k_max_verify must cover the MTP verify batch");
 constexpr int32_t k_prefill_chunk = 512; // prefill chunk size (rows)
+// Chunked WY GDN prefill workspace geometry (BT = 32, head_dim = 128):
+// per (chunk, v_head): W[32,128] + U[32,128] + P[32,32] + eg[32] + wd[32] = 9280 floats
+constexpr int32_t k_gdn_wy_bt          = 32;
+constexpr int32_t k_gdn_wy_item_floats = k_gdn_wy_bt * 128 + k_gdn_wy_bt * 128 + k_gdn_wy_bt * k_gdn_wy_bt + 2 * k_gdn_wy_bt;
+
+inline size_t gdn_prefill_ws_floats(int32_t max_rows, int32_t conv_ch, int32_t n_v_head) {
+    const size_t conv_floats = static_cast<size_t>(max_rows) * static_cast<size_t>(conv_ch);
+    const size_t n_chunks    = static_cast<size_t>((max_rows + k_gdn_wy_bt - 1) / k_gdn_wy_bt);
+    const size_t wy_floats   = n_chunks * static_cast<size_t>(n_v_head) * static_cast<size_t>(k_gdn_wy_item_floats);
+    return conv_floats + wy_floats;
+}
 // Rows of the pinned host-embedding staging buffer: a prefill chunk plus the one-row-shifted MTP KV-fill tokens
 constexpr int32_t k_host_embd_rows = k_prefill_chunk + 1;
 static_assert(k_host_embd_rows >= k_max_verify, "host embedding stage must cover a verify batch");
@@ -294,6 +305,7 @@ struct p2p_card {
     uint32_t * flag_rem    = nullptr; // peer card's [ready_seq, done_seq] flags
     uint32_t * seq_dev     = nullptr; // device-side counter incremented by each exchange (HIP-graph safe!)
     int32_t    slot_stride = 0;       // floats per ping-pong slot (k_prefill_chunk * D)
+    bool       host_mem    = false;   // send_buf / flag_loc live in mapped pinned host memory (no P2P)
 };
 
 // Per-card GPU weights + scratch + KV/GDN state
@@ -370,6 +382,7 @@ struct card_ctx {
     uint16_t * w_f16      = nullptr; // reusable FP16 dequant buffer for prefill GEMM [max_m * max_k]
     uint16_t * a_f16      = nullptr; // reusable FP16 activation buffer for prefill GEMM [k_prefill_chunk * max_k]
     float *    attn_part  = nullptr; // Split-KV FlashDecoding partial outputs [k_max_verify * n_head_card * 32 * (head_dim + 2)]
+    float *    gdn_prefill_ws = nullptr; // Preallocated GDN prefill workspace (conv_out + chunked WY items)
 
     // Device-side decode step metadata (so decode/verify graphs can be replayed with ZERO graph recaptures!)
     int32_t * d_tokens    = nullptr; // [k_max_verify] input token IDs

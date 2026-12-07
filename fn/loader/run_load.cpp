@@ -43,6 +43,7 @@ void file_state_params(const model::model & m, model::state_params & sp) {
     sp.head_q6_k        = t_out >= 0 && std::strcmp(m.tp(t_out).format, "Q6_K") == 0;
     sp.ple_kv           = model::ple_kv_of(m);                                         // TTTS3
     sp.ple_conv32       = model::ple_conv32_of(m);
+    sp.host_staged      = !m.single && fn::xchg::peer_is_host_staged(m.device[0], m.device[1]);
 }
 
 bool fill_ex1_grids(const model::model & m, std::string & err) {
@@ -171,6 +172,7 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
     }
     model::state_params sp = sp_in;
     sp.n_slots = n_slots; // BG3: the checkpoint class holds a book a slot
+    sp.expert_cache = m.expert_cache; // HR1: FNFL_SINGLE_CHUNK applies to single-card resident only
     m.n_slots = n_slots;
     m.kv_q8 = sp.kv_q8;
     m.n_cells = sp.n_cells;
