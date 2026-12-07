@@ -527,10 +527,11 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         adaptive_cascade unused_c;
         const bool df2_only = df2_ != nullptr && !c_.hybrid;
         const bool arm_adapt = c_.adaptive_d && !(df2_only && c_.dflash2_tau != 0.0f);
+        const int64_t row_frac_pm = (!df2_only && c_.experts) ? adaptive_depth::k_cached_row_frac_pm : 0;
         fnfl_arm_adaptive(s_[size_t(i)].adapt_d, unused_c, arm_adapt, c_.adaptive_window,
                           c_.adaptive_cooldown, c_.adaptive_margin, false,
                           df2_only ? adaptive_depth::k_delta_ms_dflash2 : adaptive_depth::k_delta_ms_qwen4,
-                          df2_only ? max_spec_d : model::draft_max_steps);
+                          df2_only ? max_spec_d : model::draft_max_steps, row_frac_pm);
     }
     target * const t0 = s_[0].t.get();
     if (df2_ != nullptr && !t0->init_dflash2_mask(err)) {
@@ -1273,13 +1274,15 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
     slot_rt & x = s_[size_t(slot)];
     const bool df2_only = df2_ != nullptr && !c_.hybrid;
     const bool arm_adapt = c_.adaptive_d && !(df2_only && c_.dflash2_tau != 0.0f);
+    const int64_t row_frac_pm = (!df2_only && c_.experts) ? adaptive_depth::k_cached_row_frac_pm : 0;
     if (x.adapt_d.on != arm_adapt || x.adapt_d.window != c_.adaptive_window ||
-        x.adapt_d.cooldown != c_.adaptive_cooldown || x.adapt_d.margin != c_.adaptive_margin) {
+        x.adapt_d.cooldown != c_.adaptive_cooldown || x.adapt_d.margin != c_.adaptive_margin ||
+        x.adapt_d.row_frac_pm != row_frac_pm) {
         adaptive_cascade unused_c;
         fnfl_arm_adaptive(x.adapt_d, unused_c, arm_adapt, c_.adaptive_window,
                           c_.adaptive_cooldown, c_.adaptive_margin, false,
                           df2_only ? adaptive_depth::k_delta_ms_dflash2 : adaptive_depth::k_delta_ms_qwen4,
-                          df2_only ? max_spec_d_eff : model::draft_max_steps);
+                          df2_only ? max_spec_d_eff : model::draft_max_steps, row_frac_pm);
     }
     int32_t prefer_drafter = 0;
     int32_t spec_d = x.adapt_d.depth_or(c_.spec_d);

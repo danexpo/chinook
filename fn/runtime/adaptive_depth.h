@@ -46,7 +46,12 @@ struct adaptive_depth {
     // d=1: 9.39 ms, d=2: 10.27 ms (+0.89), d=3: 11.03 ms (+0.76), d=4: 12.21 ms (+1.18),
     // d=5: 13.40 ms (+1.19), d=6: 14.62 ms (+1.22), d=7: 15.67 ms (+1.05).
     static constexpr int64_t k_delta_ms_dflash2[8] = {0, 0, 890, 760, 1180, 1190, 1220, 1050};
+    // Expert-cache proportional row cost (per-mille of step wall that scales with verify batch size B = j + 1):
+    // when expert cache misses dominate step wall time, each extra verify row adds ~(row_frac_pm / (1000 * (j + 1)))
+    // of step wall rather than a fixed resident HBM latency. 0 disables (resident GPUs stay bit-identical).
+    static constexpr int64_t k_cached_row_frac_pm = 650;
     int64_t delta_ms[8] = {0, 0, 1794, 1130, 2460, 2460, 2460, 2460};
+    int64_t row_frac_pm = 0;
     int32_t max_d = 4; // MTP <= 4; DFlash2 <= 7
     static constexpr int64_t k_full_runway = 950; // per-mille: the chain ran the whole paid runway
 
@@ -85,8 +90,14 @@ struct adaptive_depth {
 
     // the wall cost of row j in per-mille tokens a step, priced from the slot's own measured economics
     int64_t row_cost(int32_t j) const {
-        const int64_t wall = ema_wall_ms > 999 ? ema_wall_ms : 1000;
-        return delta_ms[j] * (1000 + (ema_acc > 0 ? ema_acc : 0)) / wall;
+        const int64_t wall  = ema_wall_ms > 999 ? ema_wall_ms : 1000;
+        const int64_t total = 1000 + (ema_acc > 0 ? ema_acc : 0);
+        const int64_t fixed = delta_ms[j] * total / wall;
+        if (row_frac_pm <= 0 || j <= 1) {
+            return fixed;
+        }
+        const int64_t prop = row_frac_pm * total / (1000 * int64_t(j + 1));
+        return std::max(fixed, prop);
     }
 
     // observe one closed speculative step: the d rows it proposed, the a it accepted, its wall ms.
@@ -224,12 +235,14 @@ struct adaptive_cascade {
 inline void fnfl_arm_adaptive(adaptive_depth & d, adaptive_cascade & c, bool adaptive_d, int32_t window,
                               int32_t cooldown, int32_t margin, bool cascade_adaptive,
                               const int64_t * row_delta_ms = nullptr,
-                              int32_t max_d_in = 4) {
-    d.on       = adaptive_d;
-    d.window   = window;
-    d.cooldown = cooldown;
-    d.margin   = margin;
-    d.max_d    = std::min(std::max(max_d_in, 1), adaptive_depth::k_max_d);
+                              int32_t max_d_in = 4,
+                              int64_t row_frac_pm_in = 0) {
+    d.on          = adaptive_d;
+    d.window      = window;
+    d.cooldown    = cooldown;
+    d.margin      = margin;
+    d.max_d       = std::min(std::max(max_d_in, 1), adaptive_depth::k_max_d);
+    d.row_frac_pm = row_frac_pm_in > 0 ? row_frac_pm_in : 0;
     if (row_delta_ms != nullptr) {
         for (int32_t j = 0; j <= adaptive_depth::k_max_d; ++j) {
             d.delta_ms[j] = row_delta_ms[j];
