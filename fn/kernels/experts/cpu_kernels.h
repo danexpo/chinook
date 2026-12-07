@@ -90,6 +90,13 @@ void kq_down_rows(fmt f, const uint8_t * w, size_t row_bytes, int n, const void 
 // down of packed Q5_K (block_q5_k_packed rows, when native GGUF rows are absent) against block_q8_k activations
 void kq_down_packed_q5k_rows(const uint8_t * w, size_t row_bytes, int n, const void * const * act, int nt,
                              float * const * out, int r0, int r1);
+// direct packed-layout readers (zero per-miss unpack for load-converted Q5_K down, Q8_0 down, and Q8_0 gate/up)
+void kq_down_direct_q5k_rows(const uint8_t * w0, const uint8_t * w1, int32_t d_model, int32_t n_ch, int32_t n0,
+                             int32_t n, const void * const * act, int nt, float * const * out);
+void kq_down_direct_q8_0_rows(const uint8_t * w0, const uint8_t * w1, int32_t d_model, int32_t n_ch, int32_t n0,
+                              int32_t n, const void * const * act, int nt, float * const * out);
+void kq_gu_direct_q8_0_tile(const uint8_t * tile, int32_t d_model, const void * const * act, int nt,
+                            float * const * ff);
 // down of Q2_0 (ME6 rider: Strata's bit-plane rows, 69713b61): nblocks 64-value blocks a row, nblocks / 2 ==
 // a[t]->bp_pairs; a row's output is the same bits at any nt and any [r0, r1)
 void q2_down_rows(const uint8_t * w, size_t row_bytes, int nblocks, const act_q * const * a, int nt,
