@@ -4212,6 +4212,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--fnfl-single-resident"}, "on|off|auto",
+        "FNFL (SR1, with --fnfl-single-card): every routed expert resident on the device (no expert cache, no "
+        "pinned host copy of the experts) when the model fits one card; off: the expert cache; auto (default): "
+        "resident when the plan's estimate fits the card",
+        [](common_params & params, const std::string & value) {
+            if (value != "on" && value != "off" && value != "auto") {
+                throw std::invalid_argument("--fnfl-single-resident is on, off or auto");
+            }
+            params.fnfl.single_resident = value == "on" ? 1 : value == "off" ? 0 : -1;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--fnfl-expert-pool-mib"}, "N",
         "FNFL (ME1): the expert cache's GPU pool in MiB (default: the free memory after load less 768 MiB)",
         [](common_params & params, int value) { params.fnfl.expert_pool_mib = value; }
@@ -4456,7 +4468,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 { "--fnfl-writer-pause-ms" }, "P",
                 "FNFL: beside generating slots, each box runs read units only before the latest start that keeps every "
                 "writer group's next completed step within P ms of its last one; a best-effort target, not a bound (a "
-                "minimum unit or a small read run whole can pass it); an integer from 10 to 1000 (default: 100; live "
+                "minimum unit or a small read run whole can pass it); an integer from 10 to 1000 (default: 100, one card's "
+                "single resident 20; live "
                 "through POST /props tu.writer_pause_ms)",
                 [](common_params & params, const std::string & value) {
                     // digits only (no sign, space or fraction), at most four

@@ -164,8 +164,9 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
         err = "reserve: " + std::to_string(n_slots) + " slots (1 .. " + std::to_string(max_slots) + ")";
         return false;
     }
-    if (sp_in.kv_q8 && (m.single || m.kv_host)) {
-        err = "reserve: the 8-bit KV (KV8) is resident TP on two devices only";
+    // KV8-1: one device with the experts resident (SR1) is resident TP too; the expert cache and the host KV keep BF16
+    if (sp_in.kv_q8 && (m.kv_host || m.expert_cache)) {
+        err = "reserve: the 8-bit KV (KV8) is resident TP only (two devices, or one with the experts resident)";
         return false;
     }
     model::state_params sp = sp_in;
@@ -180,11 +181,12 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
     const std::vector<model::buffer_class> plans = model::state_classes(sp);
     // MU1: resident TP shares the KV pool among 2..4 slots. MXMU1: one card with the expert cache and the host-backed
     // tier serves two, each slot's classes its own (its history in host memory, its window on the device), no pool
-    const bool pooled = n_slots > 1 && !m.single && !m.kv_host && !m.expert_cache;
+    // MS1: one device with the experts resident (SR1) shares the pool too, both logical cards' pages on the device
+    const bool pooled = n_slots > 1 && !m.kv_host && !m.expert_cache;
     const bool one_card = n_slots > 1 && m.single && m.kv_host && m.expert_cache;
     if (n_slots > 1 && !pooled && !(one_card && n_slots == 2)) {
         err = "reserve: " + std::to_string(n_slots) +
-              " slots: more than one slot needs resident TP on two devices (MU1), or two slots on one card with the "
+              " slots: more than one slot needs resident TP (MU1 on two devices, MS1 on one), or two slots on one card with the "
               "host-backed KV (MXMU1)";
         return false;
     }
@@ -279,7 +281,9 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
             m.slot_state[size_t(s - 1)].push_back(std::move(rs));
         }
     }
-    for (const model::buffer_class & plan : pooled ? model::lane_classes() : std::vector<model::buffer_class>()) {
+    // MS1: no other-reader lane on one device (its prompts read one at a time in lane 0)
+    const bool lane = pooled && !m.single;
+    for (const model::buffer_class & plan : lane ? model::lane_classes() : std::vector<model::buffer_class>()) {
         std::unique_ptr<model::reserved_class> rc;
         if (!reserve_class(m, plan, host_bytes, rc, err)) {
             return false;
@@ -289,9 +293,9 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
     if (vision != nullptr) {
         // VIS1 Stage B: on the split's front the work class views the other-reader arena (the split reads in lane 0
         // only), one lane; elsewhere its own reservation, two lanes with the other-reader lane
-        const bool           borrow = pooled && !sp.win.whole() && !vision->planes_only;  // the back keeps its lane
+        const bool           borrow = lane && !sp.win.whole() && !vision->planes_only;  // the back keeps its lane
         model::vision_params vp     = *vision;
-        vp.lanes                    = pooled && !borrow ? 2 : 1;
+        vp.lanes                    = lane && !borrow ? 2 : 1;
         if (!reserve_vision(m, vp, borrow, host_bytes, err)) {
             return false;
         }

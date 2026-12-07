@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -265,7 +266,8 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
             }
             // the staging part is pf_chunk_rows x 2,560 F32, 256-byte aligned (state.cpp)
             dev_[s][c] = reinterpret_cast<float *>(st->part_ptr(s, c));
-            if (dev_[s][c] == nullptr || st->plan.parts[s].bytes[c] < int64_t(pf_chunk_rows) * E * 4) {
+            if (dev_[s][c] == nullptr ||
+                st->plan.parts[s].bytes[c] < int64_t(model::one_card_prompt_rows(m.single)) * E * 4) {  // HR1
                 return fail(err, "prefill: staging slot " + std::to_string(s) + " is not reserved");
             }
         }
@@ -309,6 +311,13 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
     const model::expert_service * x = t.card(0).c.ex_service;
     if (x != nullptr && x->helper_cpus() != nullptr) {
         helper_cpus_ = *x->helper_cpus();
+    }
+    // HR1 (PR E): one device's chunk (FNFL_SINGLE_CHUNK), the arena carved for it
+    const int32_t rows = model::one_card_prompt_rows(m.single);
+    if (rows != pf_chunk_rows) {
+        chunk_rows_ = rows;
+        fprintf(stderr, "FNFL HR1: one-card prompt chunk %d rows (FNFL_SINGLE_CHUNK)\n", rows);
+        return pp_->init(m, pc, dc, err, "prefill arena (PB1)", rows, rows / 2);
     }
     return pp_->init(m, pc, dc, err);
 }
@@ -1169,6 +1178,15 @@ bool prefiller::resident(target & t) const {
     return m_->pool != nullptr && !m_->single && !m_->kv_host && t.card(0).c.ex_service == nullptr;
 }
 
+bool prefiller::units_ok(target & t) const {
+    static const bool off = [] {
+        const char * v = std::getenv("FNFL_SINGLE_SCHED");
+        return v != nullptr && std::string(v) == "0";
+    }();
+    return resident(t) || (!off && m_->pool != nullptr && m_->single && !m_->kv_host &&
+                           t.card(0).c.ex_service == nullptr);
+}
+
 int32_t prefiller::staged(int64_t id, int64_t chunk) const {
     for (int32_t k = 0; k < 2; ++k) {
         if (dev_tag_job_[k] == id && dev_tag_chunk_[k] == chunk) {
@@ -1447,9 +1465,10 @@ bool prefiller::job_start(target &      t,
     // (the back). Writers mode without a budget keeps FMU1's 1-layer groups: the split's back runs a reader that has no
     // writers (the server's shared mode, the leader's interleaved chunk) that way, as before MUP2
     const int32_t n_win     = m_->win.hi - m_->win.lo + 1;
-    j.units                 = res && mode == pf_mode::writers && budgeted;
-    j.layers    = !res || mode == pf_mode::shared ? std::min(layers, n_win) : mode == pf_mode::lone ? n_win : 1;
-    j.end_group = res && mode == pf_mode::writers;
+    const bool uo           = units_ok(t);  // JF2 (PR E): one device's single resident too
+    j.units                 = uo && mode == pf_mode::writers && budgeted;
+    j.layers    = !uo || mode == pf_mode::shared ? std::min(layers, n_win) : mode == pf_mode::lone ? n_win : 1;
+    j.end_group = uo && mode == pf_mode::writers;
     // (TEST: test_piece_rows sets the pieces in every mode, so a lone or shared read runs them too)
     if ((j.units || piece_rows_test_ != 0) && m_->win.lo == 0) {
         bool          below = false;

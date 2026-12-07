@@ -53,6 +53,10 @@ constexpr int32_t prompt_half_rows = 4096;
 // most 8 a chunk
 constexpr int32_t prompt_max_pieces = 128;
 constexpr int32_t prompt_piece_grid = 64;  // every cut sits on the 64-row grid from the chunk's start (a GDN block)
+// HR1 (PR E, headroom lever, off by default): the bulk prompt chunk on one device's single resident. FNFL_SINGLE_CHUNK=4096
+// sizes the PB1 arena and PF1's device staging for 4,096-row chunks (2,048-row halves) instead of prompt_chunk_rows;
+// anything else, or two cards, keeps prompt_chunk_rows. Read once
+int32_t one_card_prompt_rows(bool single);
 
 // the arena's bytes a card (n_cells sizes nothing here: the QSA slab is the full 262,144-cell scratch, 32 MiB); ME3:
 // for a layout of chunks of at most chunk_rows rows in halves of at most half_rows (prompt_path::layout); MX6: single

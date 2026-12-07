@@ -454,7 +454,8 @@ struct common_params_fnfl {
     int32_t              small_read_rows = 512;   // MUP1: beside writers a read of at most N rows runs in one step
     // APF1 (--fnfl-writer-pause-ms P, 10 .. 1,000; live through POST /props tu.writer_pause_ms): beside writers each
     // box runs read units only before the latest start that keeps every writer group's next step within P ms
-    int32_t              writer_pause_ms = 100;
+    // WP1 (PR E): 0 = auto (100 ms; on one card's single resident, the one-card default, tools/server)
+    int32_t              writer_pause_ms = 0;
     std::string          draft_attention;        // SP2's switch: dense or sparse; empty: dense
     std::string          hmix_route;             // --fnfl-hmix-route peer|host; empty: peer
     bool                 hc_packed      = false; // --fnfl-hc-packed on|off
@@ -468,6 +469,7 @@ struct common_params_fnfl {
     std::vector<int32_t> test_eog;               // TEST: more end-of-generation IDs
     int32_t              test_fail_step = 0;     // TEST: step K of the next request fails once (0: off)
     int32_t              single_card     = -1;   // ME1: one device with the expert cache (-1: off)
+    int32_t              single_resident = -1;   // SR1: with single_card, every expert on the device (-1 auto, 0, 1)
     int32_t              expert_pool_mib = -1;   // ME1: the expert cache's GPU pool (-1: free less the reserve)
     int32_t              expert_cpu      = -1;   // ME1: the CPU expert workers (-1: physical cores less one)
     bool                 cached_tp       = false; // ME1: the two cards with the routed experts from the cache

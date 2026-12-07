@@ -21,6 +21,8 @@
 // overlap is 0.
 
 #define ggml_init                          fng_ggml_init
+#define ggml_quantize_chunk                fng_ggml_quantize_chunk   // HR3 (PR E): fng_q8_0_to_q5_k
+#define ggml_fp16_to_fp32                  fng_ggml_fp16_to_fp32     // HR3
 #define ggml_free                          fng_ggml_free
 #define ggml_used_mem                      fng_ggml_used_mem
 #define ggml_tensor_overhead               fng_ggml_tensor_overhead

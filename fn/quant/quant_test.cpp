@@ -118,6 +118,10 @@ int fnfl_decode_check(const char * dir) {
             printf("decode-check %-8s not in the deployed dump (ME1's Q4 candidate format)\n", fn::quant::info(f).name);
             continue;
         }
+        if (f == wfmt::q5_0 && !ft.loaded) { // ggml-org Qwen4 Q4_K_M's host PLE table, not in the deployed model's dump
+            printf("decode-check %-8s not in the deployed dump (ggml-org Q4_K_M PLE table format)\n", fn::quant::info(f).name);
+            continue;
+        }
         const size_t need_tensors = f == wfmt::f16 ? 1 : 2;
         const bool all_read = ft.blocks_at == ft.blocks_raw.size() && ft.f32_at == ft.f32_raw.size();
         const bool ok =
@@ -175,6 +179,7 @@ int fnfl_synth_check() {
                 break;
             case wfmt::q2_0:
             case wfmt::q8_0:
+            case wfmt::q5_0:
             case wfmt::iq4_nl:
             case wfmt::iq4_xs:
                 scale_at = {0};
@@ -232,6 +237,21 @@ int fnfl_synth_check() {
                in.block_values > 1 ? (coverage ? "full" : "PARTIAL") : "-",
                in.block_values > 1 ? "-" : (moments ? "ok" : "BAD"), ok ? "" : "  FAIL");
         pass = pass && ok;
+    }
+    {
+        // the loader's Q4_K -> Q5_K widening (widen_q4_k_q5_k): every widened block decodes bitwise to its Q4_K block
+        std::vector<uint8_t> q4(size_t(n) * 144), q5(size_t(n) * 176);
+        bool exact = fn::quant::synth_blocks(wfmt::q4_k, fn::quant::synth_seed(0x5135), n, q4.data());
+        fn::quant::widen_q4_k_q5_k(q4.data(), n, q5.data());
+        float v4[256], v5[256];
+        for (int64_t k = 0; exact && k < n; ++k) {
+            fn::quant::decode_block(wfmt::q4_k, q4.data() + size_t(k) * 144, v4);
+            fn::quant::decode_block(wfmt::q5_k, q5.data() + size_t(k) * 176, v5);
+            exact = std::memcmp(v4, v5, sizeof(v4)) == 0;
+        }
+        printf("synth-check q4_k->q5_k %lld blocks: widened decode bitwise %s%s\n", static_cast<long long>(n),
+               exact ? "yes" : "NO", exact ? "" : "  FAIL");
+        pass = pass && exact;
     }
     printf("synth-check: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;

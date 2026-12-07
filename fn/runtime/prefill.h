@@ -477,6 +477,9 @@ class prefiller {
     bool prefetch_rows(target & t, const pf_job * now, const pf_job * next, std::string & err);
     // FMU1: resident TP (the KV pool, two cards, no expert service): the paths FMU1 changes; else MU1's and MXMU1's
     bool resident(target & t) const;
+    // JF2 (PR E): writers-mode units and end groups (FMU1, MUP2): resident TP, or one device's single resident with
+    // the KV pool (its prompt path runs both cards' pieces on the one stream); FNFL_SINGLE_SCHED=0 off
+    bool units_ok(target & t) const;
     bool job_finish_chunk(target & t, pf_job & j, bool & done, std::string & err);
     // MUP2: the units of a writers-mode chunk, the unit's place, and the pieces' size from the budget (0: the halves)
     int32_t units_of(const pf_job & j) const;

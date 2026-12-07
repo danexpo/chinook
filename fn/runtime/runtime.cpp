@@ -435,15 +435,18 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     const int32_t n = m_->n_slots;
     // MU1: 2..4 slots on resident TP; MXMU1: two on one card with the expert cache and the host-backed KV
     const bool one_card = m_->single && m_->kv_host && c_.experts != nullptr;
+    // MS1: 2..4 slots on one device with the experts resident and the shared KV pool
+    const bool one_dev_pool = m_->single && !m_->kv_host && c_.experts == nullptr && m_->pool != nullptr;
     // TTTS1: a split stage serves up to 8 slots (resident TP on its window); one box up to 4
     const int32_t max_n    = c_.stage != 0 ? max_split_slots : 4;
     if (c_.stage != 0 && (int32_t(c_.stage_buf.size()) < n || c_.experts != nullptr || m_->single || m_->kv_host)) {
         return fail(err, "engine: a split stage needs every slot's boundary buffers, resident TP, no expert cache");
     }
-    if (n < 1 || n > max_n || (n > 1 && !one_card && (c_.experts != nullptr || m_->single || m_->kv_host)) ||
+    if (n < 1 || n > max_n ||
+        (n > 1 && !one_card && !one_dev_pool && (c_.experts != nullptr || m_->single || m_->kv_host)) ||
         (one_card && n > 2)) {
         return fail(err, "engine: " + std::to_string(n) +
-                             " slots (1 .. 4 on resident TP, MU1; 1 .. 2 on one card with the host-backed KV, MXMU1)");
+                             " slots (1 .. 4 on resident TP, MU1 and MS1; 1 .. 2 on one card with the host-backed KV, MXMU1)");
     }
     target_options o;
     o.model_path = c_.model_path;
@@ -571,7 +574,8 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     const model::reserved_class * vwork = m_->state_class("vision work (VIS1)");
     const model::reserved_class * arena = m_->state_class("other-reader arena (MU1)");
     const bool lent = vwork != nullptr && arena != nullptr && vwork->buf[0].data() == arena->buf[0].data();
-    if (n > 1 && m_->pool != nullptr && !lent && !pf_->init_lane(*t0, err)) {  // MXMU1: one card has no lane
+    // MXMU1 and MS1: one card has no lane
+    if (n > 1 && m_->pool != nullptr && !m_->single && !lent && !pf_->init_lane(*t0, err)) {
         return false;
     }
     if (!c_.mmproj.empty() || c_.test_image_rows || c_.image_planes) {
@@ -601,11 +605,25 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         x.valid = false;
         x.keep.clear();
     }
-    // FMU2: the joint round's frame on resident TP with two or more slots (eager: enqueued in phases, no graphs)
-    if (n > 1 && c_.joint && c_.experts == nullptr && !m_->single && !m_->kv_host) {
+    // FMU2: the joint round's frame on resident TP with two or more slots (eager: enqueued in phases, no graphs);
+    // JF1 (PR E): one device's single resident too (one stream, one graph a joint step holding both cards' lanes)
+    if (n > 1 && c_.joint && c_.experts == nullptr && !m_->kv_host) {
+        // JF4 (PR E): on one device every 2..4-slot membership keeps its graphs (11 at 4 slots; the cache churned at
+        // 2 pairs), and the A/B switches: FNFL_JOINT_CACHE N (1 .. 16), FNFL_JOINT_ROUTER_TC=0 and
+        // FNFL_JOINT_DENSE_F16=0 (every lane bitwise its lone round)
+        int32_t jcache = m_->single ? std::max(c_.joint_cache, 11) : c_.joint_cache;
+        bool    jrtc = c_.joint_router_tc, jdf16 = c_.joint_dense_f16;
+        if (const char * v = std::getenv("FNFL_JOINT_CACHE")) {
+            jcache = std::atoi(v);
+        }
+        if (const char * v = std::getenv("FNFL_JOINT_ROUTER_TC")) {
+            jrtc = std::string(v) != "0";
+        }
+        if (const char * v = std::getenv("FNFL_JOINT_DENSE_F16")) {
+            jdf16 = std::string(v) != "0";
+        }
         joint_ = std::make_unique<joint_frame>();
-        if (!joint_->init(*m_, st_, c_.joint_cache, c_.eager, c_.joint_x16, c_.joint_router_tc, c_.joint_dense_f16,
-                          err)) {
+        if (!joint_->init(*m_, st_, jcache, c_.eager, c_.joint_x16, jrtc, jdf16, err)) {
             return false;
         }
     }
@@ -661,7 +679,7 @@ std::string engine::settings() const {
                          "; joint decode on (FMU2: frame %.1f / %.1f MiB on cards 0 / 1, %d graph "
                          "pairs kept; X-A/X-F 16-bit %s; router on the tensor cores %s (FMS5); dense FP16 at U 3, "
                          "4 %s (FMS6); dense Q8_0 instances %s (TTTS6))",
-                         double(joint_->bytes(0)) / 1048576.0, double(joint_->bytes(1)) / 1048576.0, c_.joint_cache,
+                         double(joint_->bytes(0)) / 1048576.0, double(joint_->bytes(1)) / 1048576.0, joint_->cache_max(),
                          joint_->x16() ? "on" : "off", joint_->router_tc() ? "on" : "off",
                          joint_->dense_f16() ? "on" : "off", joint_->q8() ? "on" : "off");
             }
@@ -1872,7 +1890,7 @@ int32_t engine::pos_offset(int32_t slot) const {
 }
 
 bool engine::small_read(int32_t slot) const {
-    if (!slot_ok(slot) || !s_[size_t(slot)].job.live || c_.small_read_rows <= 0 || !resident_tp()) {
+    if (!slot_ok(slot) || !s_[size_t(slot)].job.live || c_.small_read_rows <= 0 || !resident_sched()) {
         return false;
     }
     const pf_job & j = s_[size_t(slot)].job;
@@ -2194,6 +2212,18 @@ int32_t engine::read_restart(int32_t slot, int32_t & n_processed) {
 
 bool engine::resident_tp() const {
     return n_slots() > 1 && pf_ != nullptr && m_->pool != nullptr && !m_->single && !m_->kv_host && ex_ == nullptr;
+}
+
+bool engine::resident_sched() const {
+    if (resident_tp()) {
+        return true;
+    }
+    static const bool off = [] {
+        const char * v = std::getenv("FNFL_SINGLE_SCHED");
+        return v != nullptr && std::string(v) == "0";
+    }();
+    return !off && n_slots() > 1 && pf_ != nullptr && m_->pool != nullptr && m_->single && !m_->kv_host &&
+           ex_ == nullptr;
 }
 
 bool engine::read_prefetch(int32_t now_slot, int32_t next_slot) {
