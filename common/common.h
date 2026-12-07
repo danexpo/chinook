@@ -468,6 +468,7 @@ struct common_params_fnfl {
     std::vector<int32_t> test_eog;               // TEST: more end-of-generation IDs
     int32_t              test_fail_step = 0;     // TEST: step K of the next request fails once (0: off)
     int32_t              single_card     = -1;   // ME1: one device with the expert cache (-1: off)
+    int32_t              single_resident = -1;   // SR1: with single_card, every expert on the device (-1 auto, 0, 1)
     int32_t              expert_pool_mib = -1;   // ME1: the expert cache's GPU pool (-1: free less the reserve)
     int32_t              expert_cpu      = -1;   // ME1: the CPU expert workers (-1: physical cores less one)
     bool                 cached_tp       = false; // ME1: the two cards with the routed experts from the cache

@@ -72,6 +72,19 @@ void decode_q5_1(const uint8_t * b, float * y) {
     }
 }
 
+// ggml-quants.c dequantize_row_q5_0: 32 values, (x - 16) d with x = nibble | 16 x bit j of qh (value j, low nibble;
+// value j + 16, high nibble with bit j + 16); d at 0, qh (u32) at 2, qs at 6. ggml-org Qwen4 Q4_K_M's host PLE table
+void decode_q5_0(const uint8_t * b, float * y) {
+    const float d = f16_to_f32(u16_at(b));
+    const uint32_t qh = u32_at(b + 2);
+    for (int32_t j = 0; j < 16; ++j) {
+        const int32_t x0 = static_cast<int32_t>((b[6 + j] & 0xfu) | (((qh >> j) << 4) & 0x10u)) - 16;
+        const int32_t x1 = static_cast<int32_t>((b[6 + j] >> 4) | ((qh >> (j + 12)) & 0x10u)) - 16;
+        y[j] = static_cast<float>(x0) * d;
+        y[j + 16] = static_cast<float>(x1) * d;
+    }
+}
+
 // ggml-quants.c lines 880-887 (get_scale_min_k4): the 6-bit scale and min j of 8, packed in 12 bytes
 void scale_min_k4(int32_t j, const uint8_t * q, uint32_t & sc, uint32_t & m) {
     if (j < 4) {
@@ -526,6 +539,9 @@ void decode_block(wfmt f, const uint8_t * block, float * out) {
         case wfmt::q5_1:
             decode_q5_1(block, out);
             return;
+        case wfmt::q5_0:
+            decode_q5_0(block, out);
+            return;
         case wfmt::bf16:
             *out = bf16_to_f32(u16_at(block));
             return;
@@ -556,6 +572,16 @@ bool decode_row(wfmt f, const void * src, float * dst, int64_t n) {
         decode_block(f, b + i * t.block_bytes, dst + i * t.block_values);
     }
     return true;
+}
+
+void widen_q4_k_q5_k(const uint8_t * src, int64_t nb, uint8_t * dst) {
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t * sb = src + b * 144;
+        uint8_t *       db = dst + b * 176;
+        std::memcpy(db, sb, 16);            // d, dmin, scales[12]
+        std::memset(db + 16, 0, 32);        // qh: no fifth bits
+        std::memcpy(db + 48, sb + 16, 128); // qs
+    }
 }
 
 } // namespace fn::quant

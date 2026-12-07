@@ -1177,6 +1177,7 @@ private:
         lp.config.test_eog       = params_base.fnfl.test_eog;
         lp.config.test_fail_step = params_base.fnfl.test_fail_step;
         lp.config.single_card     = params_base.fnfl.single_card;
+        lp.config.single_resident = params_base.fnfl.single_resident; // SR1
         lp.config.expert_pool_mib = params_base.fnfl.expert_pool_mib;
         lp.config.expert_cpu      = params_base.fnfl.expert_cpu;
         lp.config.cached_tp       = params_base.fnfl.cached_tp;

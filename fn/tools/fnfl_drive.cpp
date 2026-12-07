@@ -366,39 +366,45 @@ static int kv_format_test() {
         const char * name;
         int32_t single_card;
         bool cached_tp, kv_host;
+        int32_t single_resident; // KV8-1: 1 on (resident TP on one device), else the expert cache
     };
-    const cfg cfgs[] = {{"Config A", -1, false, false},
-                        {"--fnfl-single-card 0", 0, false, false},
-                        {"--fnfl-cached-tp", -1, true, false},
-                        {"--fnfl-single-card 0 --fnfl-kv-host", 0, false, true}};
+    const cfg cfgs[] = {{"Config A", -1, false, false, 0},
+                        {"--fnfl-single-card 0", 0, false, false, 0},
+                        {"--fnfl-cached-tp", -1, true, false, 0},
+                        {"--fnfl-single-card 0 --fnfl-kv-host", 0, false, true, 0},
+                        {"--fnfl-single-card 0 --fnfl-single-resident on", 0, false, false, 1}};
     struct want {
         bool ok, q8;
         const char * line; // the startup text, or a fragment of the refusal
     };
     // [value][configuration]
     const char * values[] = {"", "bf16", "q8", "q4"};
-    const want table[4][4] = {
+    const want table[4][5] = {
         {{true, true, "q8 (default)"},
-         {true, false, "bf16 (default: --fnfl-single-card has no q8)"},
+         {true, false, "bf16 (default: --fnfl-single-card (expert cache) has no q8)"},
          {true, false, "bf16 (default: --fnfl-cached-tp has no q8)"},
-         {true, false, "bf16 (default: --fnfl-single-card with --fnfl-kv-host has no q8)"}},
-        {{true, false, "bf16"}, {true, false, "bf16"}, {true, false, "bf16"}, {true, false, "bf16"}},
+         {true, false, "bf16 (default: --fnfl-single-card (expert cache) with --fnfl-kv-host has no q8)"},
+         {true, true, "q8 (default)"}},
+        {{true, false, "bf16"}, {true, false, "bf16"}, {true, false, "bf16"}, {true, false, "bf16"}, {true, false, "bf16"}},
         {{true, true, "q8"},
-         {false, false, "serves resident TP on two cards (Config A) only"},
-         {false, false, "serves resident TP on two cards (Config A) only"},
-         {false, false, "serves resident TP on two cards (Config A) only"}},
+         {false, false, "serves resident TP (two cards, or one with --fnfl-single-resident on)"},
+         {false, false, "serves resident TP (two cards, or one with --fnfl-single-resident on)"},
+         {false, false, "serves resident TP (two cards, or one with --fnfl-single-resident on)"},
+         {true, true, "q8"}},
         {{false, false, "is bf16 or q8, not 'q4'"},
+         {false, false, "is bf16 or q8, not 'q4'"},
          {false, false, "is bf16 or q8, not 'q4'"},
          {false, false, "is bf16 or q8, not 'q4'"},
          {false, false, "is bf16 or q8, not 'q4'"}}};
     int32_t bad = 0, n = 0;
     for (int32_t v = 0; v < 4; ++v) {
-        for (int32_t k = 0; k < 4; ++k) {
+        for (int32_t k = 0; k < 5; ++k) {
             fnfl_config c;
             c.kv_format = values[v];
             c.single_card = cfgs[k].single_card;
             c.cached_tp = cfgs[k].cached_tp;
             c.kv_host = cfgs[k].kv_host;
+            c.single_resident = cfgs[k].single_resident;
             fnfl_kv_choice out;
             std::string err;
             const bool ok = fnfl_kv_format(c, out, err);
@@ -407,7 +413,7 @@ static int kv_format_test() {
                                                 : err.find(w.line) != std::string::npos && !out.q8);
             ++n;
             bad += pass ? 0 : 1;
-            printf("kv-format-test: --fnfl-kv-format %-4s %-38s -> %s: %s\n", values[v][0] ? values[v] : "(none)",
+            printf("kv-format-test: --fnfl-kv-format %-4s %-48s -> %s: %s\n", values[v][0] ? values[v] : "(none)",
                    cfgs[k].name, ok ? out.line.c_str() : ("refused: " + err).c_str(), pass ? "PASS" : "FAIL");
         }
     }
@@ -461,18 +467,21 @@ static int settings_test() {
         const char * name;
         const char * val;
         bool cache, kv;
+        int32_t single_resident;
     };
     const refusal rs[] = {
-        {"a cache setting without the cache", "--fnfl-expert-short-read", "64", false, false},
-        {"a K/V setting without --fnfl-kv-host", "--fnfl-kv-window", "32768", true, false},
-        {"a value out of range", "--fnfl-expert-swap-decay", "1.5", true, true},
-        {"a chunk not a multiple of 256", "--fnfl-expert-prompt-chunk", "1000", true, true},
-        {"an unknown name", "--fnfl-expert-nothing", "1", true, true},
+        {"a cache setting without the cache", "--fnfl-expert-short-read", "64", false, false, 0},
+        {"a cache setting with --fnfl-single-resident on", "--fnfl-expert-short-read", "64", true, false, 1},
+        {"a K/V setting without --fnfl-kv-host", "--fnfl-kv-window", "32768", true, false, 0},
+        {"a value out of range", "--fnfl-expert-swap-decay", "1.5", true, true, 0},
+        {"a chunk not a multiple of 256", "--fnfl-expert-prompt-chunk", "1000", true, true, 0},
+        {"an unknown name", "--fnfl-expert-nothing", "1", true, true, 0},
     };
     int32_t n_ref = 0;
     for (const refusal & r : rs) {
         fnfl_config c;
         c.single_card = r.cache ? 0 : -1;
+        c.single_resident = r.single_resident;
         c.kv_host = r.kv;
         c.settings.emplace_back(r.name, r.val);
         fn::settings::values v;

@@ -126,6 +126,7 @@ bool fill_blocks(wfmt f, uint64_t seed, int64_t n_blocks, uint8_t * dst, double 
                 break;
             case wfmt::q2_0:
             case wfmt::q8_0:
+            case wfmt::q5_0:
             case wfmt::iq4_nl:
             case wfmt::iq4_xs:
                 put_u16(b, scale_f16(r, false, lo, hi));
