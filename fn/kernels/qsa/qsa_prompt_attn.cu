@@ -1031,9 +1031,10 @@ __global__ void __launch_bounds__(u_threads, 1) attend_union_kernel(const qsp_at
 }
 
 bool qsa_union_enabled() {
+    // Opt-in via FNFL_QSA_UNION=1 (default off: V100 HBM2 L2 already saturates attend_kernel at 13K-24K).
     static const bool enabled = []() {
         const char * v = std::getenv("FNFL_QSA_UNION");
-        return v == nullptr || std::strcmp(v, "0") != 0;
+        return v != nullptr && std::strcmp(v, "1") == 0;
     }();
     return enabled;
 }
