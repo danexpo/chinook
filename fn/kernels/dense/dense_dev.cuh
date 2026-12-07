@@ -2339,6 +2339,10 @@ bool launch_joint_k(const joint_desc & J, const stage_steps * M, cudaStream_t st
     if (smem > 48 * 1024) {
         return reject("joint: dynamic shared memory past Pascal's 48 KB (fewer lanes or rows)", -1);
     }
+#elif defined(FNFL_SMEM_64K)
+    if (smem > 64 * 1024) {
+        return reject("joint: dynamic shared memory past 64 KB (fewer lanes or rows)", -1);
+    }
 #endif
     if (smem > 96 * 1024) {
         return reject("joint: dynamic shared memory past 96 KB", -1);
@@ -2396,6 +2400,10 @@ template <int U, int LR> bool launch_router_tc(const joint_desc & J, cudaStream_
     // route rows; Flash-Next's 20 route rows, 51,200 B, are rejected)
     if (smem > 48 * 1024) {
         return reject("joint: the tensor-core router's shared memory past Pascal's 48 KB", -1);
+    }
+#elif defined(FNFL_SMEM_64K)
+    if (smem > 64 * 1024) {
+        return reject("joint: the tensor-core router's shared memory past 64 KB", -1);
     }
 #endif
     if (smem > 48 * 1024 && cudaFuncSetAttribute(router_tc_kernel<U, LR>, cudaFuncAttributeMaxDynamicSharedMemorySize,

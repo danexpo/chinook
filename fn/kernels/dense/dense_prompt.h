@@ -227,4 +227,8 @@ bool pq_tc_resources(bool bf16, fmt f, pd_layout lay, pd_resources & r);
 bool pd_tc_resources(pd_resources & r);
 bool pd_convert_resources(fmt f, pd_layout lay, pd_resources & r);
 
+// BLAS prefill fast path (HIP on RDNA2/3/4, cuBLAS on CUDA sm_75+): suspended automatically during graph capture/update
+void set_blas_graph_suspend(bool on);
+bool blas_prefill_enabled(int32_t dev);
+
 }  // namespace fn::dense

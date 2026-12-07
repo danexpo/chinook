@@ -456,8 +456,8 @@ struct select_kargs {
     int32_t max_cells, rows;
 };
 
-#ifdef FNFL_HIP
-constexpr int32_t top_bits = 14;          // 16K bins = 32 KB hist so sel_smem (50.5 KB) fits RDNA2 64 KB LDS
+#if defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
+constexpr int32_t top_bits = 14;          // 16K bins = 32 KB hist so sel_smem (50.5 KB) fits 64 KiB (RDNA2-4 / Turing)
 #elif defined(FNFL_PASCAL)
 constexpr int32_t top_bits = 13;          // 8K bins = 16 KB hist so sel_smem (34.3 KB) fits Pascal's 48 KB a block
 #else

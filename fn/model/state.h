@@ -113,8 +113,9 @@ struct state_params {
     bool            head_q6_k  = false;
     // TTTS3: the PLE key and value's format (UD-Q4_K_XL: Q8_0 as stored) and TTTS2's F32 taps: their prompt replicas'
     // bytes (prompt_replica_bytes)
-    fn::ple::kv_fmt ple_kv     = fn::ple::kv_fmt::bf16;
-    bool            ple_conv32 = false;
+    fn::ple::kv_fmt ple_kv      = fn::ple::kv_fmt::bf16;
+    bool            ple_conv32  = false;
+    bool            host_staged = false;  // TP=2 peer access unavailable: disallow P2P-direct replicas
 };
 
 // TG1: the parts of the "round and pass (TG1)" class whose layout fn/model/pass.cpp carves (256-byte aligned pieces)

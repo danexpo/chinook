@@ -390,7 +390,7 @@ std::vector<buffer_class> state_classes(const state_params & p) {
     out.push_back({ "HC and PLE replicas (PB1)",
                     "prompt.h prompt_replica_bytes: the peer's w_down, w_up and gamma of the 96 HC sublayers, its PLE "
                     "key, value, norms and taps, the draft's full enorm and hnorm",
-                    { both("replicas", prompt_replica_bytes(p.single, p.ple_kv, p.ple_conv32)) } });
+                    { both("replicas", prompt_replica_bytes(p.single, p.ple_kv, p.ple_conv32, p.host_staged)) } });
     return out;
 }
 

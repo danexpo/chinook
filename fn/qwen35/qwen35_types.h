@@ -305,6 +305,7 @@ struct p2p_card {
     uint32_t * flag_rem    = nullptr; // peer card's [ready_seq, done_seq] flags
     uint32_t * seq_dev     = nullptr; // device-side counter incremented by each exchange (HIP-graph safe!)
     int32_t    slot_stride = 0;       // floats per ping-pong slot (k_prefill_chunk * D)
+    bool       host_mem    = false;   // send_buf / flag_loc live in mapped pinned host memory (no P2P)
 };
 
 // Per-card GPU weights + scratch + KV/GDN state

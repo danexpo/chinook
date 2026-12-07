@@ -157,21 +157,21 @@ __device__ __forceinline__ int32_t iq3s_word(const uint32_t * gtab, uint2 qs8, u
     return static_cast<int32_t>((g ^ m) + (m & 0x01010101u));
 }
 
-// ---- Coherent P2P access (RDNA2 glc slc dlc: past the local caches; CUDA volatile) ----
+// ---- Coherent P2P access (RDNA2/3/4 bypasses local caches; CUDA volatile) ----
 
 __device__ __forceinline__ uint32_t p2p_load_u32(const uint32_t * p) {
-    uint32_t v;
 #ifdef FNFL_HIP
-    asm volatile("global_load_dword %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)" : "=v"(v) : "v"(p) : "memory");
+    return fnfl_hip_load_u32_coherent(p);
 #else
+    uint32_t v;
     asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-#endif
     return v;
+#endif
 }
 
 __device__ __forceinline__ void p2p_store_u32(uint32_t * p, uint32_t v) {
 #ifdef FNFL_HIP
-    asm volatile("global_store_dword %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)" ::"v"(p), "v"(v) : "memory");
+    fnfl_hip_store_u32_coherent(p, v);
 #else
     asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 #endif
@@ -180,7 +180,7 @@ __device__ __forceinline__ void p2p_store_u32(uint32_t * p, uint32_t v) {
 __device__ __forceinline__ float4 p2p_load_f4(const float4 * p) {
     uint4 v;
 #ifdef FNFL_HIP
-    asm volatile("global_load_dwordx4 %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)" : "=v"(v) : "v"(p) : "memory");
+    v = fnfl_hip_load_u128_coherent(p);
 #else
     asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
@@ -192,13 +192,7 @@ __device__ __forceinline__ float4 p2p_load_f4(const float4 * p) {
 
 __device__ __forceinline__ void p2p_store_f4(float4 * p, float4 val) {
 #ifdef FNFL_HIP
-    const uint64_t lo = static_cast<uint64_t>(__float_as_uint(val.x)) |
-                        (static_cast<uint64_t>(__float_as_uint(val.y)) << 32);
-    const uint64_t hi = static_cast<uint64_t>(__float_as_uint(val.z)) |
-                        (static_cast<uint64_t>(__float_as_uint(val.w)) << 32);
-    uint64_t * p64 = reinterpret_cast<uint64_t *>(p);
-    asm volatile("global_store_dwordx2 %0, %1, off glc slc dlc" ::"v"(p64), "v"(lo) : "memory");
-    asm volatile("global_store_dwordx2 %0, %1, off glc slc dlc" ::"v"(p64 + 1), "v"(hi) : "memory");
+    fnfl_hip_store_f4_coherent(p, val);
 #else
     asm volatile("st.volatile.global.v4.f32 [%0], {%1, %2, %3, %4};" ::"l"(p), "f"(val.x), "f"(val.y), "f"(val.z),
                  "f"(val.w)
@@ -211,7 +205,13 @@ __device__ __forceinline__ void p2p_store_f4(float4 * p, float4 val) {
 // outputs (a load's result must not land in a later load's address registers); CUDA: volatile loads in order (the
 // scoreboard waits at the first use). The bits are those of p2p_load_f4.
 #ifdef FNFL_HIP
+#if defined(__GFX12__)
+#define G4_P2P_LD(o, a) "global_load_b128 %" #o ", %" #a ", off scope:SCOPE_SYS th:TH_LOAD_BYPASS\n\t"
+#define G4_P2P_WAIT     "s_wait_loadcnt 0"
+#else
 #define G4_P2P_LD(o, a) "global_load_dwordx4 %" #o ", %" #a ", off glc slc dlc\n\t"
+#define G4_P2P_WAIT     "s_waitcnt vmcnt(0)"
+#endif
 #endif
 
 template <int N> __device__ __forceinline__ void p2p_load_f4_n(const float4 * const (&p)[N], float4 (&out)[N]) {
@@ -219,43 +219,43 @@ template <int N> __device__ __forceinline__ void p2p_load_f4_n(const float4 * co
 #ifdef FNFL_HIP
     uint4 v[N];
     if constexpr (N == 1) {
-        asm volatile(G4_P2P_LD(0, 1) "s_waitcnt vmcnt(0)" : "=&v"(v[0]) : "v"(p[0]) : "memory");
+        asm volatile(G4_P2P_LD(0, 1) G4_P2P_WAIT : "=&v"(v[0]) : "v"(p[0]) : "memory");
     } else if constexpr (N == 2) {
-        asm volatile(G4_P2P_LD(0, 2) G4_P2P_LD(1, 3) "s_waitcnt vmcnt(0)"
+        asm volatile(G4_P2P_LD(0, 2) G4_P2P_LD(1, 3) G4_P2P_WAIT
                      : "=&v"(v[0]), "=&v"(v[1])
                      : "v"(p[0]), "v"(p[1])
                      : "memory");
     } else if constexpr (N == 3) {
-        asm volatile(G4_P2P_LD(0, 3) G4_P2P_LD(1, 4) G4_P2P_LD(2, 5) "s_waitcnt vmcnt(0)"
+        asm volatile(G4_P2P_LD(0, 3) G4_P2P_LD(1, 4) G4_P2P_LD(2, 5) G4_P2P_WAIT
                      : "=&v"(v[0]), "=&v"(v[1]), "=&v"(v[2])
                      : "v"(p[0]), "v"(p[1]), "v"(p[2])
                      : "memory");
     } else if constexpr (N == 4) {
-        asm volatile(G4_P2P_LD(0, 4) G4_P2P_LD(1, 5) G4_P2P_LD(2, 6) G4_P2P_LD(3, 7) "s_waitcnt vmcnt(0)"
+        asm volatile(G4_P2P_LD(0, 4) G4_P2P_LD(1, 5) G4_P2P_LD(2, 6) G4_P2P_LD(3, 7) G4_P2P_WAIT
                      : "=&v"(v[0]), "=&v"(v[1]), "=&v"(v[2]), "=&v"(v[3])
                      : "v"(p[0]), "v"(p[1]), "v"(p[2]), "v"(p[3])
                      : "memory");
     } else if constexpr (N == 5) {
         asm volatile(G4_P2P_LD(0, 5) G4_P2P_LD(1, 6) G4_P2P_LD(2, 7) G4_P2P_LD(3, 8) G4_P2P_LD(4, 9)
-                     "s_waitcnt vmcnt(0)"
+                     G4_P2P_WAIT
                      : "=&v"(v[0]), "=&v"(v[1]), "=&v"(v[2]), "=&v"(v[3]), "=&v"(v[4])
                      : "v"(p[0]), "v"(p[1]), "v"(p[2]), "v"(p[3]), "v"(p[4])
                      : "memory");
     } else if constexpr (N == 6) {
         asm volatile(G4_P2P_LD(0, 6) G4_P2P_LD(1, 7) G4_P2P_LD(2, 8) G4_P2P_LD(3, 9) G4_P2P_LD(4, 10)
-                         G4_P2P_LD(5, 11) "s_waitcnt vmcnt(0)"
+                         G4_P2P_LD(5, 11) G4_P2P_WAIT
                      : "=&v"(v[0]), "=&v"(v[1]), "=&v"(v[2]), "=&v"(v[3]), "=&v"(v[4]), "=&v"(v[5])
                      : "v"(p[0]), "v"(p[1]), "v"(p[2]), "v"(p[3]), "v"(p[4]), "v"(p[5])
                      : "memory");
     } else if constexpr (N == 7) {
         asm volatile(G4_P2P_LD(0, 7) G4_P2P_LD(1, 8) G4_P2P_LD(2, 9) G4_P2P_LD(3, 10) G4_P2P_LD(4, 11)
-                         G4_P2P_LD(5, 12) G4_P2P_LD(6, 13) "s_waitcnt vmcnt(0)"
+                         G4_P2P_LD(5, 12) G4_P2P_LD(6, 13) G4_P2P_WAIT
                      : "=&v"(v[0]), "=&v"(v[1]), "=&v"(v[2]), "=&v"(v[3]), "=&v"(v[4]), "=&v"(v[5]), "=&v"(v[6])
                      : "v"(p[0]), "v"(p[1]), "v"(p[2]), "v"(p[3]), "v"(p[4]), "v"(p[5]), "v"(p[6])
                      : "memory");
     } else {
         asm volatile(G4_P2P_LD(0, 8) G4_P2P_LD(1, 9) G4_P2P_LD(2, 10) G4_P2P_LD(3, 11) G4_P2P_LD(4, 12)
-                         G4_P2P_LD(5, 13) G4_P2P_LD(6, 14) G4_P2P_LD(7, 15) "s_waitcnt vmcnt(0)"
+                         G4_P2P_LD(5, 13) G4_P2P_LD(6, 14) G4_P2P_LD(7, 15) G4_P2P_WAIT
                      : "=&v"(v[0]), "=&v"(v[1]), "=&v"(v[2]), "=&v"(v[3]), "=&v"(v[4]), "=&v"(v[5]), "=&v"(v[6]),
                        "=&v"(v[7])
                      : "v"(p[0]), "v"(p[1]), "v"(p[2]), "v"(p[3]), "v"(p[4]), "v"(p[5]), "v"(p[6]), "v"(p[7])
@@ -276,17 +276,18 @@ template <int N> __device__ __forceinline__ void p2p_load_f4_n(const float4 * co
 
 #ifdef FNFL_HIP
 #undef G4_P2P_LD
+#undef G4_P2P_WAIT
 #endif
 
 // a coherent 8-byte peer load (two words in one round trip)
 __device__ __forceinline__ uint2 p2p_load_u2(const uint2 * p) {
-    uint2 v;
 #ifdef FNFL_HIP
-    asm volatile("global_load_dwordx2 %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)" : "=v"(v) : "v"(p) : "memory");
+    return fnfl_hip_load_u64_coherent(p);
 #else
+    uint2 v;
     asm volatile("ld.volatile.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
-#endif
     return v;
+#endif
 }
 
 // ---- One element of a row (embedding lookup) ----
@@ -1024,6 +1025,9 @@ __global__ __launch_bounds__(k_red_threads) void fused_reduce_kernel(p2p_card p2
                 }
             }
         }
+#ifdef FNFL_HIP
+        fnfl_hip_store_fence();
+#endif
         __threadfence_system();
         __syncthreads();
         if (tid == 0) {
@@ -1543,6 +1547,9 @@ __global__ void argmax_exchange_kernel(p2p_card p2p, int32_t use_p2p, const int3
         p2p_store_u32(mine + 2 * lane, __float_as_uint(d_val[lane]));
         p2p_store_u32(mine + 2 * lane + 1, static_cast<uint32_t>(d_id[lane]));
     }
+#ifdef FNFL_HIP
+    fnfl_hip_store_fence();
+#endif
     __threadfence_system();
     __syncthreads();
     if (lane == 0) {
