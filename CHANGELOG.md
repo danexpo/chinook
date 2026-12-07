@@ -5,6 +5,25 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
+### Added & Improved
+- **Inkling-2 `Q8_1` + `__dp4a` / `sdot4` integer GEMV & MoE (`fn/inkling2/`):**
+  - Added batch-invariant `Q8_1` activation quantization and 4-lanes/sub-block coalesced `__dp4a` (CUDA `sm_70`/`sm_61`) / `v_dot4c_i32_i8` (ROCm HIP `gfx1030`, 0 register spills) kernels for `Q8_0`, `Q4_0`, `IQ4_NL`, `IQ4_XS`, `Q4_K`, `Q5_K`, and `Q6_K`, with exact integer lane min-sum (`__dp4a(x, 0x01010101)`) eliminating FP16 `ds.y` overflow on unnormalized MoE activations and all-or-nothing scratch allocation across TP cards.
+  - Auto-enables on `Q8_0`/`K`-quant MoE models (keeping `NVFP4`/`IQ2`/`IQ3` on exact F32; override with `FNFL_INK_DP4A=0/1`), cutting `Inkling-2-Mini Q8_0` verify latency **-11.2%** (`33.46 → 29.71 ms`), LM head **-34.4%** (`0.96 → 0.63 ms`), and boosting end-to-end throughput **+8.2–8.4%** (`63.1 → 68.3 t/s` fact, `82.2 → 89.1 t/s` code) on 2× Tesla V100.
+- **ROCm HIP DFlash2 default-on graph capture, wave32 `top16_reduce`, & Hybrid MTP+DFlash2 (`fn/dflash2/`, `fn/qwen35/`, `fn/qwen35moe/`):**
+  - Enabled `CHINOOK_DFLASH2_HIP_GRAPH` by default on `B <= 8` (`=0`/`off`/`false`/`no` to disable) with `blas_free` (`K <= k_max`) validation, eager warm-up, and graceful eager fallback on capture failure.
+  - Rewrote `top16_reduce` stages 1 & 2 using wave32 shuffles + 1 barrier per pass (48 VGPRs, 0 spills, 128 B LDS, 0/54 CPU edge-case mismatches), trimming DFlash2 draft latency on both 2× 6900 XT and 2× V100 with 100% exact parity.
+  - Wired `--fnfl-hybrid` (online MTP-vs-DFlash2 throughput bandit keeping DFlash2 taps and MTP KV strictly synced across switches) and `--fnfl-adaptive-d 1` into `fn/qwen35/` and `fn/qwen35moe/` (with clean policy resets in `state_adopt`).
+  - Lifted `Qwen3.8-27B` (`Swift-1.5 Q5_K_M`) C++20 LRU by **+31.6%** (`52.2 → 68.7 t/s`, 100% exact) and `T=1.0` prose by **+43.8%** (`39.3 → 56.5 t/s`) on 2× V100, and **+7.1%** LRU / **+27.4%** prose (`29.9 → 38.1 t/s`) on 2× RX 6900 XT.
+- **Gemma 4 adaptive MTP depth & batched P2P peer reads (`fn/gemma4/`):**
+  - Added throughput-aware `--fnfl-adaptive-d 1` (`FNFL_G4_ADAPTIVE_D=1`) with per-depth chained verify+MTP graphs (`graph_spec[1..spec_d]`) and profile telemetry.
+  - Batched all peer `global_load_dwordx4 glc slc dlc` loads per row before a single `s_waitcnt vmcnt(0)` on HIP (and 8-byte `argmax_exchange` loads), collapsing 3–6 serialized PCIe round-trips per AllReduce into 1 (0 spills in `gfx1030` asm).
+  - Lifted `Gemma 4 26B` (`UD-IQ4_XS` + 4L MTP) with 100% exact greedy parity to **`237.5 t/s`** `fib20`, **`212.4 t/s`** `lru` (+3.2% vs fixed, +5.9% vs `v0.2.0`), **`128.9 t/s`** `T=1.0` prose (+4.5%) on 2× 6900 XT, and **`160.9 t/s`** `lru` (+4.0%) / **`106.4 t/s`** `T=1.0` prose (+10.1%) on 2× V100.
+- **Unified `T<=8` coalesced MoE & lower-VGPR 8-token tiles (`fn/qwen35moe/`, `fn/glm4moe/`, `fn/bailingmoe3/`):**
+  - Unified `qwen35moe` `moe_q_kernel` across `T = 1..8` for all K/Q/IQ formats via grouped 4-token activation staging (eliminating prefill chunk-size numerical drift) and lowered 8-token HIP MoE VGPR usage in `glm4moe` & `bailingmoe3` (+1 wave/SIMD across Q4_K/Q6_K/IQ2/IQ3, 0 spills, 184,048/184,048 CPU bit-exact checks). Verified live on `Qwen3.6-35B-A3B` (2× 6900 XT: `99.5 t/s` decode / `1,184 t/s` prefill) and `Ling-3.2-Air` (2× V100: `76.7 t/s` decode / `879 t/s` prefill).
+- **Experimental note:** NVIDIA Pascal (`sm_61`, `-DFNFL_PASCAL=1`) passes clean compilation across all 6 modified `.cu` files; runtime behavior on physical Tesla P40 hardware remains **experimental**.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added & Improved

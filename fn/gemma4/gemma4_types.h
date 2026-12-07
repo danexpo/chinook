@@ -398,7 +398,9 @@ struct card_ctx {
     void * stream = nullptr;
     void * blas   = nullptr;
     void * graph_target[k_max_b + 1] = {};
-    void * graph_spec = nullptr;
+    // the chained assistant drafts + verify, one graph a draft depth d = 1 .. spec_d (index d; only spec_d is
+    // captured unless the adaptive depth is on)
+    void * graph_spec[k_max_spec_d + 1] = {};
 };
 
 struct load_result {

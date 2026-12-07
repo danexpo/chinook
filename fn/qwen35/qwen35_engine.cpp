@@ -321,6 +321,15 @@ struct engine::impl {
     int64_t stat_df2_prop    = 0;
     int64_t stat_df2_acc     = 0;
     double  prof_df2_ms      = 0.0;
+
+    // --fnfl-hybrid (DFlash2 + bundled MTP both live): the per-conversation bandit picks the drafter each step; MTP
+    // drafts at its own short depth mtp_d, DFlash2 at spec_d. --fnfl-adaptive-d: each drafter's depth adapts within
+    // [1, its cap] (off: the fixed depths, bit-for-bit the old schedule).
+    bool                       hybrid = false;
+    int32_t                    mtp_d  = 2;
+    fn::dflash2::hybrid_pick   hpick;
+    fn::dflash2::depth_policy  adapt_df2;
+    fn::dflash2::depth_policy  adapt_mtp;
     double  prof_draft_ms    = 0.0;
     double  prof_target_ms   = 0.0;
     double  prof_commit_ms   = 0.0;
@@ -1112,6 +1121,10 @@ struct engine::impl {
                 std::fprintf(stderr, "FNFL qwen35: dflash2 reset: %s\n", derr.c_str());
             }
         }
+        // a fresh sequence: the drafter bandit and the adaptive depths start over (their statistics are kept)
+        hpick.reset();
+        adapt_df2.reset();
+        adapt_mtp.reset();
         pos       = 0;
         mtp_pos   = 0;
         pending   = -1;
@@ -1384,9 +1397,19 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         }
         P.spec_d = std::max(1, std::min(P.spec_d, dc.block_size - 1));
         set_burst();
-        // DFlash2 replaces the bundled MTP drafter (no MTP KV fill during prefill / decode)
-        P.use_mtp = false;
+        // DFlash2 replaces the bundled MTP drafter (no MTP KV fill during prefill / decode) unless --fnfl-hybrid keeps
+        // both live: MTP's KV then stays exact through every step (whichever drafter ran) and the bandit routes drafts
+        const bool hybrid = params.config.hybrid && P.hp.n_nextn > 0 && P.cards[0].mtp.present;
+        if (params.config.hybrid && !hybrid) {
+            std::fprintf(stderr, "FNFL qwen35: --fnfl-hybrid needs the bundled MTP block; none loaded, DFlash2 only\n");
+        }
+        P.hybrid  = hybrid;
+        P.use_mtp = hybrid;
         P.use_df2 = true;
+        if (hybrid) {
+            // MTP's own depth: the runtime's hybrid rule (min(--fnfl-spec-d, 2)), within the verify graphs' 1..spec_d
+            P.mtp_d = std::max(1, std::min(P.spec_d, std::min(params.config.spec_d, 2)));
+        }
         // The mask token's embedding feeds block rows 1..block_size-1 every step: compute it once
         if (!P.df2_embed_full(dc.mask_token_id, P.df2->mask_embd_dev(), derr)) {
             err = derr;
@@ -1402,6 +1425,18 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         }
         (void)cudaSetDevice(dev0);
         (void)cudaStreamSynchronize(static_cast<cudaStream_t>(P.cards[0].stream));
+    }
+
+    // --fnfl-adaptive-d: each live drafter's depth adapts within [1, cap] from its fixed depth (the verify graphs
+    // cover B = 1 .. spec_d + 1 already). DFlash2 with a tau cut keeps its fixed depth (tau already trims the drafts).
+    if (params.config.adaptive_d) {
+        if (p_->use_df2 && p_->df2_tau <= 0.0f) {
+            p_->adapt_df2.arm(1, p_->spec_d, p_->spec_d);
+        }
+        if (p_->use_mtp) {
+            const int32_t hi = p_->hybrid ? std::min(p_->spec_d, k_max_b - 1) : p_->spec_d;
+            p_->adapt_mtp.arm(1, hi, p_->hybrid ? p_->mtp_d : p_->spec_d);
+        }
     }
 
     // Capture HIP/CUDA graphs
@@ -1479,7 +1514,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         p_->hp.n_layer, p_->hp.n_embd, p_->hp.n_ff,
         p_->hp.n_gdn_layers(), p_->hp.ssm_n_group, p_->hp.ssm_dt_rank,
         p_->hp.n_full_layers(), p_->hp.n_head, p_->hp.n_head_kv,
-        p_->use_mtp ? "on" : (p_->use_df2 && p_->hp.n_nextn > 0 ? "off (dflash2)" : "off"),
+        p_->use_mtp ? (p_->hybrid ? "on (hybrid)" : "on") : (p_->use_df2 && p_->hp.n_nextn > 0 ? "off (dflash2)" : "off"),
         (p_->use_mtp && p_->cards[0].draft_subset_n > 0) ? " (subset)" : "",
         n_cards, dt_s, n_ctx,
         static_cast<double>(p_->cards[0].weight_bytes) / (1024.0 * 1024.0 * 1024.0),
@@ -1659,16 +1694,25 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         if (n_draft > 0) used_lookup = true;
     }
 
-    if (n_draft == 0 && max_d > 0 && p_->use_df2) {
-        // DFlash2 block draft (lookup copies take precedence)
+    // Drafter (lookup copies take precedence): DFlash2 when configured, or with --fnfl-hybrid the bandit's pick
+    // (arm, -1: no hybrid choice this step); each drafter at its own depth (adaptive, or the fixed one)
+    int32_t arm         = -1;
+    bool    mtp_drafted = false;
+    if (n_draft == 0 && max_d > 0 && p_->hybrid && p_->use_df2 && p_->use_mtp) {
+        arm = p_->hpick.choose(p_->pos);
+    }
+    if (n_draft == 0 && max_d > 0 && p_->use_df2 && arm != fn::dflash2::hybrid_pick::k_mtp) {
+        // DFlash2 block draft
+        const int32_t d_df2 = std::min(p_->adapt_df2.depth(p_->spec_d), room);
         const auto td0 = clk::now();
         std::string derr;
-        const int32_t got = p_->df2_draft(max_d, drafts, derr);
+        const int32_t got = p_->df2_draft(d_df2, drafts, derr);
         if (got < 0) {
             // Drafting failure never corrupts the target (proposals are verified); stop drafting for this process
             std::fprintf(stderr, "FNFL qwen35: dflash2 disabled after error: %s\n", derr.c_str());
             p_->use_df2 = false;
             n_draft = 0;
+            arm     = -1;
         } else {
             n_draft  = got;
             used_df2 = got > 0;
@@ -1680,15 +1724,20 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
             (void)cudaSetDevice(p_->cards[c].device);
             kern::copy_f32(p_->cards[c].mtp_x, p_->cards[c].h_nextn, p_->hp.n_embd, p_->cards[c].stream);
         });
+        const int32_t d_mtp = std::min(p_->adapt_mtp.depth(p_->hybrid ? p_->mtp_d : p_->spec_d), room);
         int32_t cur_tok = p_->pending;
-        for (int32_t j = 0; j < max_d; ++j) {
+        for (int32_t j = 0; j < d_mtp; ++j) {
             const int32_t dt = p_->run_mtp_step(cur_tok, p_->pos - 1 + j, true);
             drafts[j] = dt;
             cur_tok   = dt;
             ++n_draft;
             if (!p_->samp.ignore_eos && p_->is_eog(dt)) break;
         }
-    } else if (p_->use_mtp && p_->pos > 0) {
+        mtp_drafted = true;
+        if (arm >= 0) arm = fn::dflash2::hybrid_pick::k_mtp;
+    }
+    if (p_->use_mtp && !mtp_drafted && p_->pos > 0) {
+        // (a lookup, DFlash2 or no-room step under hybrid/MTP; the MTP draft's first row writes the same KV row)
         // Keep MTP KV at pos - 1 populated with exact target h_nextn[0] before target overwrites h_nextn
         p_->pool.run([&](int32_t c) {
             (void)cudaSetDevice(p_->cards[c].device);
@@ -1745,6 +1794,8 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
             bonus = sample_from_logits(logits_row.data(), p_->hp.n_vocab, p_->samp, p_->rng);
         }
     }
+
+    const int32_t verified = accepted; // the drafter's own acceptance, before think / EOG truncation
 
     // Check thinking budget forcing along emitted sequence [drafts[0..accepted-1], bonus]
     int32_t out_toks[k_max_verify];
@@ -1847,6 +1898,17 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     p_->budget    -= n_out;
     p_->gen_count += n_out;
 
+    // Drafter policies observe the closed step (draft + verify + commit wall); lookup copies are not theirs
+    if (!used_lookup) {
+        const double step_ms = std::chrono::duration<double, std::milli>(tp5 - tp0).count();
+        if (n_draft > 0) {
+            (used_df2 ? p_->adapt_df2 : p_->adapt_mtp).observe(n_draft, verified, step_ms);
+        }
+        if (arm >= 0) {
+            p_->hpick.observe(arm, n_out, step_ms);
+        }
+    }
+
     // Fill step result & telemetry
     for (int32_t i = 0; i < n_out; ++i) result.tokens[i] = out_toks[i];
     result.n_tokens = n_out;
@@ -1899,6 +1961,36 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
             static_cast<long long>(p_->stat_lookup_prop),
             tot / st, p_->prof_draft_ms / st, p_->prof_target_ms / st,
             p_->prof_commit_ms / st, p_->prof_catchup_ms / st);
+        if (p_->hybrid) {
+            std::fprintf(stderr, "FNFL qwen35 hybrid: steps mtp=%lld (%.1f t/s) dflash2=%lld (%.1f t/s) | d mtp=%d dflash2=%d\n",
+                         static_cast<long long>(p_->hpick.used[0]), 1000.0 * p_->hpick.rate[0],
+                         static_cast<long long>(p_->hpick.used[1]), 1000.0 * p_->hpick.rate[1],
+                         p_->adapt_mtp.depth(p_->mtp_d), p_->adapt_df2.depth(p_->spec_d));
+        }
+        const fn::dflash2::depth_policy * pols[2]  = { &p_->adapt_mtp, &p_->adapt_df2 };
+        const char *                      names[2] = { "mtp", "dflash2" };
+        for (int32_t k = 0; k < 2; ++k) {
+            const fn::dflash2::depth_policy & ad = *pols[k];
+            if (!ad.on) continue;
+            int64_t n = 0, sum = 0;
+            char    hist[160];
+            int     off = 0;
+            for (int32_t j = 1; j < fn::dflash2::depth_policy::k_n; ++j) {
+                n   += ad.hist[j];
+                sum += ad.hist[j] * j;
+                if (ad.hist[j] > 0 && off < static_cast<int>(sizeof(hist)) - 24) {
+                    off += std::snprintf(hist + off, sizeof(hist) - static_cast<size_t>(off), " d%d=%lld", j,
+                                         static_cast<long long>(ad.hist[j]));
+                }
+            }
+            hist[off] = '\0';
+            std::fprintf(stderr,
+                         "FNFL qwen35 PROFILE: adaptive %s d [%d..%d]: avg d=%.2f over %lld steps (%s ) | now d=%d | "
+                         "ups=%lld downs=%lld\n",
+                         names[k], ad.lo, ad.hi, n > 0 ? static_cast<double>(sum) / static_cast<double>(n) : 0.0,
+                         static_cast<long long>(n), off > 0 ? hist : " -", ad.d, static_cast<long long>(ad.ups),
+                         static_cast<long long>(ad.downs));
+        }
     }
     return FNFL_OK;
 }
@@ -2026,6 +2118,9 @@ fnfl_status engine::state_adopt(int32_t slot, const void * src, int64_t bytes, c
     p.bootstrap = false;
     p.budget    = 0;
     p.gen_count = 0;
+    p.hpick.reset();
+    p.adapt_df2.reset();
+    p.adapt_mtp.reset();
     return FNFL_OK;
 }
 
