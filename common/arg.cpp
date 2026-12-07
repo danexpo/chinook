@@ -4468,7 +4468,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 { "--fnfl-writer-pause-ms" }, "P",
                 "FNFL: beside generating slots, each box runs read units only before the latest start that keeps every "
                 "writer group's next completed step within P ms of its last one; a best-effort target, not a bound (a "
-                "minimum unit or a small read run whole can pass it); an integer from 10 to 1000 (default: 100; live "
+                "minimum unit or a small read run whole can pass it); an integer from 10 to 1000 (default: 100, one card's "
+                "single resident 20; live "
                 "through POST /props tu.writer_pause_ms)",
                 [](common_params & params, const std::string & value) {
                     // digits only (no sign, space or fraction), at most four

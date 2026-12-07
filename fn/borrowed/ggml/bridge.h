@@ -129,6 +129,11 @@ int    fng_type_size(int type);              // bytes per element, for the host-
 size_t fng_row_size (int type, int64_t ne);  // bytes in one row of `ne` elements (block quants included)
 const char * fng_version(void);              // "1.1.1 <commit>", so a log line can prove what ran
 
+// HR3 (PR E, headroom lever): n_values (a multiple of 256) Q8_0 values at src (34-byte blocks) requantized to Q5_K at
+// dst (176-byte super-blocks) by upstream ggml's reference quantizer (ggml_quantize_chunk, no importance matrix):
+// lossy, for the MTP draft's routed experts only. Returns the bytes written, or -1
+int64_t fng_q8_0_to_q5_k(const uint8_t * src, int64_t n_values, uint8_t * dst);
+
 #if defined(__cplusplus)
 }
 #endif

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -265,7 +266,8 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
             }
             // the staging part is pf_chunk_rows x 2,560 F32, 256-byte aligned (state.cpp)
             dev_[s][c] = reinterpret_cast<float *>(st->part_ptr(s, c));
-            if (dev_[s][c] == nullptr || st->plan.parts[s].bytes[c] < int64_t(pf_chunk_rows) * E * 4) {
+            const int32_t stage_rows = model::one_card_prompt_rows(m.single && !m.expert_cache);  // HR1
+            if (dev_[s][c] == nullptr || st->plan.parts[s].bytes[c] < int64_t(stage_rows) * E * 4) {
                 return fail(err, "prefill: staging slot " + std::to_string(s) + " is not reserved");
             }
         }
@@ -310,13 +312,22 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
     if (x != nullptr && x->helper_cpus() != nullptr) {
         helper_cpus_ = *x->helper_cpus();
     }
+    // HR1 (PR E): one device's single-resident chunk (FNFL_SINGLE_CHUNK), the arena carved for it
+    const int32_t rows = model::one_card_prompt_rows(m.single && !m.expert_cache);
+    max_chunk_rows_    = rows;
+    if (rows != pf_chunk_rows) {
+        chunk_rows_ = rows;
+        fprintf(stderr, "FNFL HR1: one-card prompt chunk %d rows (FNFL_SINGLE_CHUNK)\n", rows);
+        return pp_->init(m, pc, dc, err, "prefill arena (PB1)", rows, rows / 2);
+    }
     return pp_->init(m, pc, dc, err);
 }
 
 bool prefiller::set_options(int32_t short_read, int32_t chunk_rows, std::string & err) {
-    if (short_read < 0 || short_read > pf_chunk_rows || chunk_rows < 256 || chunk_rows > pf_chunk_rows ||
+    if (short_read < 0 || short_read > pf_chunk_rows || chunk_rows < 256 || chunk_rows > max_chunk_rows_ ||
         chunk_rows % 256 != 0) {
-        return fail(err, "prefill: a short read outside 0 .. 8,192 or a chunk outside 256 .. 8,192 in 256s");
+        return fail(err, "prefill: a short read outside 0 .. 8,192 or a chunk outside 256 .. " +
+                             std::to_string(max_chunk_rows_) + " in 256s");
     }
     short_read_ = short_read;
     chunk_rows_ = chunk_rows;
@@ -1169,6 +1180,15 @@ bool prefiller::resident(target & t) const {
     return m_->pool != nullptr && !m_->single && !m_->kv_host && t.card(0).c.ex_service == nullptr;
 }
 
+bool prefiller::units_ok(target & t) const {
+    static const bool off = [] {
+        const char * v = std::getenv("FNFL_SINGLE_SCHED");
+        return v != nullptr && std::string(v) == "0";
+    }();
+    return resident(t) || (!off && m_->pool != nullptr && m_->single && !m_->kv_host &&
+                           t.card(0).c.ex_service == nullptr);
+}
+
 int32_t prefiller::staged(int64_t id, int64_t chunk) const {
     for (int32_t k = 0; k < 2; ++k) {
         if (dev_tag_job_[k] == id && dev_tag_chunk_[k] == chunk) {
@@ -1447,9 +1467,10 @@ bool prefiller::job_start(target &      t,
     // (the back). Writers mode without a budget keeps FMU1's 1-layer groups: the split's back runs a reader that has no
     // writers (the server's shared mode, the leader's interleaved chunk) that way, as before MUP2
     const int32_t n_win     = m_->win.hi - m_->win.lo + 1;
-    j.units                 = res && mode == pf_mode::writers && budgeted;
-    j.layers    = !res || mode == pf_mode::shared ? std::min(layers, n_win) : mode == pf_mode::lone ? n_win : 1;
-    j.end_group = res && mode == pf_mode::writers;
+    const bool uo           = units_ok(t);  // JF2 (PR E): one device's single resident too
+    j.units                 = uo && mode == pf_mode::writers && budgeted;
+    j.layers    = !uo || mode == pf_mode::shared ? std::min(layers, n_win) : mode == pf_mode::lone ? n_win : 1;
+    j.end_group = uo && mode == pf_mode::writers;
     // (TEST: test_piece_rows sets the pieces in every mode, so a lone or shared read runs them too)
     if ((j.units || piece_rows_test_ != 0) && m_->win.lo == 0) {
         bool          below = false;

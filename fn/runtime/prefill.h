@@ -477,6 +477,9 @@ class prefiller {
     bool prefetch_rows(target & t, const pf_job * now, const pf_job * next, std::string & err);
     // FMU1: resident TP (the KV pool, two cards, no expert service): the paths FMU1 changes; else MU1's and MXMU1's
     bool resident(target & t) const;
+    // JF2 (PR E): writers-mode units and end groups (FMU1, MUP2): resident TP, or one device's single resident with
+    // the KV pool (its prompt path runs both cards' pieces on the one stream); FNFL_SINGLE_SCHED=0 off
+    bool units_ok(target & t) const;
     bool job_finish_chunk(target & t, pf_job & j, bool & done, std::string & err);
     // MUP2: the units of a writers-mode chunk, the unit's place, and the pieces' size from the budget (0: the halves)
     int32_t units_of(const pf_job & j) const;
@@ -539,7 +542,7 @@ class prefiller {
     std::vector<int32_t> helper_cpus_;         // ME3: its mask (the expert service's; empty: inherited)
     uint64_t gather_mask_ = 0;                 // ME3: its affinity read back (CPUs 0..63), the last chunk's
     bool legacy_ = false;                      // ME3's base arm (set_legacy)
-    int32_t short_read_ = 0, chunk_rows_ = pf_chunk_rows; // ME3 (set_options)
+    int32_t short_read_ = 0, chunk_rows_ = pf_chunk_rows, max_chunk_rows_ = pf_chunk_rows; // ME3 (set_options), HR1
     std::atomic<bool> gathered_{false};
     bool gather_ok_ = false;
     double gather_s_ = 0;

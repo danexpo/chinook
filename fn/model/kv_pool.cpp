@@ -259,9 +259,9 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
     if (pool_cells == 0) {
         pool_cells = n_cells;
     }
-    if (m.single || n_slots < 2 || full.size() != half.size() || page_cells < 1 || n_cells < page_cells ||
+    if (n_slots < 2 || full.size() != half.size() || page_cells < 1 || n_cells < page_cells ||
         n_cells % page_cells != 0 || pool_cells < n_cells || pool_cells % page_cells != 0) {
-        return fail(err, "KV pool: two devices, 2 .. 4 slots and a capacity that is a multiple of " +
+        return fail(err, "KV pool: 2 .. 4 slots and a capacity that is a multiple of " +
                              std::to_string(page_cells) + " cells (" + std::to_string(n_cells) + " a slot, " +
                              std::to_string(pool_cells) + " in the pool, at least a slot's)");
     }
@@ -395,6 +395,7 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
         }
         const CUmemAllocationProp p = prop_of(m.device[c]);
         CUmemAccessDesc acc[2] = {};
+        const int32_t n_acc = m.single ? 1 : 2; // MS1: one descriptor when both logical cards are one device
         for (int32_t d = 0; d < 2; ++d) {
             acc[d].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             acc[d].location.id = m.device[d];
@@ -423,7 +424,7 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
                         tail_chunks_[c][i].push_back(uint64_t(th));
                         const CUdeviceptr at = v + CUdeviceptr(pc.tail_off[c] + sub);
                         if (!cu_ok(a.map(at, size_t(g), 0, th, 0), "fixed tail map", err) ||
-                            !cu_ok(a.set_access(at, size_t(g), acc, 2), "fixed tail access", err)) {
+                            !cu_ok(a.set_access(at, size_t(g), acc, size_t(n_acc)), "fixed tail access", err)) {
                             return undo(false);
                         }
                     }
@@ -439,7 +440,7 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
                     tail_handle_[c][i] = uint64_t(th);
                     const CUdeviceptr at = v + CUdeviceptr(pc.tail_off[c]);
                     if (!cu_ok(a.map(at, size_t(pc.tail[c]), 0, th, 0), "fixed tail map", err) ||
-                        !cu_ok(a.set_access(at, size_t(pc.tail[c]), acc, 2), "fixed tail access", err) ||
+                        !cu_ok(a.set_access(at, size_t(pc.tail[c]), acc, size_t(n_acc)), "fixed tail access", err) ||
                         cudaMemset(reinterpret_cast<void *>(at), 0, size_t(pc.tail[c])) != cudaSuccess) {
                         return undo(err.empty() ? fail(err, "KV pool: fixed tail zero") : false);
                     }
@@ -489,6 +490,7 @@ bool kv_pool::map_page(int32_t slot, int32_t logical, int32_t phys, std::string 
             return fail(err, "KV pool: cudaSetDevice");
         }
         CUmemAccessDesc acc[2] = {};
+        const int32_t n_acc = m_->single ? 1 : 2; // MS1: one descriptor when both logical cards are one device
         for (int32_t d = 0; d < 2; ++d) {
             acc[d].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             acc[d].location.id = m_->device[d];
@@ -508,7 +510,7 @@ bool kv_pool::map_page(int32_t slot, int32_t logical, int32_t phys, std::string 
             if (!cu_ok(a.map(at, size_t(s.bytes), 0, h, 0), "page map", err)) {
                 return false;
             }
-            if (!cu_ok(a.set_access(at, size_t(s.bytes), acc, 2), "page access", err)) {
+            if (!cu_ok(a.set_access(at, size_t(s.bytes), acc, size_t(n_acc)), "page access", err)) {
                 a.unmap(at, size_t(s.bytes));
                 return false;
             }

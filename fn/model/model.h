@@ -158,6 +158,7 @@ enum class src_conv : uint8_t {
     iq3_xxs_q8_0,
     iq3_s_q8_0,
     q4_k_q5_k,  // ggml-org Q4_K_M's Q4_K routed down for EX1 (no Q4_K down codec): exact, Q5_K with zero fifth bits
+    q8_0_q5_k,  // HR3 (PR E, FNFL_DRAFT_EXPERTS_Q5K=1): the MTP draft's Q8_0 routed experts requantized Q5_K (lossy)
 };
 
 // Where one tensor's bytes come from: its file mapping and data offset (set by the loader at open).

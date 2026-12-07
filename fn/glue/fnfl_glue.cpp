@@ -245,6 +245,15 @@ static void startup_ledger(const fn::model::model & m, const fn::runtime::engine
         fprintf(stderr, "FNFL: %s\n", line.c_str());
     }
     int64_t slot_b[2] = {0, 0}, engine_b[2] = {0, 0}, lane_b[2] = {0, 0}, pooled_tail[2] = {0, 0};
+    // JF3 (PR E, diagnostic): FNFL_LEDGER_CLASSES=1 lists every state class's device bytes (the headroom work)
+    const char * lc = std::getenv("FNFL_LEDGER_CLASSES");
+    if (lc != nullptr && lc[0] == '1') {
+        for (const auto & rc : m.state) {
+            fprintf(stderr, "FNFL: ledger class %s%s: %.2f / %.2f MiB on cards 0 / 1\n", rc->plan.name.c_str(),
+                    rc->pool != nullptr ? " (pooled)" : "", double(rc->plan.allocation(0)) / 1048576.0,
+                    double(rc->plan.allocation(1)) / 1048576.0);
+        }
+    }
     for (const auto & rc : m.state) {
         for (int32_t c = 0; c < 2; ++c) {
             const int64_t b = rc->plan.allocation(c);
@@ -464,6 +473,9 @@ std::string find_inkling2_dspark(const std::filesystem::path & model) {
 // graphs, the prompt arena, the recurrent state, the checkpoints' device side and the scratch.
 constexpr int64_t  sr1_work_bytes   = 3ll << 30;   // context, graphs, prompt arena, state, scratch
 constexpr uint64_t sr1_margin_bytes = 1ull << 30;  // left free on the card at the estimate
+// MS1: each slot past the first: its own classes (GDN state and histories, round and pass, draft round, sampler: 2 x
+// 108.6 MiB) and its graphs; measured 323 MiB a slot on one V100 (Qwen4-35B-A3B, 229376 cells, KV8, 1 vs 4 slots)
+constexpr int64_t  sr1_slot_bytes   = 336ll << 20;
 
 int64_t sr1_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g, bool kv_q8, std::string & err) {
     std::vector<std::string> shards;
@@ -531,7 +543,7 @@ int64_t sr1_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g
                                                    : int64_t(fn::qsa::max_cells);
     const int64_t n_ctx        = p.n_ctx > 0 ? std::min<int64_t>(p.n_ctx, max_slot_ctx) : max_slot_ctx;
     const int64_t cell         = fn::model::bytes_per_cell(0, kv_q8) + fn::model::bytes_per_cell(1, kv_q8);
-    return bytes + n_ctx * cell + sr1_work_bytes;
+    return bytes + n_ctx * cell + sr1_work_bytes + int64_t(std::max(p.n_parallel, 1) - 1) * sr1_slot_bytes;
 }
 
 // ADM2: the host bytes the expert cache holds for the core engine (fn/runtime/cache_residency.cpp): the pinned
@@ -866,6 +878,9 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     // refused before anything is read or loaded. MU1: 2..4 slots on resident TP (Config A); the expert-cached
     // configurations and the host KV serve one slot
     const bool cached_cfg = params.config.single_card >= 0 || params.config.cached_tp || params.config.kv_host;
+    // MS1: one card with the experts resident pools its slots' KV like resident TP (MU1)
+    const bool pooled_one = params.config.single_card >= 0 && params.config.single_resident == 1 &&
+                            !params.config.kv_host;
     // TTTS1: the split (--fnfl-split-layer K) serves 1 to 8 slots on resident TP on each box
     const int32_t split_k    = params.config.split_layer;
     if (split_k != 0 && (split_k < 2 || split_k > fn::n_layer - 1 || cached_cfg)) {
@@ -880,7 +895,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
               ": the slot count is " + std::to_string(params.n_parallel) + " (-np / --parallel)";
         return nullptr;
     }
-    // SR1: one card with the experts resident serves one slot, with the device's KV (no host tier, no expert cache)
+    // SR1/MS1: one card with the experts resident serves 1 to 4 slots, with the device's KV (no host tier, no expert cache)
     if (params.config.single_card >= 0 && params.config.single_resident == 1) {
         if (params.config.cached_tp) {
             err = "--fnfl-single-resident on runs without the expert cache: not with --fnfl-cached-tp";
@@ -890,14 +905,14 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             err = "--fnfl-single-resident on keeps the KV on the device: not with --fnfl-kv-host";
             return nullptr;
         }
-        if (params.n_parallel > 1) {
-            err = "FNFL serves one slot on one card with the experts resident (--fnfl-single-resident); launch it "
-                  "with -np 1";
+        if (params.n_parallel > 4) {
+            err = "FNFL serves 1 to 4 slots on one card with the experts resident (MS1: the shared KV pool); the "
+                  "slot count is " + std::to_string(params.n_parallel);
             return nullptr;
         }
     }
     // MXMU1: two slots on one card with the host-backed KV; every other cached or host-KV launch serves one slot
-    if (params.n_parallel > 1 && cached_cfg) {
+    if (params.n_parallel > 1 && cached_cfg && !pooled_one) {
         const fnfl_config & cf = params.config;
         if (cf.cached_tp) {
             err =
@@ -1078,7 +1093,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     const int32_t n_ctx = params.n_ctx > 0 ? params.n_ctx : max_slot_ctx;
     meta.n_ctx_slot = std::min(n_ctx, max_slot_ctx);
     meta.n_slots = params.n_parallel;
-    if (params.n_parallel > 1 && !cached_cfg && meta.n_ctx_slot % fn::model::kv_page_cells != 0) {
+    if (params.n_parallel > 1 && (!cached_cfg || pooled_one) && meta.n_ctx_slot % fn::model::kv_page_cells != 0) {
         err = "FNFL with more than one slot (MU1) needs a context (-c) that is a multiple of " +
               std::to_string(fn::model::kv_page_cells) + " cells (the KV pool's page); it is " +
               std::to_string(meta.n_ctx_slot);
@@ -1098,6 +1113,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     const int32_t one = params.config.single_card;
     // SR1: one card with the routed experts resident (both logical cards on the device, no expert cache)
     const bool resident_one = one >= 0 && params.config.single_resident == 1;
+    meta.single_resident    = resident_one;
     const bool cached = (one >= 0 && !resident_one) || params.config.cached_tp;
     // ME3: the settings table (fn/cache_settings.h), as the driver parses it, read back at startup
     fn::settings::values sv;
@@ -2234,7 +2250,7 @@ bool fnfl_resident_tp(const fnfl_engine * engine) {
         if (engine->bm3 != nullptr)  return engine->bm3->resident_tp();
         if (engine->ink2 != nullptr) return engine->ink2->resident_tp();
     }
-    return engine != nullptr && engine->rt.resident_tp();
+    return engine != nullptr && engine->rt.resident_sched();  // JF2 (PR E): the server's scheduling path
 }
 
 bool fnfl_set_read_group(fnfl_engine * engine, int32_t n_layers) {

@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -332,6 +333,14 @@ int64_t arena_bytes_a(int64_t rc, int64_t rh, bool single, int32_t card) {
 }
 
 } // namespace
+
+int32_t one_card_prompt_rows(bool single) {
+    static const int32_t rows = [] {
+        const char * v = std::getenv("FNFL_SINGLE_CHUNK");
+        return v != nullptr && std::string(v) == "4096" && prompt_chunk_rows > 4096 ? 4096 : prompt_chunk_rows;
+    }();
+    return single ? rows : prompt_chunk_rows;
+}
 
 int64_t prompt_arena_bytes(int32_t chunk_rows, int32_t half_rows, bool single, int32_t card) {
     return arena_bytes_a(chunk_rows, half_rows, single, card);

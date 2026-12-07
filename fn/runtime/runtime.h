@@ -425,6 +425,10 @@ class engine {
     bool read_prefetch(int32_t now_slot, int32_t next_slot);
     // FMU1: resident TP (the KV pool, two cards, no expert service): the presence-based paths are on
     bool resident_tp() const;
+    // JF2 (PR E): the server's resident scheduling (FMU1's paths: writers' units beside a reader, small reads whole,
+    // admissions charged to slices): resident TP, or one device's single resident with the KV pool (no prefetch there:
+    // read_prefetch stays resident_tp's). FNFL_SINGLE_SCHED=0 keeps one device on MU1's loop (A/B)
+    bool resident_sched() const;
     // BG1: the job stops at its chunk's end (or before its next chunk); never synchronous work here. PRD1 item 14:
     // the last chunk's end included (the read ends cancelled, the chunk kept, no handoff)
     void read_cancel(int32_t slot);
