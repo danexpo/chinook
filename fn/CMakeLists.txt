@@ -1124,3 +1124,11 @@ fnfl_target_flags(fnfl-cow-pool-test)
 target_compile_definitions(fnfl-cow-pool-test PRIVATE FNFL_KV_POOL_STANDALONE=1)
 target_link_libraries(fnfl-cow-pool-test PRIVATE fnfl-gpu-rt)
 
+# Stream C PoC: the zero-VRAM host suffix automaton drafter (fn/runtime/suffix_draft.h) and its 1M-token benchmark
+add_executable(fnfl-suffix-draft-test EXCLUDE_FROM_ALL
+    runtime/suffix_draft_test.cpp
+    runtime/suffix_draft.cpp
+    runtime/suffix_draft.h)
+target_compile_features(fnfl-suffix-draft-test PRIVATE cxx_std_17)
+target_include_directories(fnfl-suffix-draft-test PRIVATE "${PROJECT_SOURCE_DIR}")
+target_compile_options(fnfl-suffix-draft-test PRIVATE ${FNFL_WARNINGS})
