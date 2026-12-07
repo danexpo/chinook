@@ -96,7 +96,7 @@ void gdn_commit_all(float * gdn_state, float * gdn_conv,
 
 void gdn_prefill(const float * qkv_in, const float * z_in, const float * alpha_in, const float * beta_in,
                  const float * conv_w, const float * ssm_a, const float * ssm_dt_bias, const float * ssm_norm,
-                 float * gdn_state, float * gdn_conv,
+                 float * gdn_state, float * gdn_conv, float * prefill_ws,
                  float * out, int32_t T,
                  int32_t n_group, int32_t n_v_head, int32_t head_dim, int32_t d_conv,
                  float rms_eps, void * stream);

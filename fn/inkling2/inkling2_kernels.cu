@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -172,6 +173,30 @@ __device__ __forceinline__ uint16_t f32_to_half(float f) {
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
     return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+// Branchless bit-exact ggml_ue4m3_to_fp32 across all 256 byte values (normals, subnormals e == 0, 0x00 and 0x7F -> 0),
+// matching inkling2_types.h::ue4m3_to_f32 bit-for-bit (inspired by sunjeewa/amperegen's branchless FP8 scale decode).
+__device__ __forceinline__ float ue4m3_to_f32_fast(uint32_t x) {
+    const uint32_t b      = x & 0xffu;
+    const uint32_t mag    = b & 0x7fu;
+    const float    f_norm = __uint_as_float((mag << 20) + (119u << 23));
+    const float    f_sub  = __uint_as_float(0x3c000000u | (mag << 20)) - (1.0f / 128.0f);
+    const float    v      = (mag >= 8u) ? f_norm : f_sub;
+    return (b == 0x7fu) ? 0.0f : v;
+}
+
+// Unpack 4 E2M1 nibbles (in the low 4 bits of each byte of v) into 4 exact floats equal to e2m1_value(nib) * 2^-15.
+// Every E2M1 nibble (sign, mag in 0..7) maps bit-for-bit to FP16((sign << 15) | (mag << 9)) = e2m1_value * 2^-15
+// (inspired by sunjeewa/amperegen's bitwise E2M1 -> FP16 unpack). Compiles to shift/mask + F2F/v_cvt_f32_f16 with zero
+// branches on Volta (sm_70+), Pascal (sm_61), and RDNA2 HIP (gfx1030).
+__device__ __forceinline__ void e2m1_unpack4_raw(uint32_t v, float & w0, float & w1, float & w2, float & w3) {
+    const uint32_t raw02 = ((v << 12) & 0x80008000u) | ((v << 9) & 0x0e000e00u);
+    const uint32_t raw13 = ((v << 4)  & 0x80008000u) | ((v << 1) & 0x0e000e00u);
+    w0                   = half_to_f32(static_cast<uint16_t>(raw02));
+    w1                   = half_to_f32(static_cast<uint16_t>(raw13));
+    w2                   = half_to_f32(static_cast<uint16_t>(raw02 >> 16));
+    w3                   = half_to_f32(static_cast<uint16_t>(raw13 >> 16));
 }
 
 __device__ __forceinline__ uint32_t ld16(const uint8_t * p) {
@@ -576,22 +601,24 @@ __device__ __forceinline__ void dec32(const uint8_t * __restrict__ rw, int32_t s
         }
     } else if constexpr (F == qfmt::nvfp4) {
         // half sb & 1 of block sb >> 1: sub-blocks 2h (weights 0..15) and 2h + 1 (16..31), codes qs[16h .. 16h + 16)
-        const uint8_t * b  = rw + (sb >> 1) * k_nvfp4_block;
-        const int32_t   h  = sb & 1;
-        const float     d0 = ue4m3_to_f32(b[2 * h]);
-        const float     d1 = ue4m3_to_f32(b[2 * h + 1]);
-        const uint8_t * q  = b + 4 + 16 * h; // 4-byte aligned (blocks of 36 bytes, rows of whole blocks)
+        const uint8_t * b   = rw + (sb >> 1) * k_nvfp4_block;
+        const int32_t   h   = sb & 1;
+        const float     d0s = ue4m3_to_f32_fast(b[2 * h]) * 32768.0f;
+        const float     d1s = ue4m3_to_f32_fast(b[2 * h + 1]) * 32768.0f;
+        const uint8_t * q   = b + 4 + 16 * h; // 4-byte aligned (blocks of 36 bytes, rows of whole blocks)
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const uint32_t u = *reinterpret_cast<const uint32_t *>(q + 4 * i);
+            const uint32_t u  = *reinterpret_cast<const uint32_t *>(q + 4 * i);
+            const float    ds = (i < 2) ? d0s : d1s;
+            const int32_t  o  = 16 * (i >> 1) + 4 * (i & 1);
+            float          lo[4], hi[4];
+            e2m1_unpack4_raw(u, lo[0], lo[1], lo[2], lo[3]);
+            e2m1_unpack4_raw(u >> 4, hi[0], hi[1], hi[2], hi[3]);
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const int32_t  j    = 4 * i + k; // byte of the half: sub-block j >> 3, weight j & 7 (and + 8)
-                const uint32_t byte = (u >> (8 * k)) & 0xffu;
-                const float    d    = j < 8 ? d0 : d1;
-                const int32_t  o    = 16 * (j >> 3) + (j & 7);
-                w[o]                = static_cast<float>(e2m1_value(byte & 0xFu)) * d;
-                w[o + 8]            = static_cast<float>(e2m1_value(byte >> 4)) * d;
+                // fmaf(..., 0.0f) normalizes -0.0f (code 8) to +0.0f, matching ggml_dequantize_row_nvfp4 bit-for-bit
+                w[o + k]     = fmaf(lo[k], ds, 0.0f);
+                w[o + 8 + k] = fmaf(hi[k], ds, 0.0f);
             }
         }
     } else {
@@ -838,13 +865,15 @@ __device__ __forceinline__ void dec8(const uint8_t * __restrict__ rw, int32_t sb
         const uint8_t * b   = rw + (sb >> 1) * k_nvfp4_block;
         const int32_t   h   = sb & 1;
         const int32_t   sub = t >> 1;
-        const float     d   = ue4m3_to_f32(b[2 * h + sub]);
+        const float     ds  = ue4m3_to_f32_fast(b[2 * h + sub]) * 32768.0f;
         const uint8_t * q   = b + 4 + 16 * h + 8 * sub;
         const int32_t   sh  = 4 * (t & 1);
-        const uint32_t  u[2] = {ld32a4(q), ld32a4(q + 4)};
+        float           r[8];
+        e2m1_unpack4_raw(ld32a4(q) >> sh, r[0], r[1], r[2], r[3]);
+        e2m1_unpack4_raw(ld32a4(q + 4) >> sh, r[4], r[5], r[6], r[7]);
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            w[k] = static_cast<float>(e2m1_value((u[k >> 2] >> (8 * (k & 3) + sh)) & 0xFu)) * d;
+            w[k] = fmaf(r[k], ds, 0.0f);
         }
     } else {
 #pragma unroll
@@ -907,6 +936,38 @@ constexpr int32_t k_gv_rows    = k_gv_threads / 32;
 template <qfmt F, int NB, class RowPtr>
 __device__ __forceinline__ void gv_quarter(const uint8_t * wr, int32_t sb, int32_t t, int32_t n,
                                            const uint8_t * grids, RowPtr && row_ptr, float (&acc)[NB]) {
+    if constexpr (F == qfmt::nvfp4) {
+        // Bitwise E2M1 -> FP16 unpack with the sub-block scale hoisted outside the 8-element dot product:
+        // avoids 8 per-weight multiplies, stays on exact unquantized F32 activations, and is bitwise batch-invariant.
+        const uint8_t * b   = wr + (sb >> 1) * k_nvfp4_block;
+        const int32_t   h   = sb & 1;
+        const int32_t   sub = t >> 1;
+        const float     ds  = ue4m3_to_f32_fast(b[2 * h + sub]) * 32768.0f;
+        const uint8_t * q   = b + 4 + 16 * h + 8 * sub;
+        const int32_t   sh  = 4 * (t & 1);
+        float           w[8];
+        e2m1_unpack4_raw(ld32a4(q) >> sh, w[0], w[1], w[2], w[3]);
+        e2m1_unpack4_raw(ld32a4(q + 4) >> sh, w[4], w[5], w[6], w[7]);
+#pragma unroll
+        for (int b_i = 0; b_i < NB; ++b_i) {
+            if (b_i >= n) {
+                break;
+            }
+            const float4 * xp = row_ptr(b_i, sb) + 2 * t;
+            const float4   v0 = xp[0];
+            const float4   v1 = xp[1];
+            float          s  = fmaf(w[0], v0.x, 0.0f);
+            s                 = fmaf(w[1], v0.y, s);
+            s                 = fmaf(w[2], v0.z, s);
+            s                 = fmaf(w[3], v0.w, s);
+            s                 = fmaf(w[4], v1.x, s);
+            s                 = fmaf(w[5], v1.y, s);
+            s                 = fmaf(w[6], v1.z, s);
+            s                 = fmaf(w[7], v1.w, s);
+            acc[b_i]          = fmaf(s, ds, acc[b_i]);
+        }
+        return;
+    }
     float w[8];
     dec8<F>(wr, sb, t, grids, w);
 #pragma unroll
@@ -1063,7 +1124,7 @@ static_assert(sizeof(q8_1_blk) == k_q8_blk_bytes, "q8_1_blk size");
 
 template <qfmt F> __host__ __device__ constexpr bool q8_fmt() {
     return F == qfmt::q8_0 || F == qfmt::q4_0 || F == qfmt::iq4_nl || F == qfmt::iq4_xs || F == qfmt::q4_k ||
-           F == qfmt::q5_k || F == qfmt::q6_k;
+           F == qfmt::q5_k || F == qfmt::q6_k || F == qfmt::nvfp4;
 }
 
 // up to k_gemv_jobs F32 sources [B][ldx] of K values each, quantized to dst [B][K / 32] blocks
@@ -1118,6 +1179,21 @@ __device__ __forceinline__ int32_t iq4nl_pack4(uint32_t u) {
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         r |= (static_cast<uint32_t>(iq4nl_value((u >> (8 * k)) & 0xFu)) & 0xffu) << (8 * k);
+    }
+    return static_cast<int32_t>(r);
+}
+
+// 4 E2M1 nibbles (in the low 4 bits of each byte) to exact signed int8 bytes (kvalues_mxfp4 = 2 * E2M1 in [-12..12]).
+// Pure 32-bit ALU (no 64-bit shifts or constant-memory loads): nib & 7 < 4 is identity, 4..7 unpacks 0x0C080604u.
+__device__ __forceinline__ int32_t e2m1_pack4(uint32_t u) {
+    uint32_t r = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t nib = (u >> (8 * k)) & 0xFu;
+        const uint32_t lo2 = nib & 3u;
+        const int32_t  mag = static_cast<int32_t>((nib & 4u) ? ((0x0C080604u >> (8u * lo2)) & 0xffu) : lo2);
+        const int32_t  val = (nib & 8u) ? -mag : mag;
+        r |= (static_cast<uint32_t>(val) & 0xffu) << (8 * k);
     }
     return static_cast<int32_t>(r);
 }
@@ -1193,6 +1269,15 @@ __device__ __forceinline__ void dec8_i8(const uint8_t * __restrict__ rw, int32_t
         const int32_t   ns = 4 * (t >> 1);
         q0                 = iq4nl_pack4((ld32a4(qs) >> ns) & 0x0F0F0F0Fu);
         q1                 = iq4nl_pack4((ld32a4(qs + 4) >> ns) & 0x0F0F0F0Fu);
+    } else if constexpr (F == qfmt::nvfp4) {
+        const uint8_t * b   = rw + (sb >> 1) * k_nvfp4_block;
+        const int32_t   h   = sb & 1;
+        const int32_t   sub = t >> 1;
+        dw                  = ue4m3_to_f32_fast(b[2 * h + sub]);
+        const uint8_t * q   = b + 4 + 16 * h + 8 * sub;
+        const int32_t   sh  = 4 * (t & 1);
+        q0                  = e2m1_pack4(ld32a4(q) >> sh);
+        q1                  = e2m1_pack4(ld32a4(q + 4) >> sh);
     } else {
         q0 = q1 = 0;
         dw      = 0.0f;
@@ -1325,6 +1410,7 @@ template <class Fn> bool with_q8_fmt(qfmt f, Fn && fn) {
         case qfmt::q4_k:   fn(std::integral_constant<qfmt, qfmt::q4_k>{}); return true;
         case qfmt::q5_k:   fn(std::integral_constant<qfmt, qfmt::q5_k>{}); return true;
         case qfmt::q6_k:   fn(std::integral_constant<qfmt, qfmt::q6_k>{}); return true;
+        case qfmt::nvfp4:  fn(std::integral_constant<qfmt, qfmt::nvfp4>{}); return true;
         default:           return false;
     }
 }
@@ -2411,6 +2497,15 @@ bool build_grids(uint8_t * out) {
 }
 
 bool q8_capable(qfmt f) {
+    if (f == qfmt::nvfp4) {
+        // Hardware benchmarks on RDNA2 (gfx1030) and Volta (sm_70) show the fast bitwise E2M1->FP16 F32 path
+        // outperforms Q8_1 dp4a on NVFP4 MoE experts while keeping exact F32 precision. Allow opt-in via env.
+        static const bool nvfp4_dp4a = []() {
+            const char * v = std::getenv("FNFL_INK_NVFP4_DP4A");
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        }();
+        return nvfp4_dp4a;
+    }
     return with_q8_fmt(f, [](auto) {});
 }
 

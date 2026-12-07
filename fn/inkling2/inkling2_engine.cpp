@@ -2614,13 +2614,15 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     p.pool.init(n_cards, devices);
 
     // the dp4a decode / verify GEMVs' Q8_1 activation scratch, all-or-nothing across cards so TP=2 cards never diverge
-    // on router logits. Auto-enables when MoE experts are q8_capable (Q8_0/Q4_0/IQ4_NL/IQ4_XS/Q4_K/Q5_K/Q6_K), keeping
-    // NVFP4 and IQ2/IQ3 models on exact F32 with zero quantize overhead. FNFL_INK_DP4A=1/0 overrides explicitly.
+    // on router logits. Auto-enables when MoE experts are q8_capable (or when NVFP4 MoE models have q8_capable Q8_0
+    // dense projections, so Q8_0 attention uses dp4a while NVFP4 experts use the faster exact bitwise F32 path).
+    // IQ2/IQ3/IQ1 models stay on exact F32 with zero quantize overhead. FNFL_INK_DP4A=1/0 overrides explicitly.
     const int dp4a_env = env_switch("FNFL_INK_DP4A");
     bool      use_dp4a = (dp4a_env == 1);
     if (dp4a_env < 0 && !p.cards.empty()) {
         for (const auto & lw : p.cards[0].layers) {
-            if (kern::q8_capable(lw.gate.fmt) || kern::q8_capable(lw.down.fmt)) {
+            if (kern::q8_capable(lw.gate.fmt) || kern::q8_capable(lw.down.fmt) ||
+                ((lw.gate.fmt == qfmt::nvfp4 || lw.down.fmt == qfmt::nvfp4) && kern::q8_capable(lw.wq.fmt))) {
                 use_dp4a = true;
                 break;
             }

@@ -484,6 +484,7 @@ void free_card(card_ctx & c) {
     dfree(c.w_f16);
     dfree(c.a_f16);
     dfree(c.attn_part);
+    dfree(c.gdn_prefill_ws);
     dfree(c.router_logits);
     dfree(c.moe_sel_e);
     dfree(c.moe_sel_w);
@@ -1121,6 +1122,7 @@ bool load_weights(const std::string & model_path,
             !alloc(cc.w_f16, max_w_f16, "w_f16") ||
             !alloc(cc.a_f16, mr * max_k, "a_f16") ||
             !alloc(cc.attn_part, vb * n_head_card * 32 * (hp.head_dim + 2), "attn_part") ||
+            !alloc(cc.gdn_prefill_ws, n_gdn > 0 ? gdn_prefill_ws_floats(k_prefill_chunk, conv_ch_card, v_head_card) : 0, "gdn_prefill_ws") ||
             !alloc(cc.router_logits, mr * n_rl, "router_logits") ||
             !alloc(cc.moe_sel_e, pairs, "moe_sel_e") ||
             !alloc(cc.moe_sel_w, pairs, "moe_sel_w") ||
