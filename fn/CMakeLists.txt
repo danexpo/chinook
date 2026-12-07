@@ -1112,3 +1112,17 @@ add_executable(fnfl-dflash2-test
 fnfl_target_flags(fnfl-dflash2-test)
 target_link_libraries(fnfl-dflash2-test PRIVATE fnfl-dflash2 fnfl-gpu-rt)
 add_dependencies(fnfl-dflash2-test fnfl-check-includes)
+
+# fn/kv/ (FWHT-rotated 4-bit / 3-bit KV + YaRN / Dynamic NTK / DCA RoPE): the substrate's gate and decode
+# microbenchmark, also driving fn/qwen35/'s opt-in attention launchers (CHINOOK_QWEN35_KV_FMT, CHINOOK_ROPE_*)
+add_executable(fnfl-kv-fwht-test EXCLUDE_FROM_ALL
+    kv/fwht.cuh
+    kv/kv_fwht_q4.cuh
+    kv/kv_fwht_ref.cpp
+    kv/kv_fwht_ref.h
+    kv/kv_fwht_test.cu
+    kv/rope_scaling.cuh)
+fnfl_target_flags(fnfl-kv-fwht-test)
+target_compile_options(fnfl-kv-fwht-test PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-kv-fwht-test PRIVATE fnfl-qwen35 fnfl-gpu-rt)
+add_dependencies(fnfl-kv-fwht-test fnfl-check-includes)

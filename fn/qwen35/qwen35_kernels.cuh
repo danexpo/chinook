@@ -2,11 +2,39 @@
 
 // Host-callable GPU kernel launchers for fn/qwen35/ (implemented in qwen35_kernels.cu).
 
+#include "fn/kv/rope_scaling.cuh"
 #include "fn/qwen35/qwen35_types.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace fn::qwen35::kern {
+
+// ---- Opt-in KV format and RoPE scaling (default: FP16 KV + standard NeoX RoPE, the original kernels) ----
+// CHINOOK_QWEN35_KV_FMT  = fp16 (default) | fwht_q4 | fwht_q3
+// CHINOOK_ROPE_SCALE     = none (default) | yarn | ntk | dca
+// CHINOOK_ROPE_FACTOR    = <float> (yarn / ntk extension factor, default 1)
+// CHINOOK_ROPE_ORIG_CTX  = <int> (pretrained context, default the GGUF context_length)
+// CHINOOK_ROPE_BETA_FAST / CHINOOK_ROPE_BETA_SLOW (YaRN, default 32 / 1)
+// CHINOOK_ROPE_DCA_CHUNK / CHINOOK_ROPE_DCA_LOCAL (DCA chunk_size, default orig ctx; local_size, default chunk / 8)
+enum class kv_fmt : int32_t { f16 = 0, fwht_q4 = 1, fwht_q3 = 2 };
+
+struct attn_cfg {
+    kv_fmt           fmt = kv_fmt::f16;
+    fn::kv::rope_cfg rope;
+    bool is_default() const { return fmt == kv_fmt::f16 && rope.mode == fn::kv::rope_none; }
+};
+
+// Reads the CHINOOK_* switches above for this model (head_dim, n_rot, rope base, train context). false + err on an
+// invalid value. Implemented in qwen35_loader.cpp.
+bool attn_cfg_from_env(const hparams & hp, attn_cfg & cfg, std::string & err);
+std::string attn_cfg_describe(const attn_cfg & cfg);
+
+// Bytes of one [n_kv] head row of the KV cache in format fmt (FP16: 2 head_dim)
+int32_t kv_row_bytes(kv_fmt fmt, int32_t head_dim);
+// uint16_t elements between consecutive KV layers of a cache of n_ctx positions (the caches stay uint16_t *)
+size_t kv_layer_u16(kv_fmt fmt, int32_t n_ctx, int32_t n_kv, int32_t head_dim);
 
 // Token embedding lookup: tokens[0..B-1] -> out[B, D_card] (F32). Bit-identical to host::dequant_row()
 // (qwen35_host_embd.h), which replaces it when token_embd lives in host RAM.
@@ -58,26 +86,36 @@ void swiglu_f32(const float * g, const float * u, float * out, int32_t n_elems, 
 
 // Split interleaved q_full [B, n_head * 2 * head_dim] -> q_buf & gate_buf, apply QK-norm + partial NeoX RoPE,
 // and write K, V into FP16 KV cache at positions [pos .. pos + B - 1] (pos read from d_pos when use_dev_pos).
+// cfg (opt-in): fwht_q4 / fwht_q3 rotate Q, K (after RoPE) and V by the FWHT and store packed K, V rows; a RoPE mode
+// scales the rotation (dca: K at its in-chunk position, Q left un-RoPE'd for attn_decode / attn_prefill to rotate).
 void attn_qkv_prep(const float * q_full, const float * k_in, const float * v_in,
                    const float * q_norm, const float * k_norm,
                    float * q_out, float * gate_out,
                    uint16_t * k_cache, uint16_t * v_cache,
                    const int32_t * d_pos, int32_t host_pos, bool use_dev_pos,
                    int32_t B, int32_t n_head, int32_t n_kv, int32_t head_dim,
-                   int32_t n_rot, float rope_freq_base, float rms_eps, void * stream);
+                   int32_t n_rot, float rope_freq_base, float rms_eps, void * stream,
+                   const attn_cfg & cfg = attn_cfg{});
 
 // Decode/Verify Split-KV FlashDecoding GQA with causal mask k <= pos + b and fused sigmoid(gate) multiply.
+// cfg (opt-in): packed KV rows via attn_decode_split_fwht_q4_kernel and an inverse FWHT of the reduced output;
+// dca: the three-rotation DCA query (n_rot / rope_freq_base are only read then).
 void attn_decode(const float * q, const float * gate,
                  const uint16_t * k_cache, const uint16_t * v_cache,
                  float * part, float * out,
                  const int32_t * d_pos, int32_t B,
-                 int32_t n_head, int32_t n_kv, int32_t head_dim, void * stream);
+                 int32_t n_head, int32_t n_kv, int32_t head_dim, void * stream,
+                 const attn_cfg & cfg = attn_cfg{}, int32_t n_rot = 0, float rope_freq_base = 0.0f);
 
 // Prefill causal FlashAttention GQA for T prompt tokens starting at host_pos, with fused sigmoid(gate) multiply.
+// cfg (opt-in): packed KV tiles dequantized into the shared-memory tile and an inverse FWHT of each output row; dca:
+// the split-KV decode kernel over the T rows in batches of 2 k_max_verify (part: attn_part, sized for that).
 void attn_prefill(const float * q, const float * gate,
                   const uint16_t * k_cache, const uint16_t * v_cache,
                   float * out, int32_t host_pos, int32_t T,
-                  int32_t n_head, int32_t n_kv, int32_t head_dim, void * stream);
+                  int32_t n_head, int32_t n_kv, int32_t head_dim, void * stream,
+                  const attn_cfg & cfg = attn_cfg{}, float * part = nullptr, int32_t n_rot = 0,
+                  float rope_freq_base = 0.0f);
 
 // ---- Gated Delta Net (GDN: 4-tap conv1d + SiLU + L2-norm + DeltaNet + gated RMSNorm) ----
 
