@@ -1036,7 +1036,7 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                 // read_ple_params reads such a file's table as Q8_0 rows to match
                 res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
             } else if (!q8 && !iq4nl) {
-                return refuse("the host table takes Q8_0, IQ4_NL, or Q5_0 / Q5_1 / BF16 (as Q8_0)");
+                return refuse("the host table takes Q8_0, IQ4_NL, Q5_0, Q5_1, or BF16 (as Q8_0)");
             }
             break;
         case layout::gguf:
@@ -1132,11 +1132,11 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
                     break;
                 }
-                if (tp.lay == layout::ex1_down && q4k && !m.expert_cache) {
+                if (tp.lay == layout::ex1_down && q4k && !m.expert_cache && !is_draft) {
                     // ggml-org Q4_K_M's Q4_K routed down, resident (no expert cache): held Q5_K, an exact widening
                     // (convert_run q4_k_q5_k) at 176/144 of the bytes, which the Q5_K down codec reads
                     // (codec_down.cuh, experts_prompt_dn_q5_k.cu). The expert cache keeps Q8_0 below: its CPU products'
-                    // down takes Q2_0, IQ4_NL, Q5_1 or Q8_0
+                    // down takes Q2_0, IQ4_NL, Q5_1 or Q8_0. In-file Q4_K drafts stay Q8_0 below to match gate/up
                     res = "Q5_K", rblk = 256, rbb = 176, src.conv = model::src_conv::q4_k_q5_k;
                     break;
                 }
@@ -1205,7 +1205,7 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
     return true;
 }
 
-// ggml-org Q4_K_M: a Q5_0 / Q5_1 PLE table converted to Q8_0 rows into the model's owned host table (m.ple_owned),
+// GSQ-RCO: a BF16 PLE table converted to Q8_0 rows into the model's owned host table (m.ple_owned),
 // on up to 32 threads (the file pages read once, in order); m.ple_table and m.ple_bytes then point there. The table
 // stays correct for the lazy residency (already resident), the pin (populate and register the owned pages) and the
 // warm (populate is a no-op; the lock follows its margin rule). No-op when the table needs no conversion

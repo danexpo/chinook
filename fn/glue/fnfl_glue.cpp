@@ -214,7 +214,14 @@ bool fnfl_settings(const fnfl_config & c, fn::settings::values & v, std::string 
         }
     }
     const bool cached = (c.single_card >= 0 && c.single_resident != 1) || c.cached_tp;
-    if ((!cached && v.any(1)) || (!c.kv_host && v.any(2))) {
+    if (!cached && v.any(1)) {
+        err = c.single_card >= 0 && c.single_resident == 1
+                  ? "an expert cache setting cannot be used with --fnfl-single-resident on (no expert cache); "
+                    "drop it or pass --fnfl-single-resident off"
+                  : "an expert cache setting needs --fnfl-single-card or --fnfl-cached-tp, a K/V one --fnfl-kv-host";
+        return false;
+    }
+    if (!c.kv_host && v.any(2)) {
         err = "an expert cache setting needs --fnfl-single-card or --fnfl-cached-tp, a K/V one --fnfl-kv-host";
         return false;
     }
@@ -463,6 +470,12 @@ int64_t sr1_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g
     if (!fnfl_gguf_shard_paths(p.model_path, shards, err)) {
         return -1;
     }
+    const bool has_separate_draft = !p.draft_path.empty() && p.draft_path != p.model_path;
+    const std::string draft_pfx   = "blk." + std::to_string(fn::n_layer) + ".";
+    const auto ends_with = [](const std::string & s, const char * suf) {
+        const size_t sl = std::strlen(suf);
+        return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
+    };
     int64_t bytes = 0;
     for (const std::string & path : shards) {
         fnfl_gguf_dir dir;
@@ -473,17 +486,51 @@ int64_t sr1_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g
             if (t.name == "per_layer_token_embd.weight") {
                 continue;
             }
-            const bool q4k_down = t.type_name == "q4_K" && t.name.find("ffn_down_exps") != std::string::npos;
-            bytes += int64_t(q4k_down ? t.bytes / 144 * 176 : t.bytes);
+            const bool is_draft = t.name.rfind(draft_pfx, 0) == 0;
+            if (has_separate_draft && is_draft) {
+                continue;
+            }
+            const std::string & ty = t.type_name;
+            const int64_t n        = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
+            const bool kq          = ty == "q4_K" || ty == "q5_K" || ty == "q6_K";
+            const bool iq1         = ty == "iq1_s" || ty == "iq1_m";
+            const bool iq_down     = iq1 || ty == "iq2_xxs" || ty == "iq2_xs" || ty == "iq2_s" ||
+                                     ty == "iq3_xxs" || ty == "iq3_s" || ty == "iq4_xs";
+            const bool is_down     = t.name.find("ffn_down_exps") != std::string::npos;
+            const bool is_gu       = t.name.find("ffn_gate_exps") != std::string::npos ||
+                                     t.name.find("ffn_up_exps") != std::string::npos;
+            const bool is_shexp    = ends_with(t.name, ".ffn_gate_shexp.weight") ||
+                                     ends_with(t.name, ".ffn_up_shexp.weight") ||
+                                     ends_with(t.name, ".ffn_down_shexp.weight");
+            if (is_down && ty == "q4_K" && !is_draft) {
+                bytes += int64_t(t.bytes / 144 * 176);
+            } else if ((is_down && (iq_down || (is_draft && ty == "q4_K") || ty == "bf16")) ||
+                       (is_gu && (iq1 || ty == "iq4_xs" || ty == "q6_K" || ty == "bf16" ||
+                                  (is_draft && ty == "q4_K"))) ||
+                       (t.name == "token_embd.weight" && kq) ||
+                       (t.name == "output.weight" && (ty == "q4_K" || ty == "iq4_xs")) ||
+                       (is_shexp && (kq || ty == "iq4_xs" || ty == "bf16"))) {
+                bytes += n / 32 * 34;
+            } else {
+                bytes += int64_t(t.bytes);
+            }
         }
     }
-    if (!p.draft_path.empty()) {
+    if (has_separate_draft) {
         std::error_code ec;
         const auto n = std::filesystem::file_size(std::filesystem::path(p.draft_path), ec);
         bytes += ec ? 0 : int64_t(n);
     }
-    const int64_t n_ctx = p.n_ctx > 0 ? p.n_ctx : std::max<int64_t>(g.n_ctx_train, 0);
-    const int64_t cell  = fn::model::bytes_per_cell(0, kv_q8) + fn::model::bytes_per_cell(1, kv_q8);
+    if (!p.config.mmproj.empty() && !p.config.vision_host) {
+        std::error_code ec;
+        const auto n = std::filesystem::file_size(std::filesystem::path(p.config.mmproj), ec);
+        bytes += ec ? 0 : int64_t(n);
+    }
+    // match fnfl_load_impl: clamp the slot context to min(n_ctx_train, fn::qsa::max_cells)
+    const int64_t max_slot_ctx = g.n_ctx_train > 0 ? std::min<int64_t>(g.n_ctx_train, fn::qsa::max_cells)
+                                                   : int64_t(fn::qsa::max_cells);
+    const int64_t n_ctx        = p.n_ctx > 0 ? std::min<int64_t>(p.n_ctx, max_slot_ctx) : max_slot_ctx;
+    const int64_t cell         = fn::model::bytes_per_cell(0, kv_q8) + fn::model::bytes_per_cell(1, kv_q8);
     return bytes + n_ctx * cell + sr1_work_bytes;
 }
 
@@ -497,21 +544,26 @@ int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t 
     if (!fnfl_gguf_shard_paths(p.model_path, shards, err)) {
         return -1;
     }
+    const std::string draft_pfx = "blk." + std::to_string(fn::n_layer) + ".";
     for (const std::string & path : shards) {
         fnfl_gguf_dir dir;
         if (!fnfl_gguf_read_dir(path, dir, err)) {
             return -1;
         }
         for (const fnfl_gguf_tensor & t : dir.tensors) {
-            if (t.name.rfind("blk.", 0) != 0 || t.name.find("_exps.") == std::string::npos) {
+            if (t.name.rfind("blk.", 0) != 0 || t.name.rfind(draft_pfx, 0) == 0 ||
+                t.name.find("_exps.") == std::string::npos) {
                 continue;
             }
             native += int64_t(t.bytes);
             const bool down = t.name.find("ffn_down_exps") != std::string::npos;
             const bool cpu_down = t.type_name == "q8_0" || t.type_name == "q5_1" || t.type_name == "iq4_nl" ||
                                   t.type_name == "q2_0";
+            const bool gu_to_q8 = !down && (t.type_name == "q6_K" || t.type_name == "iq4_xs" ||
+                                            t.type_name == "iq1_s" || t.type_name == "iq1_m" ||
+                                            t.type_name == "bf16");
             const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
-            backing += down && !cpu_down ? n / 32 * 34 : int64_t(t.bytes);
+            backing += (down && !cpu_down) || gu_to_q8 ? n / 32 * 34 : int64_t(t.bytes);
         }
     }
     return backing + native;
@@ -591,9 +643,20 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
                       double(est) / 1073741824.0, double(t) / 1073741824.0);
         sr1_txt = buf;
         if (c.single_resident < 0) {
-            if (c.kv_host || !auto_on) {
+            bool has_cache_opts = c.expert_pool_mib >= 0 || c.expert_cpu >= 0 || !c.expert_profile.empty();
+            for (const auto & kv : c.settings) {
+                const int32_t i = fn::settings::find(kv.first.c_str());
+                if (i >= 0 && fn::settings::table[i].scope == 1) {
+                    has_cache_opts = true;
+                    break;
+                }
+            }
+            if (c.kv_host || c.cached_tp || has_cache_opts || !auto_on) {
                 c.single_resident = 0;
-                sr1_txt = c.kv_host ? "off (--fnfl-kv-host)" : "off (autoconfig off)";
+                sr1_txt = c.kv_host       ? "off (--fnfl-kv-host)"
+                        : c.cached_tp     ? "off (--fnfl-cached-tp)"
+                        : has_cache_opts  ? "off (expert cache settings)"
+                                          : "off (autoconfig off)";
             } else {
                 c.single_resident = fits ? 1 : 0;
                 why += fits ? " single_resident (the estimate fits the card);"
@@ -817,8 +880,12 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
               ": the slot count is " + std::to_string(params.n_parallel) + " (-np / --parallel)";
         return nullptr;
     }
-    // SR1: one card with the experts resident serves one slot, with the device's KV (no host tier)
+    // SR1: one card with the experts resident serves one slot, with the device's KV (no host tier, no expert cache)
     if (params.config.single_card >= 0 && params.config.single_resident == 1) {
+        if (params.config.cached_tp) {
+            err = "--fnfl-single-resident on runs without the expert cache: not with --fnfl-cached-tp";
+            return nullptr;
+        }
         if (params.config.kv_host) {
             err = "--fnfl-single-resident on keeps the KV on the device: not with --fnfl-kv-host";
             return nullptr;
