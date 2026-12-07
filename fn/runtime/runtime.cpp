@@ -593,7 +593,8 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         if (!vi || !vs_->token_row(*t0, embeds && t0->mtp_on(), err)) {
             return false;
         }
-        if (vs_->lanes() < (m_->pool != nullptr && n > 1 && !lent ? 2 : 1)) {
+        // MXMU1 and MS1: one card has no lane (the prefiller above made none), so the projector needs only the one
+        if (vs_->lanes() < (m_->pool != nullptr && n > 1 && !m_->single && !lent ? 2 : 1)) {
             return fail(err, "engine: the vision class has fewer read lanes than the prefiller");
         }
         pf_->set_images(vs_.get());
