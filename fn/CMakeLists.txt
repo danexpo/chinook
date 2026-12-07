@@ -1112,3 +1112,15 @@ add_executable(fnfl-dflash2-test
 fnfl_target_flags(fnfl-dflash2-test)
 target_link_libraries(fnfl-dflash2-test PRIVATE fnfl-dflash2 fnfl-gpu-rt)
 add_dependencies(fnfl-dflash2-test fnfl-check-includes)
+
+# Stream C PoC: copy-on-write forkable KV pool test (fn/model/kv_pool.h kv_pages refcounts on the CPU, plus a live VMM
+# handle-aliasing probe and fork / CoW-break timings on the cards). kv_pool.cpp is compiled standalone (no fn::model::model,
+# no state sizes: FNFL_KV_POOL_STANDALONE) so the test links the GPU runtime alone.
+add_executable(fnfl-cow-pool-test EXCLUDE_FROM_ALL
+    model/cow_pool_test.cpp
+    model/kv_pool.cpp
+    model/kv_pool.h)
+fnfl_target_flags(fnfl-cow-pool-test)
+target_compile_definitions(fnfl-cow-pool-test PRIVATE FNFL_KV_POOL_STANDALONE=1)
+target_link_libraries(fnfl-cow-pool-test PRIVATE fnfl-gpu-rt)
+

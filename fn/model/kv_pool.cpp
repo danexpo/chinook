@@ -1,12 +1,15 @@
 #include "fn/model/kv_pool.h"
 
+#ifndef FNFL_KV_POOL_STANDALONE
 #include "fn/model/model.h"
+#endif
 
 #include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -121,6 +124,7 @@ void kv_pages::init(int32_t n_slots, int32_t n_pages) {
     for (int32_t p = 0; p < n_pages_; ++p) {
         free_.push_back(p);
     }
+    refcount_.assign(size_t(n_pages_), 0);
 }
 
 int32_t kv_pages::mapped(int32_t slot) const {
@@ -155,13 +159,29 @@ bool kv_pages::take(int32_t slot, int32_t want, std::vector<int32_t> & taken) {
     }
     taken.assign(free_.begin(), free_.begin() + need);
     free_.erase(free_.begin(), free_.begin() + need);
+    for (const int32_t p : taken) {
+        refcount_[size_t(p)] = 1;
+    }
     std::vector<int32_t> & m = map_[size_t(slot)];
     m.insert(m.end(), taken.begin(), taken.end());
     return true;
 }
 
-void kv_pages::give(int32_t slot, int32_t keep, std::vector<int32_t> & out) {
+void kv_pages::release_page(int32_t phys, std::vector<int32_t> * freed) {
+    int32_t & r = refcount_[size_t(phys)];
+    if (r > 0 && --r == 0) {
+        free_.insert(std::lower_bound(free_.begin(), free_.end(), phys), phys);
+        if (freed != nullptr) {
+            freed->push_back(phys);
+        }
+    }
+}
+
+void kv_pages::give(int32_t slot, int32_t keep, std::vector<int32_t> & out, std::vector<int32_t> * freed) {
     out.clear();
+    if (freed != nullptr) {
+        freed->clear();
+    }
     if (slot < 0 || slot >= n_slots()) {
         return;
     }
@@ -170,9 +190,95 @@ void kv_pages::give(int32_t slot, int32_t keep, std::vector<int32_t> & out) {
     while (static_cast<int32_t>(m.size()) > keep) {
         out.push_back(m.back());
         m.pop_back();
+        release_page(out.back(), freed);
     }
-    free_.insert(free_.end(), out.begin(), out.end());
-    std::sort(free_.begin(), free_.end());
+}
+
+int32_t kv_pages::refcount(int32_t phys) const {
+    return phys < 0 || phys >= n_pages_ ? -1 : refcount_[size_t(phys)];
+}
+
+bool kv_pages::is_shared(int32_t slot, int32_t logical) const {
+    const int32_t p = physical(slot, logical);
+    return p >= 0 && refcount_[size_t(p)] > 1;
+}
+
+bool kv_pages::fork(int32_t src_slot, int32_t dst_slot, int32_t n_shared_pages, std::vector<int32_t> & aliased) {
+    aliased.clear();
+    if (src_slot < 0 || src_slot >= n_slots() || dst_slot < 0 || dst_slot >= n_slots() || src_slot == dst_slot ||
+        mapped(dst_slot) != 0 || n_shared_pages < 0 || n_shared_pages > mapped(src_slot)) {
+        return false;
+    }
+    const std::vector<int32_t> & src = map_[size_t(src_slot)];
+    aliased.assign(src.begin(), src.begin() + n_shared_pages);
+    for (const int32_t p : aliased) {
+        ++refcount_[size_t(p)];
+    }
+    map_[size_t(dst_slot)] = aliased;
+    return true;
+}
+
+bool kv_pages::cow_replace(int32_t slot, int32_t logical, int32_t & old_phys, int32_t & new_phys) {
+    old_phys = physical(slot, logical);
+    new_phys = -1;
+    if (old_phys < 0 || free_.empty()) {
+        return false;
+    }
+    new_phys = free_.front();
+    free_.erase(free_.begin());
+    refcount_[size_t(new_phys)] = 1;
+    map_[size_t(slot)][size_t(logical)] = new_phys;
+    release_page(old_phys, nullptr);
+    return true;
+}
+
+void kv_pages::cow_revert(int32_t slot, int32_t logical, int32_t old_phys, int32_t new_phys) {
+    if (physical(slot, logical) != new_phys || old_phys < 0 || old_phys >= n_pages_) {
+        return;
+    }
+    if (refcount_[size_t(old_phys)] == 0) {
+        free_.erase(std::lower_bound(free_.begin(), free_.end(), old_phys)); // freed by the replace: held again
+    }
+    ++refcount_[size_t(old_phys)];
+    map_[size_t(slot)][size_t(logical)] = old_phys;
+    release_page(new_phys, nullptr);
+}
+
+bool kv_pages::other_holder(int32_t phys, int32_t slot, int32_t & holder, int32_t & logical) const {
+    for (int32_t s = 0; s < n_slots(); ++s) {
+        if (s == slot) {
+            continue;
+        }
+        const std::vector<int32_t> & m = map_[size_t(s)];
+        for (int32_t l = 0; l < static_cast<int32_t>(m.size()); ++l) {
+            if (m[size_t(l)] == phys) {
+                holder = s;
+                logical = l;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+int32_t kv_pages::private_pages(int32_t slot) const {
+    int32_t n = 0;
+    for (int32_t l = 0; l < mapped(slot); ++l) {
+        n += refcount_[size_t(map_[size_t(slot)][size_t(l)])] == 1 ? 1 : 0;
+    }
+    return n;
+}
+
+int32_t kv_pages::shared_pages(int32_t slot) const {
+    return mapped(slot) - private_pages(slot);
+}
+
+int32_t kv_pages::logical_pages() const {
+    int32_t n = 0;
+    for (const std::vector<int32_t> & m : map_) {
+        n += static_cast<int32_t>(m.size());
+    }
+    return n;
 }
 
 int32_t kv_reclaim_victim(const std::vector<kv_slot_view> & s, int32_t for_slot) {
@@ -189,6 +295,29 @@ int32_t kv_reclaim_victim(const std::vector<kv_slot_view> & s, int32_t for_slot)
     return victim;
 }
 
+int32_t kv_reclaim_victim_private(const std::vector<kv_slot_view> & s, int32_t for_slot) {
+    int32_t victim = -1;
+    for (int32_t i = 0; i < static_cast<int32_t>(s.size()); ++i) {
+        const kv_slot_view & y = s[size_t(i)];
+        const int32_t gain = y.private_pages < 0 ? y.pages : y.private_pages;
+        if (i == for_slot || y.active || y.pages == 0 || gain == 0) {
+            continue;
+        }
+        if (victim < 0 || y.released < s[size_t(victim)].released) {
+            victim = i;
+        }
+    }
+    return victim;
+}
+
+void kv_fill_views(const kv_pages & p, std::vector<kv_slot_view> & s) {
+    s.resize(size_t(p.n_slots()));
+    for (int32_t i = 0; i < p.n_slots(); ++i) {
+        s[size_t(i)].pages = p.mapped(i);
+        s[size_t(i)].private_pages = p.private_pages(i);
+    }
+}
+
 // ---- kv_pool ----
 
 kv_pool::~kv_pool() {
@@ -197,7 +326,7 @@ kv_pool::~kv_pool() {
 
 void kv_pool::release_all() {
     const vmm_api & a = vmm();
-    if (m_ == nullptr || !a.ok) {
+    if (!live_ || !a.ok) {
         return;
     }
     std::string e;
@@ -210,7 +339,7 @@ void kv_pool::release_all() {
     }
     const size_t nc = cls_.size();
     for (int32_t c = 0; c < 2; ++c) {
-        cudaSetDevice(m_->device[c]);
+        cudaSetDevice(dev_[c]);
         for (int32_t s = 0; s < n_slots_; ++s) {
             for (size_t k = 0; k < nc; ++k) {
                 const size_t i = size_t(s) * nc + k;
@@ -247,11 +376,50 @@ void kv_pool::release_all() {
             }
         }
     }
-    m_ = nullptr;
+    live_ = false;
 }
 
+#ifndef FNFL_KV_POOL_STANDALONE
 bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, const std::vector<buffer_class> & half,
                    int32_t n_slots, int32_t n_cells, int32_t page_cells, std::string & err, int32_t pool_cells) {
+    if (full.size() != half.size()) {
+        return fail(err, "KV pool: 2 .. 4 slots and a capacity that is a multiple of " + std::to_string(page_cells) +
+                             " cells (" + std::to_string(n_cells) + " a slot, " + std::to_string(pool_cells) +
+                             " in the pool, at least a slot's)");
+    }
+    std::vector<kv_pool_class> classes;
+    for (size_t k = 0; k < full.size(); ++k) {
+        const buffer_class & f = full[k];
+        const buffer_class & h = half[k];
+        if (f.name != h.name || f.parts.size() != h.parts.size()) {
+            return fail(err, "KV pool: the half-capacity plan of " + f.name + " differs in its parts");
+        }
+        kv_pool_class pc;
+        pc.name = f.name;
+        for (int32_t p = 0; p < static_cast<int32_t>(f.parts.size()); ++p) {
+            pc.part.push_back(f.parts[size_t(p)].name);
+            for (int32_t c = 0; c < 2; ++c) {
+                pc.off[c].push_back(f.offset(p, c));
+                pc.full[c].push_back(f.parts[size_t(p)].bytes[c]);
+                pc.half[c].push_back(h.parts[size_t(p)].bytes[c]);
+            }
+        }
+        for (int32_t c = 0; c < 2; ++c) {
+            pc.alloc[c] = f.allocation(c);
+        }
+        classes.push_back(pc);
+    }
+    return init_impl(m.device[0], m.device[1], m.single, classes, n_slots, n_cells, page_cells, err, pool_cells);
+}
+#endif
+
+bool kv_pool::init_layout(int32_t device0, int32_t device1, const std::vector<kv_pool_class> & classes,
+                          int32_t n_slots, int32_t n_cells, int32_t page_cells, std::string & err, int32_t pool_cells) {
+    return init_impl(device0, device1, device0 == device1, classes, n_slots, n_cells, page_cells, err, pool_cells);
+}
+
+bool kv_pool::init_impl(int32_t device0, int32_t device1, bool single, const std::vector<kv_pool_class> & classes,
+                        int32_t n_slots, int32_t n_cells, int32_t page_cells, std::string & err, int32_t pool_cells) {
     const vmm_api & a = vmm();
     if (!a.ok) {
         return fail(err, "KV pool: the driver's virtual memory calls are not available");
@@ -259,13 +427,16 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
     if (pool_cells == 0) {
         pool_cells = n_cells;
     }
-    if (n_slots < 2 || full.size() != half.size() || page_cells < 1 || n_cells < page_cells ||
-        n_cells % page_cells != 0 || pool_cells < n_cells || pool_cells % page_cells != 0) {
+    if (n_slots < 2 || page_cells < 1 || n_cells < page_cells || n_cells % page_cells != 0 || pool_cells < n_cells ||
+        pool_cells % page_cells != 0) {
         return fail(err, "KV pool: 2 .. 4 slots and a capacity that is a multiple of " +
                              std::to_string(page_cells) + " cells (" + std::to_string(n_cells) + " a slot, " +
                              std::to_string(pool_cells) + " in the pool, at least a slot's)");
     }
-    m_ = &m;
+    live_ = true;
+    dev_[0] = device0;
+    dev_[1] = device1;
+    single_ = single;
     n_slots_ = n_slots;
     page_cells_ = page_cells;
     n_cells_ = n_cells;
@@ -273,10 +444,10 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
     const int32_t n_pages = n_cells / page_cells;
     const int32_t n_phys = pool_cells / page_cells;
     for (int32_t c = 0; c < 2; ++c) {
-        const CUmemAllocationProp p = prop_of(m.device[c]);
+        const CUmemAllocationProp p = prop_of(dev_[c]);
         size_t g = 0;
         if (!cu_ok(a.granularity(&g, &p, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity", err)) {
-            m_ = nullptr;
+            live_ = false;
             return false;
         }
 #ifdef FNFL_HIP
@@ -293,32 +464,34 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
         slices_[c].clear();
         page_bytes_[c] = 0;
     }
-    for (size_t k = 0; k < full.size(); ++k) {
-        const buffer_class & f = full[k];
-        const buffer_class & h = half[k];
-        if (f.name != h.name || f.parts.size() != h.parts.size()) {
-            m_ = nullptr;
-            return fail(err, "KV pool: the half-capacity plan of " + f.name + " differs in its parts");
+    for (size_t k = 0; k < classes.size(); ++k) {
+        const kv_pool_class & f = classes[k];
+        const size_t n_parts = f.part.size();
+        for (int32_t c = 0; c < 2; ++c) {
+            if (f.off[c].size() != n_parts || f.full[c].size() != n_parts || f.half[c].size() != n_parts) {
+                live_ = false;
+                return fail(err, "KV pool: the half-capacity plan of " + f.name + " differs in its parts");
+            }
         }
         pclass pc;
         pc.name = f.name;
-        pc.per_cell.assign(f.parts.size(), 0);
+        pc.per_cell.assign(n_parts, 0);
         for (int32_t c = 0; c < 2; ++c) {
             const int64_t g = gran_[c];
-            pc.alloc[c] = f.allocation(c);
+            pc.alloc[c] = f.alloc[c];
             pc.range[c] = round_up(pc.alloc[c], g);
             int64_t cell_end = 0, fixed_start = -1;
-            for (int32_t p = 0; p < static_cast<int32_t>(f.parts.size()); ++p) {
-                const int64_t b = f.parts[size_t(p)].bytes[c], bh = h.parts[size_t(p)].bytes[c];
+            for (int32_t p = 0; p < static_cast<int32_t>(n_parts); ++p) {
+                const int64_t b = f.full[c][size_t(p)], bh = f.half[c][size_t(p)];
                 if (b == 0) {
                     continue;
                 }
-                const int64_t off = f.offset(p, c);
+                const int64_t off = f.off[c][size_t(p)];
                 if (b == 2 * bh) {
                     const int64_t sl = b / n_pages;
                     if (b % n_pages != 0 || sl % g != 0 || off % g != 0 || (fixed_start >= 0 && off >= fixed_start)) {
-                        m_ = nullptr;
-                        return fail(err, "KV pool: " + f.name + " / " + f.parts[size_t(p)].name + " on card " +
+                        live_ = false;
+                        return fail(err, "KV pool: " + f.name + " / " + f.part[size_t(p)] + " on card " +
                                              std::to_string(c) + ": offset " + std::to_string(off) + ", " +
                                              std::to_string(b) + " bytes: not page slices on the " + std::to_string(g) +
                                              "-byte granularity, or after a fixed part");
@@ -352,20 +525,19 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
                 } else if (b == bh) {
                     fixed_start = fixed_start < 0 ? off : std::min(fixed_start, off);
                 } else {
-                    m_ = nullptr;
-                    return fail(err, "KV pool: " + f.name + " / " + f.parts[size_t(p)].name +
-                                         " is neither per cell nor fixed");
+                    live_ = false;
+                    return fail(err, "KV pool: " + f.name + " / " + f.part[size_t(p)] + " is neither per cell nor fixed");
                 }
             }
             if (fixed_start >= 0 && fixed_start < cell_end) {
-                m_ = nullptr;
+                live_ = false;
                 return fail(err, "KV pool: " + f.name + "'s fixed parts are not after its per-cell parts");
             }
             pc.tail_off[c] = fixed_start < 0 ? pc.range[c] : round_up(cell_end, g);
             if (fixed_start >= 0 && fixed_start < pc.tail_off[c]) {
                 pc.tail_off[c] = fixed_start / g * g;
                 if (pc.tail_off[c] < cell_end) {
-                    m_ = nullptr;
+                    live_ = false;
                     return fail(err, "KV pool: " + f.name + "'s fixed tail shares a granule with a per-cell part");
                 }
             }
@@ -390,15 +562,15 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
         return r;
     };
     for (int32_t c = 0; c < 2; ++c) {
-        if (cudaSetDevice(m.device[c]) != cudaSuccess) {
+        if (cudaSetDevice(dev_[c]) != cudaSuccess) {
             return undo(fail(err, "KV pool: cudaSetDevice"));
         }
-        const CUmemAllocationProp p = prop_of(m.device[c]);
+        const CUmemAllocationProp p = prop_of(dev_[c]);
         CUmemAccessDesc acc[2] = {};
-        const int32_t n_acc = m.single ? 1 : 2; // MS1: one descriptor when both logical cards are one device
+        const int32_t n_acc = single_ ? 1 : 2; // MS1: one descriptor when both logical cards are one device
         for (int32_t d = 0; d < 2; ++d) {
             acc[d].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-            acc[d].location.id = m.device[d];
+            acc[d].location.id = dev_[d];
             acc[d].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         }
         for (int32_t s = 0; s < n_slots; ++s) {
@@ -470,7 +642,7 @@ bool kv_pool::init(const model & m, const std::vector<buffer_class> & full, cons
 }
 
 uint8_t * kv_pool::base(int32_t slot, const std::string & name, int32_t card) const {
-    if (m_ == nullptr || slot < 0 || slot >= n_slots_ || card < 0 || card > 1) {
+    if (!live_ || slot < 0 || slot >= n_slots_ || card < 0 || card > 1) {
         return nullptr;
     }
     for (size_t k = 0; k < cls_.size(); ++k) {
@@ -486,14 +658,14 @@ bool kv_pool::map_page(int32_t slot, int32_t logical, int32_t phys, std::string 
     const vmm_api & a = vmm();
     const size_t nc = cls_.size();
     for (int32_t c = 0; c < 2; ++c) {
-        if (cudaSetDevice(m_->device[c]) != cudaSuccess) {
+        if (cudaSetDevice(dev_[c]) != cudaSuccess) {
             return fail(err, "KV pool: cudaSetDevice");
         }
         CUmemAccessDesc acc[2] = {};
-        const int32_t n_acc = m_->single ? 1 : 2; // MS1: one descriptor when both logical cards are one device
+        const int32_t n_acc = single_ ? 1 : 2; // MS1: one descriptor when both logical cards are one device
         for (int32_t d = 0; d < 2; ++d) {
             acc[d].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-            acc[d].location.id = m_->device[d];
+            acc[d].location.id = dev_[d];
             acc[d].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         }
         const size_t ns = slices_[c].size();
@@ -524,7 +696,7 @@ bool kv_pool::unmap_page(int32_t slot, int32_t logical, std::string & err) {
     const size_t nc = cls_.size();
     bool ok = true;
     for (int32_t c = 0; c < 2; ++c) {
-        cudaSetDevice(m_->device[c]);
+        cudaSetDevice(dev_[c]);
         for (const slice & s : slices_[c]) {
             const CUdeviceptr at = CUdeviceptr(va_[c][size_t(slot) * nc + size_t(s.cls)]) +
                                    CUdeviceptr(s.off + int64_t(logical) * s.stride);
@@ -545,7 +717,7 @@ bool kv_pool::ensure(int32_t slot, int64_t cells, std::string & err, bool * capa
     if (capacity != nullptr) {
         *capacity = false;
     }
-    if (m_ == nullptr || slot < 0 || slot >= n_slots_) {
+    if (!live_ || slot < 0 || slot >= n_slots_) {
         return fail(err, "KV pool: no slot " + std::to_string(slot));
     }
     const int32_t first = pages_.mapped(slot);
@@ -577,7 +749,7 @@ bool kv_pool::ensure(int32_t slot, int64_t cells, std::string & err, bool * capa
     }
     const size_t nc = cls_.size();
     for (int32_t c = 0; c < 2; ++c) {
-        if (cudaSetDevice(m_->device[c]) != cudaSuccess) {
+        if (cudaSetDevice(dev_[c]) != cudaSuccess) {
             return fail(err, "KV pool: cudaSetDevice");
         }
         for (int32_t j = 0; j < static_cast<int32_t>(taken.size()); ++j) {
@@ -598,7 +770,7 @@ bool kv_pool::ensure(int32_t slot, int64_t cells, std::string & err, bool * capa
 }
 
 bool kv_pool::trim(int32_t slot, int64_t keep_cells, std::string & err) {
-    if (m_ == nullptr || slot < 0 || slot >= n_slots_) {
+    if (!live_ || slot < 0 || slot >= n_slots_) {
         return fail(err, "KV pool: no slot " + std::to_string(slot));
     }
     const int32_t keep = kv_pages::pages_for(keep_cells, page_cells_, pages_.n_pages());
@@ -609,6 +781,254 @@ bool kv_pool::trim(int32_t slot, int64_t keep_cells, std::string & err) {
     std::vector<int32_t> out;
     pages_.give(slot, keep, out);
     return ok;
+}
+
+// ---- COW: forkable slots ----
+
+bool kv_pool::probe_vmm_aliasing(int32_t device, std::string & detail) {
+    const vmm_api & a = vmm();
+    if (!a.ok) {
+        detail = "no driver VMM entry points";
+        return false;
+    }
+    if (cudaSetDevice(device) != cudaSuccess) {
+        detail = "cudaSetDevice failed";
+        return false;
+    }
+    const CUmemAllocationProp p = prop_of(device);
+    size_t g = 0;
+    if (a.granularity(&g, &p, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || g == 0) {
+        detail = "granularity query failed";
+        return false;
+    }
+#ifdef FNFL_HIP
+    if (g < (size_t(2) << 20)) {
+        g = size_t(2) << 20; // the pool's own chunk (KFD sub-range access checks want 2 MiB)
+    }
+#endif
+    CUmemGenericAllocationHandle h = 0;
+    CUdeviceptr v[2] = {0, 0};
+    bool mapped[2] = {false, false};
+    bool ok = true;
+    char b[256];
+    CUresult rc = CUDA_SUCCESS;
+    std::string what;
+    if ((rc = a.create(&h, g, &p, 0)) != CUDA_SUCCESS) {
+        ok = false;
+        what = "create";
+    }
+    for (int32_t i = 0; ok && i < 2; ++i) {
+        if ((rc = a.reserve(&v[i], g, g, 0, 0)) != CUDA_SUCCESS) {
+            ok = false;
+            what = i == 0 ? "reserve #1" : "reserve #2";
+        }
+    }
+    CUmemAccessDesc acc = {};
+    acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    acc.location.id = device;
+    acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    for (int32_t i = 0; ok && i < 2; ++i) {
+        if ((rc = a.map(v[i], g, 0, h, 0)) != CUDA_SUCCESS) {
+            ok = false;
+            what = i == 0 ? "map #1" : "map #2 (the same handle at a second range)";
+            break;
+        }
+        mapped[i] = true;
+        if ((rc = a.set_access(v[i], g, &acc, 1)) != CUDA_SUCCESS) {
+            ok = false;
+            what = i == 0 ? "access #1" : "access #2";
+        }
+    }
+    bool seen12 = false, seen21 = false;
+    if (ok) {
+        // a pattern through range 1, read through range 2; another through range 2, read through range 1
+        std::vector<uint32_t> w(g / 4), r(g / 4);
+        for (size_t i = 0; i < w.size(); ++i) {
+            w[i] = uint32_t(i * 2654435761u) ^ 0x5a5a1234u;
+        }
+        // reason: device virtual addresses as the runtime's pointers
+        void * p1 = reinterpret_cast<void *>(v[0]);
+        void * p2 = reinterpret_cast<void *>(v[1]);
+        if (cudaMemcpy(p1, w.data(), g, cudaMemcpyHostToDevice) == cudaSuccess &&
+            cudaMemcpy(r.data(), p2, g, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            seen12 = std::memcmp(w.data(), r.data(), g) == 0;
+        }
+        if (cudaMemset(p2, 0xc3, g) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
+            cudaMemcpy(r.data(), p1, g, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            seen21 = true;
+            for (size_t i = 0; i < r.size() && seen21; ++i) {
+                seen21 = r[i] == 0xc3c3c3c3u;
+            }
+        }
+        (void)cudaGetLastError();
+        ok = seen12 && seen21;
+        if (!ok) {
+            what = "visibility";
+        }
+    }
+    for (int32_t i = 1; i >= 0; --i) {
+        if (mapped[i]) {
+            (void)a.unmap(v[i], g);
+        }
+        if (v[i] != 0) {
+            (void)a.address_free(v[i], g);
+        }
+    }
+    if (h != 0) {
+        (void)a.release(h);
+    }
+    (void)cudaGetLastError();
+    if (ok) {
+        snprintf(b, sizeof b, "one %zu-byte handle mapped at two ranges on device %d: writes through each seen through "
+                 "the other", g, device);
+    } else {
+        snprintf(b, sizeof b, "device %d: %s failed (CUresult %d; range 1 -> 2 %s, 2 -> 1 %s)", device, what.c_str(),
+                 static_cast<int32_t>(rc), seen12 ? "seen" : "not seen", seen21 ? "seen" : "not seen");
+    }
+    detail = b;
+    return ok;
+}
+
+bool kv_pool::copy_page(int32_t from, int32_t from_l, int32_t to, int32_t to_l, std::string & err) {
+    const size_t nc = cls_.size();
+    for (int32_t c = 0; c < 2; ++c) {
+        if (cudaSetDevice(dev_[c]) != cudaSuccess) {
+            return fail(err, "KV pool: cudaSetDevice");
+        }
+        for (const slice & s : slices_[c]) {
+            const uint64_t src = va_[c][size_t(from) * nc + size_t(s.cls)] + uint64_t(s.off + int64_t(from_l) * s.stride);
+            const uint64_t dst = va_[c][size_t(to) * nc + size_t(s.cls)] + uint64_t(s.off + int64_t(to_l) * s.stride);
+            // reason: the mapped virtual addresses as the runtime's pointers
+            if (cudaMemcpyAsync(reinterpret_cast<void *>(dst), reinterpret_cast<const void *>(src), size_t(s.bytes),
+                                cudaMemcpyDeviceToDevice, 0) != cudaSuccess) {
+                return fail(err, "KV pool: page copy");
+            }
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            return fail(err, "KV pool: page copy");
+        }
+    }
+    return true;
+}
+
+bool kv_pool::fork_slot(int32_t src_slot, int32_t dst_slot, int64_t keep_cells, std::string & err) {
+    if (!live_ || src_slot < 0 || src_slot >= n_slots_ || dst_slot < 0 || dst_slot >= n_slots_ ||
+        src_slot == dst_slot) {
+        return fail(err, "KV pool: fork of slot " + std::to_string(src_slot) + " into slot " +
+                             std::to_string(dst_slot));
+    }
+    if (pages_.mapped(dst_slot) > 0 && !trim(dst_slot, 0, err)) {
+        return false;
+    }
+    keep_cells = std::max<int64_t>(0, std::min<int64_t>(keep_cells, mapped_cells(src_slot)));
+    const int32_t n_full = static_cast<int32_t>(keep_cells / page_cells_);
+    const int32_t want = kv_pages::pages_for(keep_cells, page_cells_, pages_.n_pages());
+    if (want == 0) {
+        return true;
+    }
+    if (aliasing_ < 0) {
+        std::string d0, d1;
+        const bool a0 = probe_vmm_aliasing(dev_[0], d0);
+        const bool a1 = single_ || dev_[1] == dev_[0] ? a0 : probe_vmm_aliasing(dev_[1], d1);
+        aliasing_ = a0 && a1 ? 1 : 0;
+    }
+    std::string e2;
+    const auto undo = [&]() {
+        for (int32_t l = pages_.mapped(dst_slot) - 1; l >= 0; --l) {
+            unmap_page(dst_slot, l, e2); // a page not mapped yet fails its unmap, harmlessly
+        }
+        std::vector<int32_t> back;
+        pages_.give(dst_slot, 0, back);
+        return false;
+    };
+    int32_t first = 0; // the first logical page a copy fills
+    if (aliasing_ == 1 && n_full > 0) {
+        std::vector<int32_t> aliased;
+        if (!pages_.fork(src_slot, dst_slot, n_full, aliased)) {
+            return fail(err, "KV pool: fork bookkeeping");
+        }
+        for (int32_t l = 0; l < n_full; ++l) {
+            if (!map_page(dst_slot, l, aliased[size_t(l)], err)) {
+                return undo();
+            }
+        }
+        first = n_full;
+    }
+    if (first < want) {
+        std::vector<int32_t> taken;
+        if (!pages_.take(dst_slot, want, taken)) {
+            err = "KV pool: fork of slot " + std::to_string(src_slot) + " needs " + std::to_string(want - first) +
+                  " free pages; " + std::to_string(pages_.free_pages()) + " are free";
+            return undo();
+        }
+        for (int32_t l = first; l < want; ++l) {
+            if (!map_page(dst_slot, l, pages_.physical(dst_slot, l), err)) {
+                return undo();
+            }
+        }
+        for (int32_t l = first; l < want; ++l) {
+            if (!copy_page(src_slot, l, dst_slot, l, err)) {
+                return undo();
+            }
+        }
+    }
+    return true;
+}
+
+bool kv_pool::cow_break(int32_t slot, int64_t cell, std::string & err) {
+    if (!live_ || slot < 0 || slot >= n_slots_ || cell < 0) {
+        return fail(err, "KV pool: no slot " + std::to_string(slot));
+    }
+    const int32_t l = static_cast<int32_t>(cell / page_cells_);
+    if (l >= pages_.mapped(slot)) {
+        return fail(err, "KV pool: cell " + std::to_string(cell) + " of slot " + std::to_string(slot) +
+                             " is not mapped");
+    }
+    if (!pages_.is_shared(slot, l)) {
+        return true;
+    }
+    int32_t holder = -1, hl = -1;
+    if (!pages_.other_holder(pages_.physical(slot, l), slot, holder, hl)) {
+        return fail(err, "KV pool: a shared page without another holder");
+    }
+    int32_t old_phys = -1, new_phys = -1;
+    if (!pages_.cow_replace(slot, l, old_phys, new_phys)) {
+        return fail(err, "KV pool: copy-on-write of slot " + std::to_string(slot) + " page " + std::to_string(l) +
+                             ": no free page");
+    }
+    std::string e2;
+    if (!unmap_page(slot, l, err)) {
+        pages_.cow_revert(slot, l, old_phys, new_phys);
+        return false;
+    }
+    if (!map_page(slot, l, new_phys, err) || !copy_page(holder, hl, slot, l, err)) {
+        unmap_page(slot, l, e2);
+        map_page(slot, l, old_phys, e2); // back on the shared page the holder still maps
+        pages_.cow_revert(slot, l, old_phys, new_phys);
+        return false;
+    }
+    return true;
+}
+
+uint8_t * kv_pool::part_base(int32_t slot, const std::string & name, int32_t part, int32_t card) const {
+    if (!live_ || slot < 0 || slot >= n_slots_ || card < 0 || card > 1) {
+        return nullptr;
+    }
+    const size_t nc = cls_.size();
+    for (const slice & s : slices_[card]) {
+        if (cls_[size_t(s.cls)].name == name && s.part == part) {
+            // reason: a device virtual address is an integer; the caller reads it as a byte pointer
+            return reinterpret_cast<uint8_t *>(va_[card][size_t(slot) * nc + size_t(s.cls)] + uint64_t(s.off));
+        }
+    }
+    return nullptr;
+}
+
+int64_t kv_pool::shared_saved_bytes(int32_t card) const {
+    if (card < 0 || card > 1) {
+        return 0;
+    }
+    return int64_t(pages_.logical_pages() - pages_.used_pages()) * page_bytes_[card];
 }
 
 int64_t kv_pool::live_bytes(int32_t slot, const std::string & name, int32_t part, int32_t card) const {
