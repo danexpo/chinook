@@ -578,6 +578,13 @@ bool kv_tier::enable_lru(int32_t slots, std::string & err) {
     return true;
 }
 
+bool kv_tier::invalidate_lru(int64_t first_cell, void * stream, std::string & err) {
+    if (first_cell < 0) {
+        return fail(err, "LRU: an invalidation from cell " + std::to_string(first_cell));
+    }
+    return lru_slots_ <= 0 || first_cell >= n_cells_ || lru_drop(first_cell / fn::qsa::ratio, false, stream, err);
+}
+
 void kv_tier::disable_lru() {
     for (int32_t c = 0; c < 2; ++c) {
         card & k = cards_[c];

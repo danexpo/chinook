@@ -114,6 +114,9 @@ class kv_tier {
     bool enable_lru(int32_t slots, std::string & err);
     void disable_lru();
     bool lru() const { return lru_slots_ > 0; }
+    // LRU: host cells from first_cell on were rewritten outside the tier (a caller editing the history in place):
+    // every layer's cached blocks from first_cell / 4 on are dropped, in order on the cards' streams (no-op when off)
+    bool invalidate_lru(int64_t first_cell, void * stream, std::string & err);
     int32_t lru_slots() const { return lru_slots_; }
 
     // before a decode round (target or draft): its writes start at cell first, its reads and writes end below end, and

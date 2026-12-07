@@ -584,6 +584,9 @@ bool target_round(world & w, rng & r, int32_t rows, bool control = false) {
             const uint16_t kept = *cell0;
             if (arm >= 1 && control) {
                 *cell0 = fn::quant::f32_to_bf16(64.0f);
+                // LRU: the history was edited outside the tier; its cached copy of block 0 is dropped (here and
+                // after the restore below), as a caller editing host cells must
+                ok = ok && w.tier.invalidate_lru(0, w.st, err);
             }
             w.tier.set_graph(arm == 2);
             if (arm >= 1) {
@@ -596,6 +599,9 @@ bool target_round(world & w, rng & r, int32_t rows, bool control = false) {
                  cuda_ok(cudaMemcpyAsync(w.err.p, a.ws.error, 4, cudaMemcpyDeviceToDevice, w.st), "error") &&
                  read_out(w, rows, at::out_width, o[arm]);
             *cell0 = kept; // read_out synchronized the stream
+            if (arm >= 1 && control) {
+                ok = ok && w.tier.invalidate_lru(0, w.st, err);
+            }
             w.tier.set_graph(false);
         }
         if (control) {
