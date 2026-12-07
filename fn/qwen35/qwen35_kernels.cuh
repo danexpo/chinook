@@ -99,10 +99,11 @@ void gdn_commit_all(float * gdn_state, float * gdn_conv,
                     int32_t n_gdn, int32_t n_group, int32_t n_v_head, int32_t head_dim, int32_t d_conv,
                     void * stream);
 
-// Prefill GDN for T prompt tokens (in-place update of gdn_state & gdn_conv, S kept in registers for zero VRAM churn!)
+// Prefill GDN for T prompt tokens (in-place update of gdn_state & gdn_conv; uses 2D-tiled conv1d and chunk-32 WY
+// recurrence when T >= 32 and prefill_ws != nullptr, falling back to serial recurrence for short T < 32).
 void gdn_prefill(const float * qkv_in, const float * z_in, const float * alpha_in, const float * beta_in,
                  const float * conv_w, const float * ssm_a, const float * ssm_dt_bias, const float * ssm_norm,
-                 float * gdn_state, float * gdn_conv,
+                 float * gdn_state, float * gdn_conv, float * prefill_ws,
                  float * out, int32_t T,
                  int32_t n_group, int32_t n_v_head, int32_t head_dim, int32_t d_conv,
                  float rms_eps, void * stream);

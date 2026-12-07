@@ -269,6 +269,7 @@ void free_card(card_ctx & c) {
     dfree(c.w_f16);
     dfree(c.a_f16);
     dfree(c.attn_part);
+    dfree(c.gdn_prefill_ws);
     dfree(c.d_tokens);
     dfree(c.d_pos);
     dfree(c.d_mtp_pos);
@@ -936,6 +937,7 @@ bool load_weights(const std::string & model_path,
             !alloc(cc.w_f16,     max_w_f16, "w_f16") ||
             !alloc(cc.a_f16,     mr * max_k, "a_f16") ||
             !alloc(cc.attn_part, vb * n_head_card * 32 * (hp.head_dim + 2), "attn_part") ||
+            !alloc(cc.gdn_prefill_ws, n_gdn > 0 ? gdn_prefill_ws_floats(k_prefill_chunk, conv_ch_card, v_head_card) : 0, "gdn_prefill_ws") ||
             !alloc(cc.d_tokens,    vb, "d_tokens") ||
             !alloc(cc.d_pos,       1, "d_pos") ||
             !alloc(cc.d_mtp_pos,   1, "d_mtp_pos") ||

@@ -297,6 +297,17 @@ constexpr int32_t k_max_b = 5;
 constexpr int32_t k_max_verify = 8;
 static_assert(k_max_verify >= k_max_b, "k_max_verify must cover the MTP verify batch");
 constexpr int32_t k_prefill_chunk = 512; // prefill chunk size (rows)
+// Chunked WY GDN prefill workspace geometry (BT = 32, head_dim = 128):
+// per (chunk, v_head): W[32,128] + U[32,128] + P[32,32] + eg[32] + wd[32] = 9280 floats
+constexpr int32_t k_gdn_wy_bt          = 32;
+constexpr int32_t k_gdn_wy_item_floats = k_gdn_wy_bt * 128 + k_gdn_wy_bt * 128 + k_gdn_wy_bt * k_gdn_wy_bt + 2 * k_gdn_wy_bt;
+
+inline size_t gdn_prefill_ws_floats(int32_t max_rows, int32_t conv_ch, int32_t n_v_head) {
+    const size_t conv_floats = static_cast<size_t>(max_rows) * static_cast<size_t>(conv_ch);
+    const size_t n_chunks    = static_cast<size_t>((max_rows + k_gdn_wy_bt - 1) / k_gdn_wy_bt);
+    const size_t wy_floats   = n_chunks * static_cast<size_t>(n_v_head) * static_cast<size_t>(k_gdn_wy_item_floats);
+    return conv_floats + wy_floats;
+}
 
 // MoE limits and tile geometry: the pairs (token, routed expert) are grouped by expert into tiles of at most
 // k_moe_nb tokens; a tile is int32 [e, n, tok[k_moe_nb], slot[k_moe_nb]] (slot = token * top_k + j)
@@ -401,6 +412,7 @@ struct card_ctx {
     uint16_t * w_f16      = nullptr; // prefill FP16 dequant buffer [max_m * max_k]
     uint16_t * a_f16      = nullptr; // prefill FP16 activations [mr * max_k]
     float *    attn_part  = nullptr; // split-KV partials
+    float *    gdn_prefill_ws = nullptr; // preallocated GDN prefill workspace (conv_out + chunked WY items)
 
     // MoE scratch
     float *    router_logits = nullptr; // [mr, n_expert + 1]

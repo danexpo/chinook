@@ -973,6 +973,7 @@ struct engine::impl {
                                       lw.ssm_conv1d, lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
                                       cc.gdn_state + gi * gdn_s_stride,
                                       cc.gdn_conv  + gi * gdn_c_stride,
+                                      cc.gdn_prefill_ws,
                                       cc.attn_out, T, g_card, v_head_card, hp.ssm_d_state, hp.ssm_d_conv,
                                       hp.rms_eps, st);
                     kern::qgemm_prefill(cc.blas, lw.ssm_out, cc.attn_out, cc.partial, cc.w_f16, cc.a_f16, T, st);
