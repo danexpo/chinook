@@ -5,6 +5,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added & Improved
+- **Experimental RDNA3/4, Turing/Ampere/Ada & automatic host-staged P2P support (`fn/`):**
+  - Broadened AMD Wave32 support to **experimental** RDNA3 (`gfx1100`/`gfx1101`/`gfx1151`) and RDNA4 (`gfx1200`/`gfx1201`) with `__builtin_amdgcn_sudot4` for `__dp4a`, centralized coherent global load/store/fence helpers in `fn/hip_shim/cuda_runtime.h` (including `GFX12` system-scope atomics, `global_load_b128` batched P2P reads in `gemma4`, and `s_wait_storecnt`), and `fnfl_hip_store_fence()` across all engines.
+  - Added **experimental** NVIDIA Turing (`sm_75`, `FNFL_TURING` / `FNFL_SMEM_64K` 64 KiB shared-memory tier with startup `sharedMemPerBlockOptin` guard), Ampere (`sm_80`/`sm_86`), and Ada (`sm_89`) support, dynamic SM co-residency / non-cooperative split fallbacks (`hc.cu`, `attend.cu`, `datc.cu`), and unified `cublasGemmEx` / `cublasGemmStridedBatchedEx` prefill fast paths for `sm_75+`.
+  - Added automatic mapped pinned-host P2P fallback across all 7 engines when direct GPU P2P is unavailable (e.g. consumer GeForce pairs without NVLink), verified 100% exact greedy parity vs direct P2P on 2x RX 6900 XT (`qwen4exp`, `inkling2`, `qwen35`, `qwen35moe`) and 2x Tesla V100 (`qwen4exp`, `gemma4`, `bailingmoe3`).
+  - **Experimental note:** RDNA3 (`gfx1100`), RDNA4 (`gfx1200`), Turing (`sm_75`), Ampere (`sm_86`), and Ada (`sm_89`) compile cleanly across all modified kernels, but physical hardware execution on those GPUs remains **experimental**.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added & Improved
