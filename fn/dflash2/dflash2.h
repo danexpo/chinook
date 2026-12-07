@@ -25,6 +25,90 @@ constexpr int32_t k_far_max_chunks   = k_far_capacity / k_far_chunk;
 constexpr int32_t k_far_max_select   = 32;
 constexpr int32_t k_prompt_tap_rows  = 8192;
 
+// 2-level hierarchical far-KV index, used when far_capacity > k_far_capacity (up to 1M tokens):
+//   level 2 (VRAM): per super-chunk of 16 child chunks (256 tokens) and KV head, the FP16 mean key plus the per-dim
+//                   max/min envelope of the 16 child mean keys, and the max/min chunk position of its children;
+//   level 1 (mapped pinned host RAM): the int8 K/V rows, scales, positions, and the per-chunk FP16 mean keys.
+// Retrieval scores every super-chunk in VRAM, keeps the top S, then scores only their 16 * S child chunks.
+constexpr int32_t k_far_super_chunk      = 256;
+constexpr int32_t k_far_super_children   = k_far_super_chunk / k_far_chunk; // 16
+constexpr int32_t k_far_hier_capacity    = 1048576;
+constexpr int32_t k_far_hier_max_super   = k_far_hier_capacity / k_far_super_chunk; // 4096
+constexpr int32_t k_far_hier_max_select  = 64;  // max S (top super-chunks kept by stage 1)
+constexpr int32_t k_far_hier_def_select  = 64;  // default S: 1024 candidate child chunks (~1.6% of 1M tokens)
+// Super score = max(q.mean + gamma * envelope term, q.outlier); gamma 0 = never above the best child, 1 = box UB.
+constexpr float   k_far_hier_def_gamma   = 0.25f;
+
+// Far retrieval modes of the standalone far_index (see below).
+enum class far_mode : int32_t {
+    resident = 0, // the existing single-level kernels (capacity <= k_far_capacity, everything in VRAM)
+    flat     = 1, // single-level exact scan over every chunk mean key, any capacity (the brute-force baseline)
+    hier     = 2, // 2-level hierarchical retrieval
+};
+
+// Where the level-1 arrays (int8 K/V, scales, positions, chunk mean keys) live.
+enum class far_placement : int32_t {
+    automatic = 0, // VRAM when capacity <= k_far_capacity, mapped pinned host RAM above
+    vram      = 1,
+    host      = 2,
+};
+
+// Standalone single-slot far-KV archive + retrieval, built from the same kernels the engine uses. It lets
+// fnfl-dflash2-test check and benchmark 32K..1M-token retrieval without a draft checkpoint.
+class far_index {
+public:
+    far_index();
+    ~far_index();
+    far_index(const far_index &) = delete;
+    far_index & operator=(const far_index &) = delete;
+
+    // capacity: tokens, rounded up to a multiple of k_far_super_chunk, at most k_far_hier_capacity.
+    // ksum_vram: keep the chunk mean keys in VRAM even when the rest of level 1 is on the host.
+    bool init(int32_t n_layers, int32_t n_kv, int32_t capacity, int32_t device, far_placement placement,
+              bool ksum_vram, std::string & err);
+    void destroy();
+
+    bool reset(void * stream, std::string & err);
+    bool truncate(int64_t n_keep, void * stream, std::string & err);
+    // Archive rows [pos0, pos0 + n_rows) of one layer: k16 = [n_rows][n_kv][128] FP16, v = [n_rows][n_kv][128] F32,
+    // both on the device. Layer 0 owns the position bookkeeping, so write layer 0 first for every row range.
+    bool write(int32_t layer, int64_t pos0, int32_t n_rows, const uint16_t * k16_dev, const float * v_dev,
+               void * stream, std::string & err);
+    // Select the top_k (<= k_far_max_select) far chunks of `layer` for a query at position `pos` with a sliding
+    // window of `win` tokens; q_dev = [n_q][128] F32 on the device (GQA groups are averaged per KV head as in the
+    // engine). gather: also dequantize + re-RoPE the selection into VRAM staging, as the engine's attention reads it.
+    bool retrieve(int32_t layer, far_mode mode, const float * q_dev, int32_t n_q, int32_t top_k, int32_t win,
+                  int64_t pos, bool gather, void * stream, std::string & err);
+    // Copy the last selection to the host: sel = [n_kv][k_far_max_select] chunk slots (ascending position),
+    // nsel = [n_kv]. Synchronizes `stream`.
+    bool read_selection(std::vector<int32_t> & sel, std::vector<int32_t> & nsel, void * stream, std::string & err);
+    // Copy the last gather to the host: k16 / v16 = [n_kv][k_far_max_select * k_far_chunk][128] FP16 bits (far
+    // window order), valid = [n_kv][k_far_max_select * k_far_chunk]. Synchronizes `stream`.
+    bool read_gather(std::vector<uint16_t> & k16, std::vector<uint16_t> & v16, std::vector<int8_t> & valid,
+                     void * stream, std::string & err);
+    // Copy one layer's chunk mean keys ([n_chunks][n_kv][128] FP16 bits) and chunk positions ([n_chunks]) to the host.
+    bool read_chunk_means(int32_t layer, std::vector<uint16_t> & ksum, std::vector<int64_t> & cpos, void * stream,
+                          std::string & err);
+
+    void    set_super_select(int32_t s);   // S, clamped to [1, k_far_hier_max_select]
+    void    set_gamma(float g);
+    int32_t super_select() const;
+    float   gamma() const;
+    int32_t capacity() const;
+    int32_t n_chunks() const;
+    int32_t n_super() const;
+    bool    level1_on_host() const;
+    bool    ksum_on_host() const;
+    size_t  vram_bytes() const;
+    size_t  host_bytes() const;
+    // Bytes a retrieve() of `mode` reads, per layer and call (summaries, candidate keys, positions; + gathered rows).
+    size_t  bytes_per_retrieve(far_mode mode, int32_t top_k, bool gather) const;
+
+private:
+    struct impl;
+    std::unique_ptr<impl> p_;
+};
+
 // Source weight format for building a compact draft-only Q4_0 lm_head copy.
 enum class lm_head_src_fmt : int32_t {
     dp2_q8_0 = 0, // DP2-packed GPU Q8_0 (fn::dense::pack)
@@ -56,6 +140,9 @@ struct config {
     bool    tap_pre         = false; // false = block-input at target_layer_ids[i]+1 (output of target_layer_ids[i]); true = input of target_layer_ids[i]
     int32_t retrieve_chunks = 0;     // 0 = disabled; 1..32 = top-K 16-token far chunks retrieved per layer
     int32_t far_capacity    = k_far_capacity;
+    bool    far_hier        = false; // far_capacity > k_far_capacity: 2-level index, level 1 in mapped host RAM
+    int32_t far_super_select = k_far_hier_def_select; // S for the hierarchical path
+    float   far_super_gamma  = k_far_hier_def_gamma;
     int32_t num_target_layers = 0;   // config.json "num_target_layers" (0 = not given)
     bool    q8_weights      = false; // true: q/k/v/o/gate/up/down + fc stored as Q8 (int8 + per-32 FP16 scales)
     std::vector<int32_t> target_layer_ids; // from config.json: [19, 23, 27, 31, 35] (Qwen4) / [5, 19, 33, 47, 61] (Qwen3.8-27B)
@@ -77,8 +164,12 @@ public:
     // prompt_lanes: prefill tap staging lanes (2 = Qwen4 runtime's double-buffered reads; 1 = single-lane callers).
     // Weight format: Q8 (int8 rows + per-32 FP16 scales, ~half the VRAM) by default when hidden_size >= 4096 (any card),
     // FP16 otherwise (Qwen4's 2048-wide drafter). CHINOOK_DFLASH2_Q8=1 forces Q8, =0 / off / false / no forces FP16.
+    // far_capacity (tokens, used when retrieve_chunks > 0): 0 = CHINOOK_DFLASH2_FAR_CAP or k_far_capacity. Up to
+    // k_far_capacity keeps the resident single-level far archive in VRAM; above it (up to k_far_hier_capacity) the
+    // archive moves to mapped pinned host RAM behind the 2-level index (S from CHINOOK_DFLASH2_FAR_SUPER;
+    // CHINOOK_DFLASH2_FAR_KSUM_VRAM=1 keeps the chunk mean keys in VRAM: 32 MiB per layer at 1M with n_kv = 2).
     bool init(const std::string & model_path, int32_t n_slots, int32_t dev0, bool tap_pre, std::string & err,
-              int32_t dev1 = -1, int32_t retrieve_chunks = 0, int32_t prompt_lanes = 2);
+              int32_t dev1 = -1, int32_t retrieve_chunks = 0, int32_t prompt_lanes = 2, int32_t far_capacity = 0);
     void destroy();
 
     bool           ready() const;
@@ -89,6 +180,8 @@ public:
     int32_t        tap_record_layer(int32_t idx) const; // decode/verify records_after layer index (tap_layer - 1)
     int32_t        retrieve_chunks() const;
     int32_t        far_capacity() const;
+    bool           far_hierarchical() const;
+    size_t         far_host_bytes() const;   // mapped pinned host bytes of the hierarchical far archives
     bool           q8_weights() const;
     size_t         weight_bytes() const;     // device bytes of the draft weights on Card 0
     size_t         workspace_bytes() const;  // all other device bytes (KV rings, taps, workspaces) on Card 0
