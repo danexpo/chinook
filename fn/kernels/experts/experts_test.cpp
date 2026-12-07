@@ -64,7 +64,7 @@ fn::quant::wfmt to_quant(fmt f) {
 }
 
 bool is_down(fmt f) {
-    return f == fmt::q2_0 || f == fmt::iq4_nl || f == fmt::q5_1;
+    return f == fmt::q2_0 || f == fmt::iq4_nl || f == fmt::q5_1 || f == fmt::q6_k;
 }
 
 // a routed down format's fn::dense format (the shared down's synthetic rows)
@@ -94,9 +94,9 @@ template <typename F> void parallel_for(int32_t n, const F & fn) {
 
 bool load_synth(fmt f, const std::string & dir, synth & out, bool deployed, bool down, bool gu) {
     const fn::quant::wfmt q = to_quant(f);
-    const bool q8_down = down && f == fmt::q8_0; // DR1: Q8_0's down shape, its own file and seeds
+    const bool alt_down = down && (f == fmt::q8_0 || f == fmt::q5_k); // Q8_0 and Q5_K down shapes, own files and seeds
     const bool q2_gu = gu && f == fmt::q2_0;     // ME7: Q2_0's gate/up shape, likewise
-    const bool dn = (is_down(f) && !q2_gu) || q8_down;
+    const bool dn = (is_down(f) && !q2_gu) || alt_down;
     const int64_t n_per_row = dn ? NFF : D;
     const int64_t n_rows = dn ? D : 2 * NFF;
     out.f = f;
@@ -109,7 +109,7 @@ bool load_synth(fmt f, const std::string & dir, synth & out, bool deployed, bool
     const size_t total = out.expert_bytes * (n_synth + 1);
     // fn/quant's blocks (C1b), never a quantizer's
     const std::string path =
-        dir + "/" + fmt_name(f) + (q8_down ? "-down" : q2_gu ? "-gu" : "") +
+        dir + "/" + fmt_name(f) + (alt_down ? "-down" : q2_gu ? "-gu" : "") +
         (deployed ? "-fnfl-deployed.bin" : "-fnfl.bin");
     out.bytes.assign(total, 0);
     if (FILE * fp = fopen(path.c_str(), "rb")) {
@@ -125,7 +125,7 @@ bool load_synth(fmt f, const std::string & dir, synth & out, bool deployed, bool
         static_cast<int64_t>(out.expert_bytes / static_cast<size_t>(fn::quant::info(q).block_bytes));
     parallel_for(n_synth + 1, [&](int32_t s) {
         const uint64_t case_index =
-            uint64_t(static_cast<int32_t>(f) + (q8_down ? 8 : 0) + (q2_gu ? 32 : 0)) * (n_synth + 1) + uint64_t(s);
+            uint64_t(static_cast<int32_t>(f) + (alt_down ? 16 : 0) + (q2_gu ? 32 : 0)) * (n_synth + 1) + uint64_t(s);
         uint8_t * dst = out.bytes.data() + size_t(s) * out.expert_bytes;
         if (deployed) {
             fn::quant::synth_blocks_deployed(q, fn::quant::synth_seed_ep(case_index), n_blocks, dst);

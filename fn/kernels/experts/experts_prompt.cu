@@ -283,8 +283,9 @@ bool ep_prompt_attributes() {
     return detail::ep_gate_up_attr_iq2_xxs() && detail::ep_gate_up_attr_iq2_xs() &&
            detail::ep_gate_up_attr_iq2_s() && detail::ep_gate_up_attr_iq3_xxs() &&
            detail::ep_gate_up_attr_iq3_s() && detail::ep_gate_up_attr_q4_k() && detail::ep_gate_up_attr_q5_k() &&
-           detail::ep_down_attr_q2_0() && detail::ep_down_attr_iq4_nl() && detail::ep_down_attr_q5_1() &&
-           detail::ep_down_attr_q5_k() && detail::ep_down_attr_q6_k() && detail::ep_down_attr_q8_0();
+           detail::ep_gate_up_attr_q8_0() && detail::ep_down_attr_q2_0() && detail::ep_down_attr_iq4_nl() &&
+           detail::ep_down_attr_q5_1() && detail::ep_down_attr_q5_k() && detail::ep_down_attr_q6_k() &&
+           detail::ep_down_attr_q8_0();
 #endif
 }
 

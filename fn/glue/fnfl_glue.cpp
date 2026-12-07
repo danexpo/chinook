@@ -547,8 +547,8 @@ int64_t sr1_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g
 }
 
 // ADM2: the host bytes the expert cache holds for the core engine (fn/runtime/cache_residency.cpp): the pinned
-// backing of every routed expert in the cache's formats (a down the CPU products do not take is held Q8_0, 34 bytes
-// a 32 values) and the native views' file pages, held resident for the CPU experts. -1 (err set) when a GGUF cannot
+// backing of every routed expert in the cache's formats and the native views' file pages (held resident only for
+// unconverted tensors; converted tensors serve CPU misses from the pinned backing). -1 (err set) when a GGUF cannot
 // be read
 int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t & native, std::string & err) {
     backing = native = 0;
@@ -557,6 +557,7 @@ int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t 
         return -1;
     }
     const std::string draft_pfx = "blk." + std::to_string(fn::n_layer) + ".";
+    constexpr bool k_down_ok = (fn::n_ff_expert / 2) % 256 == 0;
     for (const std::string & path : shards) {
         fnfl_gguf_dir dir;
         if (!fnfl_gguf_read_dir(path, dir, err)) {
@@ -567,15 +568,30 @@ int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t 
                 t.name.find("_exps.") == std::string::npos) {
                 continue;
             }
-            native += int64_t(t.bytes);
             const bool down = t.name.find("ffn_down_exps") != std::string::npos;
-            const bool cpu_down = t.type_name == "q8_0" || t.type_name == "q5_1" || t.type_name == "iq4_nl" ||
-                                  t.type_name == "q2_0";
+            const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
+            const bool dn_small = down && (t.type_name == "q8_0" || t.type_name == "q5_1" ||
+                                           t.type_name == "iq4_nl" || t.type_name == "q2_0");
+            const bool dn_k_native = down && k_down_ok && (t.type_name == "q5_K" || t.type_name == "q6_K");
+            const bool dn_q4k_widen = down && k_down_ok && t.type_name == "q4_K";
+            const bool dn_to_q8 = down && !dn_small && !dn_k_native && !dn_q4k_widen;
             const bool gu_to_q8 = !down && (t.type_name == "q6_K" || t.type_name == "iq4_xs" ||
                                             t.type_name == "iq1_s" || t.type_name == "iq1_m" ||
                                             t.type_name == "bf16");
-            const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
-            backing += (down && !cpu_down) || gu_to_q8 ? n / 32 * 34 : int64_t(t.bytes);
+            if (!dn_q4k_widen && !dn_to_q8 && !gu_to_q8) {
+                native += int64_t(t.bytes);
+            }
+            if (dn_k_native || dn_q4k_widen) {
+                // Packed Q5_K / Q6_K down: 56 bytes per 64 weights = 224 bytes per 256
+                backing += (n / 256) * 224;
+            } else if (dn_to_q8 || gu_to_q8) {
+                backing += (n / 32) * 34;
+            } else if (!down && (t.type_name == "q4_K" || t.type_name == "q5_K")) {
+                // Packed Q4_K / Q5_K gate/up adds 4 bytes per 256-weight super-block (unpacked scales)
+                backing += int64_t(t.bytes) + (n / 256) * 4;
+            } else {
+                backing += int64_t(t.bytes);
+            }
         }
     }
     return backing + native;
