@@ -220,6 +220,7 @@ struct fnfl_model_meta {
     int32_t n_slots = 1;
     int64_t pool_cells = 0;
     int32_t pool_page_cells = 0;
+    bool single_resident = false; // SR1/WP1: resolved after chinook_autoconfig (one card with experts resident)
 };
 
 // one step's result: the 1-5 accepted tokens (SP2), and whether the slot's generation ended (an end-of-generation

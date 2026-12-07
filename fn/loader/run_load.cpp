@@ -171,6 +171,7 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
     }
     model::state_params sp = sp_in;
     sp.n_slots = n_slots; // BG3: the checkpoint class holds a book a slot
+    sp.expert_cache = m.expert_cache; // HR1: FNFL_SINGLE_CHUNK applies to single-card resident only
     m.n_slots = n_slots;
     m.kv_q8 = sp.kv_q8;
     m.n_cells = sp.n_cells;

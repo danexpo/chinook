@@ -895,7 +895,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
               ": the slot count is " + std::to_string(params.n_parallel) + " (-np / --parallel)";
         return nullptr;
     }
-    // SR1: one card with the experts resident serves one slot, with the device's KV (no host tier, no expert cache)
+    // SR1/MS1: one card with the experts resident serves 1 to 4 slots, with the device's KV (no host tier, no expert cache)
     if (params.config.single_card >= 0 && params.config.single_resident == 1) {
         if (params.config.cached_tp) {
             err = "--fnfl-single-resident on runs without the expert cache: not with --fnfl-cached-tp";
@@ -1113,6 +1113,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     const int32_t one = params.config.single_card;
     // SR1: one card with the routed experts resident (both logical cards on the device, no expert cache)
     const bool resident_one = one >= 0 && params.config.single_resident == 1;
+    meta.single_resident    = resident_one;
     const bool cached = (one >= 0 && !resident_one) || params.config.cached_tp;
     // ME3: the settings table (fn/cache_settings.h), as the driver parses it, read back at startup
     fn::settings::values sv;

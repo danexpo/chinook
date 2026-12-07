@@ -372,14 +372,15 @@ std::vector<buffer_class> state_classes(const state_params & p) {
         }
     }
     out.push_back(ck);
-    const int64_t pf_slot = int64_t(p.single ? one_card_prompt_rows(true) : prefill_stage_rows) * fn::n_embd * 4;  // HR1
+    const bool single_res = p.single && !p.expert_cache;  // HR1: single-card resident only (not the expert cache)
+    const int64_t pf_slot = int64_t(single_res ? one_card_prompt_rows(true) : prefill_stage_rows) * fn::n_embd * 4;
     out.push_back({"prefill staging (PF1)",
                    "FC-PLE1 at prompt rows: two slots of 8,192 rows x 2,560 F32 (one chunk's PLE input e)",
                    {p.single ? one("PLE staging slot 0", 0, pf_slot) : both("PLE staging slot 0", pf_slot),
                     p.single ? one("PLE staging slot 1", 0, pf_slot) : both("PLE staging slot 1", pf_slot)}});
     // PB1: the bulk prompt path's arena (fn/model/prompt.h: the streams, the messages, the family scratch) and the
     // replicas of the peer's HC and PLE coefficients (FC-PF3's replicated HC) and the draft's full norms
-    const int32_t arena_rows = p.single ? one_card_prompt_rows(true) : prompt_chunk_rows;  // HR1 (PR E)
+    const int32_t arena_rows = single_res ? one_card_prompt_rows(true) : prompt_chunk_rows;  // HR1 (PR E)
     out.push_back({"prefill arena (PB1)",
                    "prompt.h prompt_arena_bytes: S [8192][4][2560], embeddings, mixed rows, the partial, the prompt "
                    "messages (P, EMB, SEL, MOM, DMIX), PLE's full history, the family scratch",
