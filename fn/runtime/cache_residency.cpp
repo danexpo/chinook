@@ -108,7 +108,8 @@ bool residency::init_layers(model::model & m, int32_t nd, const std::string & pr
         max_entry_ = std::max(max_entry_, dentry);
         max_part_ = std::max({max_part_, L.gu_bytes, L.dn_bytes});
         if (!fn::experts::cpu::gate_up_supported(L.gu_fmt) || !fn::experts::cpu::down_supported(L.dn_fmt)) {
-            return fail(err, "layer " + std::to_string(l) + ": a format the CPU products do not take");
+            return fail(err, "layer " + std::to_string(l) + " (gate/up " + fn::experts::fmt_name(L.gu_fmt) + ", down " +
+                                 fn::experts::fmt_name(L.dn_fmt) + "): a format the CPU products do not take");
         }
     }
     // ME4: every layer's native views (pointer arithmetic on the model's mappings, extents checked; nothing read)
@@ -185,15 +186,19 @@ bool residency::init_layers(model::model & m, int32_t nd, const std::string & pr
 bool residency::init_native(int32_t threads, bool check, std::string & err) {
     std::vector<page_range> spans;
     for (const fn::experts::cpu::native_layer & v : native_) {
-        // reason: the views' byte spans as addresses, for the page arithmetic
-        spans.push_back({reinterpret_cast<uintptr_t>(v.gate), reinterpret_cast<uintptr_t>(v.gate) +
-                                                                  uintptr_t(n_ex) * uintptr_t(v.gu_expert)});
-        spans.push_back({reinterpret_cast<uintptr_t>(v.up), reinterpret_cast<uintptr_t>(v.up) +
-                                                                uintptr_t(n_ex) * uintptr_t(v.gu_expert)});
-        spans.push_back({reinterpret_cast<uintptr_t>(v.down), reinterpret_cast<uintptr_t>(v.down) +
-                                                                  uintptr_t(n_ex) * uintptr_t(v.dn_expert)});
+        // reason: the views' byte spans as addresses, for the page arithmetic (converted tensors have null views)
+        if (v.has_gu()) {
+            spans.push_back({reinterpret_cast<uintptr_t>(v.gate), reinterpret_cast<uintptr_t>(v.gate) +
+                                                                      uintptr_t(n_ex) * uintptr_t(v.gu_expert)});
+            spans.push_back({reinterpret_cast<uintptr_t>(v.up), reinterpret_cast<uintptr_t>(v.up) +
+                                                                    uintptr_t(n_ex) * uintptr_t(v.gu_expert)});
+        }
+        if (v.has_dn()) {
+            spans.push_back({reinterpret_cast<uintptr_t>(v.down), reinterpret_cast<uintptr_t>(v.down) +
+                                                                      uintptr_t(n_ex) * uintptr_t(v.dn_expert)});
+        }
     }
-    if (!native_pages_.hold(spans, threads, err)) {
+    if (!spans.empty() && !native_pages_.hold(spans, threads, err)) {
         return fail(err, err + " (the CPU experts read these pages in place; nothing serves without them)");
     }
     if (!check) {
@@ -204,6 +209,9 @@ bool residency::init_native(int32_t threads, bool check, std::string & err) {
     const int32_t probe[6] = {0, 1, n_ex / 2 - 1, n_ex / 2, n_ex - 2, n_ex - 1};
     native_checked_ = 0;
     for (int32_t l = 0; l < fn::n_layer; ++l) {
+        if (!native_[size_t(l)].any()) {
+            continue;
+        }
         const loader::expert_layer & L = lay_[size_t(l)];
         for (const int32_t e : probe) {
             fn::experts::cpu::job j;
@@ -233,12 +241,17 @@ std::string residency::native_json() const {
 
 std::string residency::native_line() const {
     char b[384];
+    int32_t n_gu = 0, n_dn = 0;
+    for (const fn::experts::cpu::native_layer & v : native_) {
+        n_gu += v.has_gu() ? 1 : 0;
+        n_dn += v.has_dn() ? 1 : 0;
+    }
     if (native_dry_hold_) {
         std::snprintf(b, sizeof(b),
-                      "  native CPU expert views: %zu layers built and bounds-checked; pages held for the residency "
+                      "  native CPU expert views: %zu layers (%d gate/up, %d down native); pages held for the residency "
                       "check (--ex-native-hold); NOT serving: the backing is left zero (dry run)\n",
-                      native_.size());
-        return b + ("  " + native_pages_.line()) + "\n";
+                      native_.size(), n_gu, n_dn);
+        return native_pages_.held() ? b + ("  " + native_pages_.line()) + "\n" : std::string(b);
     }
     if (!native_ready_) {
         std::snprintf(b, sizeof(b),
@@ -249,10 +262,10 @@ std::string residency::native_line() const {
         return b;
     }
     std::snprintf(b, sizeof(b),
-                  "  native CPU expert views: %zu layers, serving; %d experts' rows equal to the backing's "
-                  "reconstruction, bytewise (%.2f s)\n",
-                  native_.size(), native_checked_, native_check_s_);
-    return b + ("  " + native_pages_.line()) + "\n";
+                  "  native CPU expert views: %zu layers (%d gate/up, %d down native, rest from packed backing); "
+                  "%d experts' rows equal to the backing, bytewise (%.2f s)\n",
+                  native_.size(), n_gu, n_dn, native_checked_, native_check_s_);
+    return native_pages_.held() ? b + ("  " + native_pages_.line()) + "\n" : std::string(b);
 }
 
 bool residency::init_devices(const cache::devices & dv, std::string & err) {

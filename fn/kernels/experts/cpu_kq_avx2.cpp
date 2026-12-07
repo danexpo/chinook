@@ -90,7 +90,15 @@ struct block_q5_1 {
     uint8_t qh[4];
     uint8_t qs[16];
 };
-static_assert(sizeof(block_q4_k) == 144 && sizeof(block_q5_k) == 176 && sizeof(block_q5_1) == 24, "GGUF blocks");
+struct block_q6_k {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    uint16_t d;
+};
+static_assert(sizeof(block_q4_k) == 144 && sizeof(block_q5_k) == 176 && sizeof(block_q5_1) == 24 &&
+                  sizeof(block_q6_k) == 210,
+              "GGUF blocks");
 
 inline float h2f(uint16_t u) {
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(u))));
@@ -343,13 +351,138 @@ void q8_0_dot(const block_q8_0 * x, int nb, const void * const * act, int nt, fl
     }
 }
 
-void dot_rows(fmt f, const uint8_t * row, int n, const void * const * act, int nt, float * res) {
+// ---- Q6_K x Q8_K (ggml_vec_dot_q6_K_q8_K, __AVX2__): unsigned u6 in [0..63] with exact -32 * sc * bsums
+void q6k_dot(const block_q6_k * x, int nb, const void * const * act, int nt, float * res) {
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    const __m256i m2 = _mm256_set1_epi8(0x03);
+    float acc[maxt];
+    for (int t = 0; t < nt; ++t) {
+        acc[t] = 0.0f;
+    }
+    for (int i = 0; i < nb; ++i) {
+        const float xd = h2f(x[i].d);
+        const __m128i sc_i8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(x[i].scales));
+        const __m256i sc16 = _mm256_cvtepi8_epi16(sc_i8);
+        __m256i u6[8], sc_vec[8];
+        for (int g = 0; g < 8; ++g) {
+            sc_vec[g] = _mm256_set_m128i(_mm_set1_epi16(x[i].scales[2 * g + 1]), _mm_set1_epi16(x[i].scales[2 * g]));
+        }
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t * ql = x[i].ql + 64 * h;
+            const uint8_t * qh = x[i].qh + 32 * h;
+            const __m256i ql0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(ql));
+            const __m256i ql1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(ql + 32));
+            const __m256i qhv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(qh));
+            u6[4 * h + 0] =
+                _mm256_or_si256(_mm256_and_si256(ql0, m4), _mm256_slli_epi16(_mm256_and_si256(qhv, m2), 4));
+            u6[4 * h + 1] = _mm256_or_si256(_mm256_and_si256(ql1, m4),
+                                            _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhv, 2), m2), 4));
+            u6[4 * h + 2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql0, 4), m4),
+                                            _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhv, 4), m2), 4));
+            u6[4 * h + 3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql1, 4), m4),
+                                            _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhv, 6), m2), 4));
+        }
+        for (int t = 0; t < nt; ++t) {
+            const block_q8_k * y = static_cast<const block_q8_k *>(act[t]) + i;
+            const __m256i q8sums = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y->bsums));
+            const __m256i off = _mm256_slli_epi32(_mm256_madd_epi16(sc16, q8sums), 5);
+            __m256i sumi = _mm256_setzero_si256();
+            for (int g = 0; g < 8; ++g) {
+                const __m256i q8 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y->qs + 32 * g));
+                const __m256i p16 = _mm256_maddubs_epi16(u6[g], q8);
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(sc_vec[g], p16));
+            }
+            const int32_t sum_all = hsum_i32_8(_mm256_sub_epi32(sumi, off));
+            acc[t] = std::fmaf(y->d * xd, static_cast<float>(sum_all), acc[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        res[t] = acc[t];
+    }
+}
+
+// ---- packed Q5_K down (block_q5_k_packed) x Q8_K (for converted Q4_K->Q5_K or non-native backing)
+void q5k_packed_dot(const block_q5_k_packed * x, int nb_k, const void * const * act, int nt, float * res) {
+    __m256 acc[maxt];
+    float summs[maxt];
+    for (int t = 0; t < nt; ++t) {
+        acc[t] = _mm256_setzero_ps();
+        summs[t] = 0.0f;
+    }
+    for (int i = 0; i < nb_k; ++i) {
+        for (int b = 0; b < 8; ++b) {
+            const block_q5_k_packed & blk = x[8 * i + b];
+            const __m256 xf = _mm256_set1_ps(blk.f);
+            const float xm = blk.m;
+            __m256i qx = bytes_from_nibbles_32(blk.qs);
+            __m256i bxhi = bytes_from_bits_32(reinterpret_cast<const uint8_t *>(&blk.qh));
+            bxhi = _mm256_and_si256(bxhi, _mm256_set1_epi8(0x10));
+            qx = _mm256_or_si256(qx, bxhi);
+            for (int t = 0; t < nt; ++t) {
+                const block_q8_k * y = static_cast<const block_q8_k *>(act[t]) + i;
+                const float yd = y->d;
+                const int32_t bsum32 = static_cast<int32_t>(y->bsums[2 * b]) + static_cast<int32_t>(y->bsums[2 * b + 1]);
+                summs[t] += (xm * yd) * static_cast<float>(bsum32);
+                const __m256i qy = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y->qs + 32 * b));
+                const __m256 q = mul_sum_us8_pairs_float(qx, qy);
+                acc[t] = _mm256_fmadd_ps(q, _mm256_mul_ps(xf, _mm256_set1_ps(yd)), acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        res[t] = hsum_float_8(acc[t]) + summs[t];
+    }
+}
+
+// ---- Q8_0 x Q8_K (gate/up): 8 block_q8_0 blocks per 256-value block_q8_k
+void q8_0_q8_k_dot(const block_q8_0 * x, int nb_k, const void * const * act, int nt, float * res) {
+    __m256 acc[maxt];
+    for (int t = 0; t < nt; ++t) {
+        acc[t] = _mm256_setzero_ps();
+    }
+    for (int i = 0; i < nb_k; ++i) {
+        for (int b = 0; b < 8; ++b) {
+            const float xd = h2f(x[8 * i + b].d);
+            const __m256i qx = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[8 * i + b].qs));
+            const __m256i ax = _mm256_sign_epi8(qx, qx);
+            for (int t = 0; t < nt; ++t) {
+                const block_q8_k * y = static_cast<const block_q8_k *>(act[t]) + i;
+                const __m256 d = _mm256_set1_ps(xd * y->d);
+                const __m256i qy = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y->qs + 32 * b));
+                const __m256i sy = _mm256_sign_epi8(qy, qx);
+                const __m256 q = mul_sum_us8_pairs_float(ax, sy);
+                acc[t] = _mm256_fmadd_ps(d, q, acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        res[t] = hsum_float_8(acc[t]);
+    }
+}
+
+void dot_gu_rows(fmt f, const uint8_t * row, int n, const void * const * act, int nt, float * res) {
     switch (f) {
         case fmt::q4_k:
             q4k_dot(reinterpret_cast<const block_q4_k *>(row), n / qk_k, act, nt, res);
             break;
         case fmt::q5_k:
             q5k_dot(reinterpret_cast<const block_q5_k *>(row), n / qk_k, act, nt, res);
+            break;
+        case fmt::q8_0:
+            q8_0_q8_k_dot(reinterpret_cast<const block_q8_0 *>(row), n / qk_k, act, nt, res);
+            break;
+        default:
+            break;
+    }
+}
+
+void dot_dn_rows(fmt f, const uint8_t * row, int n, const void * const * act, int nt, float * res) {
+    switch (f) {
+        case fmt::q5_k:
+            q5k_dot(reinterpret_cast<const block_q5_k *>(row), n / qk_k, act, nt, res);
+            break;
+        case fmt::q6_k:
+            q6k_dot(reinterpret_cast<const block_q6_k *>(row), n / qk_k, act, nt, res);
             break;
         case fmt::q5_1:
             q5_1_dot(reinterpret_cast<const block_q5_1 *>(row), n / 32, act, nt, res);
@@ -370,8 +503,8 @@ void kq_gu_rows(fmt f, const uint8_t * gate, const uint8_t * up, size_t gu_row, 
         const int m = nt - t0 < maxt ? nt - t0 : maxt;
         float g[maxt], u[maxt];
         for (int r = r0; r < r1; ++r) {
-            dot_rows(f, gate + static_cast<size_t>(r) * gu_row, n, act + t0, m, g);
-            dot_rows(f, up + static_cast<size_t>(r) * gu_row, n, act + t0, m, u);
+            dot_gu_rows(f, gate + static_cast<size_t>(r) * gu_row, n, act + t0, m, g);
+            dot_gu_rows(f, up + static_cast<size_t>(r) * gu_row, n, act + t0, m, u);
             for (int t = 0; t < m; ++t) {
                 ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
             }
@@ -385,7 +518,22 @@ void kq_down_rows(fmt f, const uint8_t * w, size_t row_bytes, int n, const void 
         const int m = nt - t0 < maxt ? nt - t0 : maxt;
         float s[maxt];
         for (int r = r0; r < r1; ++r) {
-            dot_rows(f, w + static_cast<size_t>(r) * row_bytes, n, act + t0, m, s);
+            dot_dn_rows(f, w + static_cast<size_t>(r) * row_bytes, n, act + t0, m, s);
+            for (int t = 0; t < m; ++t) {
+                out[t0 + t][r] = s[t];
+            }
+        }
+    }
+}
+
+void kq_down_packed_q5k_rows(const uint8_t * w, size_t row_bytes, int n, const void * const * act, int nt,
+                             float * const * out, int r0, int r1) {
+    for (int t0 = 0; t0 < nt; t0 += maxt) {
+        const int m = nt - t0 < maxt ? nt - t0 : maxt;
+        float s[maxt];
+        for (int r = r0; r < r1; ++r) {
+            q5k_packed_dot(reinterpret_cast<const block_q5_k_packed *>(w + static_cast<size_t>(r) * row_bytes),
+                           n / qk_k, act + t0, m, s);
             for (int t = 0; t < m; ++t) {
                 out[t0 + t][r] = s[t];
             }

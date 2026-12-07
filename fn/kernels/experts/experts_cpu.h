@@ -42,17 +42,17 @@ constexpr int32_t n_tiles = 2 * (n_ch / 32); // gate/up tiles of an expert (both
 constexpr int32_t down_piece = 128;          // output rows a down job
 constexpr int32_t n_pieces = d_model / down_piece;
 
-// true for the formats these products take: gate/up IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q4_K, Q5_K; down Q2_0,
-// IQ4_NL, Q5_1, Q8_0
+// true for the formats these products take: gate/up IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q4_K, Q5_K, Q8_0;
+// down Q2_0, IQ4_NL, Q5_1, Q5_K, Q6_K, Q8_0
 bool gate_up_supported(fmt f);
 bool down_supported(fmt f);
 
-// GGUF bytes of a native row: gate/up over 2,560 columns, down over 640
+// GGUF bytes of a native row: gate/up over d_model columns, down over n_ff
 int64_t gu_row_bytes(fmt f);
 int64_t dn_row_bytes(fmt f);
 int64_t gu_scratch_bytes(fmt f); // 64 rows
 int64_t dn_scratch_bytes(fmt f); // down_piece rows
-constexpr int64_t scratch_bytes = 112640; // the largest of either over the supported formats (Q5_K's tile)
+constexpr int64_t scratch_bytes = 139264; // the largest of either over the supported formats (Q8_0 gate/up tile: 64 x 2,176)
 
 // pack_gate_up's inverse for tile g (0..9) of one card's packed gate/up (w: gate_up_bytes(f)): dst row r (0..63) at
 // r x gu_row_bytes(f) holds GGUF row 32 g + r of the card's gate (r < 32) or up (r >= 32), bitwise
@@ -91,9 +91,12 @@ struct native_layer {
     const uint8_t * gate = nullptr;
     const uint8_t * up = nullptr;
     const uint8_t * down = nullptr;
-    int64_t gu_row = 0, gu_expert = 0; // a gate/up row (gu_row_bytes), one expert's 640 rows
-    int64_t dn_row = 0, dn_expert = 0; // a down row (dn_row_bytes), one expert's 2,560 rows
-    bool valid() const { return gate != nullptr && up != nullptr && down != nullptr; }
+    int64_t gu_row = 0, gu_expert = 0; // a gate/up row (gu_row_bytes), one expert's n_ff rows
+    int64_t dn_row = 0, dn_expert = 0; // a down row (dn_row_bytes), one expert's d_model rows
+    bool has_gu() const { return gate != nullptr && up != nullptr; }
+    bool has_dn() const { return down != nullptr; }
+    bool valid() const { return has_gu() && has_dn(); }
+    bool any() const { return has_gu() || has_dn(); }
 };
 
 // ME4: n experts of expert_bytes each, from offset, inside a file of size bytes (the loader's extent check; no
@@ -127,14 +130,25 @@ struct job {
     float * out[job_max_rows] = {}; // its product rows, 2,560 F32 each
 };
 
-// ME4: job j reads expert e of a layer's native views (the rows of e, both cards' halves: gate/up rows 0..639, down
-// rows' 640 columns)
+// ME4: job j reads expert e of a layer's native views where available (converted tensors leave their native pointer
+// null so the pool unpacks them from the packed backing)
 inline void set_native(const native_layer & v, int32_t e, job & j) {
-    j.ngate = v.gate + int64_t(e) * v.gu_expert;
-    j.nup = v.up + int64_t(e) * v.gu_expert;
-    j.ndown = v.down + int64_t(e) * v.dn_expert;
-    j.ngu_row = v.gu_row;
-    j.ndn_row = v.dn_row;
+    if (v.has_gu()) {
+        j.ngate = v.gate + int64_t(e) * v.gu_expert;
+        j.nup = v.up + int64_t(e) * v.gu_expert;
+        j.ngu_row = v.gu_row;
+    } else {
+        j.ngate = nullptr;
+        j.nup = nullptr;
+        j.ngu_row = 0;
+    }
+    if (v.has_dn()) {
+        j.ndown = v.down + int64_t(e) * v.dn_expert;
+        j.ndn_row = v.dn_row;
+    } else {
+        j.ndown = nullptr;
+        j.ndn_row = 0;
+    }
 }
 
 // ME4 (the native views' check: ex-cpu-test, and the residency's at cache init): job j's native rows (set_native)

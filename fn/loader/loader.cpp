@@ -1166,11 +1166,10 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
                     break;
                 }
-                if (tp.lay == layout::ex1_down && q4k && !m.expert_cache && !is_draft) {
-                    // ggml-org Q4_K_M's Q4_K routed down, resident (no expert cache): held Q5_K, an exact widening
-                    // (convert_run q4_k_q5_k) at 176/144 of the bytes, which the Q5_K down codec reads
-                    // (codec_down.cuh, experts_prompt_dn_q5_k.cu). The expert cache keeps Q8_0 below: its CPU products'
-                    // down takes Q2_0, IQ4_NL, Q5_1 or Q8_0. In-file Q4_K drafts stay Q8_0 below to match gate/up
+                if (tp.lay == layout::ex1_down && q4k && experts::n_ff_card % 256 == 0 && !is_draft) {
+                    // Q4_K routed down (resident and expert cache when n_ff_card is a multiple of 256): held Q5_K via
+                    // exact widening (convert_run q4_k_q5_k), read by the Q5_K down codec (codec_down.cuh,
+                    // experts_prompt_dn_q5_k.cu) and CPU packed Q5_K down. In-file Q4_K drafts stay Q8_0 below
                     res = "Q5_K", rblk = 256, rbb = 176, src.conv = model::src_conv::q4_k_q5_k;
                     break;
                 }
@@ -1625,6 +1624,11 @@ bool native_expert_layer(const model::model & m, const expert_layer & l, experts
             err = pre + names[i] + ": not the EX1 shape or the layer's format (native expert views)";
             return false;
         }
+        if (src.conv != model::src_conv::none) {
+            // Converted at load (e.g. Q4_K->Q5_K, IQ4_XS/Q6_K/IQ*->Q8_0): the file holds the source format, so leave
+            // this native pointer null and let the CPU pool read from the converted packed backing
+            continue;
+        }
         row[i] = tp.ne[0] / tp.block_elems * tp.block_bytes;
         mat[i] = row[i] * tp.ne[1];
         const int64_t want = down ? experts::cpu::dn_row_bytes(f) : experts::cpu::gu_row_bytes(f);
@@ -1640,7 +1644,12 @@ bool native_expert_layer(const model::model & m, const expert_layer & l, experts
         }
         base[i] = src.file->data() + src.offset;
     }
-    if (row[0] != row[1] || mat[0] != mat[1]) {
+    if ((base[0] == nullptr) != (base[1] == nullptr)) {
+        base[0] = base[1] = nullptr;
+        row[0] = row[1] = 0;
+        mat[0] = mat[1] = 0;
+    }
+    if (base[0] != nullptr && (row[0] != row[1] || mat[0] != mat[1])) {
         err = pre + ": gate and up rows differ (native expert views)";
         return false;
     }

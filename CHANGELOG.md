@@ -5,6 +5,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-07
+
+### Fixed & Improved
+- **Expert cache CPU quant widening & converted-tensor fallback (`fn/kernels/experts/`, `fn/loader/`, `fn/runtime/`, `fn/glue/`):**
+  - Widened `fn::experts::cpu::down_supported()` to accept `Q5_K` and `Q6_K` routed down tensors (guarded by `n_ff_card % 256 == 0`) and `gate_up_supported()` to accept `Q8_0`, with new AVX2 kernels (`q6k_dot`, `q5k_packed_dot`, `q8_0_q8_k_dot`), corresponding unpackers, and expanded scratch (`139,264` bytes for `Q8_0` gate/up tiles).
+  - Enabled exact `Q4_K -> Q5_K` routed down widening on the expert cache path as well as resident TP, and updated `loader::native_expert_layer()` and `residency::init_native()` to support partial native views so load-converted tensors (`Q4_K -> Q5_K` down, `IQ4_XS`/`IQ*`/`Q6_K`/`BF16` -> `Q8_0`) serve CPU misses from the pinned backing without duplicating file pages in RAM.
+  - Updated `cache_host_bytes()` host-RAM admission accounting for packed `Q5_K`/`Q6_K` down and converted tensors, added missing `ep_gate_up_attr_q8_0()` to the CUDA `ep_prompt_attributes()` path, zeroed `bsums` on all-zero blocks in `quantize_q8_k`, and expanded `ex-cpu-test` to cover `Q8_0` gate/up, `Q5_K`/`Q6_K` down, and partial native views.
+  - Unblocks single-card and cached-TP expert-cache runs for `Qwen4-35B-A3B` quants including `UD-Q4_K_XL`, `UD-IQ4_NL`, `UD-IQ3_S`, `Q4_K_M`, `Q6_K`, `Q8_0`, and `GSQ-RCO`.
+  - **Experimental note:** CPU AVX2 kernels, round trips, FP64 bounds, and partial native views passed `fnfl-drive ex-cpu-test` and `me4_cpu_calls.py`; physical NVIDIA Pascal (`sm_61`) single-card expert-cache execution remains **experimental** pending live hardware retest.
+
 ## [0.6.0] - 2026-12-07
 
 ### Added & Improved

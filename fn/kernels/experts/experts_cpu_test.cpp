@@ -161,11 +161,10 @@ struct scaled {
     }
 };
 
-bool load(fmt f, const std::string & dir, fn::experts::synth & s) {
-    const bool down = f == fmt::q8_0 || f == fmt::q2_0 || f == fmt::iq4_nl || f == fmt::q5_1;
+bool load(fmt f, const std::string & dir, bool down, fn::experts::synth & s) {
     if (!fn::experts::load_synth(f, dir, s, false, down)) {
-        printf("ex-cpu-test: %s: the synthetic experts could not be loaded or made in %s\n",
-               fn::experts::fmt_name(f), dir.c_str());
+        printf("ex-cpu-test: %s (%s): the synthetic experts could not be loaded or made in %s\n",
+               fn::experts::fmt_name(f), down ? "down" : "gate/up", dir.c_str());
         return false;
     }
     return true;
@@ -229,14 +228,53 @@ bool round_trip_dn(const fn::experts::synth & s) {
         pack_dn(s, e, 1, p1);
         for (int32_t n0 = 0; n0 < D; n0 += cpu::down_piece) {
             cpu::unpack_down_rows(s.f, p0.data(), p1.data(), n0, cpu::down_piece, piece.data());
-            for (int32_t i = 0; i < cpu::down_piece; ++i) {
-                if (std::memcmp(piece.data() + size_t(i) * s.row_bytes, s.expert(e) + size_t(n0 + i) * s.row_bytes,
-                                s.row_bytes) != 0) {
-                    printf("ex-cpu-test: %s round trip: expert %d row %d differs\n", fn::experts::fmt_name(s.f), e,
-                           n0 + i);
-                    return false;
+            if (s.f == fmt::q5_k) {
+                // pack_down(q5_k) pre-multiplies d*sc and -dmin*m into floats; verify decoded weights match GGUF
+                const int64_t prb = (NFF / 32) * int64_t(sizeof(cpu::block_q5_k_packed));
+                for (int32_t i = 0; i < cpu::down_piece; ++i) {
+                    const uint8_t * gguf_row = s.expert(e) + size_t(n0 + i) * s.row_bytes;
+                    const auto * pb = reinterpret_cast<const cpu::block_q5_k_packed *>(piece.data() + size_t(i) * size_t(prb));
+                    for (int32_t sb = 0; sb < NFF / 256; ++sb) {
+                        const uint8_t * blk = gguf_row + size_t(sb) * 176;
+                        const float d = fn::quant::f16_to_f32(u16(blk));
+                        const float dmin = fn::quant::f16_to_f32(u16(blk + 2));
+                        const uint8_t * qh = blk + 16;
+                        const uint8_t * qs = blk + 48;
+                        for (int32_t r = 0; r < 8; ++r) {
+                            int32_t sc = 0, mn = 0;
+                            scale_min_k4(r, blk + 4, sc, mn);
+                            const cpu::block_q5_k_packed & b = pb[sb * 8 + r];
+                            if (b.f != d * static_cast<float>(sc) || b.m != -dmin * static_cast<float>(mn)) {
+                                printf("ex-cpu-test: %s round trip: expert %d row %d sub %d scale/min differs\n",
+                                       fn::experts::fmt_name(s.f), e, n0 + i, sb * 8 + r);
+                                return false;
+                            }
+                            const uint8_t * ql = qs + (r / 2) * 32;
+                            for (int32_t t = 0; t < 32; ++t) {
+                                const uint8_t want_lo = (r & 1) ? (ql[t] >> 4) : (ql[t] & 0xfu);
+                                const uint8_t got_lo = t < 16 ? (b.qs[t] & 0xfu) : (b.qs[t - 16] >> 4);
+                                const uint8_t want_hi = (qh[t] >> r) & 1u;
+                                const uint8_t got_hi = static_cast<uint8_t>((b.qh >> t) & 1u);
+                                if (want_lo != got_lo || want_hi != got_hi) {
+                                    printf("ex-cpu-test: %s round trip: expert %d row %d sub %d elem %d differs\n",
+                                           fn::experts::fmt_name(s.f), e, n0 + i, sb * 8 + r, t);
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    ++rows;
                 }
-                ++rows;
+            } else {
+                for (int32_t i = 0; i < cpu::down_piece; ++i) {
+                    if (std::memcmp(piece.data() + size_t(i) * s.row_bytes, s.expert(e) + size_t(n0 + i) * s.row_bytes,
+                                    s.row_bytes) != 0) {
+                        printf("ex-cpu-test: %s round trip: expert %d row %d differs\n", fn::experts::fmt_name(s.f), e,
+                               n0 + i);
+                        return false;
+                    }
+                    ++rows;
+                }
             }
         }
     }
@@ -255,6 +293,13 @@ void act_values(fmt df, const void * a, std::vector<double> & x, std::vector<dou
         const cpu::act_q & q = *static_cast<const cpu::act_q *>(a);
         for (int32_t i = 0; i < NFF; ++i) {
             x[size_t(i)] = double(q.scale[i / 32]) * q.q[i];
+        }
+        return;
+    }
+    if (df == fmt::q5_k || df == fmt::q6_k) {
+        for (int32_t i = 0; i < NFF; ++i) {
+            const cpu::block_q8_k & q = static_cast<const cpu::block_q8_k *>(a)[i / 256];
+            x[size_t(i)] = double(q.d) * q.qs[i % 256];
         }
         return;
     }
@@ -637,9 +682,23 @@ bool me4_native(const fn::experts::synth & sg, const fn::experts::synth & sd, cp
             bool eq = ran;
             for (int32_t i = 0; i < 2 && eq; ++i) {
                 for (int32_t t = 0; t < nt && eq; ++t) {
-                    eq = std::memcmp(rj[i].out[t], nj[i].out[t], D * sizeof(float)) == 0 &&
-                         std::memcmp(h_ref.data() + (size_t(i) * R + size_t(t)) * NFF, pl.test_h(i, t),
-                                     NFF * sizeof(float)) == 0;
+                    const bool h_eq = std::memcmp(h_ref.data() + (size_t(i) * R + size_t(t)) * NFF, pl.test_h(i, t),
+                                                  NFF * sizeof(float)) == 0;
+                    if (df == fmt::q5_k) {
+                        // Packed Q5_K down pre-multiplies d*sc into floats while native q5k_dot scales in integers;
+                        // verify finite outputs within 1e-5 relative to max |ref|
+                        double max_ref = 0, max_err = 0;
+                        bool fin = true;
+                        for (int32_t d = 0; d < D; ++d) {
+                            const float a_ = rj[i].out[t][d], b_ = nj[i].out[t][d];
+                            fin = fin && std::isfinite(a_) && std::isfinite(b_);
+                            max_ref = std::max(max_ref, std::fabs(double(b_)));
+                            max_err = std::max(max_err, std::fabs(double(a_) - double(b_)));
+                        }
+                        eq = h_eq && fin && (max_ref > 0 ? max_err / max_ref <= 1e-5 : max_err == 0.0);
+                    } else {
+                        eq = h_eq && std::memcmp(rj[i].out[t], nj[i].out[t], D * sizeof(float)) == 0;
+                    }
                 }
             }
             if (timed) {
@@ -687,6 +746,83 @@ bool me4_native(const fn::experts::synth & sg, const fn::experts::synth & sd, cp
            fn::experts::fmt_name(gf), fn::experts::fmt_name(df), ok ? "equal" : "DIFFER", same, runs, R,
            (long long)gstride, (long long)dstride, life ? "the same" : "FAILED", good ? "PASS" : "FAIL");
     return good;
+}
+
+// Partial native views (converted gate/up with native down, or native gate/up with converted down): verifies
+// set_native leaves the converted side null, native_equal accepts partial views and rejects invalid ones, and the
+// pool computes the right outputs on both halves
+bool me4_partial_native(const fn::experts::synth & sg, const fn::experts::synth & sd, cpu::pool & pl) {
+    const fmt gf = sg.f, df = sd.f;
+    std::vector<uint8_t> gu[2], dn[2], scratch(size_t(cpu::scratch_bytes));
+    pack_gu(sg, 0, 0, gu[0]);
+    pack_gu(sg, 0, 1, gu[1]);
+    pack_dn(sd, 0, 0, dn[0]);
+    pack_dn(sd, 0, 1, dn[1]);
+
+    cpu::native_layer v_gu_only;
+    v_gu_only.gate = sg.expert(0);
+    v_gu_only.up = sg.expert(0) + size_t(NFF) * sg.row_bytes;
+    v_gu_only.gu_row = int64_t(sg.row_bytes);
+    v_gu_only.gu_expert = int64_t(sg.expert_bytes);
+
+    cpu::native_layer v_dn_only;
+    v_dn_only.down = sd.expert(0);
+    v_dn_only.dn_row = int64_t(sd.row_bytes);
+    v_dn_only.dn_expert = int64_t(sd.expert_bytes);
+
+    cpu::native_layer v_none;
+    bool ok = v_gu_only.has_gu() && !v_gu_only.has_dn() && v_gu_only.any() && !v_gu_only.valid() &&
+              !v_dn_only.has_gu() && v_dn_only.has_dn() && v_dn_only.any() && !v_dn_only.valid() &&
+              !v_none.any();
+
+    auto make_job = [&](const cpu::native_layer & v, float * out) {
+        cpu::job j;
+        j.gu[0] = gu[0].data();
+        j.gu[1] = gu[1].data();
+        j.dn[0] = dn[0].data();
+        j.dn[1] = dn[1].data();
+        cpu::set_native(v, 0, j);
+        j.nt = 1;
+        j.row[0] = 0;
+        j.out[0] = out;
+        return j;
+    };
+
+    std::vector<float> o_ref(D, 0.0f), o_gu(D, 1.0f), o_dn(D, 2.0f);
+    cpu::job j_ref = make_job(v_none, o_ref.data());
+    cpu::job j_gu = make_job(v_gu_only, o_gu.data());
+    cpu::job j_dn = make_job(v_dn_only, o_dn.data());
+    std::string where;
+    ok = ok && !cpu::native_equal(gf, df, j_ref, scratch.data(), where) &&
+         cpu::native_equal(gf, df, j_gu, scratch.data(), where) &&
+         cpu::native_equal(gf, df, j_dn, scratch.data(), where);
+
+    std::mt19937 rng(20261207u + 31u * uint32_t(gf) + uint32_t(df));
+    std::vector<int8_t> codes;
+    std::vector<float> scales;
+    act_rows(rng, 1, codes, scales);
+    std::vector<cpu::block_q8_k> act(cpu::n_q8k);
+    cpu::gate_up_act(codes.data(), scales.data(), act.data());
+
+    cpu::run_stats st;
+    ok = ok && pl.run(gf, df, act.data(), &j_ref, 1, st) &&
+         pl.run(gf, df, act.data(), &j_gu, 1, st) &&
+         pl.run(gf, df, act.data(), &j_dn, 1, st);
+    ok = ok && std::memcmp(o_ref.data(), o_gu.data(), D * sizeof(float)) == 0;
+    if (df == fmt::q5_k) {
+        double max_ref = 0, max_err = 0;
+        for (int32_t d = 0; d < D; ++d) {
+            ok = ok && std::isfinite(o_dn[size_t(d)]);
+            max_ref = std::max(max_ref, std::fabs(double(o_dn[size_t(d)])));
+            max_err = std::max(max_err, std::fabs(double(o_ref[size_t(d)]) - double(o_dn[size_t(d)])));
+        }
+        ok = ok && (max_ref > 0 ? max_err / max_ref <= 1e-5 : max_err == 0.0);
+    } else {
+        ok = ok && std::memcmp(o_ref.data(), o_dn.data(), D * sizeof(float)) == 0;
+    }
+    printf("ex-cpu-test: ME4 partial native %s / %s (gu-only, dn-only, none): %s\n", fn::experts::fmt_name(gf),
+           fn::experts::fmt_name(df), ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 // ME4: the loader's extent rule (native_fits) at its edges
@@ -1502,22 +1638,22 @@ int fnfl_ex_cpu_test(const char * dir, const char * cases) {
     if (!ex_cpu_select(cases, on)) {
         return 2;
     }
-    std::map<int32_t, fn::experts::synth> s;
-    std::map<int32_t, bool> good;
+    std::map<int32_t, fn::experts::synth> sg, sd;
+    std::map<int32_t, bool> good_gu, good_dn;
     bool ok = true;
-    const fmt gus[7] = {fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s, fmt::iq3_xxs, fmt::iq3_s, fmt::q4_k, fmt::q5_k};
-    const fmt dns[4] = {fmt::q2_0, fmt::iq4_nl, fmt::q5_1, fmt::q8_0};
+    const fmt gus[8] = {fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s, fmt::iq3_xxs, fmt::iq3_s, fmt::q4_k, fmt::q5_k, fmt::q8_0};
+    const fmt dns[6] = {fmt::q2_0, fmt::iq4_nl, fmt::q5_1, fmt::q5_k, fmt::q6_k, fmt::q8_0};
     const bool synth  = on["formats"] || on["throughput"];
     for (const fmt f : gus) {
-        const bool r     = !synth || (cpu::gate_up_supported(f) && load(f, dir, s[int32_t(f)]) &&
-                                      (!on["formats"] || round_trip_gu(s[int32_t(f)])));
-        good[int32_t(f)] = r;
+        const bool r = !synth || (cpu::gate_up_supported(f) && load(f, dir, false, sg[int32_t(f)]) &&
+                                  (!on["formats"] || round_trip_gu(sg[int32_t(f)])));
+        good_gu[int32_t(f)] = r;
         ok = ok && r;
     }
     for (const fmt f : dns) {
-        const bool r     = !synth || (cpu::down_supported(f) && load(f, dir, s[int32_t(f)]) &&
-                                      (!on["formats"] || round_trip_dn(s[int32_t(f)])));
-        good[int32_t(f)] = r;
+        const bool r = !synth || (cpu::down_supported(f) && load(f, dir, true, sd[int32_t(f)]) &&
+                                  (!on["formats"] || round_trip_dn(sd[int32_t(f)])));
+        good_dn[int32_t(f)] = r;
         ok = ok && r;
     }
     if (!ok) {
@@ -1532,31 +1668,37 @@ int fnfl_ex_cpu_test(const char * dir, const char * cases) {
             return 1;
         }
         // every gate/up format once, every down format at least once
-        const fmt pairs[7][2] = {
+        const fmt pairs[8][2] = {
             { fmt::iq2_xxs, fmt::q2_0   },
             { fmt::iq2_xs,  fmt::iq4_nl },
             { fmt::iq2_s,   fmt::q5_1   },
             { fmt::iq3_xxs, fmt::q8_0   },
-            { fmt::iq3_s,   fmt::q2_0   },
-            { fmt::q4_k,    fmt::q5_1   },
-            { fmt::q5_k,    fmt::q8_0   }
+            { fmt::iq3_s,   fmt::q5_k   },
+            { fmt::q4_k,    fmt::q5_k   },
+            { fmt::q5_k,    fmt::q6_k   },
+            { fmt::q8_0,    fmt::q6_k   }
         };
         for (const auto & p : pairs) {
-            const bool r        = fp64_pair(s[int32_t(p[0])], s[int32_t(p[1])], pl);
-            good[int32_t(p[0])] = good[int32_t(p[0])] && r;
-            good[int32_t(p[1])] = good[int32_t(p[1])] && r;
-            ok                  = ok && r;
+            const bool r = fp64_pair(sg[int32_t(p[0])], sd[int32_t(p[1])], pl);
+            good_gu[int32_t(p[0])] = good_gu[int32_t(p[0])] && r;
+            good_dn[int32_t(p[1])] = good_dn[int32_t(p[1])] && r;
+            ok = ok && r;
         }
         for (const fmt f : gus) {
-            printf("ex-cpu-test: %s B=1..%d %s\n", fn::experts::fmt_name(f), R, good[int32_t(f)] ? "PASS" : "FAIL");
+            printf("ex-cpu-test: %s (gate/up) B=1..%d %s\n", fn::experts::fmt_name(f), R,
+                   good_gu[int32_t(f)] ? "PASS" : "FAIL");
         }
         for (const fmt f : dns) {
-            printf("ex-cpu-test: %s B=1..%d %s\n", fn::experts::fmt_name(f), R, good[int32_t(f)] ? "PASS" : "FAIL");
+            printf("ex-cpu-test: %s (down) B=1..%d %s\n", fn::experts::fmt_name(f), R,
+                   good_dn[int32_t(f)] ? "PASS" : "FAIL");
         }
         // ME4: the native views against the reconstruction, the same pairs (every format)
         for (const auto & p : pairs) {
-            ok = me4_native(s[int32_t(p[0])], s[int32_t(p[1])], pl) && ok;
+            ok = me4_native(sg[int32_t(p[0])], sd[int32_t(p[1])], pl) && ok;
         }
+        // ME4: partial native views (converted tensor fallback to packed backing)
+        ok = me4_partial_native(sg[int32_t(fmt::q4_k)], sd[int32_t(fmt::q5_k)], pl) && ok;
+        ok = me4_partial_native(sg[int32_t(fmt::q8_0)], sd[int32_t(fmt::q6_k)], pl) && ok;
     }
     if (on["extents"]) {
         ok = me4_extents() && ok;  // ME4: the extent rule
@@ -1629,7 +1771,7 @@ int fnfl_ex_cpu_test(const char * dir, const char * cases) {
             { fmt::iq3_xxs, fmt::q2_0   }
         };
         for (const auto & c : classes) {
-            throughput(c[0], c[1], s[int32_t(c[0])], s[int32_t(c[1])], pl);
+            throughput(c[0], c[1], sg[int32_t(c[0])], sd[int32_t(c[1])], pl);
         }
     }
     printf("ex-cpu-test: %s\n", ok ? "PASS" : "FAIL");
