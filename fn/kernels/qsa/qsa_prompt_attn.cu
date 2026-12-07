@@ -1065,9 +1065,28 @@ bool qsp_attend(const qsp_attend_args & a, void * stream) {
         return false;
     }
     const cudaStream_t st             = static_cast<cudaStream_t>(stream);
-    const int32_t      max_vis_blocks = (a.pos0 + a.rows) / 4;
-    const bool         use_union      = qsa_union_enabled() && a.rows >= u_bq && max_vis_blocks <= u_max_blocks;
+    const int32_t      total_vis      = a.pos0 + a.rows;
+    const int32_t      max_vis_blocks = total_vis / 4;
+    // Only dispatch the BQ=8 union-bitmask path once context enters the sparse QSA regime (>= 2048 tokens),
+    // keeping short dense prompts bit-identical to attend_kernel with zero extra tile overhead.
+    const bool use_union =
+        qsa_union_enabled() && a.rows >= u_bq && total_vis >= 2048 && max_vis_blocks <= u_max_blocks;
     if (use_union) {
+#ifndef FNFL_HIP
+        // Unlock Volta/Ampere 96 KiB SMEM carveout per device so 45.5 KiB static SMEM fits 2 CTAs/SM instead of 1.
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16) {
+            static bool carved[16] = {};
+            if (!carved[dev]) {
+                (void) cudaFuncSetAttribute(attend_union_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                            cudaSharedmemCarveoutMaxShared);
+                (void) cudaFuncSetAttribute(attend_union_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                            cudaSharedmemCarveoutMaxShared);
+                (void) cudaGetLastError();
+                carved[dev] = true;
+            }
+        }
+#endif
         const dim3 grid(static_cast<unsigned>((a.rows + u_bq - 1) / u_bq), static_cast<unsigned>(NH / u_gh));
         if (a.k_scale != nullptr) {
             attend_union_kernel<true><<<grid, u_threads, 0, st>>>(a, attn::rope_theta_scale());

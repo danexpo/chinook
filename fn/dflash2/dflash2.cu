@@ -61,6 +61,16 @@ bool env_flag_default_on(const char * name) {
     return !(v == "0" || v == "off" || v == "false" || v == "no");
 }
 
+bool env_flag_default_off(const char * name) {
+    const char * e = std::getenv(name);
+    if (e == nullptr || *e == '\0') return false;
+    std::string v(e);
+    for (char & ch : v) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return (v == "1" || v == "on" || v == "true" || v == "yes");
+}
+
 // ---- Minimal JSON parser for config.json and safetensors header ----
 struct jreader {
     const std::string & s;
@@ -4125,7 +4135,7 @@ bool engine::init_draft_lm_head_q4(int32_t n_vocab_card, int32_t k, lm_head_src_
     impl & I = *p_;
     I.free_q4_lm_head();
 
-    if (!env_flag_default_on("CHINOOK_DFLASH2_Q4_HEAD")) {
+    if (!env_flag_default_off("CHINOOK_DFLASH2_Q4_HEAD")) {
         return true;
     }
     if (w_dev0 == nullptr || n_vocab_card < 1 || k < kQ4Block || (k % kQ4Block) != 0) {

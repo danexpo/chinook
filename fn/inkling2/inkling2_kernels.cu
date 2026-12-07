@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -2496,6 +2497,15 @@ bool build_grids(uint8_t * out) {
 }
 
 bool q8_capable(qfmt f) {
+    if (f == qfmt::nvfp4) {
+        // Hardware benchmarks on RDNA2 (gfx1030) and Volta (sm_70) show the fast bitwise E2M1->FP16 F32 path
+        // outperforms Q8_1 dp4a on NVFP4 MoE experts while keeping exact F32 precision. Allow opt-in via env.
+        static const bool nvfp4_dp4a = []() {
+            const char * v = std::getenv("FNFL_INK_NVFP4_DP4A");
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        }();
+        return nvfp4_dp4a;
+    }
     return with_q8_fmt(f, [](auto) {});
 }
 

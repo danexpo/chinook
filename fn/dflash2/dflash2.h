@@ -195,7 +195,7 @@ public:
 
     // Part A: Lossless draft-only Q4_0 lm_head + fused per-CTA top-16 reduction (inspired by sunjeewa/amperegen).
     // Builds compact block-32 symmetric Q4_0 copies (18 B / 32 weights) of target lm_head on Card 0 (and Card 1 when
-    // w_dev1 != nullptr). Controlled by CHINOOK_DFLASH2_Q4_HEAD=1/0 (default 1 when VRAM permits; clean fallback on OOM).
+    // w_dev1 != nullptr). Opt-in via CHINOOK_DFLASH2_Q4_HEAD=1 (default 0; clean fallback on OOM).
     bool init_draft_lm_head_q4(int32_t n_vocab_card, int32_t k, lm_head_src_fmt fmt,
                                const uint8_t * w_dev0, const uint8_t * w_dev1,
                                void * stream0, void * stream1, std::string & err);
