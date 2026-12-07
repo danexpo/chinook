@@ -291,7 +291,10 @@ __device__ __forceinline__ uint4 load_chunk(const uint4 * p, bool ok) {
 // cell N with depth N - 1, so it sees the N / 4 whole blocks of the processed prefix. The target's launches are QA = 0.
 // FMS2 (build item 3, W3): the kernel's body, a's tiles over blockIdx.x; L false: score_kernel's, L true: a lane's of
 // score_lanes_kernel (its own instantiation, so the lone kernel's code is its own)
-template <int B, int D, int QA, bool L> __device__ __forceinline__ void score_body(const score_kargs & a) {
+// PoC Stream E: TB true reads the tombstone mask tomb (score_tomb_kernel, score_lanes_tomb_kernel); TB false is the
+// code from before the mask
+template <int B, int D, int QA, bool L, bool TB = false>
+__device__ __forceinline__ void score_body(const score_kargs & a, const uint32_t * tomb = nullptr) {
     static_assert(n_chunk % D == 0, "D must divide the chunks");
     constexpr int NV = B * n_idx_head;
     constexpr int LAG = B >= 3 && D == 4 ? 1 : 2;
@@ -357,6 +360,13 @@ template <int B, int D, int QA, bool L> __device__ __forceinline__ void score_bo
         // the queries do not change from tile to tile; an opaque zero keeps ptxas from hoisting their shared reads
         // out of the loop into registers
         const saddr_t qrow = qs_addr + order_after(static_cast<uint32_t>(tile), a.mz);
+        // PoC Stream E: the tile's evicted blocks (a tile is one mask word), issued now so it lands under the FMAs
+        [[maybe_unused]] uint32_t tw = 0u;
+        if constexpr (TB) {
+            if (tomb != nullptr) { // a joint round's lane may have none
+                tw = __ldg(tomb + tile);
+            }
+        }
         float acc[NV];
 #pragma unroll
         for (int v = 0; v < NV; ++v) {
@@ -405,7 +415,12 @@ template <int B, int D, int QA, bool L> __device__ __forceinline__ void score_bo
         for (int t = 0; t < B; ++t) {
             const float sc = ((relu(acc[4 * t]) + relu(acc[4 * t + 1])) + relu(acc[4 * t + 2])) + relu(acc[4 * t + 3]);
             const int n_vis = (depth + t + 1) / ratio;
-            const uint32_t key = b < n_vis ? select_key(sc) : 0u;
+            uint32_t key;
+            if constexpr (TB) {
+                key = b < n_vis && ((tw >> lane) & 1u) == 0u ? select_key(sc) : 0u;
+            } else {
+                key = b < n_vis ? select_key(sc) : 0u;
+            }
             a.keys[t * max_blocks + b] = key;
             const uint32_t m1 = warp_max_u32(key);
             const uint32_t bal1 = __ballot_sync(0xffffffffu, m1 != 0 && key == m1);
@@ -430,15 +445,33 @@ __global__ void __launch_bounds__(score_threads<D>(), 1) score_kernel(const scor
     score_body<B, D, QA, false>(a);
 }
 
+// PoC Stream E: the masked forms are kernels of their own with the mask a separate argument, so the unmasked kernels'
+// code and argument blocks stay exactly as before (8 more argument bytes alone cost about 1 us a select on gfx1030)
+template <int B, int D, int QA = 0>
+__global__ void __launch_bounds__(score_threads<D>(), 1) score_tomb_kernel(const score_kargs a, const uint32_t * tomb) {
+    score_body<B, D, QA, false, true>(a, tomb);
+}
+
 // FMS2 (build item 3, W3): the joint verify round's lanes in one launch, blockIdx.y the lane (target form, QA 0)
 struct score_lanes_kargs {
     score_kargs a[fn::xchg::max_lanes];
+};
+
+// PoC Stream E: each lane's tombstone mask (null: that lane has none)
+struct lanes_tomb {
+    const uint32_t * w[fn::xchg::max_lanes];
 };
 
 template <int B, int D>
 __global__ void __launch_bounds__(score_threads<D>(), 1)
 score_lanes_kernel(const FNFL_GRID_CONSTANT score_lanes_kargs p) {
     score_body<B, D, 0, true>(p.a[blockIdx.y]);
+}
+
+template <int B, int D>
+__global__ void __launch_bounds__(score_threads<D>(), 1)
+score_lanes_tomb_kernel(const FNFL_GRID_CONSTANT score_lanes_kargs p, const FNFL_GRID_CONSTANT lanes_tomb t) {
+    score_body<B, D, 0, true, true>(p.a[blockIdx.y], t.w[blockIdx.y]);
 }
 
 // ---- launch 2: select ----
@@ -621,7 +654,10 @@ __device__ void find_small(sel_smem & s, const int nb, const int rank, int * sw)
 // hold the true top 512; their counts at or above T1's bin are the listed counts plus the failing tiles' unlisted
 // blocks, so one more scan of the same histogram finds the bin of C's 512th, and one warp finishes inside it (a bin
 // over fin_cap, which takes ties, is narrowed by 9-bit passes first). A thread owns tiles 2 tid and 2 tid + 1.
-__device__ void select_row(const select_kargs & a, const int t, sel_smem & s) {
+// PoC Stream E: TB true honours the tombstone mask tomb (select_tomb_kernel, select_lanes_tomb_kernel); TB false is
+// the code from before the mask
+template <bool TB = false>
+__device__ void select_row(const select_kargs & a, const int t, sel_smem & s, const uint32_t * tomb = nullptr) {
     constexpr int NT = sel_threads;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -632,13 +668,50 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s) {
     const int nt = (n_vis + tile_blocks - 1) / tile_blocks;
     const int tail_start = n_vis * ratio;
     const int n_t = q + 1 - tail_start;
-    const int n_sel = min(n_vis, top_blocks);
-    const bool big = n_vis > top_blocks;
+    int n_sel = min(n_vis, top_blocks);
+    bool big = n_vis > top_blocks;
     const int w0 = 2 * tid;
     const uint32_t * keys_row = a.keys + static_cast<int64_t>(t) * max_blocks;
     int off = 0; // the row's word offset in the body: the rows before it, packed
-    for (int r = 0; r < t; ++r) {
-        off += row_words_of(depth + r);
+    uint32_t tmask[2] = {0u, 0u}; // PoC Stream E: tiles w0 and w0 + 1's evicted blocks
+    if (!TB || tomb == nullptr) {
+        for (int r = 0; r < t; ++r) {
+            off += row_words_of(depth + r);
+        }
+    } else {
+        // PoC Stream E: each row's K is min(n_live, 512). The evicted blocks below row 0's n_vis are counted over the
+        // CTA (a thread its two mask words), and each later row's (at most two more blocks) by every thread alone, so
+        // every row's CTA forms the same offsets with no communication between CTAs.
+        const int nv0 = (depth + 1) / ratio;
+        int part = 0;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int w = w0 + i;
+            if (w * tile_blocks < n_vis) {
+                tmask[i] = __ldg(tomb + w);
+                if (w * tile_blocks < nv0) {
+                    const int nb = min(tile_blocks, nv0 - w * tile_blocks);
+                    part += __popc(tmask[i] & (nb == 32 ? 0xffffffffu : (1u << nb) - 1u));
+                }
+            }
+        }
+        int dead0 = 0;
+        (void) cta_scan(part, &dead0, s.s_w[0]);
+        const auto live_of = [&](int nv) {
+            int d = dead0;
+            for (int b = nv0; b < nv; ++b) {
+                d += static_cast<int>((__ldg(tomb + (b >> 5)) >> (b & 31)) & 1u);
+            }
+            return nv - d;
+        };
+        for (int r = 0; r < t; ++r) {
+            const int qr = depth + r;
+            const int nv = (qr + 1) / ratio;
+            off += 2 + min(live_of(nv), top_blocks) + (qr + 1 - nv * ratio);
+        }
+        const int n_live = live_of(n_vis);
+        n_sel = min(n_live, top_blocks);
+        big = n_live > top_blocks;
     }
     uint32_t * out = a.body + off;
 
@@ -692,7 +765,7 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s) {
             const int w = w0 + i;
             if (w < nt) {
                 const int nb = min(tile_blocks, n_vis - w * tile_blocks);
-                word[i] = nb == 32 ? 0xffffffffu : (1u << nb) - 1u;
+                word[i] = (nb == 32 ? 0xffffffffu : (1u << nb) - 1u) & ~tmask[i]; // PoC Stream E: live blocks only
             }
         }
     } else {
@@ -955,6 +1028,20 @@ __global__ void __launch_bounds__(sel_threads, 1) select_kernel(const select_kar
     select_row(a, blockIdx.x, s);
 }
 
+// PoC Stream E: select_kernel with the tombstone mask (a kernel of its own, see score_tomb_kernel)
+__global__ void __launch_bounds__(sel_threads, 1) select_tomb_kernel(const select_kargs a, const uint32_t * tomb) {
+    extern __shared__ uint4 dyn[];
+    sel_smem & s = *reinterpret_cast<sel_smem *>(dyn);
+    const int depth = *a.depth;
+    if (depth < 0 || depth > a.max_cells - a.rows) {
+        if (threadIdx.x == 0) {
+            *a.error = 4u;
+        }
+        return;
+    }
+    select_row<true>(a, blockIdx.x, s, tomb);
+}
+
 // FMS2 (build item 3, W3): the joint verify round's lanes in one launch, blockIdx.y the lane: select_kernel's CTA
 struct select_lanes_kargs {
     select_kargs a[fn::xchg::max_lanes];
@@ -972,6 +1059,22 @@ __global__ void __launch_bounds__(sel_threads, 1) select_lanes_kernel(const FNFL
         return;
     }
     select_row(a, blockIdx.x, s);
+}
+
+// PoC Stream E: select_lanes_kernel with each lane's tombstone mask
+__global__ void __launch_bounds__(sel_threads, 1)
+select_lanes_tomb_kernel(const FNFL_GRID_CONSTANT select_lanes_kargs p, const FNFL_GRID_CONSTANT lanes_tomb t) {
+    extern __shared__ uint4 dyn[];
+    sel_smem & s = *reinterpret_cast<sel_smem *>(dyn);
+    const select_kargs & a = p.a[blockIdx.y];
+    const int depth = *a.depth;
+    if (depth < 0 || depth > a.max_cells - a.rows) {
+        if (threadIdx.x == 0) {
+            *a.error = 4u;
+        }
+        return;
+    }
+    select_row<true>(a, blockIdx.x, s, t.w[blockIdx.y]);
 }
 
 // ---- test support ----
@@ -1010,19 +1113,25 @@ bool aligned16(const void * p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
 }
 
-template <int B, int D, int QA> bool launch_score(const score_grid & g, const score_kargs & k, cudaStream_t st) {
-    score_kernel<B, D, QA><<<g.ctas, g.warps * 32, 0, st>>>(k);
+template <int B, int D, int QA>
+bool launch_score(const score_grid & g, const score_kargs & k, const uint32_t * tomb, cudaStream_t st) {
+    if (tomb != nullptr) {
+        score_tomb_kernel<B, D, QA><<<g.ctas, g.warps * 32, 0, st>>>(k, tomb);
+    } else {
+        score_kernel<B, D, QA><<<g.ctas, g.warps * 32, 0, st>>>(k);
+    }
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-template <int B, int QA = 0> bool launch_score_b(const score_grid & g, const score_kargs & k, cudaStream_t st) {
+template <int B, int QA = 0>
+bool launch_score_b(const score_grid & g, const score_kargs & k, const uint32_t * tomb, cudaStream_t st) {
     switch (g.depth) {
         case 4:
-            return launch_score<B, 4, QA>(g, k, st);
+            return launch_score<B, 4, QA>(g, k, tomb, st);
         case 8:
-            return launch_score<B, 8, QA>(g, k, st);
+            return launch_score<B, 8, QA>(g, k, tomb, st);
         case 16:
-            return launch_score<B, 16, QA>(g, k, st);
+            return launch_score<B, 16, QA>(g, k, tomb, st);
         default:
             return false;
     }
@@ -1206,31 +1315,32 @@ bool select(int32_t rows, const select_args & a, void * stream) {
                             a.ws.lanes,
                             0u,
                             a.rope_off};
+    const uint32_t * tb_bits = a.tombstone_bits; // PoC Stream E (null: the kernels from before the mask)
     bool ok = false;
     switch (rows) {
         case 1:
-            ok = a.q_ahead != 0 ? launch_score_b<1, 1>(g, sk, st) : launch_score_b<1>(g, sk, st);
+            ok = a.q_ahead != 0 ? launch_score_b<1, 1>(g, sk, tb_bits, st) : launch_score_b<1>(g, sk, tb_bits, st);
             break;
         case 2:
-            ok = launch_score_b<2>(g, sk, st);
+            ok = launch_score_b<2>(g, sk, tb_bits, st);
             break;
         case 3:
-            ok = launch_score_b<3>(g, sk, st);
+            ok = launch_score_b<3>(g, sk, tb_bits, st);
             break;
         case 4:
-            ok = launch_score_b<4>(g, sk, st);
+            ok = launch_score_b<4>(g, sk, tb_bits, st);
             break;
         case 5:
-            ok = launch_score_b<5>(g, sk, st); // SP2
+            ok = launch_score_b<5>(g, sk, tb_bits, st); // SP2
             break;
         case 6:
-            ok = launch_score_b<6>(g, sk, st);
+            ok = launch_score_b<6>(g, sk, tb_bits, st);
             break;
         case 7:
-            ok = launch_score_b<7>(g, sk, st);
+            ok = launch_score_b<7>(g, sk, tb_bits, st);
             break;
         case 8:
-            ok = launch_score_b<8>(g, sk, st);
+            ok = launch_score_b<8>(g, sk, tb_bits, st);
             break;
         default:
             break;
@@ -1242,42 +1352,55 @@ bool select(int32_t rows, const select_args & a, void * stream) {
                             a.body,     a.offsets,  a.depth,    a.max_cells, rows};
     // more than 48 KB of dynamic shared memory needs the opt-in; cudaFuncSetAttribute sets it for the current device
     // only, so once a device (R14: a process that runs select on both cards)
-    static std::atomic<uint32_t> smem_done{0u};
+    static std::atomic<uint32_t> smem_done[2] = {{0u}, {0u}}; // a kernel: no mask, mask (PoC Stream E)
+    const bool tb = a.tombstone_bits != nullptr;
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
         return false;
     }
     if constexpr (sel_opt_in) { // Pascal: sel_smem fits 48 KB, no opt-in (sm_6x has none above it)
-        if ((smem_done.load(std::memory_order_acquire) >> dev & 1u) == 0u) {
-            if (cudaFuncSetAttribute(select_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     static_cast<int>(sizeof(sel_smem))) != cudaSuccess) {
+        if ((smem_done[tb].load(std::memory_order_acquire) >> dev & 1u) == 0u) {
+            if ((tb ? cudaFuncSetAttribute(select_tomb_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           static_cast<int>(sizeof(sel_smem)))
+                    : cudaFuncSetAttribute(select_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           static_cast<int>(sizeof(sel_smem)))) != cudaSuccess) {
                 return false;
             }
-            smem_done.fetch_or(1u << dev, std::memory_order_release);
+            smem_done[tb].fetch_or(1u << dev, std::memory_order_release);
         }
     }
-    select_kernel<<<rows, sel_threads, sizeof(sel_smem), st>>>(k);
+    if (tb) {
+        select_tomb_kernel<<<rows, sel_threads, sizeof(sel_smem), st>>>(k, tb_bits);
+    } else {
+        select_kernel<<<rows, sel_threads, sizeof(sel_smem), st>>>(k);
+    }
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 namespace {
 
 template <int B, int D>
-bool launch_score_lanes(const score_grid & g, int32_t lanes, const score_lanes_kargs & k, cudaStream_t st) {
-    score_lanes_kernel<B, D><<<dim3(g.ctas, lanes), g.warps * 32, 0, st>>>(k);
+bool launch_score_lanes(const score_grid & g, int32_t lanes, const score_lanes_kargs & k, const lanes_tomb * tl,
+                        cudaStream_t st) {
+    if (tl != nullptr) { // PoC Stream E: some lane has a mask
+        score_lanes_tomb_kernel<B, D><<<dim3(g.ctas, lanes), g.warps * 32, 0, st>>>(k, *tl);
+    } else {
+        score_lanes_kernel<B, D><<<dim3(g.ctas, lanes), g.warps * 32, 0, st>>>(k);
+    }
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 // FMS13: the score launch at the round's rows B (2 .. max_rows) and depth D
 template <int B>
-bool launch_score_lanes_b(const score_grid & g, int32_t lanes, const score_lanes_kargs & k, cudaStream_t st) {
+bool launch_score_lanes_b(const score_grid & g, int32_t lanes, const score_lanes_kargs & k, const lanes_tomb * tl,
+                          cudaStream_t st) {
     switch (g.depth) {
         case 4:
-            return launch_score_lanes<B, 4>(g, lanes, k, st);
+            return launch_score_lanes<B, 4>(g, lanes, k, tl, st);
         case 8:
-            return launch_score_lanes<B, 8>(g, lanes, k, st);
+            return launch_score_lanes<B, 8>(g, lanes, k, tl, st);
         case 16:
-            return launch_score_lanes<B, 16>(g, lanes, k, st);
+            return launch_score_lanes<B, 16>(g, lanes, k, tl, st);
         default:
             return false;
     }
@@ -1328,6 +1451,8 @@ bool select_lanes(int32_t lanes, int32_t rows, const select_args * a, void * str
     const score_grid   g  = grid_lanes(rows, deepest, lanes, test_depth);
     score_lanes_kargs sk = {};
     select_lanes_kargs k = {};
+    lanes_tomb tl = {}; // PoC Stream E: each lane's mask, and whether any lane has one
+    bool tb = false;
     for (int32_t u = 0; u < lanes; ++u) {
         const select_args & x = a[u];
         sk.a[u] = {reinterpret_cast<const uint4 *>(x.summaries),
@@ -1347,40 +1472,48 @@ bool select_lanes(int32_t lanes, int32_t rows, const select_args * a, void * str
                    x.rope_off};
         k.a[u]                = { x.ws.keys, x.ws.best1, x.ws.best2, x.ws.lanes,  x.ws.error, x.ws.stats,
                                   x.body,    x.offsets,  x.depth,    x.max_cells, rows };
+        tl.w[u] = x.tombstone_bits;
+        tb = tb || x.tombstone_bits != nullptr;
     }
     bool ok = false;
     switch (rows) {
         case 2:
-            ok = launch_score_lanes_b<2>(g, lanes, sk, st);
+            ok = launch_score_lanes_b<2>(g, lanes, sk, tb ? &tl : nullptr, st);
             break;
         case 3:
-            ok = launch_score_lanes_b<3>(g, lanes, sk, st);
+            ok = launch_score_lanes_b<3>(g, lanes, sk, tb ? &tl : nullptr, st);
             break;
         case 4:
-            ok = launch_score_lanes_b<4>(g, lanes, sk, st);
+            ok = launch_score_lanes_b<4>(g, lanes, sk, tb ? &tl : nullptr, st);
             break;
         default:
-            ok = launch_score_lanes_b<fn::xchg::joint_max_rows>(g, lanes, sk, st);
+            ok = launch_score_lanes_b<fn::xchg::joint_max_rows>(g, lanes, sk, tb ? &tl : nullptr, st);
             break;
     }
     if (!ok) {
         return false;
     }
-    static std::atomic<uint32_t> smem_done{0u}; // select()'s opt-in, for this kernel (once a device)
+    static std::atomic<uint32_t> smem_done[2] = {{0u}, {0u}}; // select()'s opt-in, for this kernel (once a device)
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
         return false;
     }
     if constexpr (sel_opt_in) {
-        if ((smem_done.load(std::memory_order_acquire) >> dev & 1u) == 0u) {
-            if (cudaFuncSetAttribute(select_lanes_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     static_cast<int>(sizeof(sel_smem))) != cudaSuccess) {
+        if ((smem_done[tb].load(std::memory_order_acquire) >> dev & 1u) == 0u) {
+            if ((tb ? cudaFuncSetAttribute(select_lanes_tomb_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           static_cast<int>(sizeof(sel_smem)))
+                    : cudaFuncSetAttribute(select_lanes_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           static_cast<int>(sizeof(sel_smem)))) != cudaSuccess) {
                 return false;
             }
-            smem_done.fetch_or(1u << dev, std::memory_order_release);
+            smem_done[tb].fetch_or(1u << dev, std::memory_order_release);
         }
     }
-    select_lanes_kernel<<<dim3(rows, lanes), sel_threads, sizeof(sel_smem), st>>>(k);
+    if (tb) {
+        select_lanes_tomb_kernel<<<dim3(rows, lanes), sel_threads, sizeof(sel_smem), st>>>(k, tl);
+    } else {
+        select_lanes_kernel<<<dim3(rows, lanes), sel_threads, sizeof(sel_smem), st>>>(k);
+    }
     return cudaPeekAtLastError() == cudaSuccess;
 }
 

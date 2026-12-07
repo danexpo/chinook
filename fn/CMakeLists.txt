@@ -1155,3 +1155,13 @@ add_executable(fnfl-suffix-draft-test EXCLUDE_FROM_ALL
 target_compile_features(fnfl-suffix-draft-test PRIVATE cxx_std_17)
 target_include_directories(fnfl-suffix-draft-test PRIVATE "${PROJECT_SOURCE_DIR}")
 target_compile_options(fnfl-suffix-draft-test PRIVATE ${FNFL_WARNINGS})
+
+# PoC Stream E: non-destructive context surgery (fn/runtime/ctx_surgery.h: the span registry, the tombstone mask and
+# VMM page reclaim plan, the per-head locality classifier) and fn::qsa::select's opt-in tombstone mask on the cards
+add_executable(fnfl-ctx-surgery-test EXCLUDE_FROM_ALL
+    runtime/ctx_surgery.cpp
+    runtime/ctx_surgery.h
+    runtime/ctx_surgery_test.cpp)
+fnfl_target_flags(fnfl-ctx-surgery-test)
+target_link_libraries(fnfl-ctx-surgery-test PRIVATE fnfl-kernels-qsa fnfl-gpu-rt)
+add_dependencies(fnfl-ctx-surgery-test fnfl-check-includes)
