@@ -725,12 +725,13 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 4)
                              : (ink2 && !p.draft_path.empty()) ? 3
                              : (q35 || q35m) ? 3
-                             : core ? 4
+                             : (core && fn::n_layer == 40) ? 4
                                     : c.spec_d;
 #else
         const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 3)
                              : (ink2 && !p.draft_path.empty()) ? 4
                              : (q35 || q35m) ? 4
+                             : (core && fn::n_layer == 40) ? 3
                                              : c.spec_d;
 #endif
         if (d != c.spec_d) {

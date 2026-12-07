@@ -229,6 +229,8 @@ constexpr int32_t max_spec_d_eff = 5;
 #else
 constexpr int32_t max_spec_d_eff = max_spec_d;
 #endif
+// Hybrid DFlash2+MTP mode: MTP arm cap (Qwen4 Dec-7 MTP wins through d=3 on V100; Flash-Next stays at d=2).
+constexpr int32_t hybrid_mtp_max_d = (fn::n_layer == 40) ? 3 : 2;
 
 bool step_propose(target & t, int32_t budget, int32_t d_max, std::chrono::steady_clock::time_point t0, step_info & s,
                   std::string & err, const after_draft_fn * after_draft, bool lookup, bool allow_trunc,
@@ -1288,7 +1290,7 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
             spec_d = max_spec_d_eff;
         } else {
             prefer_drafter = 1;
-            const int32_t mtp_base = std::min(c_.spec_d, 2);
+            const int32_t mtp_base = std::min(c_.spec_d, hybrid_mtp_max_d);
             spec_d = std::min(x.adapt_d.depth_or(mtp_base), model::draft_max_steps);
         }
     }
@@ -1376,7 +1378,7 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
                         ++x.adapt_d.d_used[s.d];
                     }
                 } else if (c_.adaptive_d) {
-                    const int32_t mtp_base = std::min(c_.spec_d, 2);
+                    const int32_t mtp_base = std::min(c_.spec_d, hybrid_mtp_max_d);
                     const int32_t d_obs = (c_.mtp_tau != 0.0f) ? x.adapt_d.depth_or(mtp_base) : s.d;
                     x.adapt_d.observe(mtp_base, d_obs, s.a, s.wall_s * 1e3);
                     if (c_.mtp_tau != 0.0f && s.d != d_obs &&
@@ -1487,7 +1489,7 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
         slot_rt &      xk = s_[size_t(slots[k])];
         const target & t  = *xk.t;
         const bool     joint_df2 = (df2_ != nullptr && !c_.hybrid);
-        const int32_t  mtp_base  = c_.hybrid ? std::min(c_.spec_d, 2) : c_.spec_d;
+        const int32_t  mtp_base  = c_.hybrid ? std::min(c_.spec_d, hybrid_mtp_max_d) : c_.spec_d;
         const int32_t  dk = joint_df2 ? std::min(c_.spec_d, model::joint_lane_rows - 1)
                                       : xk.adapt_d.depth_or(mtp_base);  // J12 (off: c_.spec_d exactly)
         const bool     lane = joint_ != nullptr && !joint_off_ && t.graph_executor() != joint_->eager() &&
@@ -1512,7 +1514,7 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
         std::vector<int32_t> go;
         target * dt[fn::xchg::max_lanes] = {};
         const bool joint_df2 = (df2_ != nullptr && !c_.hybrid);
-        const int32_t mtp_base = c_.hybrid ? std::min(c_.spec_d, 2) : c_.spec_d;
+        const int32_t mtp_base = c_.hybrid ? std::min(c_.spec_d, hybrid_mtp_max_d) : c_.spec_d;
         int32_t dd = model::joint_lane_rows - 1; // J12: shared joint depth capped to joint_lane_rows - 1 (4)
         if (!joint_df2 && mem.size() >= 2) {
             dd = std::min(dd, 2); // multi-slot MTP joint verify: d=2 avoids MoE verify saturation on 2x V100
@@ -1678,7 +1680,7 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
                 dk = max_spec_d_eff;
             } else {
                 prefer_drafter = 1;
-                const int32_t mtp_base = std::min(c_.spec_d, 2);
+                const int32_t mtp_base = std::min(c_.spec_d, hybrid_mtp_max_d);
                 dk = std::min(x.adapt_d.depth_or(mtp_base), model::draft_max_steps);
             }
         }
