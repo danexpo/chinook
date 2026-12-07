@@ -541,6 +541,210 @@ void kq_down_packed_q5k_rows(const uint8_t * w, size_t row_bytes, int n, const v
     }
 }
 
+void kq_down_direct_q5k_rows(const uint8_t * w0, const uint8_t * w1, int32_t d_model, int32_t n_ch, int32_t n0,
+                             int32_t n, const void * const * act, int nt, float * const * out) {
+    struct dn_d_q5k_h {
+        uint32_t qh0, qh1;
+        float f0, m0, f1, m1;
+    };
+    static_assert(sizeof(dn_d_q5k_h) == 24, "Q5_K down d entry");
+    constexpr int32_t tile_r = 16; // 16 contiguous output rows = 256 B (4 cache lines) per qs plane
+    const int32_t n_item_k = n_ch / 64;
+    const int32_t nb_card = n_ch / 256;
+    const int64_t d_plane = int64_t(n_item_k) * 2 * d_model * 16;
+    const __m256i m_hi = _mm256_set1_epi8(0x10);
+    for (int t0 = 0; t0 < nt; t0 += maxt) {
+        const int m_rows = nt - t0 < maxt ? nt - t0 : maxt;
+        for (int32_t r0 = 0; r0 < n; r0 += tile_r) {
+            const int32_t nr = n - r0 < tile_r ? n - r0 : tile_r;
+            alignas(32) __m256 acc[maxt][tile_r];
+            float summs[maxt][tile_r];
+            for (int t = 0; t < m_rows; ++t) {
+                for (int32_t r = 0; r < nr; ++r) {
+                    acc[t][r] = _mm256_setzero_ps();
+                    summs[t][r] = 0.0f;
+                }
+            }
+            for (int32_t card = 0; card < 2; ++card) {
+                const uint8_t * w = card == 0 ? w0 : w1;
+                for (int32_t sbk = 0; sbk < nb_card; ++sbk) {
+                    const int32_t i = card * nb_card + sbk;
+                    for (int32_t j = 0; j < 4; ++j) {
+                        const int32_t j5 = sbk * 4 + j;
+                        const uint8_t * de_base = w + d_plane + (int64_t(j5) * d_model + n0 + r0) * 24;
+                        const uint8_t * qs0_base = w + ((int64_t(j5) * 2 + 0) * d_model + n0 + r0) * 16;
+                        const uint8_t * qs1_base = w + ((int64_t(j5) * 2 + 1) * d_model + n0 + r0) * 16;
+                        for (int32_t sub = 0; sub < 2; ++sub) {
+                            const int32_t b = 2 * j + sub;
+                            const uint8_t * qs_base = sub == 0 ? qs0_base : qs1_base;
+                            __m256i qy[maxt];
+                            float yd[maxt];
+                            float bsumf[maxt];
+                            for (int t = 0; t < m_rows; ++t) {
+                                const block_q8_k * y = static_cast<const block_q8_k *>(act[t0 + t]) + i;
+                                yd[t] = y->d;
+                                const int32_t bsum32 =
+                                    static_cast<int32_t>(y->bsums[2 * b]) + static_cast<int32_t>(y->bsums[2 * b + 1]);
+                                bsumf[t] = static_cast<float>(bsum32);
+                                qy[t] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y->qs + 32 * b));
+                            }
+                            for (int32_t r = 0; r < nr; ++r) {
+                                dn_d_q5k_h de{};
+                                std::memcpy(&de, de_base + int64_t(r) * 24, 24);
+                                const float xf_s = sub == 0 ? de.f0 : de.f1;
+                                const float xm = sub == 0 ? de.m0 : de.m1;
+                                const uint32_t qh = sub == 0 ? de.qh0 : de.qh1;
+                                const __m256 xf = _mm256_set1_ps(xf_s);
+                                __m256i qx = bytes_from_nibbles_32(qs_base + int64_t(r) * 16);
+                                __m256i bxhi = bytes_from_bits_32(reinterpret_cast<const uint8_t *>(&qh));
+                                bxhi = _mm256_and_si256(bxhi, m_hi);
+                                qx = _mm256_or_si256(qx, bxhi);
+                                for (int t = 0; t < m_rows; ++t) {
+                                    summs[t][r] += (xm * yd[t]) * bsumf[t];
+                                    const __m256 q = mul_sum_us8_pairs_float(qx, qy[t]);
+                                    acc[t][r] = _mm256_fmadd_ps(q, _mm256_mul_ps(xf, _mm256_set1_ps(yd[t])), acc[t][r]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (int t = 0; t < m_rows; ++t) {
+                for (int32_t r = 0; r < nr; ++r) {
+                    out[t0 + t][r0 + r] = hsum_float_8(acc[t][r]) + summs[t][r];
+                }
+            }
+        }
+    }
+}
+
+void kq_down_direct_q8_0_rows(const uint8_t * w0, const uint8_t * w1, int32_t d_model, int32_t n_ch, int32_t n0,
+                              int32_t n, const void * const * act, int nt, float * const * out) {
+    constexpr int32_t tile_r = 16; // 16 contiguous output rows = 256 B (4 cache lines) per half plane
+    const int32_t n_item_k = n_ch / 64;
+    const int32_t nb_card = 2 * n_item_k;
+    const int64_t d_plane8 = int64_t(n_item_k) * 4 * d_model * 16;
+    for (int t0 = 0; t0 < nt; t0 += maxt) {
+        const int m_rows = nt - t0 < maxt ? nt - t0 : maxt;
+        for (int32_t r0 = 0; r0 < n; r0 += tile_r) {
+            const int32_t nr = n - r0 < tile_r ? n - r0 : tile_r;
+            alignas(32) __m256 acc[maxt][tile_r];
+            for (int t = 0; t < m_rows; ++t) {
+                for (int32_t r = 0; r < nr; ++r) {
+                    acc[t][r] = _mm256_setzero_ps();
+                }
+            }
+            for (int32_t card = 0; card < 2; ++card) {
+                const uint8_t * w = card == 0 ? w0 : w1;
+                for (int32_t b = 0; b < nb_card; ++b) {
+                    const int32_t j5 = b / 2;
+                    const int32_t lo = b & 1;
+                    const int32_t ib = card * nb_card + b;
+                    const uint8_t * d_base = w + d_plane8 + (int64_t(j5) * d_model + n0 + r0) * 4 + 2 * lo;
+                    const uint8_t * q0_base = w + ((int64_t(j5) * 4 + 2 * lo + 0) * d_model + n0 + r0) * 16;
+                    const uint8_t * q1_base = w + ((int64_t(j5) * 4 + 2 * lo + 1) * d_model + n0 + r0) * 16;
+                    __m256i qy[maxt];
+                    float yd[maxt];
+                    for (int t = 0; t < m_rows; ++t) {
+                        const block_q8_0 * y = static_cast<const block_q8_0 *>(act[t0 + t]) + ib;
+                        yd[t] = h2f(y->d);
+                        qy[t] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y->qs));
+                    }
+                    for (int32_t r = 0; r < nr; ++r) {
+                        uint16_t d_bits = 0;
+                        std::memcpy(&d_bits, d_base + int64_t(r) * 4, 2);
+                        const float xd = h2f(d_bits);
+                        const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q0_base + int64_t(r) * 16));
+                        const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q1_base + int64_t(r) * 16));
+                        const __m256i qx = _mm256_set_m128i(q1, q0);
+                        const __m256i ax = _mm256_sign_epi8(qx, qx);
+                        for (int t = 0; t < m_rows; ++t) {
+                            const __m256 d = _mm256_set1_ps(xd * yd[t]);
+                            const __m256i sy = _mm256_sign_epi8(qy[t], qx);
+                            const __m256 q = mul_sum_us8_pairs_float(ax, sy);
+                            acc[t][r] = _mm256_fmadd_ps(d, q, acc[t][r]);
+                        }
+                    }
+                }
+            }
+            for (int t = 0; t < m_rows; ++t) {
+                for (int32_t r = 0; r < nr; ++r) {
+                    out[t0 + t][r0 + r] = hsum_float_8(acc[t][r]);
+                }
+            }
+        }
+    }
+}
+
+void kq_gu_direct_q8_0_tile(const uint8_t * tile, int32_t d_model, const void * const * act, int nt,
+                            float * const * ff) {
+    const int32_t n_sub = d_model / 32;
+    const int32_t n_sbk = d_model / 256;
+    const int32_t gu_threads = n_sub * 8;
+    const int64_t d_off_q8 = int64_t(16) * gu_threads * 16;
+    // Process all 8 rows (rs = 0..7) of one mrow together so every sub-block reads 128 contiguous bytes (2 cache lines)
+    auto dot_mrow = [&](int32_t mrow, const void * const * a, int m, float res[maxt][8]) {
+        const uint8_t * c0_base = tile + int64_t(2 * mrow) * gu_threads * 16;
+        const uint8_t * c1_base = tile + int64_t(2 * mrow + 1) * gu_threads * 16;
+        const uint8_t * d_base = tile + d_off_q8 + 2 * mrow;
+        alignas(32) __m256 acc[maxt][8];
+        for (int t = 0; t < m; ++t) {
+            for (int32_t rs = 0; rs < 8; ++rs) {
+                acc[t][rs] = _mm256_setzero_ps();
+            }
+        }
+        for (int32_t sbk = 0; sbk < n_sbk; ++sbk) {
+            for (int32_t ib = 0; ib < 8; ++ib) {
+                const int32_t rec0 = 8 * (sbk * 8 + ib);
+                const uint8_t * c0_j = c0_base + int64_t(rec0) * 16;
+                const uint8_t * c1_j = c1_base + int64_t(rec0) * 16;
+                const uint8_t * d_j = d_base + int64_t(rec0) * 16;
+                __m256i qy[maxt];
+                float yd[maxt];
+                for (int t = 0; t < m; ++t) {
+                    const block_q8_k * y = static_cast<const block_q8_k *>(a[t]) + sbk;
+                    yd[t] = y->d;
+                    qy[t] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y->qs + 32 * ib));
+                }
+                for (int32_t rs = 0; rs < 8; ++rs) {
+                    uint16_t d_bits = 0;
+                    std::memcpy(&d_bits, d_j + int64_t(rs) * 16, 2);
+                    const float xd = h2f(d_bits);
+                    const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(c0_j + int64_t(rs) * 16));
+                    const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(c1_j + int64_t(rs) * 16));
+                    const __m256i qx = _mm256_set_m128i(q1, q0);
+                    const __m256i ax = _mm256_sign_epi8(qx, qx);
+                    for (int t = 0; t < m; ++t) {
+                        const __m256 d = _mm256_set1_ps(xd * yd[t]);
+                        const __m256i sy = _mm256_sign_epi8(qy[t], qx);
+                        const __m256 q = mul_sum_us8_pairs_float(ax, sy);
+                        acc[t][rs] = _mm256_fmadd_ps(d, q, acc[t][rs]);
+                    }
+                }
+            }
+        }
+        for (int t = 0; t < m; ++t) {
+            for (int32_t rs = 0; rs < 8; ++rs) {
+                res[t][rs] = hsum_float_8(acc[t][rs]);
+            }
+        }
+    };
+    for (int t0 = 0; t0 < nt; t0 += maxt) {
+        const int m = nt - t0 < maxt ? nt - t0 : maxt;
+        float g[maxt][8], u[maxt][8];
+        for (int32_t mrow = 0; mrow < 4; ++mrow) {
+            dot_mrow(mrow, act + t0, m, g);
+            dot_mrow(mrow + 4, act + t0, m, u);
+            for (int t = 0; t < m; ++t) {
+                for (int32_t rs = 0; rs < 8; ++rs) {
+                    const float gv = g[t][rs];
+                    ff[t0 + t][8 * mrow + rs] = (gv / (1.f + std::exp(-gv))) * u[t][rs];
+                }
+            }
+        }
+    }
+}
+
 // ggml's quantize_row_q8_0 (arch/x86/quants.c, __AVX2__): d = amax / 127 to FP16, codes round(x * 127 / amax)
 // (nearest even), packed and permuted into order
 void quantize_q8_0(const float * x, void * vy, int64_t k) {

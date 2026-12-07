@@ -1343,7 +1343,11 @@ blas_dense_ctx * dense_blas(int dev, void * stream) {
             c->handle = nullptr;
             (void) cudaGetLastError();
         } else {
+#ifdef FNFL_PASCAL
+            (void) cublasSetMathMode(c->handle, CUBLAS_DEFAULT_MATH);
+#else
             (void) cublasSetMathMode(c->handle, CUBLAS_TENSOR_OP_MATH);
+#endif
             if (cudaMalloc(&c->out16_tmp, size_t(blas_dense_tmp_elems) * sizeof(uint16_t)) != cudaSuccess) {
                 c->out16_tmp = nullptr;
                 (void) cudaGetLastError();
@@ -1354,8 +1358,9 @@ blas_dense_ctx * dense_blas(int dev, void * stream) {
     return slot->handle != nullptr ? slot.get() : nullptr;
 }
 
-// BLAS HSH prefill fast path: default ON for AMD ROCm HIP (gfx1030/1100/1201) and NVIDIA sm_75+ (Turing/Ampere/Ada,
-// where Volta's legacy mma.m8n8k4 runs at reduced throughput); default OFF for Volta sm_70 (native HMMA.884) and Pascal.
+// BLAS prefill fast path: default ON for AMD ROCm HIP (gfx1030/1100/1201), NVIDIA Pascal sm_61 (avoids
+// software-emulated HMMA.884), and NVIDIA sm_75+ (Turing/Ampere/Ada, where Volta's legacy mma.m8n8k4 runs at
+// reduced throughput); default OFF for Volta sm_70 (native HMMA.884). Override with FNFL_BLAS_PREFILL=0|1.
 bool dense_blas_prefill_enabled(int dev) {
     static const int env_mode = [] {
         if (const char * e = std::getenv("FNFL_BLAS_PREFILL"); e != nullptr && e[0] != '\0') {
@@ -1374,7 +1379,7 @@ bool dense_blas_prefill_enabled(int dev) {
     return true;
 #elif defined(FNFL_PASCAL)
     (void) dev;
-    return false;
+    return true;
 #else
     if (dev < 0 || dev >= 16) {
         return false;
@@ -1425,11 +1430,16 @@ bool pd_tc(const pt_args & a, void * stream) {
             if (ctx != nullptr) {
                 std::lock_guard<std::mutex> lk(ctx->mu);
                 const float alpha = 1.0f, beta = 0.0f;
+#ifdef FNFL_PASCAL
+                constexpr cublasGemmAlgo_t gemm_algo = CUBLAS_GEMM_DEFAULT;
+#else
+                constexpr cublasGemmAlgo_t gemm_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+#endif
                 if (a.out16 != nullptr && a.n_seg == 1 && a.seg[0].out == nullptr) {
                     if (cublasGemmEx(ctx->handle, CUBLAS_OP_T, CUBLAS_OP_N, a.n, a.rows, a.k, &alpha, a.w,
                                      CUDA_R_16F, a.k, a.x.a0, CUDA_R_16F, static_cast<int>(a.x.ld0), &beta, a.out16,
                                      CUDA_R_16F, static_cast<int>(a.ld16), CUBLAS_COMPUTE_32F,
-                                     CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS) {
+                                     gemm_algo) == CUBLAS_STATUS_SUCCESS) {
                         if (a.err != nullptr) {
                             pd_check_f16_kernel<<<dim3((a.n + 255) / 256, static_cast<uint32_t>(a.rows)), 256, 0,
                                                   static_cast<cudaStream_t>(stream)>>>(a.out16, a.rows, a.n, a.ld16,
@@ -1483,8 +1493,8 @@ bool pd_tc(const pt_args & a, void * stream) {
                         return true;
                     }
 #else
-                    // On NVIDIA sm_75+, cublasGemmEx with CUDA_R_32F output runs at full Tensor Core speed with exact
-                    // F32 precision (no FP16 truncation or 65504 overflow).
+                    // On NVIDIA Pascal sm_61 and sm_75+, cublasGemmEx with CUDA_R_32F output runs tuned cuBLAS kernels
+                    // with exact F32 precision (no FP16 truncation or 65504 overflow).
                     bool ok = true;
                     int32_t start = 0;
                     for (int32_t i = 0; i < a.n_seg && ok; ++i) {
@@ -1494,7 +1504,7 @@ bool pd_tc(const pt_args & a, void * stream) {
                                               a.w + int64_t(start) * a.k, CUDA_R_16F, a.k, a.x.a0, CUDA_R_16F,
                                               static_cast<int>(a.x.ld0), &beta, a.seg[i].out, CUDA_R_32F,
                                               static_cast<int>(a.seg[i].ld), CUBLAS_COMPUTE_32F,
-                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+                                              gemm_algo) == CUBLAS_STATUS_SUCCESS;
                         } else {
                             float * const tmp32  = reinterpret_cast<float *>(ctx->out16_tmp);
                             const int32_t tile_r = tmp32 != nullptr && seg_n > 0 ?
@@ -1507,7 +1517,7 @@ bool pd_tc(const pt_args & a, void * stream) {
                                                       a.w + int64_t(start) * a.k, CUDA_R_16F, a.k,
                                                       a.x.a0 + int64_t(r0) * a.x.ld0, CUDA_R_16F,
                                                       static_cast<int>(a.x.ld0), &beta, tmp32, CUDA_R_32F, seg_n,
-                                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) ==
+                                                      CUBLAS_COMPUTE_32F, gemm_algo) ==
                                          CUBLAS_STATUS_SUCCESS;
                                     if (ok) {
                                         pd_scale_f32_kernel<<<dim3((seg_n + 255) / 256, static_cast<uint32_t>(tr)),

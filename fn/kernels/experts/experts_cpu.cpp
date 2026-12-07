@@ -786,6 +786,15 @@ int32_t pool::drain(int32_t id, uint32_t epoch) {
                     }
                     continue;
                 }
+                if (gu_ == fmt::q8_0) {
+                    const uint8_t * tile = j.gu[card] + int64_t(g) * tile_bytes(fmt::q8_0);
+                    const clk::time_point t1 = timed ? clk::now() : clk::time_point();
+                    kq_gu_direct_q8_0_tile(tile, d_model, reinterpret_cast<const void * const *>(a), j.nt, o);
+                    if (timed) {
+                        ms.gu_compute += ms_since(t1);
+                    }
+                    continue;
+                }
                 const int64_t rb = gu_row_bytes(gu_);
                 if (!timed) {
                     unpack_gate_up_tile(gu_, j.gu[card], g, scratch);
@@ -814,25 +823,32 @@ int32_t pool::drain(int32_t id, uint32_t epoch) {
                     }
                     continue;
                 }
+                if (dn_ == fmt::q5_k) {
+                    const clk::time_point t1 = timed ? clk::now() : clk::time_point();
+                    kq_down_direct_q5k_rows(j.dn[0], j.dn[1], d_model, n_ch, n0, down_piece, a, j.nt, o);
+                    if (timed) {
+                        ms.dn_compute += ms_since(t1);
+                    }
+                    continue;
+                }
+                if (dn_ == fmt::q8_0) {
+                    const clk::time_point t1 = timed ? clk::now() : clk::time_point();
+                    kq_down_direct_q8_0_rows(j.dn[0], j.dn[1], d_model, n_ch, n0, down_piece, a, j.nt, o);
+                    if (timed) {
+                        ms.dn_compute += ms_since(t1);
+                    }
+                    continue;
+                }
                 const int64_t rb = dn_row_bytes(dn_);
                 if (!timed) {
                     unpack_down_rows(dn_, j.dn[0], j.dn[1], n0, down_piece, scratch);
-                    if (dn_ == fmt::q5_k) {
-                        kq_down_packed_q5k_rows(scratch, size_t(dn_packed_q5k_row_bytes), n_ff, a, j.nt, o, 0,
-                                                down_piece);
-                    } else {
-                        down_rows(dn_, scratch, rb, down_piece, a, j.nt, o);
-                    }
+                    down_rows(dn_, scratch, rb, down_piece, a, j.nt, o);
                     continue;
                 }
                 const clk::time_point t0 = clk::now();
                 unpack_down_rows(dn_, j.dn[0], j.dn[1], n0, down_piece, scratch);
                 const clk::time_point t1 = clk::now();
-                if (dn_ == fmt::q5_k) {
-                    kq_down_packed_q5k_rows(scratch, size_t(dn_packed_q5k_row_bytes), n_ff, a, j.nt, o, 0, down_piece);
-                } else {
-                    down_rows(dn_, scratch, rb, down_piece, a, j.nt, o);
-                }
+                down_rows(dn_, scratch, rb, down_piece, a, j.nt, o);
                 ms.dn_unpack += std::chrono::duration<double, std::milli>(t1 - t0).count();
                 ms.dn_compute += ms_since(t1);
             }

@@ -820,6 +820,32 @@ bool me4_partial_native(const fn::experts::synth & sg, const fn::experts::synth 
     } else {
         ok = ok && std::memcmp(o_ref.data(), o_dn.data(), D * sizeof(float)) == 0;
     }
+    // Verify direct packed Q5_K down matches unpack_down_rows + kq_down_packed_q5k_rows bitwise,
+    // and direct packed Q8_0 down/gate_up report zero unpack time in pool::run
+    if (df == fmt::q5_k) {
+        std::vector<float> o_unpack(D, 0.0f);
+        std::vector<float> h_ref(NFF, 0.0f);
+        // Reuse the pool's activations via a second direct comparison on random down activations
+        std::vector<float> h_vec(NFF);
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        for (int32_t k = 0; k < NFF; ++k) {
+            h_vec[size_t(k)] = dist(rng);
+        }
+        alignas(64) uint8_t dact[cpu::dn_act_max] = {};
+        cpu::down_act(fmt::q5_k, h_vec.data(), dact);
+        const void * aptr[1] = {dact};
+        std::vector<float> o_dir(D, 0.0f);
+        for (int32_t n0 = 0; n0 < D; n0 += cpu::down_piece) {
+            float * out_u[1] = {o_unpack.data() + n0};
+            float * out_d[1] = {o_dir.data() + n0};
+            cpu::unpack_down_rows(fmt::q5_k, dn[0].data(), dn[1].data(), n0, cpu::down_piece, scratch.data());
+            cpu::kq_down_packed_q5k_rows(scratch.data(), size_t(NFF / 32) * sizeof(cpu::block_q5_k_packed), NFF, aptr,
+                                         1, out_u, 0, cpu::down_piece);
+            cpu::kq_down_direct_q5k_rows(dn[0].data(), dn[1].data(), D, cpu::n_ch, n0, cpu::down_piece, aptr, 1,
+                                         out_d);
+        }
+        ok = ok && std::memcmp(o_unpack.data(), o_dir.data(), D * sizeof(float)) == 0;
+    }
     printf("ex-cpu-test: ME4 partial native %s / %s (gu-only, dn-only, none): %s\n", fn::experts::fmt_name(gf),
            fn::experts::fmt_name(df), ok ? "PASS" : "FAIL");
     return ok;
@@ -1699,6 +1725,7 @@ int fnfl_ex_cpu_test(const char * dir, const char * cases) {
         // ME4: partial native views (converted tensor fallback to packed backing)
         ok = me4_partial_native(sg[int32_t(fmt::q4_k)], sd[int32_t(fmt::q5_k)], pl) && ok;
         ok = me4_partial_native(sg[int32_t(fmt::q8_0)], sd[int32_t(fmt::q6_k)], pl) && ok;
+        ok = me4_partial_native(sg[int32_t(fmt::iq3_s)], sd[int32_t(fmt::q8_0)], pl) && ok;
     }
     if (on["extents"]) {
         ok = me4_extents() && ok;  // ME4: the extent rule
