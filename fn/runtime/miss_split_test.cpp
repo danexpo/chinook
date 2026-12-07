@@ -189,23 +189,32 @@ void edges() {
     int32_t sub[3] = {1, 2, 5};
     sp::choose_gpu(sub, 3, mask, 1, t);
     expect(t[0] == 0 && t[1] == 1 && t[2] == 0, "split: misses as indices into the window's experts");
-    // bounded: a count above the window's maximum is clamped to 50
-    int32_t big[60], bmask[60];
-    uint8_t bt[60] = {};
-    for (int32_t i = 0; i < 60; ++i) {
-        big[i] = i < 50 ? i : 0;
+    // bounded: a count above the window's maximum is clamped to max_misses (miss_split.h). The arrays are past that
+    // bound so the entry just after it stays unset.
+    constexpr int32_t n_over = sp::max_misses + 10;
+    int32_t big[n_over], bmask[n_over];
+    uint8_t bt[n_over] = {};
+    for (int32_t i = 0; i < n_over; ++i) {
+        big[i] = i < sp::max_misses ? i : 0;
         bmask[i] = 1;
     }
-    expect(sp::choose_gpu(big, 60, bmask, 60, bt) == sp::max_misses && bt[50] == 0, "split: bounded at 50 misses");
-    // the routing meta it reads: duplicate IDs across rows give one expert with several rows; invalid IDs skipped
-    int32_t ids[20], e[50], m[50], base[50], n_slots = 0;
-    for (int32_t k = 0; k < 10; ++k) {
+    expect(sp::choose_gpu(big, n_over, bmask, n_over, bt) == sp::max_misses && bt[sp::max_misses] == 0,
+           "split: bounded at max_misses");
+    // the routing meta it reads: duplicate IDs across rows give one expert with several rows; invalid IDs skipped.
+    // two rows of n_expert_used: the second repeats the first half, then new ids, and the last id is outside
+    // [0, n_expert) so window_meta drops it
+    constexpr int32_t nu = fn::n_expert_used;
+    constexpr int32_t half = nu / 2;
+    int32_t ids[2 * nu], e[2 * nu], m[2 * nu], base[2 * nu], n_slots = 0;
+    for (int32_t k = 0; k < nu; ++k) {
         ids[k] = k;
-        ids[10 + k] = k < 5 ? k : 100 + k;
+        ids[nu + k] = k < half ? k : nu + k;
     }
-    ids[19] = 600; // outside [0, 512)
+    ids[2 * nu - 1] = fn::n_expert; // outside [0, n_expert)
     const int32_t n_u = fn::experts::cpu::window_meta(ids, 2, e, m, base, n_slots);
-    expect(n_u == 14 && sp::rows_of(m[0]) == 2 && sp::rows_of(m[9]) == 1, "split: duplicate IDs one expert, rows 2");
+    const int32_t expect_u = nu + (nu - half - 1); // row 0, plus row 1's new ids, minus the invalid tail
+    expect(n_u == expect_u && sp::rows_of(m[0]) == 2 && sp::rows_of(m[nu - 1]) == 1,
+           "split: duplicate IDs one expert, rows 2");
 }
 
 } // namespace
