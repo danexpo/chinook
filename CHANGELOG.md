@@ -5,18 +5,24 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
 ### Added & Improved
-- **`qwen35` & `qwen35moe` prefill acceleration (`fn/qwen35/`, `fn/qwen35moe/`):**
+- **Single-card resident V100 engine & multi-slot batched decode (`fn/runtime/`, `fn/loader/`, `fn/glue/`, `fn/model/`, `fn/quant/`; PR #8 & PR #9 by `@theMadCatter`):**
+  - Added `--fnfl-single-resident on|off|auto` (`SR1`, default `auto` with `--fnfl-single-card`) to keep all routed experts resident on a single 32 GB GPU without expert-cache host copies, with in-place `Q5_0`/`Q5_1` PLE decoding, exact `Q4_K -> Q5_K` routed-down widening, single-card `KV8` default, single-card `--mmproj` vision projector support, and host-RAM admission accounting for expert-cache backing.
+  - Added multi-slot single-card batched decode (`MS1`, `-np 2..4` sharing one pooled KV cache) through unified single-stream joint graphs (`verify`, `draft`, `catch-up`), resident scheduling (`--fnfl-writer-pause-ms 0` auto = `20 ms` on single-resident, 11 cached joint graph pairs via `FNFL_JOINT_CACHE`), and opt-in headroom switches (`FNFL_SINGLE_CHUNK=4096`, `FNFL_DRAFT_EXPERTS_Q5K=1`, `FNFL_CKPT_PER_SLOT=N`).
+  - Verified on 1x Tesla V100 32GB (`Qwen4-35B-A3B Q4_K_M` + MTP `Q8_0`, 229K KV8): **172.5 / 183.8 tok/s** single-slot decode, **217.8 / 224.7 tok/s** total across 4 concurrent slots (vs 131 / 135 stock `llama.cpp`), **4,231 tok/s** 29.8K prefill, and 100K/200K needle retrieval.
+- **`qwen35` & `qwen35moe` prefill acceleration (`fn/qwen35/`, `fn/qwen35moe/`; PR #10):**
   - Replaced serial GDN conv1d prefill with 2D-tiled `float4` conv1d + race-free state epilogue (inspired by `sunjeewa/amperegen`, clean-room MIT).
   - Added chunk-32 WY GDN prefill (`T >= 32`, modulo grouping `g = h % n_group`, `<= 45 KiB` SMEM, 0 spills) and tiled GQA FlashAttention-2 prefill (`BC=32` FP16 K/V tiles shared across `BQ=16` flattened queries, `<= 32 KiB` SMEM, 0 spills).
   - Lifted `Qwen3.8-27B` (`qwen35`) prefill with 100% exact greedy parity on 2x Tesla V100 to **787.1 tok/s** at 2K (**1.31x**), **719.3 tok/s** at 8K (**2.01x**), and **660.8 tok/s** at 13K (**2.48x**, `50.1 s -> 20.2 s`), and on 2x RX 6900 XT to **216.1 / 211.6 / 205.7 tok/s** (**1.08x / 1.37x / 1.59x**). Lifted `Qwen3.6-35B-A3B` (`qwen35moe`) on 2x RX 6900 XT to **1313.5 / 1238.3 / 1172.1 tok/s** at 2K / 8K / 13K (**1.29x / 1.99x / 2.50x**, 100% exact).
-- **Inkling-2 fast bitwise NVFP4 unpack & branchless UE4M3 scales (`fn/inkling2/`):**
+- **Inkling-2 fast bitwise NVFP4 unpack & branchless UE4M3 scales (`fn/inkling2/`; PR #10):**
   - Replaced table-driven `E2M1` and `UE4M3` decode with bit-exact branchless `ue4m3_to_f32_fast`, bitwise `E2M1 -> FP16` unpack (inspired by `sunjeewa/amperegen`, clean-room MIT) with hoisted scale in exact F32, and opt-in `NVFP4` `Q8_1` `dp4a` (`FNFL_INK_NVFP4_DP4A=1`, 0 spills).
   - Defaulted NVFP4 MoE experts to the faster exact bitwise F32 path while keeping `Q8_0` dense projections on `dp4a`, lifting `Inkling-2-Mini NVFP4` + DSpark on 2x RX 6900 XT by **+12.6% fact / +8.7% code / +15.5% prefill** (`59.8 -> 67.3 t/s` fact, `92.8 -> 100.9 t/s` code; up to `68.8 / 102.8 t/s` with `FNFL_INK_DP4A=0`) and `Inkling-2-Mini UD-Q8_K_XL` + DSpark on 2x V100 by **+6.4% fact / +11.5% code / +19.1% prefill** (`51.2 -> 54.5 t/s` fact, `81.9 -> 91.3 t/s` code).
-- **DFlash2 zero-VRAM GPU selector & opt-in lossless draft Q4_0 `lm_head` (`fn/dflash2/`, `fn/runtime/target.cpp`):**
+- **DFlash2 zero-VRAM GPU selector & opt-in lossless draft Q4_0 `lm_head` (`fn/dflash2/`, `fn/runtime/target.cpp`; PR #10):**
   - Added zero-VRAM mapped pinned host-RAM selector codebooks with GPU TP2 bitonic top-16 merge and greedy selector walk (`CHINOOK_DFLASH2_GPU_SEL=1`, default on; inspired by `sunjeewa/amperegen`, clean-room MIT), cutting `Qwen4-35B-A3B` DFlash2 draft step time by **-16.7%** (`2.71 -> 2.26 ms`) and lifting decode **+4.0% prose / +3.3% code** (`228.5 -> 237.7 t/s`, `370.4 -> 382.7 t/s`) on 2x V100 with 0 extra VRAM and 100% exact greedy parity.
   - Added lossless opt-in draft-only `Q4_0` `lm_head` + fused top-16 (`CHINOOK_DFLASH2_Q4_HEAD=1`, default off on `D=2048` Q8 targets where target `lm_head` is already faster) and fixed `parse_config_json` to accept `null` `num_target_layers`, `sliding_window`, and `rope_theta` fields.
-- **Opt-in `qwen4exp` BQ=8 union-bitmask sparse QSA prefill (`fn/kernels/qsa/qsa_prompt_attn.cu`):**
+- **Opt-in `qwen4exp` BQ=8 union-bitmask sparse QSA prefill (`fn/kernels/qsa/qsa_prompt_attn.cu`; PR #10):**
   - Added 8-row x 4-head union-bitmask sparse QSA prefill kernel (`<= 64K` ctx, 44.4 KiB static SMEM, 0 spills, Volta 96 KiB SMEM carveout; inspired by `sunjeewa/amperegen`, clean-room MIT), gated opt-in via `FNFL_QSA_UNION=1` (default off after 2x V100 13K-24K benchmarks showed `attend_kernel` already saturates HBM2 L2).
 - **Experimental note:** NVIDIA Pascal (`sm_61`, `-DFNFL_PASCAL=1`) SMEM bounds (`<= 48 KiB`) and portability are maintained across all new kernels, but physical Tesla P40 hardware testing remains **experimental**.
 
