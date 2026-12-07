@@ -21,14 +21,27 @@ namespace fn::qwen35::kern {
 enum class kv_fmt : int32_t { f16 = 0, fwht_q4 = 1, fwht_q3 = 2 };
 
 struct attn_cfg {
-    kv_fmt           fmt = kv_fmt::f16;
+    kv_fmt           fmt         = kv_fmt::f16;
     fn::kv::rope_cfg rope;
+    bool             legacy_fp16 = false; // diagnostic fallback to pre-warp attn_decode_split_kernel
     bool is_default() const { return fmt == kv_fmt::f16 && rope.mode == fn::kv::rope_none; }
 };
 
-// Reads the CHINOOK_* switches above for this model (head_dim, n_rot, rope base, train context). false + err on an
-// invalid value. Implemented in qwen35_loader.cpp.
-bool attn_cfg_from_env(const hparams & hp, attn_cfg & cfg, std::string & err);
+// Optional CLI overrides passed from llama-server (--fnfl-kv-format, --fnfl-rope-*). Non-empty / positive fields take
+// precedence over the CHINOOK_* environment variables; unset fields fall back to env then defaults.
+struct attn_cli_overrides {
+    std::string kv_format;
+    std::string rope_scale;
+    float       rope_factor    = 0.0f; // >0 overrides CHINOOK_ROPE_FACTOR
+    int32_t     rope_orig_ctx  = 0;    // >0 overrides CHINOOK_ROPE_ORIG_CTX
+    int32_t     rope_dca_chunk = 0;    // >0 overrides CHINOOK_ROPE_DCA_CHUNK
+    int32_t     rope_dca_local = -1;   // >=0 overrides CHINOOK_ROPE_DCA_LOCAL
+};
+
+// Reads CLI overrides (when non-null) and CHINOOK_* env switches for this model. false + err on an invalid value.
+// Implemented in qwen35_loader.cpp.
+bool attn_cfg_from_env(const hparams & hp, attn_cfg & cfg, std::string & err,
+                       const attn_cli_overrides * cli = nullptr);
 std::string attn_cfg_describe(const attn_cfg & cfg);
 
 // Bytes of one [n_kv] head row of the KV cache in format fmt (FP16: 2 head_dim)

@@ -1348,15 +1348,23 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         }
     }
 
+    kern::attn_cli_overrides attn_cli;
+    attn_cli.kv_format      = params.config.kv_format;
+    attn_cli.rope_scale     = params.config.rope_scale;
+    attn_cli.rope_factor    = params.config.rope_factor;
+    attn_cli.rope_orig_ctx  = params.config.rope_orig_ctx;
+    attn_cli.rope_dca_chunk = params.config.rope_dca_chunk;
+    attn_cli.rope_dca_local = params.config.rope_dca_local;
+
     uint64_t total_params = 0, total_bytes = 0;
     if (!load_weights(params.model_path, params.config.draft_subset, n_cards, devices, n_ctx, want_host_embd,
-                      p_->hp, p_->host_embd, p_->cards, total_params, total_bytes, err)) {
+                      p_->hp, p_->host_embd, p_->cards, total_params, total_bytes, err, &attn_cli)) {
         return false;
     }
     p_->use_host_embd = p_->host_embd.active();
     p_->use_mtp = (p_->hp.n_nextn > 0) && p_->cards[0].mtp.present;
     // the same switches the loader sized the KV cache with
-    if (!kern::attn_cfg_from_env(p_->hp, p_->acfg, err)) return false;
+    if (!kern::attn_cfg_from_env(p_->hp, p_->acfg, err, &attn_cli)) return false;
     if (!p_->acfg.is_default()) {
         std::fprintf(stderr, "FNFL qwen35: opt-in attention: %s\n", kern::attn_cfg_describe(p_->acfg).c_str());
     }
@@ -1370,7 +1378,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         const int32_t dev1 = n_cards > 1 ? P.cards[1].device : dev0;
         std::string derr;
         if (!P.df2->init(params.config.dflash2_path, 1, dev0, params.config.dflash2_tap_pre, derr, dev1,
-                         params.config.dflash2_retrieve, 1)) {
+                         params.config.dflash2_retrieve, 1, params.config.dflash2_far_cap)) {
             err = "qwen35: dflash2 init (" + params.config.dflash2_path + "): " + derr;
             return false;
         }

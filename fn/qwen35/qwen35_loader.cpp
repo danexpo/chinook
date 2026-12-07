@@ -303,7 +303,8 @@ bool load_weights(const std::string & model_path,
                   std::vector<card_ctx> & cards,
                   uint64_t & total_params,
                   uint64_t & total_file_bytes,
-                  std::string & err) {
+                  std::string & err,
+                  const kern::attn_cli_overrides * attn_cli) {
     if (n_cards != 1 && n_cards != 2) {
         err = "qwen35: only 1 or 2 cards supported";
         return false;
@@ -597,9 +598,9 @@ bool load_weights(const std::string & model_path,
     const int32_t n_gdn       = hp.n_gdn_layers();
     const int32_t n_kv_layers = n_full + (has_mtp ? 1 : 0);
 
-    // Opt-in KV format / RoPE scaling (CHINOOK_QWEN35_KV_FMT, CHINOOK_ROPE_*): sizes the KV cache below
+    // Opt-in KV format / RoPE scaling (CLI overrides or CHINOOK_QWEN35_KV_FMT / CHINOOK_ROPE_*): sizes the KV cache below
     kern::attn_cfg acfg;
-    if (!kern::attn_cfg_from_env(hp, acfg, err)) return false;
+    if (!kern::attn_cfg_from_env(hp, acfg, err, attn_cli)) return false;
 
     // TP column splits of token_embd (D) must fall on its quant blocks
     if (!host_embd.active() && !embd_alias && !cols_ok(tl_embd, {{0, D_card}})) return false;
@@ -1046,10 +1047,14 @@ bool env_num(const char * name, double & out, std::string & err) {
 
 } // namespace
 
-bool attn_cfg_from_env(const hparams & hp, attn_cfg & cfg, std::string & err) {
+bool attn_cfg_from_env(const hparams & hp, attn_cfg & cfg, std::string & err, const attn_cli_overrides * cli) {
     cfg = attn_cfg{};
     std::string v;
-    if (env_str("CHINOOK_QWEN35_KV_FMT", v)) {
+    const bool has_cli_kv = cli != nullptr && !cli->kv_format.empty();
+    if (has_cli_kv) {
+        v = cli->kv_format;
+    }
+    if (has_cli_kv || env_str("CHINOOK_QWEN35_KV_FMT", v)) {
         if (v == "fp16" || v == "f16") {
             cfg.fmt = kv_fmt::f16;
         } else if (v == "fwht_q4") {
@@ -1057,12 +1062,17 @@ bool attn_cfg_from_env(const hparams & hp, attn_cfg & cfg, std::string & err) {
         } else if (v == "fwht_q3") {
             cfg.fmt = kv_fmt::fwht_q3;
         } else {
-            err = "qwen35: CHINOOK_QWEN35_KV_FMT=" + v + " is not fp16, fwht_q4 or fwht_q3";
+            err = std::string("qwen35: ") + (has_cli_kv ? "--fnfl-kv-format " : "CHINOOK_QWEN35_KV_FMT=") + v +
+                  " is not fp16, fwht_q4 or fwht_q3";
             return false;
         }
     }
     fn::kv::rope_cfg & r = cfg.rope;
-    if (env_str("CHINOOK_ROPE_SCALE", v)) {
+    const bool has_cli_rope = cli != nullptr && !cli->rope_scale.empty();
+    if (has_cli_rope) {
+        v = cli->rope_scale;
+    }
+    if (has_cli_rope || env_str("CHINOOK_ROPE_SCALE", v)) {
         if (v == "none") {
             r.mode = fn::kv::rope_none;
         } else if (v == "yarn") {
@@ -1072,7 +1082,8 @@ bool attn_cfg_from_env(const hparams & hp, attn_cfg & cfg, std::string & err) {
         } else if (v == "dca") {
             r.mode = fn::kv::rope_dca;
         } else {
-            err = "qwen35: CHINOOK_ROPE_SCALE=" + v + " is not none, yarn, ntk or dca";
+            err = std::string("qwen35: ") + (has_cli_rope ? "--fnfl-rope-scale " : "CHINOOK_ROPE_SCALE=") + v +
+                  " is not none, yarn, ntk or dca";
             return false;
         }
     }
@@ -1082,8 +1093,14 @@ bool attn_cfg_from_env(const hparams & hp, attn_cfg & cfg, std::string & err) {
         !env_num("CHINOOK_ROPE_DCA_CHUNK", chunk, err) || !env_num("CHINOOK_ROPE_DCA_LOCAL", local, err)) {
         return false;
     }
+    if (cli != nullptr) {
+        if (cli->rope_factor > 0.0f) factor = static_cast<double>(cli->rope_factor);
+        if (cli->rope_orig_ctx > 0) orig = static_cast<double>(cli->rope_orig_ctx);
+        if (cli->rope_dca_chunk > 0) chunk = static_cast<double>(cli->rope_dca_chunk);
+        if (cli->rope_dca_local >= 0) local = static_cast<double>(cli->rope_dca_local);
+    }
     if (factor < 1.0 || orig < 1.0 || bf <= bs) {
-        err = "qwen35: CHINOOK_ROPE_FACTOR must be >= 1, CHINOOK_ROPE_ORIG_CTX >= 1, BETA_FAST > BETA_SLOW";
+        err = "qwen35: rope factor must be >= 1, orig_ctx >= 1, beta_fast > beta_slow";
         return false;
     }
     r.factor    = static_cast<float>(factor);

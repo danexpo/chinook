@@ -4255,15 +4255,69 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--fnfl-kv-format"}, "bf16|q8",
-        "FNFL (KV8): the target KV cache's format: q8, int8 codes with an FP16 scale a group of 64, or bf16 (default: "
-        "q8 on resident TP on two cards, bf16 with --fnfl-single-card, --fnfl-cached-tp or --fnfl-kv-host, where q8 "
-        "is refused; with q8 and -np above 1 the KV pool is the whole -c, each slot's context at most the model's)",
+        {"--fnfl-kv-format"}, "bf16|q8|fp16|fwht_q4|fwht_q3",
+        "FNFL: KV cache format. Qwen4 accepts bf16 or q8 (default: q8 on 2-card resident TP, bf16 otherwise). "
+        "Qwen3.5/3.8 accepts fp16 (default), fwht_q4 (3.56x smaller KV), or fwht_q3 (4.57x smaller KV).",
         [](common_params & params, const std::string & value) {
-            if (value != "bf16" && value != "q8") {
-                throw std::invalid_argument("--fnfl-kv-format is bf16 or q8");
+            if (value != "bf16" && value != "q8" && value != "fp16" && value != "f16" &&
+                value != "fwht_q4" && value != "fwht_q3") {
+                throw std::invalid_argument("--fnfl-kv-format must be bf16, q8, fp16, fwht_q4, or fwht_q3");
             }
             params.fnfl.kv_format = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-rope-scale"}, "none|yarn|ntk|dca",
+        "FNFL (qwen35): RoPE context scaling mode: none (default), yarn, ntk (dynamic NTK), or dca (dual-chunk attention)",
+        [](common_params & params, const std::string & value) {
+            if (value != "none" && value != "yarn" && value != "ntk" && value != "dca") {
+                throw std::invalid_argument("--fnfl-rope-scale must be none, yarn, ntk, or dca");
+            }
+            params.fnfl.rope_scale = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-rope-factor"}, "F",
+        "FNFL (qwen35): RoPE extension factor >= 1.0 for --fnfl-rope-scale yarn|ntk (default: 1.0)",
+        [](common_params & params, const std::string & value) {
+            const float f = std::stof(value);
+            if (f < 1.0f) {
+                throw std::invalid_argument("--fnfl-rope-factor must be >= 1.0");
+            }
+            params.fnfl.rope_factor = f;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-rope-orig-ctx"}, "N",
+        "FNFL (qwen35): pretrained context length for RoPE scaling (default: model context_length)",
+        [](common_params & params, const std::string & value) {
+            const int32_t n = std::stoi(value);
+            if (n < 1) {
+                throw std::invalid_argument("--fnfl-rope-orig-ctx must be >= 1");
+            }
+            params.fnfl.rope_orig_ctx = n;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-rope-dca-chunk"}, "N",
+        "FNFL (qwen35): Dual-Chunk Attention chunk size >= 2 (default: orig context)",
+        [](common_params & params, const std::string & value) {
+            const int32_t n = std::stoi(value);
+            if (n < 2) {
+                throw std::invalid_argument("--fnfl-rope-dca-chunk must be >= 2");
+            }
+            params.fnfl.rope_dca_chunk = n;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-rope-dca-local"}, "N",
+        "FNFL (qwen35): Dual-Chunk Attention local exact-distance window >= 0 (default: chunk / 8)",
+        [](common_params & params, const std::string & value) {
+            const int32_t n = std::stoi(value);
+            if (n < 0) {
+                throw std::invalid_argument("--fnfl-rope-dca-local must be >= 0");
+            }
+            params.fnfl.rope_dca_local = n;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     // TTTS1: the split across two boxes
@@ -4697,6 +4751,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("--fnfl-dflash2-retrieve: expected 0..32");
             }
             params.fnfl.dflash2_retrieve = k;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-dflash2-far-cap"}, "N",
+        "FNFL: DFlash2 far-KV archive capacity in tokens (0=default 32768 resident; 32769..1048576 enables 2-level hierarchical host-backed retrieval)",
+        [](common_params & params, const std::string & value) {
+            const int32_t n = std::stoi(value);
+            if (n != 0 && (n < 16 || n > 1048576)) {
+                throw std::invalid_argument("--fnfl-dflash2-far-cap: expected 0 or 16..1048576");
+            }
+            params.fnfl.dflash2_far_cap = n;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(

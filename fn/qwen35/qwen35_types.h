@@ -410,6 +410,10 @@ struct card_ctx {
     void * mtp_exec                = nullptr;
 };
 
+namespace kern {
+struct attn_cli_overrides;
+}
+
 // Loader entry point (implemented in qwen35_loader.cpp)
 bool load_weights(const std::string & model_path,
                   const std::string & draft_subset_path,
@@ -422,7 +426,8 @@ bool load_weights(const std::string & model_path,
                   std::vector<card_ctx> & cards,
                   uint64_t & total_params,
                   uint64_t & total_file_bytes,
-                  std::string & err);
+                  std::string & err,
+                  const kern::attn_cli_overrides * attn_cli = nullptr);
 
 void free_card(card_ctx & c);
 

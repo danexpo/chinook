@@ -12,6 +12,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace fn::qwen35::kern {
 namespace {
@@ -3699,6 +3700,15 @@ fn::kv::decode_args make_decode_args(const float * q, const uint16_t * k_cache, 
     return a;
 }
 
+bool env_legacy_fp16_attn() {
+    static const bool legacy = []() {
+        const char * s = std::getenv("CHINOOK_QWEN35_LEGACY_ATTN");
+        if (s == nullptr || s[0] == '\0') return false;
+        return s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y';
+    }();
+    return legacy;
+}
+
 } // namespace
 
 void attn_qkv_prep(const float * q_full, const float * k_in, const float * v_in,
@@ -3738,7 +3748,8 @@ void attn_decode(const float * q, const float * gate,
                  const attn_cfg & cfg, int32_t n_rot, float rope_freq_base) {
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const bool dca = cfg.rope.mode == fn::kv::rope_dca;
-    if (cfg.fmt != kv_fmt::f16 || dca) {
+    const bool use_warp_fp16 = (head_dim == 256 || head_dim == 128) && !cfg.legacy_fp16 && !env_legacy_fp16_attn();
+    if (cfg.fmt != kv_fmt::f16 || dca || use_warp_fp16) {
         const fn::kv::decode_args a = make_decode_args(q, k_cache, v_cache, part, d_pos, 0, n_head, n_kv, head_dim,
                                                        cfg, n_rot, rope_freq_base);
         dispatch_decode_x(fmt_id(cfg.fmt), head_dim, a, dca, gate, out, B, st);

@@ -194,31 +194,6 @@ __global__ void k_fill(uint8_t * cache, int64_t n_rows, uint32_t seed) {
     }
 }
 
-// FP16 rows through the substrate's warp decode core (the benchmark's kernel-design control) + a plain reduce
-__global__ void __launch_bounds__(256) k_dec_f16_warp(kv::decode_args a) {
-    __shared__ kv::decode_smem<256> sm;
-    kv::decode_split_core<kv::kv_f16, 256, false>(a, sm, static_cast<int32_t>(blockIdx.x),
-                                                  static_cast<int32_t>(blockIdx.y), static_cast<int32_t>(blockIdx.z));
-}
-
-__global__ void k_dec_reduce(const float * part, float * out, int32_t n_head, int32_t n_splits, int32_t hd) {
-    const int32_t h = static_cast<int32_t>(blockIdx.x), b = static_cast<int32_t>(blockIdx.y);
-    const int32_t d = static_cast<int32_t>(threadIdx.x);
-    const float * base = part + (static_cast<int64_t>(b) * n_head + h) * n_splits * (hd + 2);
-    float m = -1e30f;
-    for (int32_t s = 0; s < n_splits; ++s) m = fmaxf(m, base[s * (hd + 2) + hd]);
-    float o = 0.0f, l = 0.0f;
-    for (int32_t s = 0; s < n_splits; ++s) {
-        const float ls = base[s * (hd + 2) + hd + 1];
-        if (ls > 0.0f) {
-            const float w = expf(base[s * (hd + 2) + hd] - m);
-            o += w * base[s * (hd + 2) + d];
-            l += w * ls;
-        }
-    }
-    out[(static_cast<int64_t>(b) * n_head + h) * hd + d] = l > 0.0f ? o / l : 0.0f;
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // 1. FWHT orthogonality
 
@@ -865,23 +840,9 @@ void test_bench() {
             CK(cudaDeviceSynchronize());
             kern::attn_cfg cfg;
             cfg.fmt = fmt;
-            kv::decode_args a{};
-            a.q = dq.p;
-            a.k_cache = kc.as<uint8_t>();
-            a.v_cache = vc.as<uint8_t>();
-            a.part = dpart.p;
-            a.d_pos = dpos.p;
-            a.n_head = H;
-            a.n_kv = NKV;
-            a.n_splits = 16;
-            a.row_bytes = 2 * D;
+            cfg.legacy_fp16 = (variant == 0);
             auto launch = [&]() {
-                if (variant == 1) {
-                    k_dec_f16_warp<<<dim3(16, H, 1), 256>>>(a);
-                    k_dec_reduce<<<dim3(H, 1), D>>>(dpart.p, dout.p, H, 16, D);
-                } else {
-                    kern::attn_decode(dq.p, dg.p, kc.p, vc.p, dpart.p, dout.p, dpos.p, 1, H, NKV, D, nullptr, cfg);
-                }
+                kern::attn_decode(dq.p, dg.p, kc.p, vc.p, dpart.p, dout.p, dpos.p, 1, H, NKV, D, nullptr, cfg);
             };
             for (int32_t i = 0; i < 5; ++i) launch();
             CK(cudaDeviceSynchronize());
@@ -897,9 +858,9 @@ void test_bench() {
             const double mib   = 2.0 * static_cast<double>(u16) * 2.0 / 1048576.0;
             const double bytes = 2.0 * static_cast<double>(u16) * 2.0; // the layer's K and V once (unique bytes)
             if (variant == 0) base_us = us;
-            const char * names[4] = {"fp16 (engine kernel)", "fp16 (warp core)", "fwht_q4 (warp core)",
+            const char * names[4] = {"fp16 (legacy kernel)", "fp16 (default warp)", "fwht_q4 (warp core)",
                                      "fwht_q3 (warp core)"};
-            std::printf("  %-7d %-22s %10.1f %12.2f %14.1f %10.1f   x%.2f vs engine fp16\n", N, names[variant], us, mib,
+            std::printf("  %-7d %-22s %10.1f %12.2f %14.1f %10.1f   x%.2f vs legacy fp16\n", N, names[variant], us, mib,
                         mib * n_layers, bytes / (us * 1e-6) / 1e9, base_us / us);
         }
     }
