@@ -2614,8 +2614,19 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     p.pool.init(n_cards, devices);
 
     // the dp4a decode / verify GEMVs' Q8_1 activation scratch, all-or-nothing across cards so TP=2 cards never diverge
-    // on router logits (FNFL_INK_DP4A=0: none, exact F32 GEMVs); fixed device memory before graph capture
-    if (env_switch("FNFL_INK_DP4A") != 0) {
+    // on router logits. Auto-enables when MoE experts are q8_capable (Q8_0/Q4_0/IQ4_NL/IQ4_XS/Q4_K/Q5_K/Q6_K), keeping
+    // NVFP4 and IQ2/IQ3 models on exact F32 with zero quantize overhead. FNFL_INK_DP4A=1/0 overrides explicitly.
+    const int dp4a_env = env_switch("FNFL_INK_DP4A");
+    bool      use_dp4a = (dp4a_env == 1);
+    if (dp4a_env < 0 && !p.cards.empty()) {
+        for (const auto & lw : p.cards[0].layers) {
+            if (kern::q8_capable(lw.gate.fmt) || kern::q8_capable(lw.down.fmt)) {
+                use_dp4a = true;
+                break;
+            }
+        }
+    }
+    if (use_dp4a) {
         bool all_ok = true;
         for (auto & cc : p.cards) {
             const int64_t bytes = q8_scratch_bytes(p.hp, cc);
@@ -2839,7 +2850,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         std::fprintf(stderr, "FNFL inkling2: DSpark drafter on: %s (spec_d=%d, max_d=%d, adaptive d %s)\n",
                      p.dspark.summary().c_str(), p.spec_d, p.dspark_max_d, ad.c_str());
     }
-    std::fprintf(stderr, "FNFL inkling2: dp4a Q8_1 decode GEMVs %s (%.0f KiB scratch a card; FNFL_INK_DP4A=0: F32)\n",
+    std::fprintf(stderr, "FNFL inkling2: dp4a Q8_1 decode GEMVs %s (%.0f KiB scratch a card; FNFL_INK_DP4A=0/1)\n",
                  p.cards[0].xq8 != nullptr ? "on" : "off", static_cast<double>(p.cards[0].xq8_bytes) / 1024.0);
     return true;
 }
