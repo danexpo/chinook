@@ -1007,6 +1007,7 @@ struct gemv_multi_args {
     const float *   scale[k_gemv_jobs]   = {};
     int32_t         scale_n[k_gemv_jobs] = {};
     int32_t         blk0[k_gemv_jobs + 1] = {};
+    const uint8_t * xq[k_gemv_jobs]      = {}; // the Q8_1 x rows (gemv_multi_q8_kernel)
 };
 
 template <qfmt F, int NB>
@@ -1042,6 +1043,308 @@ __global__ __launch_bounds__(k_gv_threads) void gemv_multi_kernel(gemv_multi_arg
             }
         }
     }
+}
+
+// ---- Q8_1 activations + dp4a GEMVs (decode / verify, the q8_capable formats) ----
+// x is quantized per row (ggml's quantize_q8_1, as fn/qwen35: one warp a 32-value block, d = amax / 127, q =
+// rint(x / d) in [-127, 127], the FP16 pair {d, d * sum(q)}), so a row's codes never depend on B. The GEMV keeps the
+// F32 core's layout: lane (g, t) = (lane >> 2, lane & 3) holds the 8 weights [8 t, 8 t + 8) of sub-blocks g, g + 8, ...
+// as 8 int8 codes (two packed words, the format's scale aside) and dots them with the x block's codes [8 t, 8 t + 8)
+// by two dp4a (CUDA dp4a on sm_61 / sm_70; v_dot4_i32_i8 on gfx1030 via the HIP shim). Each quarter's float term
+// (scale_w * d_x) * dot (K-quants: minus their min times a quarter of the x block's d * sum(q)) is added to the lane's
+// sum in K order, the same for every NB, so a row's sums stay bitwise batch-invariant (1, 2, 4, 8 x rows) ----
+
+struct __align__(4) q8_1_blk {
+    uint16_t d;      // FP16 scale
+    uint16_t s;      // FP16 d * sum(qs)
+    int8_t   qs[32];
+};
+static_assert(sizeof(q8_1_blk) == k_q8_blk_bytes, "q8_1_blk size");
+
+template <qfmt F> __host__ __device__ constexpr bool q8_fmt() {
+    return F == qfmt::q8_0 || F == qfmt::q4_0 || F == qfmt::iq4_nl || F == qfmt::iq4_xs || F == qfmt::q4_k ||
+           F == qfmt::q5_k || F == qfmt::q6_k;
+}
+
+// up to k_gemv_jobs F32 sources [B][ldx] of K values each, quantized to dst [B][K / 32] blocks
+struct q8_src {
+    const float * x   = nullptr;
+    int32_t       ldx = 0;
+    int32_t       K   = 0;
+    uint8_t *     dst = nullptr;
+};
+struct q8_quant_args {
+    int32_t n = 0;
+    q8_src  s[k_gemv_jobs];
+};
+
+// grid (blocks of 8 32-value blocks, B rows, sources): one warp a block, one lane a value
+__global__ __launch_bounds__(256) void quant_q8_kernel(q8_quant_args a) {
+    const int32_t z    = static_cast<int32_t>(blockIdx.z);
+    const int32_t b    = static_cast<int32_t>(blockIdx.y);
+    const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+    const float * x    = a.s[z].x;
+    const int32_t ldx  = a.s[z].ldx;
+    const int32_t nblk = a.s[z].K >> 5;
+    uint8_t *     dst  = a.s[z].dst;
+    const int32_t blk  = static_cast<int32_t>(blockIdx.x) * 8 + warp;
+    if (blk >= nblk) {
+        return; // warp-uniform
+    }
+    const float   v    = x[static_cast<int64_t>(b) * ldx + static_cast<int64_t>(blk) * 32 + lane];
+    const float   amax = warp_max(fabsf(v));
+    const float   d    = amax / 127.0f;
+    const float   invd = amax > 0.0f ? 127.0f / amax : 0.0f;
+    const int32_t q    = max(-127, min(127, __float2int_rn(v * invd)));
+    const float   qsum = warp_sum(static_cast<float>(q)); // exact (|sum| <= 4064)
+    q8_1_blk *    o    = reinterpret_cast<q8_1_blk *>(dst) + static_cast<int64_t>(b) * nblk + blk;
+    o->qs[lane]        = static_cast<int8_t>(q);
+    if (lane == 0) {
+        o->d = f32_to_half(d);
+        o->s = f32_to_half(d * qsum);
+    }
+}
+
+// the signed bytes byte - k of v's 4 bytes (each < 128, k <= 128 in each byte of k4): ((v | 0x80..) - k4) ^ 0x80..
+// borrows nowhere (128 + byte - k in [0, 255] stays in its byte) and the XOR turns it into the int8 byte - k
+__device__ __forceinline__ int32_t sub_bytes(uint32_t v, uint32_t k4) {
+    return static_cast<int32_t>(((v | 0x80808080u) - k4) ^ 0x80808080u);
+}
+
+// 4 nibbles (one a byte) to kvalues_iq4nl bytes
+__device__ __forceinline__ int32_t iq4nl_pack4(uint32_t u) {
+    uint32_t r = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        r |= (static_cast<uint32_t>(iq4nl_value((u >> (8 * k)) & 0xFu)) & 0xffu) << (8 * k);
+    }
+    return static_cast<int32_t>(r);
+}
+
+// lane t's quarter of sub-block sb as 8 int8 codes (q0: weights 8 t .. 8 t + 3, q1: 8 t + 4 .. 8 t + 7, byte k weight
+// k) with dec8<F>'s values w[k] = dw * code[k] - mw (mw 0 but for Q4_K / Q5_K): the same loads as dec8<F>
+template <qfmt F>
+__device__ __forceinline__ void dec8_i8(const uint8_t * __restrict__ rw, int32_t sb, int32_t t, int32_t & q0,
+                                        int32_t & q1, float & dw, float & mw) {
+    mw = 0.0f;
+    if constexpr (F == qfmt::q8_0) {
+        const uint8_t * b = rw + sb * 34;
+        dw                = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        q0                = static_cast<int32_t>(ld32a2(b + 2 + 8 * t));
+        q1                = static_cast<int32_t>(ld32a2(b + 6 + 8 * t));
+    } else if constexpr (F == qfmt::q4_0 || F == qfmt::iq4_nl) {
+        // lanes 0, 1: the low nibbles of qs[8 t ..], lanes 2, 3: the high nibbles of qs[8 (t - 2) ..]
+        const uint8_t * b  = rw + sb * 18;
+        dw                 = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        const uint8_t * q  = b + 2 + 8 * (t & 1);
+        const int32_t   sh = 4 * (t >> 1);
+        const uint32_t  u0 = (ld32a2(q) >> sh) & 0x0F0F0F0Fu;
+        const uint32_t  u1 = (ld32a2(q + 4) >> sh) & 0x0F0F0F0Fu;
+        if constexpr (F == qfmt::q4_0) {
+            q0 = sub_bytes(u0, 0x08080808u);
+            q1 = sub_bytes(u1, 0x08080808u);
+        } else {
+            q0 = iq4nl_pack4(u0);
+            q1 = iq4nl_pack4(u1);
+        }
+    } else if constexpr (F == qfmt::q4_k || F == qfmt::q5_k) {
+        constexpr bool  q5   = F == qfmt::q5_k;
+        const uint8_t * b    = rw + (sb >> 3) * (q5 ? 176 : 144);
+        const int32_t   j    = sb & 7;
+        const float     d    = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        const float     dmin = half_to_f32(static_cast<uint16_t>(ld16(b + 2)));
+        uint32_t        sc, m;
+        get_scale_min_k4(j, b + 4, sc, m);
+        dw                    = d * static_cast<float>(sc);
+        mw                    = dmin * static_cast<float>(m);
+        const uint8_t * qs    = b + (q5 ? 48 : 16) + 32 * (j >> 1) + 8 * t;
+        const int32_t   sh    = (j & 1) ? 4 : 0;
+        uint32_t        u0    = (ld32a4(qs) >> sh) & 0x0F0F0F0Fu;
+        uint32_t        u1    = (ld32a4(qs + 4) >> sh) & 0x0F0F0F0Fu;
+        if constexpr (q5) {
+            u0 |= ((ld32a4(b + 16 + 8 * t) >> j) & 0x01010101u) << 4;
+            u1 |= ((ld32a4(b + 20 + 8 * t) >> j) & 0x01010101u) << 4;
+        }
+        q0 = static_cast<int32_t>(u0); // codes 0 .. 31: positive int8
+        q1 = static_cast<int32_t>(u1);
+    } else if constexpr (F == qfmt::q6_k) {
+        const uint8_t * b  = rw + (sb >> 3) * 210;
+        const int32_t   j  = sb & 7;
+        const int32_t   n  = j >> 2, k = j & 3;
+        const float     d  = half_to_f32(static_cast<uint16_t>(ld16(b + 208)));
+        const uint8_t * ql = b + 64 * n + 32 * (k & 1) + 8 * t;
+        const uint8_t * qh = b + 128 + 32 * n + 8 * t;
+        const int8_t *  sc = reinterpret_cast<const int8_t *>(b + 192) + 8 * n + 2 * k;
+        dw                 = d * static_cast<float>(sc[t >> 1]); // weights < 16: sc[0], else sc[1]
+        const int32_t sl   = (k >= 2) ? 4 : 0;
+        const uint32_t v0  = ((ld32a2(ql) >> sl) & 0x0F0F0F0Fu) | (((ld32a2(qh) >> (2 * k)) & 0x03030303u) << 4);
+        const uint32_t v1  = ((ld32a2(ql + 4) >> sl) & 0x0F0F0F0Fu) | (((ld32a2(qh + 4) >> (2 * k)) & 0x03030303u) << 4);
+        q0                 = sub_bytes(v0, 0x20202020u); // codes 0 .. 63 - 32
+        q1                 = sub_bytes(v1, 0x20202020u);
+    } else if constexpr (F == qfmt::iq4_xs) {
+        const uint8_t * b  = rw + (sb >> 3) * 136;
+        const int32_t   j  = sb & 7;
+        const float     d  = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        const uint32_t  sh = ld16(b + 2);
+        const uint32_t  ls = ((b[4 + (j >> 1)] >> (4 * (j & 1))) & 0xFu) | (((sh >> (2 * j)) & 3u) << 4);
+        dw                 = d * static_cast<float>(static_cast<int32_t>(ls) - 32);
+        const uint8_t * qs = b + 8 + 16 * j + 8 * (t & 1);
+        const int32_t   ns = 4 * (t >> 1);
+        q0                 = iq4nl_pack4((ld32a4(qs) >> ns) & 0x0F0F0F0Fu);
+        q1                 = iq4nl_pack4((ld32a4(qs + 4) >> ns) & 0x0F0F0F0Fu);
+    } else {
+        q0 = q1 = 0;
+        dw      = 0.0f;
+    }
+}
+
+// lane t's quarter of sub-block sb against n <= NB Q8_1 x rows via row_ptr(b) -> row b's first block (4-byte aligned)
+template <qfmt F, int NB, class RowPtr>
+__device__ __forceinline__ void gq_quarter(const uint8_t * wr, int32_t sb, int32_t t, int32_t n, RowPtr && row_ptr,
+                                           float (&acc)[NB]) {
+    constexpr bool has_min = F == qfmt::q4_k || F == qfmt::q5_k;
+    int32_t        q0, q1;
+    float          dw, mw;
+    dec8_i8<F>(wr, sb, t, q0, q1, dw, mw);
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+        if (b >= n) {
+            break;
+        }
+        const uint8_t * xb  = row_ptr(b) + static_cast<int64_t>(sb) * k_q8_blk_bytes;
+        const uint32_t  ds  = ld32a4(xb);
+        const int32_t   x0  = static_cast<int32_t>(ld32a4(xb + 4 + 8 * t));
+        const int32_t   x1  = static_cast<int32_t>(ld32a4(xb + 8 + 8 * t));
+        const int32_t   dot = __dp4a(q1, x1, __dp4a(q0, x0, 0));
+        const float     dx  = half_to_f32(static_cast<uint16_t>(ds & 0xffffu));
+        float           s   = (dw * dx) * static_cast<float>(dot);
+        if constexpr (has_min) {
+            const int32_t sq = __dp4a(x1, 0x01010101, __dp4a(x0, 0x01010101, 0));
+            s                = fmaf(-mw * dx, static_cast<float>(sq), s);
+        }
+        acc[b] += s;
+    }
+}
+
+// gv_rows with Q8_1 x rows
+template <qfmt F, int NB, bool PAIR, class RowPtr>
+__device__ __forceinline__ void gq_rows(const uint8_t * w0, const uint8_t * w1, bool row_ok, int32_t K, int32_t n,
+                                        RowPtr && row_ptr, float (&acc0)[NB], float (&acc1)[NB]) {
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+        acc0[b] = 0.0f;
+        acc1[b] = 0.0f;
+    }
+    if (row_ok) {
+        const int32_t nsb = K >> 5;
+        const int32_t g   = lane >> 2;
+        const int32_t t   = lane & 3;
+        for (int32_t sb = g; sb < nsb; sb += 8) {
+            gq_quarter<F, NB>(w0, sb, t, n, row_ptr, acc0);
+            if constexpr (PAIR) {
+                gq_quarter<F, NB>(w1, sb, t, n, row_ptr, acc1);
+            }
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+        if (b < n) {
+            acc0[b] = warp_sum(acc0[b]);
+            if constexpr (PAIR) {
+                acc1[b] = warp_sum(acc1[b]);
+            }
+        }
+    }
+}
+
+template <qfmt F, int NB>
+__global__ __launch_bounds__(k_gv_threads) void gemv_q8_kernel(const uint8_t * __restrict__ W, int64_t rb,
+                                                               int32_t rows, int32_t K,
+                                                               const uint8_t * __restrict__ xq, int32_t B,
+                                                               float * __restrict__ y, int32_t ldy,
+                                                               const float * __restrict__ scale, int32_t scale_n) {
+    const int32_t   warp = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t   lane = static_cast<int32_t>(threadIdx.x & 31);
+    const int32_t   row  = static_cast<int32_t>(blockIdx.x) * k_gv_rows + warp;
+    const bool      ok   = row < rows;
+    const uint8_t * wr   = W + static_cast<int64_t>(ok ? row : 0) * rb;
+    const int64_t   xrb  = static_cast<int64_t>(K >> 5) * k_q8_blk_bytes;
+    float           acc[NB], unused[NB];
+    gq_rows<F, NB, false>(wr, nullptr, ok, K, B, [&](int b) { return xq + static_cast<int64_t>(b) * xrb; }, acc,
+                          unused);
+    if (ok && lane == 0) {
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            if (b < B) {
+                y[static_cast<int64_t>(b) * ldy + row] = gv_scaled(acc[b], scale, scale_n, row);
+            }
+        }
+    }
+}
+
+template <qfmt F, int NB>
+__global__ __launch_bounds__(k_gv_threads) void gemv_multi_q8_kernel(gemv_multi_args a, int32_t K, int32_t B) {
+    const int32_t bx = static_cast<int32_t>(blockIdx.x);
+    int32_t       m  = 0;
+#pragma unroll
+    for (int j = 1; j < k_gemv_jobs; ++j) {
+        if (j < a.n && bx >= a.blk0[j]) {
+            m = j;
+        }
+    }
+    const int32_t   warp = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t   lane = static_cast<int32_t>(threadIdx.x & 31);
+    const int32_t   row  = (bx - a.blk0[m]) * k_gv_rows + warp;
+    const bool      ok   = row < a.rows[m];
+    const uint8_t * wr   = a.w[m] + static_cast<int64_t>(ok ? row : 0) * a.rb[m];
+    const uint8_t * xm   = a.xq[m];
+    const int64_t   xrb  = static_cast<int64_t>(K >> 5) * k_q8_blk_bytes;
+    float           acc[NB], unused[NB];
+    gq_rows<F, NB, false>(wr, nullptr, ok, K, B, [&](int b) { return xm + static_cast<int64_t>(b) * xrb; }, acc,
+                          unused);
+    if (ok && lane == 0) {
+        float * y = a.y[m];
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            if (b < B) {
+                y[static_cast<int64_t>(b) * a.ldy[m] + row] = gv_scaled(acc[b], a.scale[m], a.scale_n[m], row);
+            }
+        }
+    }
+}
+
+// fn(integral_constant<qfmt, f>) for the q8_fmt formats; false (fn not called) for the others
+template <class Fn> bool with_q8_fmt(qfmt f, Fn && fn) {
+    switch (f) {
+        case qfmt::q8_0:   fn(std::integral_constant<qfmt, qfmt::q8_0>{}); return true;
+        case qfmt::q4_0:   fn(std::integral_constant<qfmt, qfmt::q4_0>{}); return true;
+        case qfmt::iq4_nl: fn(std::integral_constant<qfmt, qfmt::iq4_nl>{}); return true;
+        case qfmt::iq4_xs: fn(std::integral_constant<qfmt, qfmt::iq4_xs>{}); return true;
+        case qfmt::q4_k:   fn(std::integral_constant<qfmt, qfmt::q4_k>{}); return true;
+        case qfmt::q5_k:   fn(std::integral_constant<qfmt, qfmt::q5_k>{}); return true;
+        case qfmt::q6_k:   fn(std::integral_constant<qfmt, qfmt::q6_k>{}); return true;
+        default:           return false;
+    }
+}
+
+// the sources of a as Q8_1, B rows each (one launch)
+void launch_quant_q8(const q8_quant_args & a, int32_t B, cudaStream_t st) {
+    if (a.n <= 0 || B <= 0) {
+        return;
+    }
+    int32_t max_nblk = 0;
+    for (int32_t i = 0; i < a.n; ++i) {
+        max_nblk = std::max(max_nblk, a.s[i].K >> 5);
+    }
+    const dim3 gr(static_cast<uint32_t>((max_nblk + 7) / 8), static_cast<uint32_t>(B), static_cast<uint32_t>(a.n));
+    quant_q8_kernel<<<gr, 256, 0, st>>>(a);
+}
+
+// the Q8_1 path fits: a scratch, a q8 format, K a multiple of 32, n rows of K in bytes
+bool q8_fits(const q8_buf & q8, qfmt f, int32_t n, int32_t K, int64_t bytes) {
+    return q8.p != nullptr && q8_capable(f) && n > 0 && K > 0 && (K & 31) == 0 && q8_bytes(n, K) <= bytes;
 }
 
 // ---- Prefill: dequant to FP16 + BLAS ----
@@ -1864,6 +2167,7 @@ struct moe_kparams {
     // the experts' .scale: [n_expert][s_rows] (s_rows 1: one an expert; else one an output row, s1's at s1_off)
     const float *    s0 = nullptr; int32_t s0_rows = 0;
     const float *    s1 = nullptr; int32_t s1_rows = 0; int32_t s1_off = 0;
+    const uint8_t *  xq = nullptr; // Q8 kernels: x's rows as Q8_1 ([rows of x][K / 32] blocks)
 };
 
 __device__ __forceinline__ float exp_scale(const float * s, int32_t s_rows, int32_t e, int32_t off, int32_t row) {
@@ -1876,7 +2180,8 @@ __device__ __forceinline__ float situ(float g, float u, float beta, float lb) {
     return act * up;
 }
 
-template <qfmt F, int NB, int MODE>
+// Q8: x from p.xq (Q8_1, dp4a; q8_fmt<F> only), else the F32 core
+template <qfmt F, int NB, int MODE, bool Q8>
 __global__ __launch_bounds__(k_gv_threads) void moe_kernel(moe_kparams p, const uint8_t * __restrict__ grids) {
     const int32_t tile = static_cast<int32_t>(blockIdx.y);
     if (tile >= p.tiles_n[0]) {
@@ -1897,19 +2202,33 @@ __global__ __launch_bounds__(k_gv_threads) void moe_kernel(moe_kparams p, const 
         w1 = (p.p1 != nullptr ? reinterpret_cast<const uint8_t *>(p.p1[e]) : base + p.up_off) +
              static_cast<int64_t>(ok ? row : 0) * p.rb;
     }
-    int32_t       pair[NB];
-    const float * xr[NB];
+    int32_t pair[NB];
+    float   acc0[NB], acc1[NB];
+    if constexpr (Q8) {
+        static_assert(q8_fmt<F>(), "moe_kernel: Q8 x needs a q8_fmt weight format");
+        (void) grids;
+        const int64_t   xrb = static_cast<int64_t>(p.K >> 5) * k_q8_blk_bytes;
+        const uint8_t * xr[NB];
 #pragma unroll
-    for (int b = 0; b < NB; ++b) {
-        pair[b] = b < n ? tt[2 + b] : -1;
-        xr[b]   = pair[b] < 0 ? nullptr
-                              : p.x + static_cast<int64_t>(p.x_by_token ? pair[b] / p.top_k : pair[b]) * p.ldx;
+        for (int b = 0; b < NB; ++b) {
+            pair[b] = b < n ? tt[2 + b] : -1;
+            xr[b]   = pair[b] < 0 ? nullptr
+                                  : p.xq + static_cast<int64_t>(p.x_by_token ? pair[b] / p.top_k : pair[b]) * xrb;
+        }
+        gq_rows<F, NB, MODE == 0>(w0, w1, ok, p.K, n, [&](int b) { return xr[b]; }, acc0, acc1);
+    } else {
+        const float * xr[NB];
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            pair[b] = b < n ? tt[2 + b] : -1;
+            xr[b]   = pair[b] < 0 ? nullptr
+                                  : p.x + static_cast<int64_t>(p.x_by_token ? pair[b] / p.top_k : pair[b]) * p.ldx;
+        }
+        gv_rows<F, NB, MODE == 0>(
+            w0, w1, ok, p.K, n,
+            [&](int b, int32_t sb) { return reinterpret_cast<const float4 *>(xr[b] + static_cast<int64_t>(sb) * 32); },
+            grids, acc0, acc1);
     }
-    float acc0[NB], acc1[NB];
-    gv_rows<F, NB, MODE == 0>(
-        w0, w1, ok, p.K, n,
-        [&](int b, int32_t sb) { return reinterpret_cast<const float4 *>(xr[b] + static_cast<int64_t>(sb) * 32); },
-        grids, acc0, acc1);
     if (ok && lane == 0) {
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
@@ -2091,13 +2410,30 @@ bool build_grids(uint8_t * out) {
     return sum == k_iq1s_sum;
 }
 
+bool q8_capable(qfmt f) {
+    return with_q8_fmt(f, [](auto) {});
+}
+
 void gemv(const qmat & w, const float * x, int32_t ldx, float * y, int32_t ldy, int32_t B, const uint8_t * grids,
-          void * stream) {
+          void * stream, q8_buf q8) {
     if (w.rows <= 0 || B <= 0) {
         return;
     }
     const cudaStream_t st = to_stream(stream);
     const uint32_t     gx = blocks_for(w.rows, k_gv_rows);
+    if (B <= k_max_b && q8_fits(q8, w.fmt, B, w.cols, q8.bytes)) {
+        q8_quant_args qa;
+        qa.n    = 1;
+        qa.s[0] = {x, ldx, w.cols, q8.p};
+        launch_quant_q8(qa, B, st);
+        with_q8_fmt(w.fmt, [&](auto f) {
+            with_nb(B, [&](auto nb) {
+                gemv_q8_kernel<decltype(f)::value, decltype(nb)::value><<<gx, k_gv_threads, 0, st>>>(
+                    w.data, w.row_bytes, w.rows, w.cols, q8.p, B, y, ldy, w.scale, w.scale_n);
+            });
+        });
+        return;
+    }
     with_fmt(w.fmt, [&](auto f) {
         with_nb(B, [&](auto nb) {
             gemv_kernel<decltype(f)::value, decltype(nb)::value><<<gx, k_gv_threads, 0, st>>>(
@@ -2106,25 +2442,56 @@ void gemv(const qmat & w, const float * x, int32_t ldx, float * y, int32_t ldy, 
     });
 }
 
-void gemv_multi(const gemv_job * jobs, int32_t n, int32_t ldx, int32_t B, const uint8_t * grids, void * stream) {
+void gemv_multi(const gemv_job * jobs, int32_t n, int32_t ldx, int32_t B, const uint8_t * grids, void * stream,
+                q8_buf q8) {
     if (B <= 0) {
         return;
     }
     const cudaStream_t st = to_stream(stream);
     bool               done[64] = {};
     n = std::min<int32_t>(n, 64);
+    // the Q8_1 rows of each distinct (x, K) of the q8 jobs: slots in the scratch, quantized in one launch
+    const uint8_t * jxq[64] = {};
+    if (q8.p != nullptr && B <= k_max_b) {
+        q8_quant_args qa;
+        int64_t       off = 0;
+        for (int32_t j = 0; j < n; ++j) {
+            const qmat * w = jobs[j].w;
+            if (w == nullptr || w->rows <= 0 || !q8_fits(q8, w->fmt, B, w->cols, q8.bytes)) {
+                continue;
+            }
+            int32_t s = -1;
+            for (int32_t i = 0; i < qa.n; ++i) {
+                if (qa.s[i].x == jobs[j].x && qa.s[i].K == w->cols) {
+                    s = i;
+                }
+            }
+            if (s < 0) {
+                const int64_t need = q8_bytes(B, w->cols);
+                if (qa.n >= k_gemv_jobs || off + need > q8.bytes) {
+                    continue; // no room: this job keeps the F32 path
+                }
+                s       = qa.n++;
+                qa.s[s] = {jobs[j].x, ldx, w->cols, q8.p + off};
+                off += (need + 255) & ~static_cast<int64_t>(255);
+            }
+            jxq[j] = qa.s[s].dst;
+        }
+        launch_quant_q8(qa, B, st);
+    }
     for (int32_t i = 0; i < n; ++i) {
         if (done[i] || jobs[i].w == nullptr || jobs[i].w->rows <= 0) {
             done[i] = true;
             continue;
         }
-        const qfmt      f = jobs[i].w->fmt;
-        const int32_t   K = jobs[i].w->cols;
+        const qfmt      f  = jobs[i].w->fmt;
+        const int32_t   K  = jobs[i].w->cols;
+        const bool      qx = jxq[i] != nullptr;
         gemv_multi_args a;
         int32_t         nblk = 0;
         for (int32_t j = i; j < n && a.n < k_gemv_jobs; ++j) {
             const qmat * w = jobs[j].w;
-            if (done[j] || w == nullptr || w->rows <= 0 || w->fmt != f || w->cols != K) {
+            if (done[j] || w == nullptr || w->rows <= 0 || w->fmt != f || w->cols != K || (jxq[j] != nullptr) != qx) {
                 continue;
             }
             done[j]          = true;
@@ -2133,6 +2500,7 @@ void gemv_multi(const gemv_job * jobs, int32_t n, int32_t ldx, int32_t B, const 
             a.rb[m]          = w->row_bytes;
             a.rows[m]        = w->rows;
             a.x[m]           = jobs[j].x;
+            a.xq[m]          = jxq[j];
             a.y[m]           = jobs[j].y;
             a.ldy[m]         = jobs[j].ldy;
             a.scale[m]       = w->scale;
@@ -2141,6 +2509,15 @@ void gemv_multi(const gemv_job * jobs, int32_t n, int32_t ldx, int32_t B, const 
             nblk += static_cast<int32_t>(blocks_for(w->rows, k_gv_rows));
         }
         a.blk0[a.n] = nblk;
+        if (qx) {
+            with_q8_fmt(f, [&](auto fc) {
+                with_nb(B, [&](auto nb) {
+                    gemv_multi_q8_kernel<decltype(fc)::value, decltype(nb)::value>
+                        <<<static_cast<uint32_t>(nblk), k_gv_threads, 0, st>>>(a, K, B);
+                });
+            });
+            continue;
+        }
         with_fmt(f, [&](auto fc) {
             with_nb(B, [&](auto nb) {
                 gemv_multi_kernel<decltype(fc)::value, decltype(nb)::value>
@@ -2156,7 +2533,7 @@ void matmul(const gemm_scratch & s, const qmat & w, const float * x, int32_t ldx
         return;
     }
     if (T <= k_max_b) {
-        gemv(w, x, ldx, y, ldy, T, grids, stream);
+        gemv(w, x, ldx, y, ldy, T, grids, stream, s.q8);
         return;
     }
     const cudaStream_t st    = to_stream(stream);
@@ -2311,9 +2688,49 @@ void route_tiles(const float * logits, int32_t T, int32_t n_exp, int32_t top_k, 
                                                            e_n, tb, max_tiles, tiles, tiles_n);
 }
 
+namespace {
+
+// moe_kernel<F, nb, MODE> with Q8_1 x (p.xq) when q8 and F is a q8 format, else with F32 x
+template <int MODE>
+void launch_moe(qfmt f, int32_t nb, bool q8, const moe_kparams & p, dim3 gr, const uint8_t * grids,
+                cudaStream_t st) {
+    if (q8) {
+        const bool done = with_q8_fmt(f, [&](auto fc) {
+            with_nb(nb, [&](auto n) {
+                moe_kernel<decltype(fc)::value, decltype(n)::value, MODE, true><<<gr, k_gv_threads, 0, st>>>(p, grids);
+            });
+        });
+        if (done) {
+            return;
+        }
+    }
+    with_fmt(f, [&](auto fc) {
+        with_nb(nb, [&](auto n) {
+            moe_kernel<decltype(fc)::value, decltype(n)::value, MODE, false><<<gr, k_gv_threads, 0, st>>>(p, grids);
+        });
+    });
+}
+
+} // namespace
+
 void moe_experts(const moe_args & a, int32_t nb, const uint8_t * grids, void * stream) {
-    const cudaStream_t st = to_stream(stream);
-    moe_kparams        p;
+    const cudaStream_t st       = to_stream(stream);
+    const bool         same_fmt = a.fused || a.gate.fmt == a.up.fmt;
+    // the Q8_1 scratch (decode): x [T, D] at 0, h [n_pairs, n_ff] from h_off; each matrix of a q8 format a dp4a
+    // product when its rows fit
+    const int32_t T       = a.top_k > 0 ? a.n_pairs / a.top_k : 0;
+    const int64_t h_off   = (q8_bytes(T, a.D) + 255) & ~static_cast<int64_t>(255);
+    const bool    dec     = T > 0 && T <= k_max_b && a.n_pairs == T * a.top_k;
+    const bool    q8_gate = dec && q8_fits(a.q8, a.gate.fmt, T, a.D, a.q8.bytes);
+    const bool    q8_up   = dec && !same_fmt && q8_fits(a.q8, a.up.fmt, T, a.D, a.q8.bytes);
+    const bool    q8_down = dec && a.q8.bytes > h_off && q8_fits(a.q8, a.down.fmt, a.n_pairs, a.n_ff, a.q8.bytes - h_off);
+    if (q8_gate || q8_up) {
+        q8_quant_args qa;
+        qa.n    = 1;
+        qa.s[0] = {a.x, a.ldx, a.D, a.q8.p};
+        launch_quant_q8(qa, T, st);
+    }
+    moe_kparams p;
     p.tiles   = a.tiles;
     p.tiles_n = a.tiles_n;
     p.top_k   = a.top_k;
@@ -2321,10 +2738,10 @@ void moe_experts(const moe_args & a, int32_t nb, const uint8_t * grids, void * s
     p.lb      = a.lb;
     p.sel_w   = a.sel_w;
     const dim3 gr_gu(blocks_for(a.n_ff, k_gv_rows), static_cast<uint32_t>(a.max_tiles));
-    const bool same_fmt = a.fused || a.gate.fmt == a.up.fmt;
     // gate | up -> h
     p.x          = a.x;
     p.ldx        = a.ldx;
+    p.xq         = a.q8.p;
     p.x_by_token = true;
     p.rows       = a.n_ff;
     p.K          = a.D;
@@ -2339,36 +2756,30 @@ void moe_experts(const moe_args & a, int32_t nb, const uint8_t * grids, void * s
         p.s1      = a.fused ? a.gate.scale : a.up.scale;
         p.s1_rows = a.fused ? a.gate.scale_rows : a.up.scale_rows;
         p.s1_off  = a.fused && a.gate.scale_rows > 1 ? a.n_ff : 0;
-        p.out    = a.h;
-        p.ldo    = a.n_ff;
-        with_fmt(a.gate.fmt, [&](auto f) {
-            with_nb(nb, [&](auto n) {
-                moe_kernel<decltype(f)::value, decltype(n)::value, 0><<<gr_gu, k_gv_threads, 0, st>>>(p, grids);
-            });
-        });
+        p.out     = a.h;
+        p.ldo     = a.n_ff;
+        launch_moe<0>(a.gate.fmt, nb, q8_gate, p, gr_gu, grids, st);
     } else {
         p.out = a.h;
         p.ldo = a.n_ff;
-        with_fmt(a.gate.fmt, [&](auto f) {
-            with_nb(nb, [&](auto n) {
-                moe_kernel<decltype(f)::value, decltype(n)::value, 1><<<gr_gu, k_gv_threads, 0, st>>>(p, grids);
-            });
-        });
+        launch_moe<1>(a.gate.fmt, nb, q8_gate, p, gr_gu, grids, st);
         p.p0      = a.up.ptr;
         p.rb      = a.up.row_bytes;
         p.out     = a.h2;
         p.s0      = a.up.scale;
         p.s0_rows = a.up.scale_rows;
-        with_fmt(a.up.fmt, [&](auto f) {
-            with_nb(nb, [&](auto n) {
-                moe_kernel<decltype(f)::value, decltype(n)::value, 1><<<gr_gu, k_gv_threads, 0, st>>>(p, grids);
-            });
-        });
+        launch_moe<1>(a.up.fmt, nb, q8_up, p, gr_gu, grids, st);
         // h = SITU(h, h2) over every pair row (rows of pairs without a tile on this card are never read)
         const int64_t n = static_cast<int64_t>(a.n_pairs) * a.n_ff;
         situ_combine_kernel<<<blocks_for(n, 256), 256, 0, st>>>(a.h, a.h2, n, a.beta, a.lb);
     }
-    // down: h -> y (weighted)
+    // down: h -> y (weighted); Q8_1 h: every pair row (rows of pairs without a tile here are quantized, never read)
+    if (q8_down) {
+        q8_quant_args qa;
+        qa.n    = 1;
+        qa.s[0] = {a.h, a.n_ff, a.n_ff, a.q8.p + h_off};
+        launch_quant_q8(qa, a.n_pairs, st);
+    }
     moe_kparams q = p;
     q.p0          = a.down.ptr;
     q.p1          = nullptr;
@@ -2380,15 +2791,12 @@ void moe_experts(const moe_args & a, int32_t nb, const uint8_t * grids, void * s
     q.K           = a.n_ff;
     q.x           = a.h;
     q.ldx         = a.n_ff;
+    q.xq          = q8_down ? a.q8.p + h_off : nullptr;
     q.x_by_token  = false;
     q.out         = a.y;
     q.ldo         = a.D;
     const dim3 gr_dn(blocks_for(a.D, k_gv_rows), static_cast<uint32_t>(a.max_tiles));
-    with_fmt(a.down.fmt, [&](auto f) {
-        with_nb(nb, [&](auto n) {
-            moe_kernel<decltype(f)::value, decltype(n)::value, 2><<<gr_dn, k_gv_threads, 0, st>>>(q, grids);
-        });
-    });
+    launch_moe<2>(a.down.fmt, nb, q8_down, q, gr_dn, grids, st);
 }
 
 void moe_sum(const float * y, const int32_t * sel_e, int32_t top_k, int32_t e0, int32_t e_n, float * out, int32_t T,

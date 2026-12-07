@@ -1489,8 +1489,9 @@ __device__ __forceinline__ bool better_cand(float va, int32_t ia, float vb, int3
     return (va > vb) || (va == vb && ia < ib);
 }
 
+// Reference kernels (CHINOOK_DFLASH2_TOP16_REF=1): the original 16-pass block-tree selection.
 // Stage 1: 64 blocks per row, each finds top-16 over its stripe of n_cols (using 256 threads + iterative block argmax 16 times)
-__global__ void k_top16_stage1(const float * __restrict__ logits, int32_t rows, int32_t n_cols, int32_t id_offset,
+__global__ void k_top16_stage1_ref(const float * __restrict__ logits, int32_t rows, int32_t n_cols, int32_t id_offset,
                                float * __restrict__ part_v, int32_t * __restrict__ part_id) {
     const int32_t p = blockIdx.x; // 0..63
     const int32_t r = blockIdx.y; // 0..rows-1
@@ -1549,7 +1550,7 @@ __global__ void k_top16_stage1(const float * __restrict__ logits, int32_t rows, 
 }
 
 // Stage 2: 1 block per row reduces 64 * 16 = 1024 candidates -> exact top-16
-__global__ void k_top16_stage2(const float * __restrict__ part_v, const int32_t * __restrict__ part_id,
+__global__ void k_top16_stage2_ref(const float * __restrict__ part_v, const int32_t * __restrict__ part_id,
                                int32_t rows, float * __restrict__ out_v, int32_t * __restrict__ out_id) {
     const int32_t r = blockIdx.x;
     if (r >= rows) return;
@@ -1606,6 +1607,168 @@ __global__ void k_top16_stage2(const float * __restrict__ part_v, const int32_t 
             out_id[static_cast<size_t>(r) * 16 + k] = best >= 0 ? pi[best] : 0;
         }
         __syncthreads();
+    }
+}
+
+
+// Fast exact top-16 (default). Same output as the _ref kernels bit for bit: better_cand is a strict total order on the
+// non-NaN (value, id) pairs (ids unique within a row), so pass k's pick under the _ref rule - the best candidate not
+// picked yet, never below the sentinel (-FLT_MAX, INT_MAX) - is the best candidate strictly below pass k-1's pick.
+// That threshold replaces the O(k) picked-list scan, a wave32 shuffle butterfly + one 8-entry LDS step replaces the
+// 8-barrier tree (1 barrier a pass, double-buffered), and each thread keeps its stripe in registers (<= 16 values per
+// thread when n_cols <= 64 * 4096, every row of a 248K vocab; wider rows re-read through the cache).
+constexpr int32_t kTop16Threads = 256;
+constexpr int32_t kTop16Warps   = kTop16Threads / 32;
+constexpr int32_t kTop16Cache   = 16;
+
+__device__ __forceinline__ void warp_best_cand(float & v, int32_t & id) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_xor_sync(0xffffffffu, v, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, id, off);
+        if (better_cand(ov, oi, v, id)) {
+            v  = ov;
+            id = oi;
+        }
+    }
+}
+
+// Block-wide best of each thread's (v, id): every thread returns it. wv / wi: [2][kTop16Warps] LDS, buf = pass & 1.
+__device__ __forceinline__ void block_best_cand(float & v, int32_t & id, float (*wv)[kTop16Warps],
+                                                int32_t (*wi)[kTop16Warps], int32_t buf) {
+    warp_best_cand(v, id);
+    const int32_t warp = threadIdx.x >> 5;
+    if ((threadIdx.x & 31) == 0) {
+        wv[buf][warp] = v;
+        wi[buf][warp] = id;
+    }
+    __syncthreads();
+    v  = wv[buf][0];
+    id = wi[buf][0];
+#pragma unroll
+    for (int32_t w = 1; w < kTop16Warps; ++w) {
+        if (better_cand(wv[buf][w], wi[buf][w], v, id)) {
+            v  = wv[buf][w];
+            id = wi[buf][w];
+        }
+    }
+}
+
+template <bool CACHED>
+__global__ void __launch_bounds__(kTop16Threads)
+k_top16_stage1(const float * __restrict__ logits, int32_t rows, int32_t n_cols, int32_t id_offset,
+               float * __restrict__ part_v, int32_t * __restrict__ part_id) {
+    const int32_t p = blockIdx.x;
+    const int32_t r = blockIdx.y;
+    if (r >= rows) return; // whole block
+    const int32_t chunk = (n_cols + kTop16Parts - 1) / kTop16Parts;
+    const int32_t c0 = p * chunk;
+    const int32_t c1 = min(n_cols, c0 + chunk);
+    const float * row_ptr = logits + static_cast<size_t>(r) * n_cols;
+    const int32_t tid = threadIdx.x;
+
+    __shared__ float   wv[2][kTop16Warps];
+    __shared__ int32_t wi[2][kTop16Warps];
+
+    float cache[CACHED ? kTop16Cache : 1];
+    if constexpr (CACHED) {
+#pragma unroll
+        for (int32_t u = 0; u < kTop16Cache; ++u) {
+            const int32_t c = c0 + tid + u * kTop16Threads;
+            cache[u] = c < c1 ? row_ptr[c] : __int_as_float(0x7fc00000); // NaN pad: never a candidate
+        }
+    }
+
+    float   last_v = 0.0f, my_v = -FLT_MAX;
+    int32_t last_i = 0,    my_i = 0x7fffffff;
+    for (int32_t k = 0; k < 16; ++k) {
+        float   bv = -FLT_MAX;
+        int32_t bi = 0x7fffffff;
+        if constexpr (CACHED) {
+#pragma unroll
+            for (int32_t u = 0; u < kTop16Cache; ++u) {
+                const int32_t gid = id_offset + c0 + tid + u * kTop16Threads;
+                const float   v   = cache[u];
+                if (k > 0 && !better_cand(last_v, last_i, v, gid)) continue;
+                if (better_cand(v, gid, bv, bi)) {
+                    bv = v;
+                    bi = gid;
+                }
+            }
+        } else {
+            for (int32_t c = c0 + tid; c < c1; c += kTop16Threads) {
+                const int32_t gid = id_offset + c;
+                const float   v   = row_ptr[c];
+                if (k > 0 && !better_cand(last_v, last_i, v, gid)) continue;
+                if (better_cand(v, gid, bv, bi)) {
+                    bv = v;
+                    bi = gid;
+                }
+            }
+        }
+        block_best_cand(bv, bi, wv, wi, k & 1);
+        last_v = bv;
+        last_i = bi;
+        if (tid == k) {
+            my_v = bv;
+            my_i = bi;
+        }
+    }
+    if (tid < 16) {
+        const size_t dst = (static_cast<size_t>(r) * kTop16Parts + p) * 16 + tid;
+        part_v[dst]  = my_v;
+        part_id[dst] = my_i;
+    }
+}
+
+// Stage 2: 1 block per row, the 64 * 16 = 1024 stage-1 candidates (4 a thread, in registers) -> exact top-16.
+// A stage-1 sentinel never beats the start value, so a row with fewer than 16 real candidates pads (-FLT_MAX, 0)
+// exactly as the _ref kernel does.
+__global__ void __launch_bounds__(kTop16Threads)
+k_top16_stage2(const float * __restrict__ part_v, const int32_t * __restrict__ part_id,
+               int32_t rows, float * __restrict__ out_v, int32_t * __restrict__ out_id) {
+    constexpr int32_t kPer = kTop16Parts * 16 / kTop16Threads; // 4
+    const int32_t r = blockIdx.x;
+    if (r >= rows) return;
+    const float *   pv  = part_v + static_cast<size_t>(r) * kTop16Parts * 16;
+    const int32_t * pi  = part_id + static_cast<size_t>(r) * kTop16Parts * 16;
+    const int32_t   tid = threadIdx.x;
+
+    __shared__ float   wv[2][kTop16Warps];
+    __shared__ int32_t wi[2][kTop16Warps];
+
+    float   cv[kPer];
+    int32_t ci[kPer];
+#pragma unroll
+    for (int32_t u = 0; u < kPer; ++u) {
+        cv[u] = pv[tid + u * kTop16Threads];
+        ci[u] = pi[tid + u * kTop16Threads];
+    }
+    float   last_v = 0.0f, my_v = -FLT_MAX;
+    int32_t last_i = 0,    my_i = 0x7fffffff;
+    for (int32_t k = 0; k < 16; ++k) {
+        float   bv = -FLT_MAX;
+        int32_t bi = 0x7fffffff;
+#pragma unroll
+        for (int32_t u = 0; u < kPer; ++u) {
+            if (k > 0 && !better_cand(last_v, last_i, cv[u], ci[u])) continue;
+            if (better_cand(cv[u], ci[u], bv, bi)) {
+                bv = cv[u];
+                bi = ci[u];
+            }
+        }
+        block_best_cand(bv, bi, wv, wi, k & 1);
+        last_v = bv;
+        last_i = bi;
+        if (tid == k) {
+            my_v = bv;
+            my_i = bi;
+        }
+    }
+    if (tid < 16) {
+        const bool none = my_i == 0x7fffffff; // no candidate beat the sentinel
+        out_v[static_cast<size_t>(r) * 16 + tid]  = none ? -FLT_MAX : my_v;
+        out_id[static_cast<size_t>(r) * 16 + tid] = none ? 0 : my_i;
     }
 }
 
@@ -1723,6 +1886,10 @@ struct engine::impl {
     int32_t  xq_n   = 0;
     int32_t  xq_k   = 0;
     static constexpr size_t k_deq_elems = size_t(16) << 20; // 32 MiB
+    // Block graphs: one eager block runs before the first capture (any lazy library / code-object setup happens
+    // outside a capture); a failed capture or instantiate turns graphs off for this engine and the block runs eager.
+    bool     graph_warm = false;
+    bool     graph_off  = false;
     size_t   bytes_dev0 = 0;           // all device bytes on dev0
     size_t   bytes_w    = 0;           // weight bytes on dev0
     float  * d_embd_half1   = nullptr; // [F] F32 on dev1
@@ -2001,19 +2168,28 @@ bool engine::impl::run_block_any(int32_t slot, int64_t pos, const float * anchor
                           out_hp_host     == I.h_hp_pinned &&
                           d_want >= 1 && d_want <= max_draft_out;
 #ifdef FNFL_HIP
-    // hipBLAS may lazily allocate workspace during its first GEMM, so a HIP graph is opt-in
-    // (CHINOOK_DFLASH2_HIP_GRAPH=1) and only when B <= 8, where every block GEMM is a custom small-N kernel.
+    // HIP graph on by default (CHINOOK_DFLASH2_HIP_GRAPH=0 / off / false / no turns it off, as CHINOOK_DSPARK_GRAPH).
+    // Only when no block GEMM can reach hipBLAS (whose first call may lazily allocate workspace): N = B <= 8 and every
+    // K (D, NQ*128, FFN) a multiple of 8, so gemm_f16_f32 / gemm_w / gemm_glu all take the custom small-N kernels
+    // (Q8 rows: K <= k_max by construction). The first block runs eager either way (graph_warm).
     static const bool hip_graph_env = [] {
         const char * e = std::getenv("CHINOOK_DFLASH2_HIP_GRAPH");
-        return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
+        if (e == nullptr || *e == '\0') return true;
+        std::string v(e);
+        for (char & ch : v) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        return !(v == "0" || v == "off" || v == "false" || v == "no");
     }();
-    const bool can_graph = hip_graph_env && B <= 8 && own_bufs;
+    const bool q8_fit    = !I.cfg.q8_weights || (D <= I.k_max && QD <= I.k_max && FFN <= I.k_max);
+    const bool blas_free = B <= 8 && (D % 8) == 0 && (QD % 8) == 0 && (FFN % 8) == 0 && q8_fit;
+    const bool can_graph = hip_graph_env && blas_free && own_bufs && !I.graph_off;
 #else
-    const bool can_graph = own_bufs;
+    const bool can_graph = own_bufs && !I.graph_off;
 #endif
     cudaGraphExec_t * exec_cache = (block_rows_f32 != nullptr) ? sk.block_exec_rows : sk.block_exec;
 
-    auto enqueue_body = [&](const int64_t * pos_dev_ptr) -> bool {
+    auto enqueue_body = [&](const int64_t * pos_dev_ptr, std::string & err) -> bool {
         // 1. Fill block embeddings [anchor, MASK, ..., MASK] (or copy the caller's rows)
         if (block_rows_f32 != nullptr) {
             k_copy_f32<<<(B * D + 255) / 256, 256, 0, s>>>(I.ws_h, block_rows_f32, B * D);
@@ -2124,23 +2300,39 @@ bool engine::impl::run_block_any(int32_t slot, int64_t pos, const float * anchor
         return true;
     };
 
-    if (can_graph) {
+#ifdef FNFL_HIP
+    const bool warm_first = !I.graph_warm; // HIP: one eager block before the first capture
+#else
+    const bool warm_first = false;
+#endif
+    if (can_graph && !warm_first) {
         if (exec_cache[d_want] == nullptr) {
-            if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "df2 begin capture", err)) {
-                return false;
-            }
-            const bool ok_cap = enqueue_body(I.d_pos);
-            cudaGraph_t g = nullptr;
-            const cudaError_t e_end = cudaStreamEndCapture(s, &g);
-            if (!ok_cap || !cu_ok(e_end, "df2 end capture", err)) {
-                if (g) (void) cudaGraphDestroy(g);
-                return false;
-            }
+            // A capture-specific failure (begin / a launch inside / end / instantiate) falls back to eager for good;
+            // a real enqueue error (shape mismatch) fails the eager run below the same way it would have failed here.
             cudaGraphExec_t exec = nullptr;
-            const cudaError_t e_inst = cudaGraphInstantiate(&exec, g, 0);
-            (void) cudaGraphDestroy(g);
-            if (!cu_ok(e_inst, "df2 graph instantiate", err)) {
-                return false;
+            const char * why = nullptr;
+            cudaError_t  ce  = cudaSuccess;
+            std::string  cap_err;
+            if ((ce = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal)) != cudaSuccess) {
+                why = "begin capture";
+            } else {
+                const bool ok_cap = enqueue_body(I.d_pos, cap_err);
+                cudaGraph_t g = nullptr;
+                ce = cudaStreamEndCapture(s, &g);
+                if (!ok_cap || ce != cudaSuccess || g == nullptr) {
+                    why = !ok_cap ? "enqueue under capture" : "end capture";
+                } else if ((ce = cudaGraphInstantiate(&exec, g, 0)) != cudaSuccess || exec == nullptr) {
+                    why  = "instantiate";
+                    exec = nullptr;
+                }
+                if (g) (void) cudaGraphDestroy(g);
+            }
+            if (why != nullptr) {
+                (void) cudaGetLastError(); // clear the capture error so the eager path starts clean
+                I.graph_off = true;
+                std::fprintf(stderr, "FNFL dflash2: block graph %s failed (%s), running eager\n", why,
+                             !cap_err.empty() ? cap_err.c_str() : cudaGetErrorString(ce));
+                return enqueue_body(nullptr, err);
             }
             exec_cache[d_want] = exec;
         }
@@ -2148,7 +2340,9 @@ bool engine::impl::run_block_any(int32_t slot, int64_t pos, const float * anchor
         return cu_ok(cudaGraphLaunch(exec_cache[d_want], s), "df2 graph launch", err);
     }
 
-    return enqueue_body(nullptr);
+    const bool ok_eager = enqueue_body(nullptr, err);
+    if (ok_eager) I.graph_warm = true;
+    return ok_eager;
 }
 
 engine::engine() = default;
@@ -3141,8 +3335,24 @@ bool engine::top16_reduce(const float * logits, int32_t rows, int32_t n_cols, in
         s.cap = cap;
     }
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    k_top16_stage1<<<dim3(kTop16Parts, rows), 256, 0, cs>>>(logits, rows, n_cols, id_offset, s.pv, s.pi);
-    k_top16_stage2<<<rows, 256, 0, cs>>>(s.pv, s.pi, rows, out_vals_dev, out_ids_dev);
+    static const bool use_ref = [] {
+        const char * e = std::getenv("CHINOOK_DFLASH2_TOP16_REF");
+        return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    if (use_ref) {
+        k_top16_stage1_ref<<<dim3(kTop16Parts, rows), 256, 0, cs>>>(logits, rows, n_cols, id_offset, s.pv, s.pi);
+        k_top16_stage2_ref<<<rows, 256, 0, cs>>>(s.pv, s.pi, rows, out_vals_dev, out_ids_dev);
+    } else {
+        const int32_t chunk = (n_cols + kTop16Parts - 1) / kTop16Parts;
+        if (chunk <= kTop16Cache * kTop16Threads) {
+            k_top16_stage1<true><<<dim3(kTop16Parts, rows), kTop16Threads, 0, cs>>>(logits, rows, n_cols, id_offset,
+                                                                                   s.pv, s.pi);
+        } else {
+            k_top16_stage1<false><<<dim3(kTop16Parts, rows), kTop16Threads, 0, cs>>>(logits, rows, n_cols, id_offset,
+                                                                                    s.pv, s.pi);
+        }
+        k_top16_stage2<<<rows, kTop16Threads, 0, cs>>>(s.pv, s.pi, rows, out_vals_dev, out_ids_dev);
+    }
     return cu_ok(cudaGetLastError(), "top16_reduce", err);
 }
 

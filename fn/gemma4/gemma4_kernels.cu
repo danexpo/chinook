@@ -206,6 +206,89 @@ __device__ __forceinline__ void p2p_store_f4(float4 * p, float4 val) {
 #endif
 }
 
+// n coherent 16-byte peer loads with one wait: the loads of a thread go out back to back, so a row's peer values cost
+// one PCIe round trip instead of one each (p2p_load_f4 waits after every load). HIP: one asm block, early-clobber
+// outputs (a load's result must not land in a later load's address registers); CUDA: volatile loads in order (the
+// scoreboard waits at the first use). The bits are those of p2p_load_f4.
+#ifdef FNFL_HIP
+#define G4_P2P_LD(o, a) "global_load_dwordx4 %" #o ", %" #a ", off glc slc dlc\n\t"
+#endif
+
+template <int N> __device__ __forceinline__ void p2p_load_f4_n(const float4 * const (&p)[N], float4 (&out)[N]) {
+    static_assert(N >= 1 && N <= 8, "p2p_load_f4_n: 1..8 loads");
+#ifdef FNFL_HIP
+    uint4 v[N];
+    if constexpr (N == 1) {
+        asm volatile(G4_P2P_LD(0, 1) "s_waitcnt vmcnt(0)" : "=&v"(v[0]) : "v"(p[0]) : "memory");
+    } else if constexpr (N == 2) {
+        asm volatile(G4_P2P_LD(0, 2) G4_P2P_LD(1, 3) "s_waitcnt vmcnt(0)"
+                     : "=&v"(v[0]), "=&v"(v[1])
+                     : "v"(p[0]), "v"(p[1])
+                     : "memory");
+    } else if constexpr (N == 3) {
+        asm volatile(G4_P2P_LD(0, 3) G4_P2P_LD(1, 4) G4_P2P_LD(2, 5) "s_waitcnt vmcnt(0)"
+                     : "=&v"(v[0]), "=&v"(v[1]), "=&v"(v[2])
+                     : "v"(p[0]), "v"(p[1]), "v"(p[2])
+                     : "memory");
+    } else if constexpr (N == 4) {
+        asm volatile(G4_P2P_LD(0, 4) G4_P2P_LD(1, 5) G4_P2P_LD(2, 6) G4_P2P_LD(3, 7) "s_waitcnt vmcnt(0)"
+                     : "=&v"(v[0]), "=&v"(v[1]), "=&v"(v[2]), "=&v"(v[3])
+                     : "v"(p[0]), "v"(p[1]), "v"(p[2]), "v"(p[3])
+                     : "memory");
+    } else if constexpr (N == 5) {
+        asm volatile(G4_P2P_LD(0, 5) G4_P2P_LD(1, 6) G4_P2P_LD(2, 7) G4_P2P_LD(3, 8) G4_P2P_LD(4, 9)
+                     "s_waitcnt vmcnt(0)"
+                     : "=&v"(v[0]), "=&v"(v[1]), "=&v"(v[2]), "=&v"(v[3]), "=&v"(v[4])
+                     : "v"(p[0]), "v"(p[1]), "v"(p[2]), "v"(p[3]), "v"(p[4])
+                     : "memory");
+    } else if constexpr (N == 6) {
+        asm volatile(G4_P2P_LD(0, 6) G4_P2P_LD(1, 7) G4_P2P_LD(2, 8) G4_P2P_LD(3, 9) G4_P2P_LD(4, 10)
+                         G4_P2P_LD(5, 11) "s_waitcnt vmcnt(0)"
+                     : "=&v"(v[0]), "=&v"(v[1]), "=&v"(v[2]), "=&v"(v[3]), "=&v"(v[4]), "=&v"(v[5])
+                     : "v"(p[0]), "v"(p[1]), "v"(p[2]), "v"(p[3]), "v"(p[4]), "v"(p[5])
+                     : "memory");
+    } else if constexpr (N == 7) {
+        asm volatile(G4_P2P_LD(0, 7) G4_P2P_LD(1, 8) G4_P2P_LD(2, 9) G4_P2P_LD(3, 10) G4_P2P_LD(4, 11)
+                         G4_P2P_LD(5, 12) G4_P2P_LD(6, 13) "s_waitcnt vmcnt(0)"
+                     : "=&v"(v[0]), "=&v"(v[1]), "=&v"(v[2]), "=&v"(v[3]), "=&v"(v[4]), "=&v"(v[5]), "=&v"(v[6])
+                     : "v"(p[0]), "v"(p[1]), "v"(p[2]), "v"(p[3]), "v"(p[4]), "v"(p[5]), "v"(p[6])
+                     : "memory");
+    } else {
+        asm volatile(G4_P2P_LD(0, 8) G4_P2P_LD(1, 9) G4_P2P_LD(2, 10) G4_P2P_LD(3, 11) G4_P2P_LD(4, 12)
+                         G4_P2P_LD(5, 13) G4_P2P_LD(6, 14) G4_P2P_LD(7, 15) "s_waitcnt vmcnt(0)"
+                     : "=&v"(v[0]), "=&v"(v[1]), "=&v"(v[2]), "=&v"(v[3]), "=&v"(v[4]), "=&v"(v[5]), "=&v"(v[6]),
+                       "=&v"(v[7])
+                     : "v"(p[0]), "v"(p[1]), "v"(p[2]), "v"(p[3]), "v"(p[4]), "v"(p[5]), "v"(p[6]), "v"(p[7])
+                     : "memory");
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        out[i] = make_float4(__uint_as_float(v[i].x), __uint_as_float(v[i].y), __uint_as_float(v[i].z),
+                             __uint_as_float(v[i].w));
+    }
+#else
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        out[i] = p2p_load_f4(p[i]);
+    }
+#endif
+}
+
+#ifdef FNFL_HIP
+#undef G4_P2P_LD
+#endif
+
+// a coherent 8-byte peer load (two words in one round trip)
+__device__ __forceinline__ uint2 p2p_load_u2(const uint2 * p) {
+    uint2 v;
+#ifdef FNFL_HIP
+    asm volatile("global_load_dwordx2 %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)" : "=v"(v) : "v"(p) : "memory");
+#else
+    asm volatile("ld.volatile.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
+#endif
+    return v;
+}
+
 // ---- One element of a row (embedding lookup) ----
 
 __device__ __forceinline__ void get_scale_min_k4(int32_t j, const uint8_t * q, uint32_t & d, uint32_t & m) {
@@ -833,8 +916,8 @@ __global__ void embed_rows_kernel(qmat t, int32_t vocab_off, const int32_t * tok
 
 // ---- Fused all-reduce + norms epilogue ----
 // k_ar_blocks blocks of 256 threads; block i takes rows i, i + k_ar_blocks, ... and exchanges them with the peer's
-// block i (its own seq counter and flag pair). A thread holds float4 j * 256 + tid of a row, j < V4: V4 = 4 for
-// D <= 4096 (26B-A4B: 2816), 8 for D <= 8192 (the dense 31B: 5376).
+// block i (its own seq counter and flag pair). A thread holds float4 j * 256 + tid of a row, j < V4 = ceil(D / 1024)
+// (26B-A4B D = 2816: 3; the dense 31B's 5376: 6; at most 8).
 
 constexpr int32_t k_red_threads = 256;
 static_assert(k_max_embd <= 8 * 4 * k_red_threads, "fused_reduce: V4 <= 8");
@@ -875,7 +958,36 @@ __device__ __forceinline__ float4 reduce_local(const reduce_args & a, int32_t se
     return s;
 }
 
-template <int k_red_v4>
+// the peer's values of row b's segment S0 (into d0) and, NS == 2, S0 + 1 (into d1): float4s j * k_red_threads + tid
+// for j < V4 (the kernel's k_red_v4 = ceil(D4 / k_red_threads)) in one batch of NS * V4 loads, one PCIe round trip
+// (the loads one at a time took a round trip each). A thread past D4 loads its row's last float4 instead (a valid
+// address; the value is not used).
+template <int V4, int S0, int NS>
+__device__ __forceinline__ void peer_row_load(const float * peer_row, int32_t D, int32_t tid, float4 (&d0)[V4],
+                                              float4 (&d1)[V4]) {
+    static_assert(NS * V4 <= 8 && S0 + NS <= 2, "peer_row_load: one batch <= 8 loads, 2 segments");
+    const int32_t  D4 = D >> 2;
+    const float4 * q[NS * V4];
+#pragma unroll
+    for (int s = 0; s < NS; ++s) {
+#pragma unroll
+        for (int j = 0; j < V4; ++j) {
+            const int32_t i4 = min(j * k_red_threads + tid, D4 - 1);
+            q[s * V4 + j]    = reinterpret_cast<const float4 *>(peer_row + static_cast<int64_t>(S0 + s) * D) + i4;
+        }
+    }
+    float4 o[NS * V4];
+    p2p_load_f4_n<NS * V4>(q, o);
+#pragma unroll
+    for (int j = 0; j < V4; ++j) {
+        d0[j] = o[j];
+        if constexpr (NS == 2) {
+            d1[j] = o[V4 + j];
+        }
+    }
+}
+
+template <int k_red_v4, int k_nseg> // k_nseg == a.nseg
 __global__ __launch_bounds__(k_red_threads) void fused_reduce_kernel(p2p_card p2p, int32_t use_p2p, reduce_args a,
                                                                      int32_t B) {
     __shared__ float    s_red[32];
@@ -924,12 +1036,24 @@ __global__ __launch_bounds__(k_red_threads) void fused_reduce_kernel(p2p_card p2
 
     const float inv_d = 1.0f / static_cast<float>(D);
     for (int32_t b = blk; b < B; b += nblk) {
+        // the peer's values of the row's segments (read before any is used): segment seg reads pv0, then pv1 moves
+        // into it, so no runtime index reaches them (which would put them in scratch). Both segments in one batch when
+        // it fits 8 loads, else segment 1 is read after segment 0's sums (the registers of one segment only).
+        constexpr bool k_seg1_late = k_nseg == 2 && 2 * k_red_v4 > 8;
+        float4         pv0[k_red_v4], pv1[k_red_v4];
+        if (use_p2p) {
+            if constexpr (k_nseg == 2 && !k_seg1_late) {
+                peer_row_load<k_red_v4, 0, 2>(peer_send + b * slot_rows, D, tid, pv0, pv1);
+            } else {
+                peer_row_load<k_red_v4, 0, 1>(peer_send + b * slot_rows, D, tid, pv0, pv1);
+            }
+        }
         float4 y[k_red_v4];
 #pragma unroll
         for (int j = 0; j < k_red_v4; ++j) {
             y[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
-        for (int32_t seg = 0; seg < a.nseg; ++seg) {
+        for (int32_t seg = 0; seg < k_nseg; ++seg) {
             float4 v[k_red_v4];
             float  ss = 0.0f;
 #pragma unroll
@@ -940,9 +1064,7 @@ __global__ __launch_bounds__(k_red_threads) void fused_reduce_kernel(p2p_card p2
                     v[j] = reduce_local(a, seg, b, i4);
                     if (use_p2p) {
                         // the same sum order on both cards (a + b == b + a): their residual streams stay bitwise equal
-                        const float4 pv = p2p_load_f4(
-                            reinterpret_cast<const float4 *>(peer_send + b * slot_rows + seg * static_cast<int64_t>(D)) + i4);
-                        v[j] = f4_add(v[j], pv);
+                        v[j] = f4_add(v[j], pv0[j]); // this segment's peer values (pv1 moves up below)
                     }
                     ss += f4_sq(v[j]);
                 }
@@ -961,6 +1083,18 @@ __global__ __launch_bounds__(k_red_threads) void fused_reduce_kernel(p2p_card p2
 #pragma unroll
                 for (int j = 0; j < k_red_v4; ++j) {
                     y[j] = f4_add(y[j], v[j]);
+                }
+            }
+            if constexpr (k_seg1_late) {
+                if (use_p2p && seg == 0) {
+                    peer_row_load<k_red_v4, 1, 1>(peer_send + b * slot_rows, D, tid, pv0, pv1);
+                }
+            } else if constexpr (k_nseg == 2) {
+                if (use_p2p) {
+#pragma unroll
+                    for (int j = 0; j < k_red_v4; ++j) {
+                        pv0[j] = pv1[j]; // the next segment's peer values (register moves: constant indices only)
+                    }
                 }
             }
         }
@@ -1420,8 +1554,9 @@ __global__ void argmax_exchange_kernel(p2p_card p2p, int32_t use_p2p, const int3
     if (lane < B) {
         const float   v0 = d_val[lane];
         const int32_t i0 = d_id[lane];
-        const float   v1 = __uint_as_float(p2p_load_u32(peer + 2 * lane));
-        const int32_t i1 = static_cast<int32_t>(p2p_load_u32(peer + 2 * lane + 1));
+        const uint2   pw = p2p_load_u2(reinterpret_cast<const uint2 *>(peer + 2 * lane)); // one round trip a row
+        const float   v1 = __uint_as_float(pw.x);
+        const int32_t i1 = static_cast<int32_t>(pw.y);
         dst[lane]        = (v1 > v0 || (v1 == v0 && i1 < i0)) ? i1 : i0;
     }
     __syncthreads();
@@ -2118,13 +2253,31 @@ void fused_reduce(const p2p_card * p2p, const reduce_args & a, int32_t B, void *
     const p2p_card none{};
     const int32_t  nblk = p2p != nullptr ? k_ar_blocks : (B < k_ar_blocks ? B : k_ar_blocks);
     const auto     gr   = static_cast<uint32_t>(nblk);
-    if (a.D <= 4 * 4 * k_red_threads) {
-        fused_reduce_kernel<4><<<gr, k_red_threads, 0, to_stream(stream)>>>(p2p != nullptr ? *p2p : none,
-                                                                            p2p != nullptr ? 1 : 0, a, B);
-    } else {
-        fused_reduce_kernel<8><<<gr, k_red_threads, 0, to_stream(stream)>>>(p2p != nullptr ? *p2p : none,
-                                                                            p2p != nullptr ? 1 : 0, a, B);
+    // a thread's float4s a row: exactly the ones the row has (26B-A4B D = 2816: 3; 31B D = 5376: 6); the float4s past
+    // D4 added nothing before (the same sums, the same order)
+    const p2p_card & pc = p2p != nullptr ? *p2p : none;
+    const int32_t    up = p2p != nullptr ? 1 : 0;
+    const cudaStream_t st = to_stream(stream);
+    const bool       s2 = a.nseg == 2;
+#define G4_RED(V)                                                                                                   \
+    case V:                                                                                                         \
+        if (s2) {                                                                                                   \
+            fused_reduce_kernel<V, 2><<<gr, k_red_threads, 0, st>>>(pc, up, a, B);                                  \
+        } else {                                                                                                    \
+            fused_reduce_kernel<V, 1><<<gr, k_red_threads, 0, st>>>(pc, up, a, B);                                  \
+        }                                                                                                           \
+        break
+    switch ((a.D / 4 + k_red_threads - 1) / k_red_threads) {
+        G4_RED(1);
+        G4_RED(2);
+        G4_RED(3);
+        G4_RED(4);
+        G4_RED(5);
+        G4_RED(6);
+        G4_RED(7);
+        default: G4_RED(8);
     }
+#undef G4_RED
 }
 
 void qkv_prep(const prep_args & a, int32_t B, void * stream) {

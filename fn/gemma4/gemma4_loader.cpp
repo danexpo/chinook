@@ -239,9 +239,11 @@ void free_card(card_ctx & c) {
             g = nullptr;
         }
     }
-    if (c.graph_spec != nullptr) {
-        (void) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(c.graph_spec));
-        c.graph_spec = nullptr;
+    for (auto & g : c.graph_spec) {
+        if (g != nullptr) {
+            (void) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(g));
+            g = nullptr;
+        }
     }
     if (c.blas != nullptr) {
         cublasDestroy(static_cast<cublasHandle_t>(c.blas));

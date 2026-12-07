@@ -5,6 +5,7 @@
 // z-lab/Qwen3.8-27B-DFlash2 (hidden 5120, single-stream taps via fn/qwen35/). Every size comes from config.json.
 // Pure C++ public header (no CUDA includes) so runtime.h / target.h can reference it cleanly.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -200,6 +201,171 @@ public:
 private:
     struct impl;
     std::unique_ptr<impl> p_;
+};
+
+// ---- Host-side drafter policies for single-slot DFlash2 targets (fn/qwen35/, fn/qwen35moe/) ----
+
+// The adaptive draft depth (--fnfl-adaptive-d 1): a self-measuring throughput hysteresis over closed speculative steps
+// of one drafter (same rule as fn/inkling2's DSpark depth). Per depth n it keeps the EMA wall (ms) of a step drafting
+// n rows (draft + verify + commit) and per draft position j the EMA of P(accepted >= j) (sampled up to the rows
+// drafted); tokens(n) = 1 + sum_{j <= n} reach[j], throughput(n) = tokens(n) / wall(n). Down one when two decided steps
+// in a row accept nothing or the shallower depth's throughput beats the current one by the margin; up one after two
+// full-runway steps in a row unless a fresh reading of the deeper depth says it loses (a reading older than k_stale
+// steps is probed again). A change waits k_cool steps. Off: depth() is the fixed depth, observe() does nothing.
+// Measured on the box it runs on (no per-GPU price tables), so it needs no retuning for RDNA2 vs Volta.
+struct depth_policy {
+    static constexpr double  k_w         = 0.125; // EMA weight: a ~8-step memory
+    static constexpr double  k_margin    = 0.03;  // the throughput hysteresis band
+    static constexpr double  k_row_guess = 0.08;  // a draft row's wall share before two depths are measured
+    static constexpr int32_t k_cool      = 3;     // decided steps between changes
+    static constexpr int32_t k_stale     = 64;    // steps after which a depth's reading is re-probed
+    static constexpr int32_t k_n         = max_draft_out; // depths 1 .. k_n - 1
+
+    bool    on = false;
+    int32_t lo = 1, hi = 1, start = 1, d = 1;
+    int32_t full_run = 0, zero_run = 0, cool = 0;
+    int64_t obs           = 0;
+    double  reach[k_n]    = {};
+    double  wall[k_n]     = {};
+    int64_t wall_obs[k_n] = {};
+    // statistics (kept across resets)
+    int64_t hist[k_n] = {};
+    int64_t ups = 0, downs = 0;
+
+    void arm(int32_t lo_, int32_t hi_, int32_t start_) {
+        on    = true;
+        lo    = std::max(1, lo_);
+        hi    = std::max(lo, std::min(k_n - 1, hi_));
+        start = std::max(lo, std::min(hi, start_));
+        reset();
+    }
+
+    // a new conversation: the start depth, no readings
+    void reset() {
+        d        = start;
+        full_run = 0;
+        zero_run = 0;
+        cool     = 0;
+        obs      = 0;
+        for (int32_t j = 0; j < k_n; ++j) {
+            reach[j]    = -1.0;
+            wall[j]     = -1.0;
+            wall_obs[j] = 0;
+        }
+    }
+
+    int32_t depth(int32_t fixed) const { return on ? d : fixed; }
+
+    double tokens(int32_t n) const {
+        double t = 1.0, r1 = 1.0, r2 = 1.0; // r1: reach[j - 1], r2: reach[j - 2] (reach[0] = 1)
+        for (int32_t j = 1; j <= n; ++j) {
+            const double r = reach[j] >= 0.0 ? reach[j] : (r2 > 1e-9 ? std::min(1.0, r1 * r1 / r2) : 0.0);
+            t += r;
+            r2 = r1;
+            r1 = r;
+        }
+        return t;
+    }
+
+    // the wall of one more draft row: the slope between the measured depths furthest apart
+    double row_ms() const {
+        int32_t a = -1, b = -1;
+        for (int32_t n = 1; n < k_n; ++n) {
+            if (wall[n] >= 0.0) {
+                a = a < 0 ? n : a;
+                b = n;
+            }
+        }
+        if (a >= 0 && b > a) {
+            return std::max(0.0, (wall[b] - wall[a]) / static_cast<double>(b - a));
+        }
+        return a >= 0 ? k_row_guess * wall[a] : 0.0;
+    }
+
+    double tput(int32_t n) const {
+        const double w = wall[n] >= 0.0 ? wall[n] : wall[d] + static_cast<double>(n - d) * row_ms();
+        return w > 1e-6 ? tokens(n) / w : 0.0;
+    }
+
+    // one closed speculative step of this drafter: n rows drafted (the depth asked, fewer near the context or budget
+    // end, at an EOG or a tau cut), acc accepted by the verify, the step's wall ms
+    void observe(int32_t n, int32_t acc, double ms) {
+        if (!on || n <= 0 || n >= k_n) {
+            return;
+        }
+        ++obs;
+        ++hist[n];
+        for (int32_t j = 1; j <= n; ++j) {
+            const double r = acc >= j ? 1.0 : 0.0;
+            reach[j]       = reach[j] < 0.0 ? r : reach[j] + k_w * (r - reach[j]);
+        }
+        wall[n]     = wall[n] < 0.0 ? ms : wall[n] + k_w * (ms - wall[n]);
+        wall_obs[n] = obs;
+        if (n != d) {
+            return; // a capped step: sampled, no decision
+        }
+        full_run = acc >= n ? full_run + 1 : 0;
+        zero_run = acc <= 0 ? zero_run + 1 : 0;
+        if (cool > 0) {
+            --cool;
+            return;
+        }
+        const double t_cur = tput(d);
+        int32_t      nd    = d;
+        if (d > lo && (zero_run >= 2 || tput(d - 1) > t_cur * (1.0 + k_margin))) {
+            nd = d - 1;
+        } else if (d < hi && full_run >= 2) {
+            const bool fresh = wall[d + 1] >= 0.0 && obs - wall_obs[d + 1] <= k_stale;
+            if (!fresh || tput(d + 1) >= t_cur * (1.0 - k_margin)) {
+                nd = d + 1;
+            }
+        }
+        if (nd == d) {
+            return;
+        }
+        (nd > d ? ups : downs) += 1;
+        d        = nd;
+        cool     = k_cool;
+        full_run = 0;
+        zero_run = 0;
+    }
+};
+
+// Hybrid MTP + DFlash2 routing (--fnfl-hybrid): an online per-conversation throughput bandit (the same schedule as
+// fn/runtime's hybrid_pick). Warm-up: kWarm steps on the arm that usually wins at this context length (DFlash2 from
+// 4096 tokens on), kWarm on the other; then the faster EMA tok/s arm (DFlash2 needs a 2% edge), with kProbe steps of
+// the other arm every kEvery steps so a drift in either rate is noticed. reset() on a fresh conversation.
+struct hybrid_pick {
+    static constexpr int32_t k_mtp = 0, k_df2 = 1;
+    double  rate[2] = {0.0, 0.0}; // EMA tokens/ms: 0 = MTP, 1 = DFlash2
+    int32_t seen[2] = {0, 0};
+    int32_t steps   = 0;
+    int64_t used[2] = {0, 0};     // statistics (kept across resets)
+
+    void reset() {
+        rate[0] = rate[1] = 0.0;
+        seen[0] = seen[1] = 0;
+        steps   = 0;
+    }
+
+    int32_t choose(int64_t ctx_n) const {
+        constexpr int32_t kWarm = 3, kEvery = 96, kProbe = 2;
+        const int32_t first = (ctx_n >= 4096) ? k_df2 : k_mtp;
+        if (steps < kWarm) return first;
+        if (steps < 2 * kWarm) return 1 - first;
+        const int32_t best = (rate[k_df2] > rate[k_mtp] * 1.02) ? k_df2 : k_mtp;
+        return ((steps - 2 * kWarm) % kEvery >= kEvery - kProbe) ? (1 - best) : best;
+    }
+
+    // one closed speculative step drafted by `arm`: tokens emitted over wall ms
+    void observe(int32_t arm, int32_t tokens, double wall_ms) {
+        if (arm < 0 || arm > 1 || wall_ms <= 1e-3) return;
+        const double r = static_cast<double>(tokens) / wall_ms;
+        rate[arm] = (seen[arm] == 0) ? r : (0.75 * rate[arm] + 0.25 * r);
+        ++seen[arm];
+        ++used[arm];
+        ++steps;
+    }
 };
 
 } // namespace fn::dflash2

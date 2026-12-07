@@ -573,12 +573,23 @@ __device__ __forceinline__ void iq_quarter(const uint8_t * __restrict__ bp, int3
 // registers; MoE: the tile's gathered token rows). x-rows nb_valid.. are skipped (block-uniform; the
 // dense kernels pass B): no loads, no FMAs for the empty slots of a MoE tile, and the real rows' sums do not depend
 // on nb_valid or B (batch-invariant).
-template <qfmt F, int B, int R, class XR>
+// XB (a divisor of B, default B): the K-quant / 4-bit layouts stage the x-rows in groups of XB a superblock step (the
+// weights are decoded once a group, L1 hits after the first), so an 8-token MoE prefill tile holds 4 x-rows in
+// registers instead of 8 (see moe_q_xb for the gfx1030 VGPR counts). Every acc[r][b] sees the same FMAs in the
+// same order for any XB, so the sums are bitwise identical to XB == B (and to the 1..4-token tiles). HIP: a scheduling
+// fence between the groups keeps the scheduler from overlapping them (which would bring the 8-row live range back).
+#ifdef FNFL_HIP
+#define FNFL_Q35_XB_FENCE() __builtin_amdgcn_sched_barrier(0)
+#else
+#define FNFL_Q35_XB_FENCE() ((void) 0)
+#endif
+template <qfmt F, int B, int R, int XB = B, class XR>
 __device__ __forceinline__ void multi_row_dot_t(const uint8_t * const (&rows)[R], int32_t n_valid,
                                                 int32_t K, const float * __restrict__ x_f32,
                                                 XR && xr, int32_t nb_valid,
                                                 const uint8_t * __restrict__ grid, int32_t lane,
                                                 float (&acc)[R][B]) {
+    static_assert(XB >= 1 && XB <= B && B % XB == 0, "multi_row_dot_t: XB divides B");
     const int32_t nblk = K >> 5;
 
     if constexpr (F == qfmt::q5_k) {
@@ -592,49 +603,55 @@ __device__ __forceinline__ void multi_row_dot_t(const uint8_t * const (&rows)[R]
         const int32_t sh1     = 2 * chunk + 1;
         for (int32_t sb = sb_lane; sb < nsb; sb += 2) {
             const int32_t blk0 = sb * 8 + sh0;
-            int32_t xv0a[B], xv0b[B], xv1a[B], xv1b[B];
-            float xd0[B], xd1[B], xs0[B], xs1[B];
 #pragma unroll
-            for (int b = 0; b < B; ++b) {
-                if (b >= nb_valid) break;
-                const q8_1_blk & x0 = xr(b, blk0);
-                const q8_1_blk & x1 = xr(b, blk0 + 1);
-                const uint32_t * w0 = reinterpret_cast<const uint32_t *>(x0.qs);
-                const uint32_t * w1 = reinterpret_cast<const uint32_t *>(x1.qs);
-                xv0a[b] = static_cast<int32_t>(w0[2 * i2]);     xv0b[b] = static_cast<int32_t>(w0[2 * i2 + 1]);
-                xv1a[b] = static_cast<int32_t>(w1[2 * i2]);     xv1b[b] = static_cast<int32_t>(w1[2 * i2 + 1]);
-                xd0[b]  = half_to_f32(x0.d);                    xd1[b]  = half_to_f32(x1.d);
-                if (i2 == 0) { xs0[b] = half_to_f32(x0.s); xs1[b] = half_to_f32(x1.s); }
-            }
+            for (int g = 0; g < B; g += XB) {
+                if (XB < B && g >= nb_valid) break;
+                int32_t xv0a[XB], xv0b[XB], xv1a[XB], xv1b[XB];
+                float xd0[XB], xd1[XB], xs0[XB], xs1[XB];
 #pragma unroll
-            for (int rr = 0; rr < R; ++rr) {
-                if (rr >= n_valid) break;
-                const uint8_t * bp = rows[rr] + sb * 176;
-                const uint4 hdr = *reinterpret_cast<const uint4 *>(bp);
-                const float d    = half_to_f32(hdr.x & 0xFFFFu);
-                const float dmin = half_to_f32(hdr.x >> 16);
-                uint32_t s0, m0, s1, m1;
-                decode_k4_scales_pair(hdr.y, hdr.z, hdr.w, chunk, sh0, sh1, s0, m0, s1, m1);
-                const float ds0 = d * static_cast<float>(s0), dm0 = dmin * static_cast<float>(m0);
-                const float ds1 = d * static_cast<float>(s1), dm1 = dmin * static_cast<float>(m1);
-                const uint2 h = *reinterpret_cast<const uint2 *>(bp + 16 + 8 * i2);
-                const uint2 u = *reinterpret_cast<const uint2 *>(bp + 48 + 8 * sub);
-                const int32_t w0a = static_cast<int32_t>((u.x & 0x0f0f0f0fu) | (((h.x >> sh0) & 0x01010101u) << 4));
-                const int32_t w0b = static_cast<int32_t>((u.y & 0x0f0f0f0fu) | (((h.y >> sh0) & 0x01010101u) << 4));
-                const int32_t w1a = static_cast<int32_t>(((u.x >> 4) & 0x0f0f0f0fu) | (((h.x >> sh1) & 0x01010101u) << 4));
-                const int32_t w1b = static_cast<int32_t>(((u.y >> 4) & 0x0f0f0f0fu) | (((h.y >> sh1) & 0x01010101u) << 4));
+                for (int b = 0; b < XB; ++b) {
+                    if (g + b >= nb_valid) break;
+                    const q8_1_blk & x0 = xr(g + b, blk0);
+                    const q8_1_blk & x1 = xr(g + b, blk0 + 1);
+                    const uint32_t * w0 = reinterpret_cast<const uint32_t *>(x0.qs);
+                    const uint32_t * w1 = reinterpret_cast<const uint32_t *>(x1.qs);
+                    xv0a[b] = static_cast<int32_t>(w0[2 * i2]);     xv0b[b] = static_cast<int32_t>(w0[2 * i2 + 1]);
+                    xv1a[b] = static_cast<int32_t>(w1[2 * i2]);     xv1b[b] = static_cast<int32_t>(w1[2 * i2 + 1]);
+                    xd0[b]  = half_to_f32(x0.d);                    xd1[b]  = half_to_f32(x1.d);
+                    if (i2 == 0) { xs0[b] = half_to_f32(x0.s); xs1[b] = half_to_f32(x1.s); }
+                }
 #pragma unroll
-                for (int b = 0; b < B; ++b) {
-                    if (b >= nb_valid) break;
-                    const int32_t dp0 = __dp4a(w0a, xv0a[b], __dp4a(w0b, xv0b[b], 0));
-                    const int32_t dp1 = __dp4a(w1a, xv1a[b], __dp4a(w1b, xv1b[b], 0));
-                    acc[rr][b] = fmaf(ds0 * xd0[b], static_cast<float>(dp0), acc[rr][b]);
-                    acc[rr][b] = fmaf(ds1 * xd1[b], static_cast<float>(dp1), acc[rr][b]);
-                    if (i2 == 0) {
-                        acc[rr][b] = fmaf(-dm0, xs0[b], acc[rr][b]);
-                        acc[rr][b] = fmaf(-dm1, xs1[b], acc[rr][b]);
+                for (int rr = 0; rr < R; ++rr) {
+                    if (rr >= n_valid) break;
+                    const uint8_t * bp = rows[rr] + sb * 176;
+                    const uint4 hdr = *reinterpret_cast<const uint4 *>(bp);
+                    const float d    = half_to_f32(hdr.x & 0xFFFFu);
+                    const float dmin = half_to_f32(hdr.x >> 16);
+                    uint32_t s0, m0, s1, m1;
+                    decode_k4_scales_pair(hdr.y, hdr.z, hdr.w, chunk, sh0, sh1, s0, m0, s1, m1);
+                    const float ds0 = d * static_cast<float>(s0), dm0 = dmin * static_cast<float>(m0);
+                    const float ds1 = d * static_cast<float>(s1), dm1 = dmin * static_cast<float>(m1);
+                    const uint2 h = *reinterpret_cast<const uint2 *>(bp + 16 + 8 * i2);
+                    const uint2 u = *reinterpret_cast<const uint2 *>(bp + 48 + 8 * sub);
+                    const int32_t w0a = static_cast<int32_t>((u.x & 0x0f0f0f0fu) | (((h.x >> sh0) & 0x01010101u) << 4));
+                    const int32_t w0b = static_cast<int32_t>((u.y & 0x0f0f0f0fu) | (((h.y >> sh0) & 0x01010101u) << 4));
+                    const int32_t w1a = static_cast<int32_t>(((u.x >> 4) & 0x0f0f0f0fu) | (((h.x >> sh1) & 0x01010101u) << 4));
+                    const int32_t w1b = static_cast<int32_t>(((u.y >> 4) & 0x0f0f0f0fu) | (((h.y >> sh1) & 0x01010101u) << 4));
+#pragma unroll
+                    for (int b = 0; b < XB; ++b) {
+                        if (g + b >= nb_valid) break;
+                        float & a = acc[rr][g + b];
+                        const int32_t dp0 = __dp4a(w0a, xv0a[b], __dp4a(w0b, xv0b[b], 0));
+                        const int32_t dp1 = __dp4a(w1a, xv1a[b], __dp4a(w1b, xv1b[b], 0));
+                        a = fmaf(ds0 * xd0[b], static_cast<float>(dp0), a);
+                        a = fmaf(ds1 * xd1[b], static_cast<float>(dp1), a);
+                        if (i2 == 0) {
+                            a = fmaf(-dm0, xs0[b], a);
+                            a = fmaf(-dm1, xs1[b], a);
+                        }
                     }
                 }
+                if constexpr (XB < B) FNFL_Q35_XB_FENCE();
             }
         }
     } else if constexpr (F == qfmt::q4_k) {
@@ -647,48 +664,54 @@ __device__ __forceinline__ void multi_row_dot_t(const uint8_t * const (&rows)[R]
         const int32_t sh1     = 2 * chunk + 1;
         for (int32_t sb = sb_lane; sb < nsb; sb += 2) {
             const int32_t blk0 = sb * 8 + sh0;
-            int32_t xv0a[B], xv0b[B], xv1a[B], xv1b[B];
-            float xd0[B], xd1[B], xs0[B], xs1[B];
 #pragma unroll
-            for (int b = 0; b < B; ++b) {
-                if (b >= nb_valid) break;
-                const q8_1_blk & x0 = xr(b, blk0);
-                const q8_1_blk & x1 = xr(b, blk0 + 1);
-                const uint32_t * w0 = reinterpret_cast<const uint32_t *>(x0.qs);
-                const uint32_t * w1 = reinterpret_cast<const uint32_t *>(x1.qs);
-                xv0a[b] = static_cast<int32_t>(w0[2 * i2]);     xv0b[b] = static_cast<int32_t>(w0[2 * i2 + 1]);
-                xv1a[b] = static_cast<int32_t>(w1[2 * i2]);     xv1b[b] = static_cast<int32_t>(w1[2 * i2 + 1]);
-                xd0[b]  = half_to_f32(x0.d);                    xd1[b]  = half_to_f32(x1.d);
-                if (i2 == 0) { xs0[b] = half_to_f32(x0.s); xs1[b] = half_to_f32(x1.s); }
-            }
+            for (int g = 0; g < B; g += XB) {
+                if (XB < B && g >= nb_valid) break;
+                int32_t xv0a[XB], xv0b[XB], xv1a[XB], xv1b[XB];
+                float xd0[XB], xd1[XB], xs0[XB], xs1[XB];
 #pragma unroll
-            for (int rr = 0; rr < R; ++rr) {
-                if (rr >= n_valid) break;
-                const uint8_t * bp = rows[rr] + sb * 144;
-                const uint4 hdr = *reinterpret_cast<const uint4 *>(bp);
-                const float d    = half_to_f32(hdr.x & 0xFFFFu);
-                const float dmin = half_to_f32(hdr.x >> 16);
-                uint32_t s0, m0, s1, m1;
-                decode_k4_scales_pair(hdr.y, hdr.z, hdr.w, chunk, sh0, sh1, s0, m0, s1, m1);
-                const float ds0 = d * static_cast<float>(s0), dm0 = dmin * static_cast<float>(m0);
-                const float ds1 = d * static_cast<float>(s1), dm1 = dmin * static_cast<float>(m1);
-                const uint2 u = *reinterpret_cast<const uint2 *>(bp + 16 + 8 * sub);
-                const int32_t w0a = static_cast<int32_t>(u.x & 0x0f0f0f0fu);
-                const int32_t w0b = static_cast<int32_t>(u.y & 0x0f0f0f0fu);
-                const int32_t w1a = static_cast<int32_t>((u.x >> 4) & 0x0f0f0f0fu);
-                const int32_t w1b = static_cast<int32_t>((u.y >> 4) & 0x0f0f0f0fu);
+                for (int b = 0; b < XB; ++b) {
+                    if (g + b >= nb_valid) break;
+                    const q8_1_blk & x0 = xr(g + b, blk0);
+                    const q8_1_blk & x1 = xr(g + b, blk0 + 1);
+                    const uint32_t * w0 = reinterpret_cast<const uint32_t *>(x0.qs);
+                    const uint32_t * w1 = reinterpret_cast<const uint32_t *>(x1.qs);
+                    xv0a[b] = static_cast<int32_t>(w0[2 * i2]);     xv0b[b] = static_cast<int32_t>(w0[2 * i2 + 1]);
+                    xv1a[b] = static_cast<int32_t>(w1[2 * i2]);     xv1b[b] = static_cast<int32_t>(w1[2 * i2 + 1]);
+                    xd0[b]  = half_to_f32(x0.d);                    xd1[b]  = half_to_f32(x1.d);
+                    if (i2 == 0) { xs0[b] = half_to_f32(x0.s); xs1[b] = half_to_f32(x1.s); }
+                }
 #pragma unroll
-                for (int b = 0; b < B; ++b) {
-                    if (b >= nb_valid) break;
-                    const int32_t dp0 = __dp4a(w0a, xv0a[b], __dp4a(w0b, xv0b[b], 0));
-                    const int32_t dp1 = __dp4a(w1a, xv1a[b], __dp4a(w1b, xv1b[b], 0));
-                    acc[rr][b] = fmaf(ds0 * xd0[b], static_cast<float>(dp0), acc[rr][b]);
-                    acc[rr][b] = fmaf(ds1 * xd1[b], static_cast<float>(dp1), acc[rr][b]);
-                    if (i2 == 0) {
-                        acc[rr][b] = fmaf(-dm0, xs0[b], acc[rr][b]);
-                        acc[rr][b] = fmaf(-dm1, xs1[b], acc[rr][b]);
+                for (int rr = 0; rr < R; ++rr) {
+                    if (rr >= n_valid) break;
+                    const uint8_t * bp = rows[rr] + sb * 144;
+                    const uint4 hdr = *reinterpret_cast<const uint4 *>(bp);
+                    const float d    = half_to_f32(hdr.x & 0xFFFFu);
+                    const float dmin = half_to_f32(hdr.x >> 16);
+                    uint32_t s0, m0, s1, m1;
+                    decode_k4_scales_pair(hdr.y, hdr.z, hdr.w, chunk, sh0, sh1, s0, m0, s1, m1);
+                    const float ds0 = d * static_cast<float>(s0), dm0 = dmin * static_cast<float>(m0);
+                    const float ds1 = d * static_cast<float>(s1), dm1 = dmin * static_cast<float>(m1);
+                    const uint2 u = *reinterpret_cast<const uint2 *>(bp + 16 + 8 * sub);
+                    const int32_t w0a = static_cast<int32_t>(u.x & 0x0f0f0f0fu);
+                    const int32_t w0b = static_cast<int32_t>(u.y & 0x0f0f0f0fu);
+                    const int32_t w1a = static_cast<int32_t>((u.x >> 4) & 0x0f0f0f0fu);
+                    const int32_t w1b = static_cast<int32_t>((u.y >> 4) & 0x0f0f0f0fu);
+#pragma unroll
+                    for (int b = 0; b < XB; ++b) {
+                        if (g + b >= nb_valid) break;
+                        float & a = acc[rr][g + b];
+                        const int32_t dp0 = __dp4a(w0a, xv0a[b], __dp4a(w0b, xv0b[b], 0));
+                        const int32_t dp1 = __dp4a(w1a, xv1a[b], __dp4a(w1b, xv1b[b], 0));
+                        a = fmaf(ds0 * xd0[b], static_cast<float>(dp0), a);
+                        a = fmaf(ds1 * xd1[b], static_cast<float>(dp1), a);
+                        if (i2 == 0) {
+                            a = fmaf(-dm0, xs0[b], a);
+                            a = fmaf(-dm1, xs1[b], a);
+                        }
                     }
                 }
+                if constexpr (XB < B) FNFL_Q35_XB_FENCE();
             }
         }
     } else if constexpr (F == qfmt::q6_k) {
@@ -704,41 +727,47 @@ __device__ __forceinline__ void multi_row_dot_t(const uint8_t * const (&rows)[R]
         for (int32_t sb = sb_lane; sb < nsb; sb += 2) {
             const int32_t blkA = sb * 8 + 4 * n + p;
             const int32_t blkB = sb * 8 + 4 * n + p + 2;
-            int32_t xvAa[B], xvAb[B], xvBa[B], xvBb[B];
-            float xdA[B], xdB[B];
 #pragma unroll
-            for (int b = 0; b < B; ++b) {
-                if (b >= nb_valid) break;
-                const q8_1_blk & xA = xr(b, blkA);
-                const q8_1_blk & xB = xr(b, blkB);
-                const uint32_t * wA = reinterpret_cast<const uint32_t *>(xA.qs);
-                const uint32_t * wB = reinterpret_cast<const uint32_t *>(xB.qs);
-                xvAa[b] = static_cast<int32_t>(wA[2 * i2]);     xvAb[b] = static_cast<int32_t>(wA[2 * i2 + 1]);
-                xvBa[b] = static_cast<int32_t>(wB[2 * i2]);     xvBb[b] = static_cast<int32_t>(wB[2 * i2 + 1]);
-                xdA[b]  = half_to_f32(xA.d);                    xdB[b]  = half_to_f32(xB.d);
-            }
+            for (int g = 0; g < B; g += XB) {
+                if (XB < B && g >= nb_valid) break;
+                int32_t xvAa[XB], xvAb[XB], xvBa[XB], xvBb[XB];
+                float xdA[XB], xdB[XB];
 #pragma unroll
-            for (int rr = 0; rr < R; ++rr) {
-                if (rr >= n_valid) break;
-                const uint8_t * bp = rows[rr] + sb * 210;
-                const uint2 u = ld_u64_2aligned(bp + 8 * sub);
-                const uint2 h = ld_u64_2aligned(bp + 128 + 32 * n + 8 * i2);
-                const int8_t * sc = reinterpret_cast<const int8_t *>(bp + 192 + 8 * n);
-                const float d   = half_to_f32(ld_u16(bp + 208));
-                const float scA = d * static_cast<float>(sc[2 * p + is_half]);
-                const float scB = d * static_cast<float>(sc[2 * (p + 2) + is_half]);
-                const int32_t wAa = q6_signed4((u.x & 0x0f0f0f0fu) | (((h.x >> shA) & 0x03030303u) << 4));
-                const int32_t wAb = q6_signed4((u.y & 0x0f0f0f0fu) | (((h.y >> shA) & 0x03030303u) << 4));
-                const int32_t wBa = q6_signed4(((u.x >> 4) & 0x0f0f0f0fu) | (((h.x >> shB) & 0x03030303u) << 4));
-                const int32_t wBb = q6_signed4(((u.y >> 4) & 0x0f0f0f0fu) | (((h.y >> shB) & 0x03030303u) << 4));
-#pragma unroll
-                for (int b = 0; b < B; ++b) {
-                    if (b >= nb_valid) break;
-                    const int32_t dpA = __dp4a(wAa, xvAa[b], __dp4a(wAb, xvAb[b], 0));
-                    const int32_t dpB = __dp4a(wBa, xvBa[b], __dp4a(wBb, xvBb[b], 0));
-                    acc[rr][b] = fmaf(scA * xdA[b], static_cast<float>(dpA), acc[rr][b]);
-                    acc[rr][b] = fmaf(scB * xdB[b], static_cast<float>(dpB), acc[rr][b]);
+                for (int b = 0; b < XB; ++b) {
+                    if (g + b >= nb_valid) break;
+                    const q8_1_blk & xA = xr(g + b, blkA);
+                    const q8_1_blk & xB = xr(g + b, blkB);
+                    const uint32_t * wA = reinterpret_cast<const uint32_t *>(xA.qs);
+                    const uint32_t * wB = reinterpret_cast<const uint32_t *>(xB.qs);
+                    xvAa[b] = static_cast<int32_t>(wA[2 * i2]);     xvAb[b] = static_cast<int32_t>(wA[2 * i2 + 1]);
+                    xvBa[b] = static_cast<int32_t>(wB[2 * i2]);     xvBb[b] = static_cast<int32_t>(wB[2 * i2 + 1]);
+                    xdA[b]  = half_to_f32(xA.d);                    xdB[b]  = half_to_f32(xB.d);
                 }
+#pragma unroll
+                for (int rr = 0; rr < R; ++rr) {
+                    if (rr >= n_valid) break;
+                    const uint8_t * bp = rows[rr] + sb * 210;
+                    const uint2 u = ld_u64_2aligned(bp + 8 * sub);
+                    const uint2 h = ld_u64_2aligned(bp + 128 + 32 * n + 8 * i2);
+                    const int8_t * sc = reinterpret_cast<const int8_t *>(bp + 192 + 8 * n);
+                    const float d   = half_to_f32(ld_u16(bp + 208));
+                    const float scA = d * static_cast<float>(sc[2 * p + is_half]);
+                    const float scB = d * static_cast<float>(sc[2 * (p + 2) + is_half]);
+                    const int32_t wAa = q6_signed4((u.x & 0x0f0f0f0fu) | (((h.x >> shA) & 0x03030303u) << 4));
+                    const int32_t wAb = q6_signed4((u.y & 0x0f0f0f0fu) | (((h.y >> shA) & 0x03030303u) << 4));
+                    const int32_t wBa = q6_signed4(((u.x >> 4) & 0x0f0f0f0fu) | (((h.x >> shB) & 0x03030303u) << 4));
+                    const int32_t wBb = q6_signed4(((u.y >> 4) & 0x0f0f0f0fu) | (((h.y >> shB) & 0x03030303u) << 4));
+#pragma unroll
+                    for (int b = 0; b < XB; ++b) {
+                        if (g + b >= nb_valid) break;
+                        float & a = acc[rr][g + b];
+                        const int32_t dpA = __dp4a(wAa, xvAa[b], __dp4a(wAb, xvAb[b], 0));
+                        const int32_t dpB = __dp4a(wBa, xvBa[b], __dp4a(wBb, xvBb[b], 0));
+                        a = fmaf(scA * xdA[b], static_cast<float>(dpA), a);
+                        a = fmaf(scB * xdB[b], static_cast<float>(dpB), a);
+                    }
+                }
+                if constexpr (XB < B) FNFL_Q35_XB_FENCE();
             }
         }
     } else if constexpr (F == qfmt::iq4_xs) {
@@ -749,39 +778,44 @@ __device__ __forceinline__ void multi_row_dot_t(const uint8_t * const (&rows)[R]
         const int32_t i2      = sub & 1;  // 0..1 (8 bytes = 2 dwords)
         for (int32_t sb = sb_lane; sb < nsb; sb += 2) {
             const int32_t blk = sb * 8 + ib;
-            int32_t x0a[B], x0b[B], x1a[B], x1b[B];
-            float xd[B];
 #pragma unroll
-            for (int b = 0; b < B; ++b) {
-                if (b >= nb_valid) break;
-                const q8_1_blk & xb = xr(b, blk);
-                const uint32_t * xw = reinterpret_cast<const uint32_t *>(xb.qs);
-                x0a[b] = static_cast<int32_t>(xw[2 * i2]);     x0b[b] = static_cast<int32_t>(xw[2 * i2 + 1]);
-                x1a[b] = static_cast<int32_t>(xw[2 * i2 + 4]); x1b[b] = static_cast<int32_t>(xw[2 * i2 + 5]);
-                xd[b]  = half_to_f32(xb.d);
-            }
+            for (int g = 0; g < B; g += XB) {
+                if (XB < B && g >= nb_valid) break;
+                int32_t x0a[XB], x0b[XB], x1a[XB], x1b[XB];
+                float xd[XB];
 #pragma unroll
-            for (int rr = 0; rr < R; ++rr) {
-                if (rr >= n_valid) break;
-                const uint8_t * bp = rows[rr] + sb * 136;
-                const uint2 hdr = *reinterpret_cast<const uint2 *>(bp);
-                const float    d  = half_to_f32(hdr.x & 0xFFFFu);
-                const uint32_t sh = hdr.x >> 16;
-                const uint32_t sl = (hdr.y >> (4 * ib)) & 0xFu;
-                const int32_t  ls = static_cast<int32_t>(sl | (((sh >> (2 * ib)) & 3u) << 4));
-                const float    dl = d * static_cast<float>(ls - 32);
-                const uint2 u = *reinterpret_cast<const uint2 *>(bp + 8 + 8 * sub);
-                const int32_t w0a = static_cast<int32_t>(iq4_nibbles_lo(u.x));
-                const int32_t w0b = static_cast<int32_t>(iq4_nibbles_lo(u.y));
-                const int32_t w1a = static_cast<int32_t>(iq4_nibbles_hi(u.x));
-                const int32_t w1b = static_cast<int32_t>(iq4_nibbles_hi(u.y));
-#pragma unroll
-                for (int b = 0; b < B; ++b) {
-                    if (b >= nb_valid) break;
-                    int32_t dp = __dp4a(w0a, x0a[b], __dp4a(w0b, x0b[b], 0));
-                    dp         = __dp4a(w1a, x1a[b], __dp4a(w1b, x1b[b], dp));
-                    acc[rr][b] = fmaf(dl * xd[b], static_cast<float>(dp), acc[rr][b]);
+                for (int b = 0; b < XB; ++b) {
+                    if (g + b >= nb_valid) break;
+                    const q8_1_blk & xb = xr(g + b, blk);
+                    const uint32_t * xw = reinterpret_cast<const uint32_t *>(xb.qs);
+                    x0a[b] = static_cast<int32_t>(xw[2 * i2]);     x0b[b] = static_cast<int32_t>(xw[2 * i2 + 1]);
+                    x1a[b] = static_cast<int32_t>(xw[2 * i2 + 4]); x1b[b] = static_cast<int32_t>(xw[2 * i2 + 5]);
+                    xd[b]  = half_to_f32(xb.d);
                 }
+#pragma unroll
+                for (int rr = 0; rr < R; ++rr) {
+                    if (rr >= n_valid) break;
+                    const uint8_t * bp = rows[rr] + sb * 136;
+                    const uint2 hdr = *reinterpret_cast<const uint2 *>(bp);
+                    const float    d  = half_to_f32(hdr.x & 0xFFFFu);
+                    const uint32_t sh = hdr.x >> 16;
+                    const uint32_t sl = (hdr.y >> (4 * ib)) & 0xFu;
+                    const int32_t  ls = static_cast<int32_t>(sl | (((sh >> (2 * ib)) & 3u) << 4));
+                    const float    dl = d * static_cast<float>(ls - 32);
+                    const uint2 u = *reinterpret_cast<const uint2 *>(bp + 8 + 8 * sub);
+                    const int32_t w0a = static_cast<int32_t>(iq4_nibbles_lo(u.x));
+                    const int32_t w0b = static_cast<int32_t>(iq4_nibbles_lo(u.y));
+                    const int32_t w1a = static_cast<int32_t>(iq4_nibbles_hi(u.x));
+                    const int32_t w1b = static_cast<int32_t>(iq4_nibbles_hi(u.y));
+#pragma unroll
+                    for (int b = 0; b < XB; ++b) {
+                        if (g + b >= nb_valid) break;
+                        int32_t dp = __dp4a(w0a, x0a[b], __dp4a(w0b, x0b[b], 0));
+                        dp         = __dp4a(w1a, x1a[b], __dp4a(w1b, x1b[b], dp));
+                        acc[rr][g + b] = fmaf(dl * xd[b], static_cast<float>(dp), acc[rr][g + b]);
+                    }
+                }
+                if constexpr (XB < B) FNFL_Q35_XB_FENCE();
             }
         }
     } else if constexpr (F == qfmt::q8_0) {
@@ -820,70 +854,81 @@ __device__ __forceinline__ void multi_row_dot_t(const uint8_t * const (&rows)[R]
         const int32_t blk0 = lane >> 1; // 0..15
         const int32_t i2   = lane & 1;  // 0..1
         for (int32_t blk = blk0; blk < nblk; blk += 16) {
-            int32_t x0a[B], x0b[B], x1a[B], x1b[B];
-            float xd[B], xs[B];
 #pragma unroll
-            for (int b = 0; b < B; ++b) {
-                if (b >= nb_valid) break;
-                const q8_1_blk & xb = xr(b, blk);
-                const uint32_t * xw = reinterpret_cast<const uint32_t *>(xb.qs);
-                x0a[b] = static_cast<int32_t>(xw[2 * i2]);     x0b[b] = static_cast<int32_t>(xw[2 * i2 + 1]);
-                x1a[b] = static_cast<int32_t>(xw[2 * i2 + 4]); x1b[b] = static_cast<int32_t>(xw[2 * i2 + 5]);
-                xd[b]  = half_to_f32(xb.d);
-                if (i2 == 0) xs[b] = 8.0f * half_to_f32(xb.s);
-            }
+            for (int g = 0; g < B; g += XB) {
+                if (XB < B && g >= nb_valid) break;
+                int32_t x0a[XB], x0b[XB], x1a[XB], x1b[XB];
+                float xd[XB], xs[XB];
 #pragma unroll
-            for (int rr = 0; rr < R; ++rr) {
-                if (rr >= n_valid) break;
-                const uint8_t * bp = rows[rr] + blk * 18;
-                const float dw = half_to_f32(ld_u16(bp));
-                const uint2 u  = ld_u64_2aligned(bp + 2 + 8 * i2);
-                const int32_t w0a = static_cast<int32_t>(u.x & 0x0f0f0f0fu);
-                const int32_t w0b = static_cast<int32_t>(u.y & 0x0f0f0f0fu);
-                const int32_t w1a = static_cast<int32_t>((u.x >> 4) & 0x0f0f0f0fu);
-                const int32_t w1b = static_cast<int32_t>((u.y >> 4) & 0x0f0f0f0fu);
-#pragma unroll
-                for (int b = 0; b < B; ++b) {
-                    if (b >= nb_valid) break;
-                    int32_t dp = __dp4a(w0a, x0a[b], __dp4a(w0b, x0b[b], 0));
-                    dp         = __dp4a(w1a, x1a[b], __dp4a(w1b, x1b[b], dp));
-                    acc[rr][b] = fmaf(dw * xd[b], static_cast<float>(dp), acc[rr][b]);
-                    if (i2 == 0) acc[rr][b] = fmaf(-dw, xs[b], acc[rr][b]);
+                for (int b = 0; b < XB; ++b) {
+                    if (g + b >= nb_valid) break;
+                    const q8_1_blk & xb = xr(g + b, blk);
+                    const uint32_t * xw = reinterpret_cast<const uint32_t *>(xb.qs);
+                    x0a[b] = static_cast<int32_t>(xw[2 * i2]);     x0b[b] = static_cast<int32_t>(xw[2 * i2 + 1]);
+                    x1a[b] = static_cast<int32_t>(xw[2 * i2 + 4]); x1b[b] = static_cast<int32_t>(xw[2 * i2 + 5]);
+                    xd[b]  = half_to_f32(xb.d);
+                    if (i2 == 0) xs[b] = 8.0f * half_to_f32(xb.s);
                 }
+#pragma unroll
+                for (int rr = 0; rr < R; ++rr) {
+                    if (rr >= n_valid) break;
+                    const uint8_t * bp = rows[rr] + blk * 18;
+                    const float dw = half_to_f32(ld_u16(bp));
+                    const uint2 u  = ld_u64_2aligned(bp + 2 + 8 * i2);
+                    const int32_t w0a = static_cast<int32_t>(u.x & 0x0f0f0f0fu);
+                    const int32_t w0b = static_cast<int32_t>(u.y & 0x0f0f0f0fu);
+                    const int32_t w1a = static_cast<int32_t>((u.x >> 4) & 0x0f0f0f0fu);
+                    const int32_t w1b = static_cast<int32_t>((u.y >> 4) & 0x0f0f0f0fu);
+#pragma unroll
+                    for (int b = 0; b < XB; ++b) {
+                        if (g + b >= nb_valid) break;
+                        float & a = acc[rr][g + b];
+                        int32_t dp = __dp4a(w0a, x0a[b], __dp4a(w0b, x0b[b], 0));
+                        dp         = __dp4a(w1a, x1a[b], __dp4a(w1b, x1b[b], dp));
+                        a = fmaf(dw * xd[b], static_cast<float>(dp), a);
+                        if (i2 == 0) a = fmaf(-dw, xs[b], a);
+                    }
+                }
+                if constexpr (XB < B) FNFL_Q35_XB_FENCE();
             }
         }
     } else if constexpr (F == qfmt::iq4_nl) {
         const int32_t blk0 = lane >> 1;
         const int32_t i2   = lane & 1;
         for (int32_t blk = blk0; blk < nblk; blk += 16) {
-            int32_t x0a[B], x0b[B], x1a[B], x1b[B];
-            float xd[B];
 #pragma unroll
-            for (int b = 0; b < B; ++b) {
-                if (b >= nb_valid) break;
-                const q8_1_blk & xb = xr(b, blk);
-                const uint32_t * xw = reinterpret_cast<const uint32_t *>(xb.qs);
-                x0a[b] = static_cast<int32_t>(xw[2 * i2]);     x0b[b] = static_cast<int32_t>(xw[2 * i2 + 1]);
-                x1a[b] = static_cast<int32_t>(xw[2 * i2 + 4]); x1b[b] = static_cast<int32_t>(xw[2 * i2 + 5]);
-                xd[b]  = half_to_f32(xb.d);
-            }
+            for (int g = 0; g < B; g += XB) {
+                if (XB < B && g >= nb_valid) break;
+                int32_t x0a[XB], x0b[XB], x1a[XB], x1b[XB];
+                float xd[XB];
 #pragma unroll
-            for (int rr = 0; rr < R; ++rr) {
-                if (rr >= n_valid) break;
-                const uint8_t * bp = rows[rr] + blk * 18;
-                const float dw = half_to_f32(ld_u16(bp));
-                const uint2 u  = ld_u64_2aligned(bp + 2 + 8 * i2);
-                const int32_t w0a = static_cast<int32_t>(iq4_nibbles_lo(u.x));
-                const int32_t w0b = static_cast<int32_t>(iq4_nibbles_lo(u.y));
-                const int32_t w1a = static_cast<int32_t>(iq4_nibbles_hi(u.x));
-                const int32_t w1b = static_cast<int32_t>(iq4_nibbles_hi(u.y));
-#pragma unroll
-                for (int b = 0; b < B; ++b) {
-                    if (b >= nb_valid) break;
-                    int32_t dp = __dp4a(w0a, x0a[b], __dp4a(w0b, x0b[b], 0));
-                    dp         = __dp4a(w1a, x1a[b], __dp4a(w1b, x1b[b], dp));
-                    acc[rr][b] = fmaf(dw * xd[b], static_cast<float>(dp), acc[rr][b]);
+                for (int b = 0; b < XB; ++b) {
+                    if (g + b >= nb_valid) break;
+                    const q8_1_blk & xb = xr(g + b, blk);
+                    const uint32_t * xw = reinterpret_cast<const uint32_t *>(xb.qs);
+                    x0a[b] = static_cast<int32_t>(xw[2 * i2]);     x0b[b] = static_cast<int32_t>(xw[2 * i2 + 1]);
+                    x1a[b] = static_cast<int32_t>(xw[2 * i2 + 4]); x1b[b] = static_cast<int32_t>(xw[2 * i2 + 5]);
+                    xd[b]  = half_to_f32(xb.d);
                 }
+#pragma unroll
+                for (int rr = 0; rr < R; ++rr) {
+                    if (rr >= n_valid) break;
+                    const uint8_t * bp = rows[rr] + blk * 18;
+                    const float dw = half_to_f32(ld_u16(bp));
+                    const uint2 u  = ld_u64_2aligned(bp + 2 + 8 * i2);
+                    const int32_t w0a = static_cast<int32_t>(iq4_nibbles_lo(u.x));
+                    const int32_t w0b = static_cast<int32_t>(iq4_nibbles_lo(u.y));
+                    const int32_t w1a = static_cast<int32_t>(iq4_nibbles_hi(u.x));
+                    const int32_t w1b = static_cast<int32_t>(iq4_nibbles_hi(u.y));
+#pragma unroll
+                    for (int b = 0; b < XB; ++b) {
+                        if (g + b >= nb_valid) break;
+                        int32_t dp = __dp4a(w0a, x0a[b], __dp4a(w0b, x0b[b], 0));
+                        dp         = __dp4a(w1a, x1a[b], __dp4a(w1b, x1b[b], dp));
+                        acc[rr][g + b] = fmaf(dw * xd[b], static_cast<float>(dp), acc[rr][g + b]);
+                    }
+                }
+                if constexpr (XB < B) FNFL_Q35_XB_FENCE();
             }
         }
     } else if constexpr (is_iq_quarter_fmt<F>()) {
@@ -2183,6 +2228,14 @@ __global__ __launch_bounds__(128) void moe_mm_kernel(qexp w, const int32_t * __r
     }
 }
 
+// x-rows the coalesced MoE kernel stages a superblock step (multi_row_dot_t's XB): the 8-token prefill tiles of the
+// K-quant / 4-bit layouts (8 x-row registers each) stage two groups of 4 x-rows instead of all 8 (gfx1030, no spills:
+// Q4_0 / IQ4_NL / IQ4_XS 101-104 VGPRs vs 119-125 with all 8 staged, Q4_K / Q5_K / Q6_K 132-140 vs 143-160; the generic
+// kernel takes 121-126); Q8_0 / IQ (3 x-row registers) keep all 8 (90-107). Bitwise neutral: a token's FMAs and their
+// order do not depend on XB.
+template <qfmt F, int NB> constexpr int moe_q_xb =
+    (NB > k_moe_nb_decode && F != qfmt::q8_0 && !is_iq_quarter_fmt<F>()) ? k_moe_nb_decode : NB;
+
 // The coalesced MoE tile kernel: multi_row_dot_t (the tuned dense decode layout: several lanes per sub-block, a warp's
 // loads adjacent) against the tile's gathered token rows. 4 warps x 2 expert rows a block; empty slots (b >= n) take
 // no loads and no FMAs. A token's sums do not depend on the tile width or its slot, so decode, verify and prefill
@@ -2227,7 +2280,7 @@ __global__ __launch_bounds__(128) void moe_q_kernel(qexp w, const int32_t * __re
 #pragma unroll
         for (int b = 0; b < NB; ++b) acc[rr][b] = 0.0f;
     }
-    multi_row_dot_t<F, NB, R>(
+    multi_row_dot_t<F, NB, R, moe_q_xb<F, NB>>(
         rows, n_valid, w.cols, nullptr, [&](int b, int32_t blk) -> const q8_1_blk & { return xr[b][blk]; }, n,
         w.grid, lane, acc);
 #pragma unroll
@@ -2256,20 +2309,18 @@ template <qfmt F> constexpr bool moe_q_fmt =
 
 // The coalesced kernel fills a warp when a row has >= 8 Q8_0 / IQ (4 lanes a sub-block) or >= 16 other (2 lanes a
 // sub-block, 16 lanes a K-quant superblock) sub-blocks; narrower rows (a TP2 card's 256-column expert down slice) keep
-// the generic lane-group kernel. The K-quant / 4-bit layouts hold 8 x-rows in 125-160 VGPRs (5-7 waves/SIMD on
-// gfx1030, vs 8 for the generic kernel), so the 8-token prefill tiles keep the generic kernel for them; the decode /
-// verify tiles (nb <= k_moe_nb_decode) and every Q8_0 / IQ tile take the coalesced one. Chosen by the matrix shape
-// and the pass kind (decode tiles never exceed k_moe_nb_decode), so decode and verify rows stay bitwise identical.
+// the generic lane-group kernel. Every tile width (1, 2, 4 and the 8-token prefill tiles: moe_q_xb keeps the K-quant /
+// 4-bit 8-token tiles at the 4-token register budget) takes the same kernel, chosen by the matrix shape only, so a
+// token's expert sums are bitwise identical across decode, verify and prefill tiles of any chunk length.
 template <qfmt F> bool moe_q_ok(int32_t cols, int32_t nb) {
+    (void) nb;
     if constexpr (!moe_q_fmt<F>) {
         (void) cols;
-        (void) nb;
         return false;
     } else if constexpr (F == qfmt::q8_0 || is_iq_quarter_fmt<F>()) {
-        (void) nb;
         return cols >= 256;
     } else {
-        return cols >= 512 && nb <= k_moe_nb_decode;
+        return cols >= 512;
     }
 }
 
@@ -2284,13 +2335,8 @@ void launch_moe_mm_f(const qexp & w, const int32_t * tiles, const int32_t * tile
                 case 2: moe_q_kernel<F, 2, MODE, XSLOT><<<grid, 128, 0, st>>>(w, tiles, tiles_n, xq, out, out_ld); return;
                 case 4: moe_q_kernel<F, 4, MODE, XSLOT><<<grid, 128, 0, st>>>(w, tiles, tiles_n, xq, out, out_ld); return;
                 default:
-                    // only Q8_0 / IQ take the coalesced kernel for prefill tiles (moe_q_ok), so no dead K-quant
-                    // 8-token instantiations; unexpected nb falls through to moe_mm_kernel below
-                    if constexpr (F == qfmt::q8_0 || is_iq_quarter_fmt<F>()) {
-                        moe_q_kernel<F, k_moe_nb, MODE, XSLOT><<<grid, 128, 0, st>>>(w, tiles, tiles_n, xq, out, out_ld);
-                        return;
-                    }
-                    break;
+                    moe_q_kernel<F, k_moe_nb, MODE, XSLOT><<<grid, 128, 0, st>>>(w, tiles, tiles_n, xq, out, out_ld);
+                    return;
             }
         }
     }

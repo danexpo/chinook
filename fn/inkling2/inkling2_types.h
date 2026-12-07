@@ -485,6 +485,10 @@ struct card_ctx {
     uint16_t * a_f16 = nullptr; // [mr * max_k]
     float *    a_scale = nullptr;
     int32_t *  d_tok_pf = nullptr;
+    // Q8_1 activation scratch of the dp4a decode / verify GEMVs (kern::q8_buf; FNFL_INK_DP4A=0: nullptr, the exact F32
+    // GEMVs): the widest of k_gemv_jobs x [k_max_b, max dense K] and x [k_max_b, D] + h [k_max_b * top_k, n_ff]
+    uint8_t *  xq8       = nullptr;
+    int64_t    xq8_bytes = 0;
 
     // step metadata (device) and pinned staging
     int32_t * d_tokens  = nullptr; // [k_max_b]
