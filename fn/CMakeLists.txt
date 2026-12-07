@@ -1165,3 +1165,20 @@ add_executable(fnfl-ctx-surgery-test EXCLUDE_FROM_ALL
 fnfl_target_flags(fnfl-ctx-surgery-test)
 target_link_libraries(fnfl-ctx-surgery-test PRIVATE fnfl-kernels-qsa fnfl-gpu-rt)
 add_dependencies(fnfl-ctx-surgery-test fnfl-check-includes)
+
+# PoC Stream F: the persistent NVMe FSB1 cartridge store (fn/runtime/cartridge_store.h) and the pre-RoPE KV chunk
+# stitcher + CacheBlend divergence scorer (fn/runtime/kv_stitch.h): store, stitch and scorer tests and their benchmarks
+# (outside the default build)
+add_executable(fnfl-cartridge-test EXCLUDE_FROM_ALL
+    runtime/cartridge_test.cpp
+    runtime/cartridge_store.cpp
+    runtime/cartridge_store.h
+    runtime/kv_stitch.cu
+    runtime/kv_stitch.h
+    runtime/state_blob.cpp
+    runtime/state_blob.h
+    kv/rope_scaling.cuh)
+fnfl_target_flags(fnfl-cartridge-test)
+target_compile_options(fnfl-cartridge-test PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-cartridge-test PRIVATE fnfl-gpu-rt)
+add_dependencies(fnfl-cartridge-test fnfl-check-includes)
