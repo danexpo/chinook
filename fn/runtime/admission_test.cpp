@@ -43,7 +43,8 @@ bool invariants(const adm::table & t) {
             return false;
         }
         if (r.st == adm::state::copying || r.st == adm::state::landed) {
-            if (r.key < 0 || r.key / 512 != r.layer || !keys.insert(r.key).second) {
+            // the same key the table accepts: layer * n_expert + expert (admission.cpp start)
+            if (r.key < 0 || r.key / fn::n_expert != r.layer || !keys.insert(r.key).second) {
                 return false;
             }
         }
@@ -57,34 +58,36 @@ void transitions() {
     expect(t.reserve(2, 100) && t.reserve(2, 101) && t.reserve(2, 102), "three reservations a layer");
     expect(!t.reserve(2, 103), "a fourth reservation of the layer refused (capacity exhausted)");
     expect(!t.reserve(3, 101), "a slot already reserved refused (one owner a slot)");
-    expect(!t.reserve(48, 7) && !t.reserve(-1, 7) && !t.reserve(0, -1), "a layer or slot out of range refused");
+    expect(!t.reserve(fn::n_layer, 7) && !t.reserve(-1, 7) && !t.reserve(0, -1),
+           "a layer or slot out of range refused");
     expect(t.held(2) == 3 && t.held(3) == 0 && t.held_all() == 3, "held counts");
     const int32_t i0 = 2 * adm::per_layer, i1 = i0 + 1, i2 = i0 + 2;
     expect(t.of_slot(101) == i1 && t.of_slot(999) == -1, "the record of a slot");
     const uint32_t g_before = t.at(i0).gen;
     expect(!t.land(i0) && !t.invalidate(i0), "an empty record neither lands nor invalidates");
-    expect(!t.start(i0, 3 * 512 + 7), "a key of another layer refused");
-    expect(t.start(i0, 2 * 512 + 7) && t.at(i0).st == adm::state::copying, "empty -> copying");
-    expect(!t.start(i1, 2 * 512 + 7) && t.in_flight(2 * 512 + 7),
+    expect(!t.start(i0, 3 * fn::n_expert + 7), "a key of another layer refused");
+    expect(t.start(i0, 2 * fn::n_expert + 7) && t.at(i0).st == adm::state::copying, "empty -> copying");
+    expect(!t.start(i1, 2 * fn::n_expert + 7) && t.in_flight(2 * fn::n_expert + 7),
            "a key copying refused a second slot (a repeat miss in the same pass)");
-    expect(!t.start(i0, 2 * 512 + 8), "a record copying refused a second start");
+    expect(!t.start(i0, 2 * fn::n_expert + 8), "a record copying refused a second start");
     int32_t s = -1, k = -1;
     expect(!t.publish(i0, s, k), "a record copying not published (its copy unproven)");
     expect(t.land(i0) && t.at(i0).st == adm::state::landed && !t.land(i0), "copying -> landed, once");
-    expect(t.publish(i0, s, k) && s == 100 && k == 2 * 512 + 7 && t.at(i0).st == adm::state::none,
+    expect(t.publish(i0, s, k) && s == 100 && k == 2 * fn::n_expert + 7 && t.at(i0).st == adm::state::none,
            "landed -> published: the slot and key returned, the record free");
-    expect(!t.in_flight(2 * 512 + 7) && t.held(2) == 2, "a published key no longer in flight; the slot left the table");
-    expect(t.start(i1, 2 * 512 + 9) && t.invalidate(i1) && t.at(i1).st == adm::state::empty && t.at(i1).key == -1 &&
-               t.at(i1).gen > g_before,
+    expect(!t.in_flight(2 * fn::n_expert + 7) && t.held(2) == 2,
+           "a published key no longer in flight; the slot left the table");
+    expect(t.start(i1, 2 * fn::n_expert + 9) && t.invalidate(i1) && t.at(i1).st == adm::state::empty &&
+               t.at(i1).key == -1 && t.at(i1).gen > g_before,
            "copying -> empty on invalidation, a new generation, the slot kept");
-    expect(t.start(i2, 2 * 512 + 10) && t.land(i2) && t.invalidate(i2) && t.at(i2).st == adm::state::empty,
+    expect(t.start(i2, 2 * fn::n_expert + 10) && t.land(i2) && t.invalidate(i2) && t.at(i2).st == adm::state::empty,
            "landed -> empty on invalidation (a failure after the copy)");
     // a loan returns what it borrowed: every reservation's bytes garbage
-    expect(t.start(i1, 2 * 512 + 11), "a start before the loan");
+    expect(t.start(i1, 2 * fn::n_expert + 11), "a start before the loan");
     const uint32_t g1 = t.at(i1).gen, g2 = t.at(i2).gen;
     t.return_from_loan();
     expect(t.at(i1).st == adm::state::empty && t.at(i2).st == adm::state::empty && t.at(i1).gen > g1 &&
-               t.at(i2).gen > g2 && t.held(2) == 2 && !t.in_flight(2 * 512 + 11),
+               t.at(i2).gen > g2 && t.held(2) == 2 && !t.in_flight(2 * fn::n_expert + 11),
            "a loan's return: the reservations kept, empty, new generations");
     // reset to the boot placement
     const std::vector<int32_t> back = t.discard_all();
@@ -109,7 +112,7 @@ void choices() {
 void property() {
     std::mt19937 g(20261018u);
     adm::table t;
-    std::uniform_int_distribution<int32_t> layer(0, 47), op(0, 7), slot(0, 4000), e(0, 511);
+    std::uniform_int_distribution<int32_t> layer(0, fn::n_layer - 1), op(0, 7), slot(0, 4000), e(0, fn::n_expert - 1);
     bool ok = true, gens = true, admits_subset = true;
     uint32_t last_gen = t.gen();
     for (int32_t it = 0; it < 200000; ++it) {
@@ -121,7 +124,7 @@ void property() {
                 break;
             case 2:
             case 3:
-                t.start(i, l * 512 + e(g));
+                t.start(i, l * fn::n_expert + e(g));
                 break;
             case 4:
                 t.land(i);
