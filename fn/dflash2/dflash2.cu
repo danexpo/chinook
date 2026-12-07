@@ -101,6 +101,14 @@ struct jreader {
         ++i;
         return r;
     }
+    bool consume_null() {
+        ws();
+        if (i + 4 <= s.size() && s.compare(i, 4, "null") == 0) {
+            i += 4;
+            return true;
+        }
+        return false;
+    }
     double num() {
         ws();
         char * e = nullptr;
@@ -249,11 +257,11 @@ bool parse_config_json(const std::string & path, config & cfg, std::string & err
             else if (k == "num_key_value_heads") cfg.n_kv_heads = static_cast<int32_t>(j.num());
             else if (k == "head_dim") cfg.head_dim = static_cast<int32_t>(j.num());
             else if (k == "vocab_size") cfg.vocab_size = static_cast<int32_t>(j.num());
-            else if (k == "sliding_window") cfg.sliding_window = static_cast<int32_t>(j.num());
+            else if (k == "sliding_window") { if (!j.consume_null()) cfg.sliding_window = static_cast<int32_t>(j.num()); }
             else if (k == "block_size") cfg.block_size = static_cast<int32_t>(j.num());
             else if (k == "rms_norm_eps") cfg.rms_eps = static_cast<float>(j.num());
-            else if (k == "rope_theta") cfg.rope_theta = static_cast<float>(j.num());
-            else if (k == "num_target_layers") cfg.num_target_layers = static_cast<int32_t>(j.num());
+            else if (k == "rope_theta") { if (!j.consume_null()) cfg.rope_theta = static_cast<float>(j.num()); }
+            else if (k == "num_target_layers") { if (!j.consume_null()) cfg.num_target_layers = static_cast<int32_t>(j.num()); }
             else if (k == "rope_parameters" || k == "rope_scaling") {
                 // transformers >= 5: {"rope_theta": 1e7, "rope_type": "default"}
                 if (j.lit('{')) {
