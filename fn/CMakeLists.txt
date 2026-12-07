@@ -1135,3 +1135,23 @@ fnfl_target_flags(fnfl-kv-tier-lru-test)
 target_compile_options(fnfl-kv-tier-lru-test PRIVATE ${FNFL_GPU_STRICT_FLAGS})
 target_link_libraries(fnfl-kv-tier-lru-test PRIVATE fnfl-kernels-qsa-attn fnfl-gpu-rt)
 add_dependencies(fnfl-kv-tier-lru-test fnfl-check-includes)
+
+# Stream C PoC: copy-on-write forkable KV pool test (fn/model/kv_pool.h kv_pages refcounts on the CPU, plus a live VMM
+# handle-aliasing probe and fork / CoW-break timings on the cards). kv_pool.cpp is compiled standalone (no fn::model::model,
+# no state sizes: FNFL_KV_POOL_STANDALONE) so the test links the GPU runtime alone.
+add_executable(fnfl-cow-pool-test EXCLUDE_FROM_ALL
+    model/cow_pool_test.cpp
+    model/kv_pool.cpp
+    model/kv_pool.h)
+fnfl_target_flags(fnfl-cow-pool-test)
+target_compile_definitions(fnfl-cow-pool-test PRIVATE FNFL_KV_POOL_STANDALONE=1)
+target_link_libraries(fnfl-cow-pool-test PRIVATE fnfl-gpu-rt)
+
+# Stream C PoC: the zero-VRAM host suffix automaton drafter (fn/runtime/suffix_draft.h) and its 1M-token benchmark
+add_executable(fnfl-suffix-draft-test EXCLUDE_FROM_ALL
+    runtime/suffix_draft_test.cpp
+    runtime/suffix_draft.cpp
+    runtime/suffix_draft.h)
+target_compile_features(fnfl-suffix-draft-test PRIVATE cxx_std_17)
+target_include_directories(fnfl-suffix-draft-test PRIVATE "${PROJECT_SOURCE_DIR}")
+target_compile_options(fnfl-suffix-draft-test PRIVATE ${FNFL_WARNINGS})

@@ -317,6 +317,127 @@ int main() {
         expect(d.depth_or(2) == 1 && d.changes == 1, "qwen4 low-accept prose: drops d2 -> d1 and settles");
     }
 
+    // ---- 9. Stream C: rows up to 12, the old caps unchanged ----
+    {
+        expect(adaptive_depth::k_max_d == 12, "k_max_d: 12 rows");
+        adaptive_depth d;
+        adaptive_cascade unused_c;
+        fnfl_arm_adaptive(d, unused_c, true, 64, 64, 50, false, adaptive_depth::k_delta_ms_dflash2, 7);
+        expect(d.max_d == 7 && d.delta_ms[7] == 1050 && d.delta_ms[12] == 1050, "arm max_d 7: the DFlash2 table, cap 7");
+        rng r(31);
+        const profile hi{"hi", {1000, 1000, 1000, 1000}, 15.0};
+        bool capped = true;
+        for (int i = 0; i < 600; ++i) {
+            const int32_t de = d.depth_or(5);
+            capped = capped && de <= 7;
+            d.observe(5, 12, chain_accept(hi, std::min(de, 4), r), 15.0); // d 12 asked: clamped to the cap
+        }
+        expect(capped && d.d_used[8] == 0 && d.d_used[12] == 0 && d.d_used[7] == 600, "max_d 7: d clamped to 7, rows 8..12 unused");
+        adaptive_depth e;
+        fnfl_arm_adaptive(e, unused_c, true, 64, 64, 50, false, nullptr, 99);
+        expect(e.max_d == 12, "arm: max_d clamps to the new 12-row cap");
+    }
+
+    // ---- 10. Stream C: context-aware depth (observe_ctx) widens as the KV scan dominates the verify wall ----
+    {
+        // a KV-bound verify: W(d, L) = 5.9 + 1.2 d + 0.20 (L / 1024) ms (2K: ~0.4 ms of KV scan; 128K: ~25.6 ms),
+        // a chain continuing 85% at row 1 and 75% after: the throughput optimum (1 + sum reach) / W is d = 3 at 2K and
+        // d = 7..8 (flat) at 128K
+        const double F = 5.9, R = 1.2, B = 0.20;
+        const auto wall = [&](int32_t d, int64_t ctx, rng & jr) {
+            const double jit = 1.0 + (double(int32_t(jr.next() % 41)) - 20.0) / 1000.0; // +-2%
+            return (F + R * d + B * double(ctx) / 1024.0) * jit;
+        };
+        const auto chain = [](int32_t d, rng & rr) {
+            int32_t a = 0;
+            for (int32_t j = 1; j <= d; ++j) {
+                if (!rr.under(j == 1 ? 850 : 750)) {
+                    break;
+                }
+                ++a;
+            }
+            return a;
+        };
+        const auto tput = [&](int32_t d, int64_t ctx) {
+            double reach = 1, t = 1;
+            for (int32_t j = 1; j <= d; ++j) {
+                reach *= j == 1 ? 0.85 : 0.75;
+                t += reach;
+            }
+            return t / (F + R * d + B * double(ctx) / 1024.0);
+        };
+        const auto best_tput = [&](int64_t ctx) {
+            double b = 0;
+            for (int32_t d = 1; d <= 12; ++d) {
+                b = std::max(b, tput(d, ctx));
+            }
+            return b;
+        };
+        adaptive_depth c;
+        adaptive_cascade unused_c;
+        fnfl_arm_adaptive(c, unused_c, true, 64, 64, 50, false, adaptive_depth::k_delta_ms_qwen4, 12);
+        adaptive_depth plain; // the static path on the same stream (its runway gate never opens at 75%)
+        fnfl_arm_adaptive(plain, unused_c, true, 64, 64, 50, false, adaptive_depth::k_delta_ms_qwen4, 12);
+        rng r(2026), jr(7), r2(2026), jr2(7);
+        const int32_t launch_d = 3;
+        int32_t d_short = 0, d_long = 0, d_plain_long = 0;
+        int64_t changes_short = 0;
+        // phase 1: 2K context
+        for (int i = 0; i < 1500; ++i) {
+            const int64_t ctx = 2048;
+            const int32_t de = c.depth_or(launch_d);
+            c.observe_ctx(launch_d, de, chain(de, r), wall(de, ctx, jr), ctx);
+            const int32_t dp = plain.depth_or(launch_d);
+            plain.observe(launch_d, dp, chain(dp, r2), wall(dp, ctx, jr2));
+        }
+        d_short = c.depth_or(launch_d);
+        changes_short = c.changes;
+        // phase 2: the conversation grows to 128K, then decodes there
+        for (int i = 0; i < 5000; ++i) {
+            const int64_t ctx = i < 3000 ? 2048 + int64_t(i) * (131072 - 2048) / 3000 : 131072;
+            const int32_t de = c.depth_or(launch_d);
+            c.observe_ctx(launch_d, de, chain(de, r), wall(de, ctx, jr), ctx);
+            const int32_t dp = plain.depth_or(launch_d);
+            plain.observe(launch_d, dp, chain(dp, r2), wall(dp, ctx, jr2));
+        }
+        d_long = c.depth_or(launch_d);
+        d_plain_long = plain.depth_or(launch_d);
+        const double eff_short = tput(d_short, 2048) / best_tput(2048);
+        const double eff_long = tput(d_long, 131072) / best_tput(131072);
+        const double eff_plain = tput(d_plain_long, 131072) / best_tput(131072);
+        printf("fnfl-adaptive-test: ctx-aware depth: 2K -> d%d (%.1f%% of the best d's throughput, %lld changes); "
+               "128K -> d%d (%.1f%%); the static path at 128K stays d%d (%.1f%%); fit: a %.2f ms, r %.2f ms a row, "
+               "b %.3f ms a 1K tokens (true 5.90 / 1.20 / 0.200); delta_online(%d) %.2f ms, wall_now %.2f ms\n",
+               d_short, 100.0 * eff_short, (long long)changes_short, d_long, 100.0 * eff_long, d_plain_long,
+               100.0 * eff_plain, c.fit_a, c.fit_r, c.fit_b, d_long, double(c.delta_online(d_long)) / 1000.0,
+               double(c.wall_now()) / 1000.0);
+        expect(d_short >= 2 && d_short <= 4, "ctx 2K: a short depth (the optimum is d3)");
+        expect(d_long >= 6, "ctx 128K: the depth widens to >= 6 as the KV scan dominates");
+        expect(d_long > d_short, "ctx 2K -> 128K: wider at long context");
+        expect(eff_short >= 0.97 && eff_long >= 0.97, "ctx-aware: within 3% of the best depth's throughput, both ends");
+        expect(d_plain_long <= launch_d, "the static path (observe) never widens on this stream");
+        expect(c.fit_b > 0.15 && c.fit_b < 0.25, "the fit recovers the KV slope (0.20 ms a 1K tokens)");
+        bool one_row = true;
+        int32_t last = c.depth_or(launch_d);
+        // phase 3: a new short conversation on the same slot: back to 2K narrows again (memory reset as runtime does)
+        c.reset_memory();
+        for (int i = 0; i < 1500; ++i) {
+            const int64_t ctx = 2048;
+            const int32_t de = c.depth_or(launch_d);
+            const int32_t ch = c.observe_ctx(launch_d, de, chain(de, r), wall(de, ctx, jr), ctx);
+            if (ch) {
+                one_row = one_row && std::abs(c.depth_or(launch_d) - last) == 1;
+            }
+            last = c.depth_or(launch_d);
+        }
+        expect(c.depth_or(launch_d) <= 4, "ctx back to 2K: the depth narrows again");
+        expect(one_row, "ctx-aware: single-row changes only");
+        // off: observe_ctx is inert exactly like observe
+        adaptive_depth off;
+        expect(off.observe_ctx(3, 3, 2, 30.0, 131072) == 0 && off.seen == 0 && off.ema_wall_d[3] == -1 &&
+               off.depth_or(3) == 3, "ctx off: inert");
+    }
+
     printf("fnfl-adaptive-test: %d pass, %d fail\n", n_pass, n_fail);
     return n_fail == 0 ? 0 : 1;
 }
