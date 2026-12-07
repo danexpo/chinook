@@ -234,7 +234,7 @@ struct world {
     uint16_t * ref(int32_t c, int32_t which, bool v) const { return (v ? rv : rk)[c][which]->p; }
 };
 
-bool build(world & w, int32_t dev_id, int32_t n_cells, int32_t window, bool two_devices) {
+bool build(world & w, int32_t dev_id, int32_t n_cells, int32_t window, bool two_devices, int32_t lru_slots = 0) {
     w.dev_id = dev_id;
     w.n_cells = n_cells;
     w.window = window;
@@ -262,10 +262,18 @@ bool build(world & w, int32_t dev_id, int32_t n_cells, int32_t window, bool two_
         }
         auto rc = std::make_unique<md::reserved_class>();
         rc->plan = plan;
+        // LRU: the arenas with room for the layers' caches (state.cpp reserves arena_cells(W, cells))
+        for (md::part & pt : rc->plan.parts) {
+            if (lru_slots > 0 && plan.name == "KV tier (ME1)" && (pt.name == "K arena" || pt.name == "V arena")) {
+                for (int64_t & b : pt.bytes) {
+                    b = std::max(b, md::kv_tier::arena_cells(window, n_cells, lru_slots) * HD * 2);
+                }
+            }
+        }
         const bool host = md::host_class(plan.name, !two_devices, true);
         for (int32_t c = 0; c < 2; ++c) {
             if (!w.on(c)) { return false; }
-            const size_t bytes = size_t(plan.allocation(c));
+            const size_t bytes = size_t(rc->plan.allocation(c));
             const bool made =
                 host ? rc->buf[c].allocate_host(w.m.device[c], bytes, err, true)
                      : rc->buf[c].allocate(w.m.device[c], bytes, err);
@@ -282,7 +290,7 @@ bool build(world & w, int32_t dev_id, int32_t n_cells, int32_t window, bool two_
         w.m.state.push_back(std::move(rc));
     }
     void * streams[2] = {w.streams[0], w.streams[1]};
-    if (!w.tier.init(w.m, window, err, streams)) {
+    if (!w.tier.init(w.m, window, err, streams) || (lru_slots > 0 && !w.tier.enable_lru(lru_slots, err))) {
         fprintf(stderr, "kv-tier-test: %s\n", err.c_str());
         return false;
     }
@@ -916,14 +924,17 @@ bool spec_step(world & w, rng & r) {
 int fnfl_kv_tier_test(int device, const std::string & mode) {
     const bool two_devices = mode == "tp" || mode == "tp-san";
     const bool san = mode == "san" || mode == "tp-san";
-    if (!san && mode != "all" && mode != "tp") {
-        fprintf(stderr, "kv-tier-test: mode all, san, tp or tp-san\n");
+    // LRU (PoC Stream B): the block-4 clock-LRU caches (4,096 slots a layer) on a 65,536-cell slot, W 2,048: the
+    // same cases and checks, every gather through the caches
+    const bool lru = mode == "lru";
+    if (!san && !lru && mode != "all" && mode != "tp") {
+        fprintf(stderr, "kv-tier-test: mode all, san, tp, tp-san or lru\n");
         return 2;
     }
     if (!cuda_ok(cudaSetDevice(device), "device")) { return 1; }
     world w;
-    const int32_t n_cells = san ? 32768 : qs::max_cells, window = san ? 1024 : 4096;
-    if (!build(w, device, n_cells, window, two_devices)) {
+    const int32_t n_cells = san ? 32768 : lru ? 65536 : qs::max_cells, window = san ? 1024 : lru ? 2048 : 4096;
+    if (!build(w, device, n_cells, window, two_devices, lru ? 4096 : 0)) {
         return 1;
     }
     printf("kv-tier-test: device %d, %d cells, window %d cells (tracked: QSA layer %d and the draft, both cards)\n",
@@ -1006,7 +1017,10 @@ int fnfl_kv_tier_test(int device, const std::string & mode) {
            (long long)w.key_prompt_blocks, w.key_control_run ? "run" : "NOT RUN", (long long)w.key_graph_replays,
            (long long)w.key_graph_moved);
     printf("kv-tier-test: %lld checks, %lld failed\n", (long long)w.ck.n, (long long)w.ck.failed);
-    const bool pass = ok && w.ck.failed == 0 && w.gathered_rounds > 0 && w.tier.count().rebuilds > 2 &&
+    const md::kv_tier::counters & tc = w.tier.count();
+    const bool lru_seen = !lru || (tc.lru_hits[0] + tc.lru_hits[1] > 0 && tc.lru_misses[0] + tc.lru_misses[1] > 0 &&
+                                   tc.lru_invalidations > 0 && tc.lru_resets > 0);
+    const bool pass = ok && lru_seen && w.ck.failed == 0 && w.gathered_rounds > 0 && w.tier.count().rebuilds > 2 &&
                       w.ckg.n > 0 && w.ckg.failed == 0 && w.graph_gathered_rounds > 0 && w.key_control_run &&
                       w.key_moved_rounds > 0 && w.key_graph_moved > 0;
     printf("kv-tier-test: %s\n", pass ? "PASS" : "FAILED");

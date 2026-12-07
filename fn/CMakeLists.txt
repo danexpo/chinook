@@ -1112,3 +1112,12 @@ add_executable(fnfl-dflash2-test
 fnfl_target_flags(fnfl-dflash2-test)
 target_link_libraries(fnfl-dflash2-test PRIVATE fnfl-dflash2 fnfl-gpu-rt)
 add_dependencies(fnfl-dflash2-test fnfl-check-includes)
+
+# PoC Stream B: the host-backed KV tier's 1M-cell remap and block-4 clock-LRU cache (fn/kernels/qsa/kv_tier.h)
+# against a CPU model and the host history, bitwise, and its decode-trace benchmark (outside the default build)
+add_executable(fnfl-kv-tier-lru-test EXCLUDE_FROM_ALL
+    kernels/qsa/kv_tier_lru_test.cu)
+fnfl_target_flags(fnfl-kv-tier-lru-test)
+target_compile_options(fnfl-kv-tier-lru-test PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-kv-tier-lru-test PRIVATE fnfl-kernels-qsa-attn fnfl-gpu-rt)
+add_dependencies(fnfl-kv-tier-lru-test fnfl-check-includes)
