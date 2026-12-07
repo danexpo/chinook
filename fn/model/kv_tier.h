@@ -45,11 +45,29 @@
 // ME6: keys likewise give the key window's base, and summary_update's round form reads the same word (its shift).
 //
 // Copies use each shard's device and bound compute stream (MEKV), in order with its launches.
+//
+// LRU (opt-in, enable_lru; PoC Stream B): each card's attention layer keeps a persistent block-4 clock-LRU cache of
+// `slots` blocks (fn/kernels/qsa/kv_tier.h: remap_lru, gather_lru) in place of the per-round gather area: layer a's
+// cache is at arena cells n_attn W + 4 a slots .. (the arena needs arena_cells(W, cells, slots); at long slots the
+// prompt staging's whole-slot arena already has the room, e.g. 1M cells, W 32,768, 4,096 slots: 540,672 of 1,048,576;
+// shorter slots need state.cpp to reserve arena_cells(W, cells, slots), not done here). select remaps the rows'
+// blocks below lo to their cache slots and moves only the misses over PCIe; a hit moves nothing. The window and its
+// validity are unchanged; the cache holds copies of host cells below lo, kept valid by: every window build drops the
+// cached blocks from the new lo / 4 on (lru_invalidate_from: a rollback, a cut or a window moved down over cached
+// blocks; a cell is only ever rewritten inside the window, which every later build flushes before a block below its
+// lo is cached again), and the first build after a prompt or a reset (zeroed) drops every block (the staging reuses
+// the arena; host memory was zeroed). The launches read the same K and V values in the same order as from a resident
+// cache. Graph mode (ME3): the remap reads lo from the device word, as remap. The tier's history is BF16 / F16 here;
+// the KV8 cache gather (gather_q8) is the kernel level's until the tier holds a Q8 history.
 
 #include "fn/model/state.h"
 
 #include <cstdint>
 #include <string>
+
+namespace fn::qsa::tier {
+struct lru_tables;
+} // namespace fn::qsa::tier
 
 namespace fn::model {
 
@@ -67,6 +85,8 @@ class kv_tier {
 
     // the arenas' cells a card: every window and the gather area, and the whole slot for a prompt's staging
     static int64_t arena_cells(int32_t window, int64_t n_cells);
+    // LRU: the arena with room for n_attn caches of lru_slots blocks (lru_slots 0: arena_cells(window, n_cells))
+    static int64_t arena_cells(int32_t window, int64_t n_cells, int32_t lru_slots);
     static int64_t table_bytes(); // the remap's tables a card
     static int64_t key_arena_cells(int32_t window); // ME6: the key windows a card, or one prompt chunk if larger
     // ME6: card c's key slot of attention layer a; -1 for a target layer the card does not own
@@ -77,10 +97,27 @@ class kv_tier {
         int64_t rebuilds = 0, flushes = 0;
         int64_t flush_bytes = 0, load_bytes = 0, stage_bytes = 0, write_back_bytes = 0;
         int64_t key_flush_bytes = 0, key_load_bytes = 0, key_stage_bytes = 0, key_write_back_bytes = 0; // ME6
+        int64_t lru_hits[2] = {0, 0}, lru_misses[2] = {0, 0}, lru_evictions[2] = {0, 0}; // LRU: per card, all layers
+        int64_t lru_invalidations = 0, lru_resets = 0;
     };
+
+    kv_tier() = default;
+    kv_tier(const kv_tier &) = delete;
+    kv_tier & operator=(const kv_tier &) = delete;
+    ~kv_tier();
 
     // from m's classes (host history and the device class); window: W (window_cells when serving; kv-tier-test smaller)
     bool init(const model & m, int32_t window, std::string & err, void * const * streams = nullptr);
+    // LRU (opt-in, after init, outside a capture): every layer's block-4 clock-LRU cache of slots blocks
+    // (min_cache_slots .. max_cache_slots, a multiple of 32, at least tier::max_gather: a round's distinct blocks);
+    // false (and nothing changed) when the arena has no room (arena_cells(W, cells, slots)) or an allocation fails
+    bool enable_lru(int32_t slots, std::string & err);
+    void disable_lru();
+    bool lru() const { return lru_slots_ > 0; }
+    // LRU: host cells from first_cell on were rewritten outside the tier (a caller editing the history in place):
+    // every layer's cached blocks from first_cell / 4 on are dropped, in order on the cards' streams (no-op when off)
+    bool invalidate_lru(int64_t first_cell, void * stream, std::string & err);
+    int32_t lru_slots() const { return lru_slots_; }
 
     // before a decode round (target or draft): its writes start at cell first, its reads and writes end below end, and
     // the slot's contents are meaningful below valid (the larger of the target's and the draft's lengths)
@@ -152,8 +189,14 @@ class kv_tier {
         int64_t key_s0 = -1;                  // ME6: the cell at the key arena's start while a prompt stages keys
         int64_t key_end = 0;                  // ME6: the end of the chunk staged
         int32_t key_a = -1;                   // ME6: the layer last staged
+        int64_t arena_cells = 0;              // LRU: the K and V arenas' cells (the smaller)
+        void * lru_mem = nullptr;             // LRU: the layers' tables, then the gather slots
+        int32_t * lru_slot = nullptr;         // LRU: [max_gather] the misses' cache slots (list holds their blocks)
     };
     bool copy_window(bool to_host, int64_t first, int64_t last, void * stream, std::string & err);
+    // LRU: card c's layer a tables (bound views into lru_mem) and every layer's invalidation from block b0 (0: reset)
+    bool lru_view(int32_t c, int32_t a, fn::qsa::tier::lru_tables & out) const;
+    bool lru_drop(int64_t b0, bool reset, void * stream, std::string & err);
 
     int32_t device_[2] = {-1, -1};
     void * streams_[2] = {nullptr, nullptr}; // bound compute streams; null uses the call stream (single-device tests)
@@ -164,6 +207,7 @@ class kv_tier {
     int64_t lo_ = 0, hw_ = 0; // the window's first cell, and the end of the cells written or loaded since its build
     bool decode_ = false;     // false: host memory holds every cell (after a reset or a prompt)
     bool graph_ = false;      // ME3: set_graph
+    int32_t lru_slots_ = 0;   // LRU: 0 off
     counters n_;
 };
 
