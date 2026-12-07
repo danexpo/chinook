@@ -11,7 +11,6 @@
 #include <cstring>
 #ifdef FNFL_WAIT_STATS
 #include <chrono>
-#include <cstdlib>
 #include <string>
 #include <thread>
 #endif
@@ -44,7 +43,7 @@ struct device_scope {
 
     explicit device_scope(int32_t dev) { ok = cudaGetDevice(&prev) == cudaSuccess && cudaSetDevice(dev) == cudaSuccess; }
 
-    ~device_scope() { cudaSetDevice(prev); }
+    ~device_scope() { (void) cudaSetDevice(prev); }
 
     device_scope(const device_scope &) = delete;
     device_scope & operator=(const device_scope &) = delete;
@@ -52,27 +51,85 @@ struct device_scope {
 
 } // namespace
 
+namespace {
+
+constexpr int32_t max_peer_devs = 16;
+std::atomic<uint16_t> g_peer_enabled[max_peer_devs]{};
+std::atomic<uint16_t> g_peer_host_staged[max_peer_devs]{};
+
+bool peer_pair_in_range(int32_t dev0, int32_t dev1) {
+    return dev0 >= 0 && dev0 < max_peer_devs && dev1 >= 0 && dev1 < max_peer_devs;
+}
+
+bool peer_pair_is_set(const std::atomic<uint16_t> (&tab)[max_peer_devs], int32_t dev0, int32_t dev1) {
+    if (!peer_pair_in_range(dev0, dev1)) {
+        return false;
+    }
+    const uint16_t b0 = static_cast<uint16_t>(1u << dev1);
+    const uint16_t b1 = static_cast<uint16_t>(1u << dev0);
+    return (tab[dev0].load(std::memory_order_acquire) & b0) != 0 &&
+           (tab[dev1].load(std::memory_order_acquire) & b1) != 0;
+}
+
+void peer_pair_mark(std::atomic<uint16_t> (&tab)[max_peer_devs], int32_t dev0, int32_t dev1) {
+    if (!peer_pair_in_range(dev0, dev1)) {
+        return;
+    }
+    tab[dev0].fetch_or(static_cast<uint16_t>(1u << dev1), std::memory_order_release);
+    tab[dev1].fetch_or(static_cast<uint16_t>(1u << dev0), std::memory_order_release);
+}
+
+bool xchg_force_host_ar() {
+    const char * e = std::getenv("FNFL_XCHG_HOST_AR");
+    return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+}
+
+} // namespace
+
+bool peer_is_host_staged(int32_t dev0, int32_t dev1) {
+    if (dev0 == dev1) {
+        return false;
+    }
+    if (xchg_force_host_ar()) {
+        return true;
+    }
+    if (peer_pair_is_set(g_peer_host_staged, dev0, dev1)) {
+        return true;
+    }
+    int can01 = 0, can10 = 0;
+    if (cudaDeviceCanAccessPeer(&can01, dev0, dev1) != cudaSuccess ||
+        cudaDeviceCanAccessPeer(&can10, dev1, dev0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    return !(can01 && can10);
+}
+
 bool enable_peer_access(int32_t dev0, int32_t dev1) {
     // PRD1 (TTTSBS): the directed pairs this process enabled. Peer access is the driver's per-process state, so the
     // record mirrors it; a repeat makes no CUDA call (cudaDeviceEnablePeerAccess's "already enabled" is an API error
-    // that compute-sanitizer memcheck reports). Devices 0 .. 7; others are enabled on every call, as before
-    static std::atomic<uint64_t> enabled{0};
-    const int32_t dev[2] = {dev0, dev1};
-    const auto    bit    = [&](int32_t c) -> uint64_t {
-        return dev[c] >= 0 && dev[c] < 8 && dev[1 - c] >= 0 && dev[1 - c] < 8 ? uint64_t(1) << (dev[c] * 8 + dev[1 - c])
-                                                                                    : 0;
-    };
-    if (bit(0) != 0 && bit(1) != 0 && (enabled.load() & (bit(0) | bit(1))) == (bit(0) | bit(1))) {
+    // that compute-sanitizer memcheck reports). When GPUs lack P2P (e.g. consumer GeForce RTX 3090/4090 without NVLink),
+    // mark the pair host-staged so rings/joint_rings allocate in mapped pinned host memory instead of failing.
+    if (peer_pair_is_set(g_peer_enabled, dev0, dev1)) {
         return true;
     }
-    for (int32_t c = 0; c < 2; ++c) {
+    if (dev0 != dev1 && xchg_force_host_ar()) {
+        peer_pair_mark(g_peer_host_staged, dev0, dev1);
+        peer_pair_mark(g_peer_enabled, dev0, dev1);
+        fprintf(stderr, "xchg: devices %d and %d: rings forced to mapped pinned host memory (FNFL_XCHG_HOST_AR)\n",
+                dev0, dev1);
+        return true;
+    }
+    const int32_t dev[2] = {dev0, dev1};
+    bool host_fallback = false;
+    for (int32_t c = 0; c < 2 && !host_fallback; ++c) {
         int can = 0;
         if (!cuda_ok(cudaDeviceCanAccessPeer(&can, dev[c], dev[1 - c]), "cudaDeviceCanAccessPeer")) {
             return false;
         }
         if (can == 0) {
-            fprintf(stderr, "xchg: device %d cannot access device %d\n", dev[c], dev[1 - c]);
-            return false;
+            host_fallback = true;
+            break;
         }
         device_scope ds(dev[c]);
         if (!ds.ok) {
@@ -80,12 +137,25 @@ bool enable_peer_access(int32_t dev0, int32_t dev1) {
         }
         const cudaError_t e = cudaDeviceEnablePeerAccess(dev[1 - c], 0);
         if (e == cudaErrorPeerAccessAlreadyEnabled) {
-            cudaGetLastError(); // clears the sticky-free error state; peer access is on
-        } else if (!cuda_ok(e, "cudaDeviceEnablePeerAccess")) {
-            return false;
+            (void) cudaGetLastError(); // clears the sticky-free error state; peer access is on
+        } else if (e != cudaSuccess) {
+            fprintf(stderr, "xchg: cudaDeviceEnablePeerAccess(%d -> %d) failed (%s): falling back to mapped host memory\n",
+                    dev[c], dev[1 - c], cudaGetErrorString(e));
+            (void) cudaGetLastError();
+            if (!peer_pair_in_range(dev0, dev1)) {
+                return false;
+            }
+            host_fallback = true;
         }
-        enabled.fetch_or(bit(c));
     }
+    if (host_fallback) {
+        peer_pair_mark(g_peer_host_staged, dev0, dev1);
+        peer_pair_mark(g_peer_enabled, dev0, dev1);
+        fprintf(stderr, "xchg: devices %d and %d have no GPU peer access: rings use mapped pinned host memory\n",
+                dev0, dev1);
+        return true;
+    }
+    peer_pair_mark(g_peer_enabled, dev0, dev1);
     return true;
 }
 
@@ -96,25 +166,37 @@ int64_t rings_card_bytes() {
 rings::rings(int32_t dev0, int32_t dev1) {
     dev_[0] = dev0;
     dev_[1] = dev1;
+    host_staged_ = dev0 != dev1 && peer_is_host_staged(dev0, dev1);
     bool ok = true;
     for (int32_t c = 0; c < 2 && ok; ++c) {
         device_scope ds(dev_[c]);
+        if (host_staged_) {
+            const unsigned fl = cudaHostAllocPortable | cudaHostAllocMapped;
+            void * dv_b = nullptr, * dv_e = nullptr;
+            ok = ds.ok &&
+                 cuda_ok(cudaHostAlloc(&buf_[c], size_t(card_words) * sizeof(float), fl), "cudaHostAlloc rings") &&
+                 cuda_ok(cudaHostAlloc(&err_[c], sizeof(uint32_t), fl), "cudaHostAlloc err") &&
+                 cuda_ok(cudaHostGetDevicePointer(&dv_b, buf_[c], 0), "rings host view") &&
+                 cuda_ok(cudaHostGetDevicePointer(&dv_e, err_[c], 0), "err host view") &&
+                 dv_b == buf_[c] && dv_e == err_[c];
+        } else {
 #ifdef FNFL_HIP
-        ok = ds.ok &&
-             cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&buf_[c]), size_t(card_words) * sizeof(float),
-                                           hipDeviceMallocUncached), "hipExtMalloc rings") &&
-             cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&err_[c]), sizeof(uint32_t),
-                                           hipDeviceMallocUncached), "hipExtMalloc err");
+            ok = ds.ok &&
+                 cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&buf_[c]), size_t(card_words) * sizeof(float),
+                                               hipDeviceMallocUncached), "hipExtMalloc rings") &&
+                 cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&err_[c]), sizeof(uint32_t),
+                                               hipDeviceMallocUncached), "hipExtMalloc err");
 #else
-        ok = ds.ok && cuda_ok(cudaMalloc(&buf_[c], size_t(card_words) * sizeof(float)), "cudaMalloc rings") &&
-             cuda_ok(cudaMalloc(&err_[c], sizeof(uint32_t)), "cudaMalloc err");
+            ok = ds.ok && cuda_ok(cudaMalloc(&buf_[c], size_t(card_words) * sizeof(float)), "cudaMalloc rings") &&
+                 cuda_ok(cudaMalloc(&err_[c], sizeof(uint32_t)), "cudaMalloc err");
 #endif
-        if (ok && dev_[0] != dev_[1] && hmix_host_enabled()) { // one device: one stream, the landing would deadlock
+        }
+        if (ok && !host_staged_ && dev_[0] != dev_[1] && hmix_host_enabled()) { // one device: one stream, the landing would deadlock
             ok = cuda_ok(cudaHostAlloc(&hbuf_[c], size_t(n_slot) * slot_bytes(msg::hmix),
                                        cudaHostAllocPortable | cudaHostAllocMapped),
                          "cudaHostAlloc hmix");
         }
-        if (ok && dev_[0] != dev_[1] && hc_host_enabled()) {
+        if (ok && !host_staged_ && dev_[0] != dev_[1] && hc_host_enabled()) {
             ok = cuda_ok(cudaHostAlloc(&hcbuf_[c], size_t(n_slot) * hc_own_at * sizeof(float),
                                        cudaHostAllocPortable | cudaHostAllocMapped),
                          "cudaHostAlloc hc");
@@ -127,6 +209,7 @@ rings::rings(int32_t dev0, int32_t dev1, float * const buf[2], uint32_t * const 
     dev_[0] = dev0;
     dev_[1] = dev1;
     owns_ = false;
+    host_staged_ = dev0 != dev1 && peer_is_host_staged(dev0, dev1);
     for (int32_t c = 0; c < 2; ++c) {
         buf_[c] = buf[c];
         err_[c] = err[c];
@@ -134,7 +217,7 @@ rings::rings(int32_t dev0, int32_t dev1, float * const buf[2], uint32_t * const 
     bool ok = buf_[0] != nullptr && buf_[1] != nullptr && err_[0] != nullptr && err_[1] != nullptr;
     // the host routes' slots are the view's own (pinned host memory, freed by the view): a joint round's lanes take
     // --fnfl-hmix-route host and --fnfl-hc-route host like the lone ring (fn/model/layer.cpp hc_joint)
-    for (int32_t c = 0; c < 2 && ok && dev_[0] != dev_[1]; ++c) {
+    for (int32_t c = 0; c < 2 && ok && !host_staged_ && dev_[0] != dev_[1]; ++c) {
         device_scope ds(dev_[c]);
         if (hmix_host_enabled()) {
             ok = ds.ok && cuda_ok(cudaHostAlloc(&hbuf_[c], size_t(n_slot) * slot_bytes(msg::hmix),
@@ -157,16 +240,24 @@ rings::~rings() {
         }
         device_scope ds(dev_[c]);
         if (owns_ && buf_[c] != nullptr) {
-            cudaFree(buf_[c]);
+            if (host_staged_) {
+                (void) cudaFreeHost(buf_[c]);
+            } else {
+                (void) cudaFree(buf_[c]);
+            }
         }
         if (owns_ && err_[c] != nullptr) {
-            cudaFree(err_[c]);
+            if (host_staged_) {
+                (void) cudaFreeHost(err_[c]);
+            } else {
+                (void) cudaFree(err_[c]);
+            }
         }
         if (hbuf_[c] != nullptr) { // a view's host slots are its own
-            cudaFreeHost(hbuf_[c]);
+            (void) cudaFreeHost(hbuf_[c]);
         }
         if (hcbuf_[c] != nullptr) {
-            cudaFreeHost(hcbuf_[c]);
+            (void) cudaFreeHost(hcbuf_[c]);
         }
     }
 }
@@ -195,24 +286,35 @@ float * rings::slot(int32_t card, msg m, int32_t s) const {
 bool rings::reset_all() const {
     for (int32_t c = 0; c < 2; ++c) {
         device_scope ds(dev_[c]);
-        if (!ds.ok || buf_[c] == nullptr || err_[c] == nullptr ||
-            !cuda_ok(cudaMemset(buf_[c], 0xff, size_t(card_words) * sizeof(float)), "prefill") ||
-            !cuda_ok(cudaMemset(err_[c], 0, sizeof(uint32_t)), "err clear")) {
+        if (!ds.ok || buf_[c] == nullptr || err_[c] == nullptr) {
             return false;
         }
-        // X-HMIX's code words have their own sentinel (HC3): 0x80 bytes
-        for (int32_t s = 0; s < n_slot; ++s) {
-            if (!cuda_ok(cudaMemset(slot(c, msg::hmix, s) + hmix_layout::code_at, 0x80,
-                                    size_t(hmix_layout::code_words) * sizeof(float)),
-                         "prefill codes")) {
+        if (host_staged_) {
+            std::memset(buf_[c], 0xff, size_t(card_words) * sizeof(float));
+            *err_[c] = 0u;
+            for (int32_t s = 0; s < n_slot; ++s) {
+                std::memset(slot(c, msg::hmix, s) + hmix_layout::code_at, 0x80,
+                            size_t(hmix_layout::code_words) * sizeof(float));
+            }
+        } else {
+            if (!cuda_ok(cudaMemset(buf_[c], 0xff, size_t(card_words) * sizeof(float)), "prefill") ||
+                !cuda_ok(cudaMemset(err_[c], 0, sizeof(uint32_t)), "err clear")) {
                 return false;
             }
-            if (float * h = host_hc(c, s); h != nullptr) {
-                std::memset(h, 0xff, size_t(hc_own_at) * sizeof(float));
-            }
-            if (float * h = host_hmix(c, s); h != nullptr) {
-                std::memset(h, 0xff, size_t(slot_bytes(msg::hmix)));
-                std::memset(h + hmix_layout::code_at, 0x80, size_t(hmix_layout::code_words) * sizeof(float));
+            // X-HMIX's code words have their own sentinel (HC3): 0x80 bytes
+            for (int32_t s = 0; s < n_slot; ++s) {
+                if (!cuda_ok(cudaMemset(slot(c, msg::hmix, s) + hmix_layout::code_at, 0x80,
+                                        size_t(hmix_layout::code_words) * sizeof(float)),
+                             "prefill codes")) {
+                    return false;
+                }
+                if (float * h = host_hc(c, s); h != nullptr) {
+                    std::memset(h, 0xff, size_t(hc_own_at) * sizeof(float));
+                }
+                if (float * h = host_hmix(c, s); h != nullptr) {
+                    std::memset(h, 0xff, size_t(slot_bytes(msg::hmix)));
+                    std::memset(h + hmix_layout::code_at, 0x80, size_t(hmix_layout::code_words) * sizeof(float));
+                }
             }
         }
         if (!cuda_ok(cudaDeviceSynchronize(), "prefill sync")) {
@@ -226,6 +328,11 @@ bool rings::read_err(int32_t card, uint32_t & out) const {
     out = ~0u;
     if (card < 0 || card > 1 || err_[card] == nullptr) {
         return false;
+    }
+    if (host_staged_) {
+        // Callers drain both devices before read_err(); volatile prevents host compiler caching.
+        out = *static_cast<const volatile uint32_t *>(err_[card]);
+        return true;
     }
     device_scope ds(dev_[card]);
     return ds.ok && cuda_ok(cudaMemcpy(&out, err_[card], sizeof(out), cudaMemcpyDeviceToHost), "read err");
@@ -254,24 +361,38 @@ int64_t joint_rings_card_bytes() {
 joint_rings::joint_rings(int32_t dev0, int32_t dev1) {
     dev_[0] = dev0;
     dev_[1] = dev1;
+    host_staged_ = dev0 != dev1 && peer_is_host_staged(dev0, dev1);
     bool ok = true;
     for (int32_t c = 0; c < 2 && ok; ++c) {
         device_scope ds(dev_[c]);
+        if (host_staged_) {
+            const unsigned fl = cudaHostAllocPortable | cudaHostAllocMapped;
+            void * dv_b = nullptr, * dv_e = nullptr;
+            ok = ds.ok &&
+                 cuda_ok(cudaHostAlloc(&buf_[c], size_t(joint_card_words) * sizeof(float), fl),
+                         "cudaHostAlloc joint") &&
+                 cuda_ok(cudaHostAlloc(&err_[c], size_t(joint_err_words) * sizeof(uint32_t), fl),
+                         "cudaHostAlloc joint err") &&
+                 cuda_ok(cudaHostGetDevicePointer(&dv_b, buf_[c], 0), "joint host view") &&
+                 cuda_ok(cudaHostGetDevicePointer(&dv_e, err_[c], 0), "joint err host view") &&
+                 dv_b == buf_[c] && dv_e == err_[c];
+        } else {
 #ifdef FNFL_HIP
-        ok = ds.ok &&
-             cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&buf_[c]),
-                                           size_t(joint_card_words) * sizeof(float), hipDeviceMallocUncached),
-                     "hipExtMalloc joint") &&
-             cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&err_[c]),
-                                           size_t(joint_err_words) * sizeof(uint32_t), hipDeviceMallocUncached),
-                     "hipExtMalloc joint err");
+            ok = ds.ok &&
+                 cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&buf_[c]),
+                                               size_t(joint_card_words) * sizeof(float), hipDeviceMallocUncached),
+                         "hipExtMalloc joint") &&
+                 cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&err_[c]),
+                                               size_t(joint_err_words) * sizeof(uint32_t), hipDeviceMallocUncached),
+                         "hipExtMalloc joint err");
 #else
-        ok = ds.ok && cuda_ok(cudaMalloc(&buf_[c], size_t(joint_card_words) * sizeof(float)), "cudaMalloc joint") &&
-             cuda_ok(cudaMalloc(&err_[c], size_t(joint_err_words) * sizeof(uint32_t)), "cudaMalloc joint err");
+            ok = ds.ok && cuda_ok(cudaMalloc(&buf_[c], size_t(joint_card_words) * sizeof(float)), "cudaMalloc joint") &&
+                 cuda_ok(cudaMalloc(&err_[c], size_t(joint_err_words) * sizeof(uint32_t)), "cudaMalloc joint err");
 #endif
+        }
         // --fnfl-hmix-route host: the joint X-A and X-F slots in pinned host memory too (slot() hands them out), so
         // the lanes' destination halves (2 .. 20 rows) stay off the collapsing peer link
-        if (ok && dev_[0] != dev_[1] && hmix_host_enabled()) {
+        if (ok && !host_staged_ && dev_[0] != dev_[1] && hmix_host_enabled()) {
             ok = cuda_ok(cudaHostAlloc(&hbuf_[c], size_t(2 * n_slot * joint_slot_words) * sizeof(float),
                                        cudaHostAllocPortable | cudaHostAllocMapped),
                          "cudaHostAlloc joint X-A/X-F");
@@ -296,13 +417,21 @@ joint_rings::~joint_rings() {
         }
         device_scope ds(dev_[c]);
         if (buf_[c] != nullptr) {
-            cudaFree(buf_[c]);
+            if (host_staged_) {
+                (void) cudaFreeHost(buf_[c]);
+            } else {
+                (void) cudaFree(buf_[c]);
+            }
         }
         if (err_[c] != nullptr) {
-            cudaFree(err_[c]);
+            if (host_staged_) {
+                (void) cudaFreeHost(err_[c]);
+            } else {
+                (void) cudaFree(err_[c]);
+            }
         }
         if (hbuf_[c] != nullptr) {
-            cudaFreeHost(hbuf_[c]);
+            (void) cudaFreeHost(hbuf_[c]);
         }
     }
 }
@@ -318,15 +447,23 @@ float * joint_rings::slot(int32_t card, msg m, int32_t s) const {
 bool joint_rings::reset_all() const {
     for (int32_t c = 0; c < 2; ++c) {
         device_scope ds(dev_[c]);
-        if (!ds.ok || buf_[c] == nullptr || err_[c] == nullptr ||
-            !cuda_ok(cudaMemset(buf_[c] + max_lanes * card_words, 0xff,
-                                size_t(2 * n_slot * joint_slot_words) * sizeof(float)),
-                     "joint prefill") ||
-            !cuda_ok(cudaMemset(err_[c], 0, size_t(joint_err_words) * sizeof(uint32_t)), "joint err clear")) {
+        if (!ds.ok || buf_[c] == nullptr || err_[c] == nullptr) {
             return false;
         }
-        if (hbuf_[c] != nullptr) {
-            std::memset(hbuf_[c], 0xff, size_t(2 * n_slot * joint_slot_words) * sizeof(float));
+        if (host_staged_) {
+            std::memset(buf_[c] + max_lanes * card_words, 0xff,
+                        size_t(2 * n_slot * joint_slot_words) * sizeof(float));
+            std::memset(err_[c], 0, size_t(joint_err_words) * sizeof(uint32_t));
+        } else {
+            if (!cuda_ok(cudaMemset(buf_[c] + max_lanes * card_words, 0xff,
+                                    size_t(2 * n_slot * joint_slot_words) * sizeof(float)),
+                         "joint prefill") ||
+                !cuda_ok(cudaMemset(err_[c], 0, size_t(joint_err_words) * sizeof(uint32_t)), "joint err clear")) {
+                return false;
+            }
+            if (hbuf_[c] != nullptr) {
+                std::memset(hbuf_[c], 0xff, size_t(2 * n_slot * joint_slot_words) * sizeof(float));
+            }
         }
     }
     for (int32_t u = 0; u < max_lanes; ++u) {

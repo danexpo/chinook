@@ -5,20 +5,19 @@
 #include "fn/model/shapes.h"
 #include "fn/xchg/prompt_xchg.h"
 
+#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#ifdef FNFL_HIP
-#include <cublas_v2.h>
-#include <map>
-#include <memory>
-#include <mutex>
-#include <utility>
-#endif
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <utility>
 
 namespace fn::hc {
 namespace {
@@ -1330,7 +1329,6 @@ bool hct_scales(const hcp_weights & a, const hct_weights & w, void * stream) {
 
 namespace {
 
-#ifdef FNFL_HIP
 __global__ void __launch_bounds__(256) hct_down_scale_f16_kernel(float * mom, const uint16_t * tmp, const float * x_s,
                                                                  const float * down_s, int32_t r0, int32_t tr) {
     const int32_t j  = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -1346,6 +1344,25 @@ __global__ void __launch_bounds__(256) hct_down_scale_f16_kernel(float * mom, co
     const float   ds  = __ldg(down_s + s * J + j);
     mom[int64_t(r) * hcp_mom + 4 + n_down * s + j] = val * (67108864.0f * xs * ds);
 }
+
+#ifndef FNFL_HIP
+__global__ void __launch_bounds__(256) hct_down_scale_f32_kernel(float * mom, const float * tmp, const float * x_s,
+                                                                 const float * down_s, int32_t r0, int32_t tr) {
+    const int32_t j  = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int32_t lr = static_cast<int32_t>(blockIdx.y);
+    const int32_t s  = static_cast<int32_t>(blockIdx.z);
+    if (j >= n_down || lr >= tr) {
+        return;
+    }
+    const int32_t r   = r0 + lr;
+    const float   val = tmp[(int64_t(s) * tr + lr) * n_down + j];
+    const float   xs  = __ldg(x_s + int64_t(r) * 4 + s);
+    const float   ds  = __ldg(down_s + s * J + j);
+    mom[int64_t(r) * hcp_mom + 4 + n_down * s + j] = val * (xs * ds);
+}
+#endif
+
+thread_local int32_t g_hc_blas_graph_depth = 0;
 
 __global__ void __launch_bounds__(256) hct_up_epi_kernel(const hcp_args a, const hct_weights w, const hct_scr sc,
                                                          const uint16_t * tmp, int32_t r0, int32_t tr) {
@@ -1380,14 +1397,14 @@ __global__ void __launch_bounds__(256) hct_up_epi_kernel(const hcp_args a, const
     }
 }
 
-struct hip_hc_blas_ctx {
-    std::mutex      mu;
-    hipblasHandle_t handle = nullptr;
-    uint16_t *      tmp16  = nullptr; // 1024 x 8192 FP16 (16 MiB); aliased as 512 x 8192 F32 for tr <= 512
+struct blas_hc_ctx {
+    std::mutex     mu;
+    cublasHandle_t handle = nullptr;
+    uint16_t *     tmp16  = nullptr; // 1024 x 8192 FP16 (16 MiB); aliased as 512 x 8192 F32 for tr <= 512
 };
 
-constexpr int32_t hip_up_tile_rows = 1024;
-constexpr int32_t hip_dn_tile_rows = (hip_up_tile_rows * NB) / (4 * n_down); // 8192 rows
+constexpr int32_t blas_up_tile_rows = 1024;
+constexpr int32_t blas_dn_tile_rows = (blas_up_tile_rows * NB) / (4 * n_down); // 8192 rows
 
 __global__ void __launch_bounds__(256) hct_up_epi_f32_kernel(const hcp_args a, const hct_weights w, const hct_scr sc,
                                                              const float * tmp, int32_t r0, int32_t tr) {
@@ -1421,55 +1438,93 @@ __global__ void __launch_bounds__(256) hct_up_epi_f32_kernel(const hcp_args a, c
     }
 }
 
-hip_hc_blas_ctx * hip_hc_blas(int dev, cudaStream_t s) {
+blas_hc_ctx * hc_blas(int dev, cudaStream_t s) {
     static std::mutex                                               map_mu;
-    static std::map<std::pair<int, void *>, std::unique_ptr<hip_hc_blas_ctx>> map;
+    static std::map<std::pair<int, void *>, std::unique_ptr<blas_hc_ctx>> map;
     if (dev < 0 || dev >= 8) {
         return nullptr;
     }
     std::lock_guard<std::mutex> lk(map_mu);
     auto & slot = map[{ dev, static_cast<void *>(s) }];
     if (!slot) {
-        auto c = std::make_unique<hip_hc_blas_ctx>();
-        if (hipblasCreate(&c->handle) != HIPBLAS_STATUS_SUCCESS) {
+        auto c = std::make_unique<blas_hc_ctx>();
+        if (cublasCreate(&c->handle) != CUBLAS_STATUS_SUCCESS) {
             c->handle = nullptr;
             (void) cudaGetLastError();
-        } else if (hipblasSetStream(c->handle, s) != HIPBLAS_STATUS_SUCCESS) {
-            hipblasDestroy(c->handle);
+        } else if (cublasSetStream(c->handle, s) != CUBLAS_STATUS_SUCCESS) {
+            cublasDestroy(c->handle);
             c->handle = nullptr;
             (void) cudaGetLastError();
-        } else if (cudaMalloc(&c->tmp16, size_t(hip_up_tile_rows) * NB * sizeof(uint16_t)) != cudaSuccess) {
-            hipblasDestroy(c->handle);
-            c->handle = nullptr;
-            c->tmp16  = nullptr;
-            (void) cudaGetLastError();
+        } else {
+            (void) cublasSetMathMode(c->handle, CUBLAS_TENSOR_OP_MATH);
+            if (cudaMalloc(&c->tmp16, size_t(blas_up_tile_rows) * NB * sizeof(uint16_t)) != cudaSuccess) {
+                cublasDestroy(c->handle);
+                c->handle = nullptr;
+                c->tmp16  = nullptr;
+                (void) cudaGetLastError();
+            }
         }
         slot = std::move(c);
     }
     return slot->handle != nullptr ? slot.get() : nullptr;
 }
 
-bool hip_hc_blas_enabled() {
-    static const bool on = [] {
-        const char * e = std::getenv("FNFL_HIPBLAS_PREFILL");
-        return e == nullptr || e[0] != '0';
+bool hc_blas_prefill_enabled(int dev) {
+    static const int env_mode = [] {
+        if (const char * e = std::getenv("FNFL_BLAS_PREFILL"); e != nullptr && e[0] != '\0') {
+            return e[0] == '0' ? 0 : 1;
+        }
+        if (const char * e = std::getenv("FNFL_HIPBLAS_PREFILL"); e != nullptr && e[0] != '\0') {
+            return e[0] == '0' ? 0 : 1;
+        }
+        return -1;
     }();
-    return on;
-}
+    if (env_mode >= 0) {
+        return env_mode == 1;
+    }
+#ifdef FNFL_HIP
+    (void) dev;
+    return true;
+#elif defined(FNFL_PASCAL)
+    (void) dev;
+    return false;
+#else
+    if (dev < 0 || dev >= 16) {
+        return false;
+    }
+    static std::atomic<uint32_t> known{ 0u };
+    static std::atomic<uint32_t> on{ 0u };
+    const uint32_t bit = 1u << dev;
+    if ((known.load(std::memory_order_acquire) & bit) == 0u) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            (prop.major > 7 || (prop.major == 7 && prop.minor >= 5))) {
+            on.fetch_or(bit, std::memory_order_relaxed);
+        }
+        (void) cudaGetLastError();
+        known.fetch_or(bit, std::memory_order_release);
+    }
+    return (on.load(std::memory_order_acquire) & bit) != 0u;
 #endif
+}
 
 template <int32_t MODE, int32_t MI>
 void launch_down(const hcp_args & a, const hct_weights & w, const hct_scr & sc, cudaStream_t s) {
-#ifdef FNFL_HIP
     if constexpr (MODE == 0) {
-        if (hip_hc_blas_enabled() && a.rows >= 32) {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool capturing = g_hc_blas_graph_depth > 0 ||
+                               (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
+                                cap_status != cudaStreamCaptureStatusNone);
+        if (!capturing && a.rows >= 32) {
             int dev = -1;
-            if (cudaGetDevice(&dev) == cudaSuccess) {
-                hip_hc_blas_ctx * c = hip_hc_blas(dev, s);
+            if (cudaGetDevice(&dev) == cudaSuccess && hc_blas_prefill_enabled(dev)) {
+                blas_hc_ctx * c = hc_blas(dev, s);
                 if (c != nullptr) {
                     std::lock_guard<std::mutex> lk(c->mu);
-                    const float alpha = 1.0f / 67108864.0f, beta = 0.0f;
-                    bool        ok = true;
+                    const float beta = 0.0f;
+                    bool        ok   = true;
+#ifdef FNFL_HIP
+                    const float alpha = 1.0f / 67108864.0f;
                     // On gfx1030, Tensile HSH StridedBatched (M=256, K=2048, batch=4) has cliffs at
                     // N in (512, 1920) and N~4068, while N<=512 and N in [1920, 2560] hit peak throughput.
                     // w.down and sc.x16 are range_exp-scaled to [2^14, 2^15), so |alpha * dot| < 40960 < 65504.
@@ -1481,19 +1536,43 @@ void launch_down(const hcp_args & a, const hct_weights & w, const hct_scr & sc, 
                     if (tile_r > 512 && tile_r < 1920) {
                         tile_r = 512;
                     }
-                    tile_r = std::min(hip_dn_tile_rows, tile_r);
+                    tile_r = std::min(blas_dn_tile_rows, tile_r);
                     for (int32_t r0 = 0; r0 < a.rows && ok; r0 += tile_r) {
-                        const int32_t tr = a.rows - r0 < tile_r ? a.rows - r0 : tile_r;
-                        ok = hipblasGemmStridedBatchedEx(
-                                 c->handle, HIPBLAS_OP_T, HIPBLAS_OP_N, n_down, tr, D, &alpha, w.down, HIP_R_16F, D,
-                                 int64_t(J) * D, sc.x16 + int64_t(r0) * D, HIP_R_16F, D, int64_t(a.rows) * D, &beta,
-                                 c->tmp16, HIP_R_16F, n_down, int64_t(tr) * n_down, 4, HIPBLAS_COMPUTE_32F,
-                                 HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS;
+                        const int32_t    tr       = a.rows - r0 < tile_r ? a.rows - r0 : tile_r;
+                        const uint16_t * b_ptr    = sc.x16 + int64_t(r0) * D;
+                        const int32_t    b_ld     = D;
+                        const int64_t    b_stride = int64_t(a.rows) * D;
+                        ok = cublasGemmStridedBatchedEx(
+                                 c->handle, CUBLAS_OP_T, CUBLAS_OP_N, n_down, tr, D, &alpha, w.down, CUDA_R_16F, D,
+                                 int64_t(J) * D, b_ptr, CUDA_R_16F, b_ld, b_stride, &beta,
+                                 c->tmp16, CUDA_R_16F, n_down, int64_t(tr) * n_down, 4, CUBLAS_COMPUTE_32F,
+                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
                         if (ok) {
                             hct_down_scale_f16_kernel<<<dim3((n_down + 255) / 256, static_cast<uint32_t>(tr), 4), 256,
                                                         0, s>>>(a.mom, c->tmp16, sc.x_s, w.down_s, r0, tr);
                         }
                     }
+#else
+                    // On NVIDIA sm_75+, output exact F32 directly into c->tmp16 (16 MiB = 4 x 4096 x n_down F32).
+                    const float   alpha  = 1.0f;
+                    float * const tmp32  = reinterpret_cast<float *>(c->tmp16);
+                    const int32_t tile_r = std::min(blas_dn_tile_rows / 2, a.rows);
+                    for (int32_t r0 = 0; r0 < a.rows && ok; r0 += tile_r) {
+                        const int32_t    tr       = a.rows - r0 < tile_r ? a.rows - r0 : tile_r;
+                        const uint16_t * b_ptr    = sc.x16 + int64_t(r0) * 4 * D;
+                        const int32_t    b_ld     = 4 * D;
+                        const int64_t    b_stride = D;
+                        ok = cublasGemmStridedBatchedEx(
+                                 c->handle, CUBLAS_OP_T, CUBLAS_OP_N, n_down, tr, D, &alpha, w.down, CUDA_R_16F, D,
+                                 int64_t(J) * D, b_ptr, CUDA_R_16F, b_ld, b_stride, &beta,
+                                 tmp32, CUDA_R_32F, n_down, int64_t(tr) * n_down, 4, CUBLAS_COMPUTE_32F,
+                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+                        if (ok) {
+                            hct_down_scale_f32_kernel<<<dim3((n_down + 255) / 256, static_cast<uint32_t>(tr), 4), 256,
+                                                        0, s>>>(a.mom, tmp32, sc.x_s, w.down_s, r0, tr);
+                        }
+                    }
+#endif
                     if (ok) {
                         return;
                     }
@@ -1501,6 +1580,7 @@ void launch_down(const hcp_args & a, const hct_weights & w, const hct_scr & sc, 
             }
         }
     }
+#ifdef FNFL_HIP
     constexpr int32_t EFF_MI = 2;
 #else
     constexpr int32_t EFF_MI = MI;
@@ -1513,26 +1593,31 @@ void launch_down(const hcp_args & a, const hct_weights & w, const hct_scr & sc, 
 
 template <int32_t MODE, int32_t MI>
 void launch_up(const hcp_args & a, const hct_weights & w, const hct_scr & sc, cudaStream_t s) {
-#ifdef FNFL_HIP
     if constexpr (MODE == 0) {
-        if (hip_hc_blas_enabled() && a.rows >= 32) {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool capturing = g_hc_blas_graph_depth > 0 ||
+                               (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
+                                cap_status != cudaStreamCaptureStatusNone);
+        if (!capturing && a.rows >= 32) {
             int dev = -1;
-            if (cudaGetDevice(&dev) == cudaSuccess) {
-                hip_hc_blas_ctx * c = hip_hc_blas(dev, s);
+            if (cudaGetDevice(&dev) == cudaSuccess && hc_blas_prefill_enabled(dev)) {
+                blas_hc_ctx * c = hc_blas(dev, s);
                 if (c != nullptr) {
                     std::lock_guard<std::mutex> lk(c->mu);
-                    const float alpha = 1.0f / 8388608.0f, beta = 0.0f;
-                    bool        ok    = true;
+                    const float beta = 0.0f;
+                    bool        ok   = true;
+#ifdef FNFL_HIP
+                    const float alpha = 1.0f / 8388608.0f;
                     // On gfx1030, HIP_R_16F output with HIPBLAS_COMPUTE_32F hits Tensile HSH (3.9x faster than HSS)
                     // for tr > 512 (tr <= 512 hits a slow Tensile entry; use F32 for small chunks/remainder tiles).
                     // w.up and sc.l16 are range_exp-scaled to [2^14, 2^15), so |alpha * dot| < 40960 < 65504.
-                    for (int32_t r0 = 0; r0 < a.rows && ok; r0 += hip_up_tile_rows) {
-                        const int32_t tr = a.rows - r0 < hip_up_tile_rows ? a.rows - r0 : hip_up_tile_rows;
+                    for (int32_t r0 = 0; r0 < a.rows && ok; r0 += blas_up_tile_rows) {
+                        const int32_t tr = a.rows - r0 < blas_up_tile_rows ? a.rows - r0 : blas_up_tile_rows;
                         if (tr > 512) {
-                            ok = hipblasGemmEx(c->handle, HIPBLAS_OP_T, HIPBLAS_OP_N, NB, tr, n_down, &alpha, w.up,
-                                               HIP_R_16F, n_down, sc.l16 + int64_t(r0) * n_down, HIP_R_16F, n_down,
-                                               &beta, c->tmp16, HIP_R_16F, NB, HIPBLAS_COMPUTE_32F,
-                                               HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS;
+                            ok = cublasGemmEx(c->handle, CUBLAS_OP_T, CUBLAS_OP_N, NB, tr, n_down, &alpha, w.up,
+                                              CUDA_R_16F, n_down, sc.l16 + int64_t(r0) * n_down, CUDA_R_16F, n_down,
+                                              &beta, c->tmp16, CUDA_R_16F, NB, CUBLAS_COMPUTE_32F,
+                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
                             if (ok) {
                                 hct_up_epi_kernel<<<dim3((D + 255) / 256, static_cast<uint32_t>(tr)), 256, 0, s>>>(
                                     a, w, sc, c->tmp16, r0, tr);
@@ -1540,16 +1625,33 @@ void launch_up(const hcp_args & a, const hct_weights & w, const hct_scr & sc, cu
                         } else {
                             float *     tmp32  = reinterpret_cast<float *>(c->tmp16);
                             const float alpha1 = 1.0f;
-                            ok = hipblasGemmEx(c->handle, HIPBLAS_OP_T, HIPBLAS_OP_N, NB, tr, n_down, &alpha1, w.up,
-                                               HIP_R_16F, n_down, sc.l16 + int64_t(r0) * n_down, HIP_R_16F, n_down,
-                                               &beta, tmp32, HIP_R_32F, NB, HIPBLAS_COMPUTE_32F,
-                                               HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS;
+                            ok = cublasGemmEx(c->handle, CUBLAS_OP_T, CUBLAS_OP_N, NB, tr, n_down, &alpha1, w.up,
+                                              CUDA_R_16F, n_down, sc.l16 + int64_t(r0) * n_down, CUDA_R_16F, n_down,
+                                              &beta, tmp32, CUDA_R_32F, NB, CUBLAS_COMPUTE_32F,
+                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
                             if (ok) {
                                 hct_up_epi_f32_kernel<<<dim3((D + 255) / 256, static_cast<uint32_t>(tr)), 256, 0,
                                                         s>>>(a, w, sc, tmp32, r0, tr);
                             }
                         }
                     }
+#else
+                    // On NVIDIA sm_75+, always output exact F32 into c->tmp16 (16 MiB = 512 x NB F32).
+                    const float   alpha1    = 1.0f;
+                    float * const tmp32     = reinterpret_cast<float *>(c->tmp16);
+                    const int32_t up_tile_r = blas_up_tile_rows / 2;
+                    for (int32_t r0 = 0; r0 < a.rows && ok; r0 += up_tile_r) {
+                        const int32_t tr = a.rows - r0 < up_tile_r ? a.rows - r0 : up_tile_r;
+                        ok = cublasGemmEx(c->handle, CUBLAS_OP_T, CUBLAS_OP_N, NB, tr, n_down, &alpha1, w.up,
+                                          CUDA_R_16F, n_down, sc.l16 + int64_t(r0) * n_down, CUDA_R_16F, n_down,
+                                          &beta, tmp32, CUDA_R_32F, NB, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+                        if (ok) {
+                            hct_up_epi_f32_kernel<<<dim3((D + 255) / 256, static_cast<uint32_t>(tr)), 256, 0, s>>>(
+                                a, w, sc, tmp32, r0, tr);
+                        }
+                    }
+#endif
                     if (ok) {
                         return;
                     }
@@ -1557,6 +1659,7 @@ void launch_up(const hcp_args & a, const hct_weights & w, const hct_scr & sc, cu
             }
         }
     }
+#ifdef FNFL_HIP
     const uint32_t rows = static_cast<uint32_t>(a.rows);
     hct_upe_kernel<MODE><<<dim3((rows + upe::sh::rows - 1) / upe::sh::rows, NB / 128), upe::sh::threads,
                             upe::smem, s>>>(a, w, sc);
@@ -1915,6 +2018,18 @@ bool hcp_kernel_resources(int32_t which, hcp_resources & r) {
     r.local_bytes  = static_cast<int32_t>(at.localSizeBytes);
     r.shared_bytes = static_cast<int32_t>(at.sharedSizeBytes);
     return true;
+}
+
+void set_blas_graph_suspend(bool on) {
+    if (on) {
+        ++g_hc_blas_graph_depth;
+    } else if (g_hc_blas_graph_depth > 0) {
+        --g_hc_blas_graph_depth;
+    }
+}
+
+bool blas_prefill_enabled(int32_t dev) {
+    return hc_blas_prefill_enabled(dev);
 }
 
 }  // namespace fn::hc

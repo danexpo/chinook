@@ -9,17 +9,21 @@
 
 namespace fn::dense::pk {
 
+#if defined(FNFL_PASCAL) || defined(FNFL_SMEM_64K)
+// Pascal (48 KiB, no opt-in) and 64 KiB targets (Turing sm_75, RDNA2-4): skip tiles whose static + dynamic shared
+// memory exceeds the hardware cap so the selector never attempts an unsupported tile. 1 fits, 0 does not, -1 failed.
+template <typename K> int32_t pl_smem_fit(K kern, int32_t dyn) {
+    constexpr size_t cap =
 #ifdef FNFL_PASCAL
-// Pascal: a block's shared memory, static and dynamic together, is at most 48 KB, with no opt-in past it. A tile whose
-// instance needs more (128 x 256: 48 KB of stages, past it with the kernel's static bytes, 16 B or IQ3 sources' 2 KB
-// grid table) is left out: not opted in, and its launch and resources refuse it, so the selector (no resident CTA)
-// never takes it. 1 fits, 0 does not, -1 the query failed
-template <typename K> int32_t pl_pascal_fit(K kern, int32_t dyn) {
+        size_t(48) * 1024;
+#else
+        size_t(64) * 1024;
+#endif
     cudaFuncAttributes at = {};
     if (cudaFuncGetAttributes(&at, kern) != cudaSuccess) {
         return -1;
     }
-    return at.sharedSizeBytes + size_t(dyn) <= size_t(48) * 1024 ? 1 : 0;
+    return at.sharedSizeBytes + size_t(dyn) <= cap ? 1 : 0;
 }
 #endif
 
@@ -37,8 +41,8 @@ template <pl_src S> bool pl_attr_src() {
     }
     for (int32_t t = 0; t < pl_n_tiles; ++t) {
         const bool ok = pl_with_tile<S>(t, [](auto kern, auto sh) {
-#ifdef FNFL_PASCAL
-            const int32_t fit = pl_pascal_fit(kern, decltype(sh)::smem);
+#if defined(FNFL_PASCAL) || defined(FNFL_SMEM_64K)
+            const int32_t fit = pl_smem_fit(kern, decltype(sh)::smem);
             if (fit <= 0) {
                 return fit == 0;  // left out (pl_launch_src and pl_res_src refuse it), or the query's failure
             }
@@ -60,9 +64,9 @@ template <pl_src S> bool pl_launch_src(const pl_kargs & k, int32_t t, cudaStream
     }
     return pl_with_tile<S>(t, [&](auto kern, auto sh) {
         using T = decltype(sh);
-#ifdef FNFL_PASCAL
-        if (pl_pascal_fit(kern, T::smem) != 1) {
-            return false;  // a tile left out on Pascal
+#if defined(FNFL_PASCAL) || defined(FNFL_SMEM_64K)
+        if (pl_smem_fit(kern, T::smem) != 1) {
+            return false;  // a tile left out on Pascal / 64 KiB devices
         }
 #endif
         const dim3 grid((k.e.p.rows + T::bm - 1) / T::bm, (k.e.p.n + T::bn - 1) / T::bn, k.splits);
@@ -77,9 +81,9 @@ template <pl_src S> bool pl_res_src(int32_t t, pd_resources & r) {
     }
     return pl_with_tile<S>(t, [&](auto kern, auto sh) {
         using T                = decltype(sh);
-#ifdef FNFL_PASCAL
-        if (pl_pascal_fit(kern, T::smem) != 1) {
-            return false;  // a tile left out on Pascal: no resident CTA (fn/model/prompt.cpp)
+#if defined(FNFL_PASCAL) || defined(FNFL_SMEM_64K)
+        if (pl_smem_fit(kern, T::smem) != 1) {
+            return false;  // a tile left out on Pascal / 64 KiB devices: no resident CTA (fn/model/prompt.cpp)
         }
 #endif
         cudaFuncAttributes at  = {};

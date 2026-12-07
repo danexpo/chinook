@@ -1061,18 +1061,33 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
 #else
         for (int32_t i = 0; i < n_check; ++i) {
             cudaDeviceProp prop{};
-            if (cudaGetDeviceProperties(&prop, check_devs[i]) == cudaSuccess && prop.major < 7) {
-                err = std::string("qwen4exp: device ") + std::to_string(check_devs[i]) + " (" + prop.name +
-                      ", sm_" + std::to_string(prop.major) + std::to_string(prop.minor) +
-                      ") has 48 KiB max shared memory per block and " + std::to_string(prop.multiProcessorCount) +
-                      " SMs; this build's Qwen4 persistent kernels require sm_70+ (>=64 KiB dynamic shared memory). "
-                      "To run qwen4exp on Pascal, rebuild with ./tools/install.sh --cuda --arch 61 (or cmake "
-                      "-DFNFL_PASCAL=ON). On Pascal, Chinook also supports Qwen3.5/Qwen3.8 (qwen35 + DFlash2) and "
-                      "Gemma 4 (gemma4 + MTP).";
-                return nullptr;
+            if (cudaGetDeviceProperties(&prop, check_devs[i]) == cudaSuccess) {
+                if (prop.major < 7) {
+                    err = std::string("qwen4exp: device ") + std::to_string(check_devs[i]) + " (" + prop.name +
+                          ", sm_" + std::to_string(prop.major) + std::to_string(prop.minor) +
+                          ") has 48 KiB max shared memory per block and " + std::to_string(prop.multiProcessorCount) +
+                          " SMs; this build's Qwen4 persistent kernels require sm_70+ (>=64 KiB dynamic shared memory). "
+                          "To run qwen4exp on Pascal, rebuild with ./tools/install.sh --cuda --arch 61 (or cmake "
+                          "-DFNFL_PASCAL=ON). On Pascal, Chinook also supports Qwen3.5/Qwen3.8 (qwen35 + DFlash2) and "
+                          "Gemma 4 (gemma4 + MTP).";
+                    return nullptr;
+                }
+#if !defined(FNFL_SMEM_64K)
+                if (prop.sharedMemPerBlockOptin < size_t(96) * 1024) {
+                    err = std::string("qwen4exp: device ") + std::to_string(check_devs[i]) + " (" + prop.name +
+                          ", sm_" + std::to_string(prop.major) + std::to_string(prop.minor) +
+                          ") supports at most " + std::to_string(prop.sharedMemPerBlockOptin / 1024) +
+                          " KiB dynamic shared memory per block, but this build uses 96 KiB Volta/Ampere/Ada layouts. "
+                          "Rebuild for Turing with ./tools/install.sh --cuda --arch 75 (or cmake -DFNFL_TURING=ON).";
+                    return nullptr;
+                }
+#endif
             }
             (void) cudaGetLastError();
         }
+#ifdef FNFL_TURING
+        fprintf(stderr, "FNFL: Turing (sm_75) 64 KiB shared-memory mode active\n");
+#endif
 #endif
     }
 #endif

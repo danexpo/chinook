@@ -363,7 +363,13 @@ template <int32_t B> __device__ __forceinline__ void core_body(const core_args &
     }
 }
 
-template <int32_t B> __global__ void __launch_bounds__(threads, 2) core_kernel(const core_args a) {
+#ifdef FNFL_TURING
+constexpr int32_t gdn_min_blocks = 1;  // Turing sm_75: 1024 max threads/SM < 2 * 704
+#else
+constexpr int32_t gdn_min_blocks = 2;
+#endif
+
+template <int32_t B> __global__ void __launch_bounds__(threads, gdn_min_blocks) core_kernel(const core_args a) {
     core_body<B>(a);
 }
 
@@ -374,7 +380,7 @@ struct core_lanes_kargs {
 };
 
 template <int32_t B>
-__global__ void __launch_bounds__(threads, 2) core_lanes_kernel(const FNFL_GRID_CONSTANT core_lanes_kargs p) {
+__global__ void __launch_bounds__(threads, gdn_min_blocks) core_lanes_kernel(const FNFL_GRID_CONSTANT core_lanes_kargs p) {
     core_body<B>(p.a[blockIdx.y]);
 }
 

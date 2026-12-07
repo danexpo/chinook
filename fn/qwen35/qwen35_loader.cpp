@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -276,8 +277,13 @@ void free_card(card_ctx & c) {
     dfree(c.d_n_accept);
     dfree(c.d_argmax_id);
     dfree(c.d_argmax_v);
-    dfree(c.p2p.send_buf);
-    dfree(c.p2p.flag_loc);
+    if (c.p2p.host_mem) {
+        hfree(c.p2p.send_buf);
+        hfree(c.p2p.flag_loc);
+    } else {
+        dfree(c.p2p.send_buf);
+        dfree(c.p2p.flag_loc);
+    }
     dfree(c.p2p.seq_dev);
     hfree(c.h_tokens);
     hfree(c.h_argmax_id);
@@ -546,22 +552,30 @@ bool load_weights(const std::string & model_path,
         subset_ids.erase(std::unique(subset_ids.begin(), subset_ids.end()), subset_ids.end());
     }
 
-    // Enable P2P access between the 2 GPUs if TP=2
+    // Enable P2P access between the 2 GPUs if TP=2; fall back to mapped pinned host memory when P2P is unavailable
+    bool host_mem = false;
     if (n_cards == 2) {
-        for (int c = 0; c < 2; ++c) {
-            if (!cuda_ok(cudaSetDevice(devices[c]), "cudaSetDevice", err)) return false;
-            int can = 0;
-            (void)cudaDeviceCanAccessPeer(&can, devices[c], devices[1 - c]);
-            if (can) {
+        const char * fx = std::getenv("FNFL_Q35_HOST_AR");
+        if (fx != nullptr && *fx != '\0' && std::strcmp(fx, "0") != 0) {
+            host_mem = true;
+            std::fprintf(stderr, "FNFL qwen35: all-reduce forced through mapped host memory (FNFL_Q35_HOST_AR)\n");
+        } else {
+            int can01 = 0, can10 = 0;
+            (void)cudaDeviceCanAccessPeer(&can01, devices[0], devices[1]);
+            (void)cudaDeviceCanAccessPeer(&can10, devices[1], devices[0]);
+            host_mem = !(can01 && can10);
+            for (int c = 0; c < 2 && !host_mem; ++c) {
+                if (!cuda_ok(cudaSetDevice(devices[c]), "cudaSetDevice", err)) return false;
                 const cudaError_t pe = cudaDeviceEnablePeerAccess(devices[1 - c], 0);
                 if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
-                    err = std::string("qwen35: peer access failed: ") + cudaGetErrorString(pe);
-                    return false;
+                    std::fprintf(stderr, "FNFL qwen35: peer access failed (%s): all-reduce through host memory\n",
+                                 cudaGetErrorString(pe));
+                    host_mem = true;
                 }
                 (void)cudaGetLastError();
-            } else {
-                err = "qwen35: GPUs do not support peer-to-peer access";
-                return false;
+            }
+            if (host_mem) {
+                std::fprintf(stderr, "FNFL qwen35: no GPU peer access: all-reduce goes through mapped host memory\n");
             }
         }
     }
@@ -960,15 +974,31 @@ bool load_weights(const std::string & model_path,
 
         if (n_cards == 2) {
             cc.p2p.slot_stride = static_cast<int32_t>(mr * D);
-            if (!alloc(cc.p2p.send_buf, 2 * mr * D, "p2p.send_buf") ||
-                !alloc(cc.p2p.seq_dev,  32, "p2p.seq_dev")) return false;
+            cc.p2p.host_mem    = host_mem;
+            if (!alloc(cc.p2p.seq_dev, 32, "p2p.seq_dev")) return false;
+            if (host_mem) {
+                const unsigned fl = cudaHostAllocMapped | cudaHostAllocPortable;
+                if (!cuda_ok(cudaHostAlloc(reinterpret_cast<void **>(&cc.p2p.send_buf), 2 * mr * D * sizeof(float), fl),
+                             "cudaHostAlloc p2p.send_buf", err) ||
+                    !cuda_ok(cudaHostAlloc(reinterpret_cast<void **>(&cc.p2p.flag_loc), 2048, fl),
+                             "cudaHostAlloc p2p.flag_loc", err)) return false;
+                std::memset(cc.p2p.flag_loc, 0, 2048);
+                void * dv = nullptr;
+                if (!cuda_ok(cudaHostGetDevicePointer(&dv, cc.p2p.send_buf, 0), "host send view", err)) return false;
+                if (dv != cc.p2p.send_buf) {
+                    err = "qwen35: mapped host memory without unified addressing is not supported";
+                    return false;
+                }
+            } else {
+                if (!alloc(cc.p2p.send_buf, 2 * mr * D, "p2p.send_buf")) return false;
 #ifdef FNFL_HIP
-            if (!cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&cc.p2p.flag_loc), 2048, hipDeviceMallocUncached),
-                         "hipExtMallocWithFlags p2p.flag_loc", err)) return false;
+                if (!cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&cc.p2p.flag_loc), 2048, hipDeviceMallocUncached),
+                             "hipExtMallocWithFlags p2p.flag_loc", err)) return false;
 #else
-            if (!alloc(cc.p2p.flag_loc, 512, "p2p.flag_loc")) return false;
+                if (!alloc(cc.p2p.flag_loc, 512, "p2p.flag_loc")) return false;
 #endif
-            (void)cudaMemset(cc.p2p.flag_loc, 0, 2048);
+                (void)cudaMemset(cc.p2p.flag_loc, 0, 2048);
+            }
             (void)cudaMemset(cc.p2p.seq_dev,  0, 32 * sizeof(uint32_t));
         }
     }

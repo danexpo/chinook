@@ -327,9 +327,11 @@ static_assert(words_hc % 4 == 0 && words_hmix % 4 == 0 && words_half % 4 == 0 &&
                   words_draft % 4 == 0,
               "rows and slots stay 16-byte aligned (T-GREEDY: 8-byte rows in a 16-byte aligned slot)");
 
-// Enables peer access both ways between dev0 and dev1 (already-enabled is fine). False, with a message on stderr, if
-// either card cannot reach the other.
+// Enables peer access both ways between dev0 and dev1 (already-enabled is fine). When the GPUs/driver do not expose
+// direct P2P (e.g. consumer GeForce RTX 3090/4090 without NVLink), records the pair as host-staged so rings/joint_rings
+// allocate in mapped pinned host memory instead of failing.
 bool enable_peer_access(int32_t dev0, int32_t dev1);
+bool peer_is_host_staged(int32_t dev0, int32_t dev1);
 
 // The receive rings and error words of both cards: card c's live in device dev[c]'s memory and are written by the other
 // card. Constructed prefilled with the sentinels (reset_all) and with zero error words.
@@ -371,6 +373,7 @@ class rings {
     uint32_t * err_[2] = {nullptr, nullptr};
     bool ok_ = false;
     bool owns_ = true;
+    bool host_staged_ = false;
 };
 
 // bytes rings allocates on each card: every slot of every message, and the error word
@@ -434,6 +437,7 @@ class joint_rings {
     uint32_t * err_[2] = {nullptr, nullptr}; // max_lanes lane words, then the joint word
     std::unique_ptr<rings> lane_[max_lanes];
     bool ok_ = false;
+    bool host_staged_ = false;
 };
 
 // bytes joint_rings allocates on each card

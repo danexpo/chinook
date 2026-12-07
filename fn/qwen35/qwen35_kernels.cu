@@ -81,13 +81,10 @@ __device__ __forceinline__ uint32_t pack4_i8(int8_t a, int8_t b, int8_t c, int8_
            (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
 }
 
-// Coherent P2P loads/stores (RDNA2 glc/slc/dlc bypasses stale L1/L2)
+// Coherent P2P loads/stores (RDNA2/3/4 bypasses stale L1/L2)
 __device__ __forceinline__ uint32_t p2p_load_u32(const uint32_t * p) {
 #ifdef FNFL_HIP
-    uint32_t v;
-    asm volatile("global_load_dword %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)"
-                 : "=v"(v) : "v"(p) : "memory");
-    return v;
+    return fnfl_hip_load_u32_coherent(p);
 #else
     uint32_t v;
     asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
@@ -97,8 +94,7 @@ __device__ __forceinline__ uint32_t p2p_load_u32(const uint32_t * p) {
 
 __device__ __forceinline__ void p2p_store_u32(uint32_t * p, uint32_t v) {
 #ifdef FNFL_HIP
-    asm volatile("global_store_dword %0, %1, off glc slc dlc\n\ts_waitcnt vmcnt(0)"
-                 :: "v"(p), "v"(v) : "memory");
+    fnfl_hip_store_u32_coherent(p, v);
 #else
     asm volatile("st.volatile.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
 #endif
@@ -106,9 +102,7 @@ __device__ __forceinline__ void p2p_store_u32(uint32_t * p, uint32_t v) {
 
 __device__ __forceinline__ float4 p2p_load_f4(const float4 * p) {
 #ifdef FNFL_HIP
-    uint4 v;
-    asm volatile("global_load_dwordx4 %0, %1, off glc slc dlc"
-                 : "=v"(v) : "v"(p) : "memory");
+    const uint4 v = fnfl_hip_load_u128_coherent_nowait(p);
     return make_float4(__uint_as_float(v.x), __uint_as_float(v.y), __uint_as_float(v.z), __uint_as_float(v.w));
 #else
     uint4 v;
@@ -120,13 +114,7 @@ __device__ __forceinline__ float4 p2p_load_f4(const float4 * p) {
 
 __device__ __forceinline__ void p2p_store_f4(float4 * p, float4 val) {
 #ifdef FNFL_HIP
-    const uint64_t lo = static_cast<uint64_t>(__float_as_uint(val.x)) |
-                        (static_cast<uint64_t>(__float_as_uint(val.y)) << 32);
-    const uint64_t hi = static_cast<uint64_t>(__float_as_uint(val.z)) |
-                        (static_cast<uint64_t>(__float_as_uint(val.w)) << 32);
-    uint64_t * p64 = reinterpret_cast<uint64_t *>(p);
-    asm volatile("global_store_dwordx2 %0, %1, off glc slc dlc" :: "v"(p64),     "v"(lo) : "memory");
-    asm volatile("global_store_dwordx2 %0, %1, off glc slc dlc" :: "v"(p64 + 1), "v"(hi) : "memory");
+    fnfl_hip_store_f4_coherent(p, val);
 #else
     *p = val;
 #endif
@@ -529,6 +517,9 @@ __global__ void p2p_allgather_embed_kernel(p2p_card p2p, int32_t card_idx, const
         p2p_store_f4(reinterpret_cast<float4 *>(my_send) + i,
                      reinterpret_cast<const float4 *>(local_half)[i]);
     }
+#ifdef FNFL_HIP
+    fnfl_hip_store_fence();
+#endif
     __threadfence_system();
     __syncthreads();
 
@@ -595,6 +586,9 @@ __global__ void p2p_allreduce_kernel(p2p_card p2p, const float * local_in, float
         p2p_store_f4(reinterpret_cast<float4 *>(my_send) + i,
                      reinterpret_cast<const float4 *>(local_in)[i]);
     }
+#ifdef FNFL_HIP
+    fnfl_hip_store_fence();
+#endif
     __threadfence_system();
     __syncthreads();
 

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <functional>
@@ -1316,48 +1317,91 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
         cc.h_argmax_id = cc.h_tokens + 32;
     }
 
-    // ---- P2P (two cards) ----
+    // ---- P2P (two cards; fall back to mapped pinned host memory when GPU P2P is unavailable) ----
     if (n_cards == 2) {
-        for (int32_t c = 0; c < 2; ++c) {
-            int can = 0;
-            (void) cudaSetDevice(devices[c]);
-            (void) cudaDeviceCanAccessPeer(&can, devices[c], devices[1 - c]);
-            if (!can) {
-                err = "inkling2: the two GPUs have no peer access (use --fnfl-single-card)";
-                return false;
+        bool host_mem = false;
+        const char * fx = std::getenv("FNFL_INK_HOST_AR");
+        if (fx != nullptr && *fx != '\0' && std::strcmp(fx, "0") != 0) {
+            host_mem = true;
+            std::fprintf(stderr, "FNFL inkling2: all-reduce forced through mapped host memory (FNFL_INK_HOST_AR)\n");
+        } else {
+            int can01 = 0, can10 = 0;
+            (void) cudaDeviceCanAccessPeer(&can01, devices[0], devices[1]);
+            (void) cudaDeviceCanAccessPeer(&can10, devices[1], devices[0]);
+            host_mem = !(can01 && can10);
+            for (int32_t c = 0; c < 2 && !host_mem; ++c) {
+                (void) cudaSetDevice(devices[c]);
+                const cudaError_t pe = cudaDeviceEnablePeerAccess(devices[1 - c], 0);
+                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
+                    std::fprintf(stderr, "FNFL inkling2: peer access failed (%s): all-reduce through host memory\n",
+                                 cudaGetErrorString(pe));
+                    host_mem = true;
+                }
+                (void) cudaGetLastError();
             }
-            const cudaError_t pe = cudaDeviceEnablePeerAccess(devices[1 - c], 0);
-            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
-                err = std::string("inkling2: enable peer access: ") + cudaGetErrorString(pe);
-                return false;
+            if (host_mem) {
+                std::fprintf(stderr, "FNFL inkling2: no GPU peer access: all-reduce goes through mapped host memory\n");
             }
-            (void) cudaGetLastError();
         }
         for (int32_t c = 0; c < 2; ++c) {
             card_ctx & cc = cards[static_cast<size_t>(c)];
             (void) cudaSetDevice(cc.device);
             cc.p2p.slot_stride      = mD;
+            cc.p2p.host_mem         = host_mem;
             const size_t flag_bytes = static_cast<size_t>(k_ar_blocks + 1) * k_flag_stride * sizeof(uint32_t);
-            if (!dalloc(cc, cc.p2p.send_buf, 2 * static_cast<size_t>(mD), "p2p send", err) ||
-                !dalloc(cc, cc.p2p.seq_dev, k_ar_blocks + 1, "p2p seq", err) ||
-                !dalloc(cc, cc.p2p.xbuf, 4 * k_max_b, "p2p xbuf", err)) {
+            const size_t send_bytes = 2 * static_cast<size_t>(mD) * sizeof(float);
+            const size_t xbuf_bytes = 4 * k_max_b * sizeof(float);
+            if (!dalloc(cc, cc.p2p.seq_dev, k_ar_blocks + 1, "p2p seq", err)) {
                 return false;
             }
-            void * fl = nullptr;
+            if (host_mem) {
+                const unsigned fl = cudaHostAllocMapped | cudaHostAllocPortable;
+                void * sb = nullptr, * fg = nullptr, * xb = nullptr;
+                if (!cuda_ok(cudaHostAlloc(&sb, send_bytes, fl), "host p2p send", err) ||
+                    !cuda_ok(cudaHostAlloc(&fg, flag_bytes, fl), "host p2p flags", err) ||
+                    !cuda_ok(cudaHostAlloc(&xb, xbuf_bytes, fl), "host p2p xbuf", err)) {
+                    if (sb != nullptr) (void) cudaFreeHost(sb);
+                    if (fg != nullptr) (void) cudaFreeHost(fg);
+                    if (xb != nullptr) (void) cudaFreeHost(xb);
+                    return false;
+                }
+                cc.host_allocs.push_back(sb);
+                cc.host_allocs.push_back(fg);
+                cc.host_allocs.push_back(xb);
+                cc.p2p.send_buf = static_cast<float *>(sb);
+                cc.p2p.flag_loc = static_cast<uint32_t *>(fg);
+                cc.p2p.xbuf     = static_cast<float *>(xb);
+                std::memset(fg, 0, flag_bytes);
+                std::memset(xb, 0, xbuf_bytes);
+                void * dv = nullptr;
+                if (!cuda_ok(cudaHostGetDevicePointer(&dv, sb, 0), "host p2p send view", err)) {
+                    return false;
+                }
+                if (dv != sb) {
+                    err = "inkling2: mapped host memory without unified addressing is not supported";
+                    return false;
+                }
+            } else {
+                if (!dalloc(cc, cc.p2p.send_buf, 2 * static_cast<size_t>(mD), "p2p send", err) ||
+                    !dalloc(cc, cc.p2p.xbuf, 4 * k_max_b, "p2p xbuf", err)) {
+                    return false;
+                }
+                void * fl = nullptr;
 #ifdef FNFL_HIP
-            if (!cuda_ok(hipExtMallocWithFlags(&fl, flag_bytes, hipDeviceMallocUncached), "p2p flags", err)) {
-                return false;
-            }
+                if (!cuda_ok(hipExtMallocWithFlags(&fl, flag_bytes, hipDeviceMallocUncached), "p2p flags", err)) {
+                    return false;
+                }
 #else
-            if (!cuda_ok(cudaMalloc(&fl, flag_bytes), "p2p flags", err)) {
-                return false;
-            }
+                if (!cuda_ok(cudaMalloc(&fl, flag_bytes), "p2p flags", err)) {
+                    return false;
+                }
 #endif
-            cc.dev_allocs.push_back(fl);
-            cc.p2p.flag_loc = static_cast<uint32_t *>(fl);
-            (void) cudaMemset(cc.p2p.flag_loc, 0, flag_bytes);
+                cc.dev_allocs.push_back(fl);
+                cc.p2p.flag_loc = static_cast<uint32_t *>(fl);
+                (void) cudaMemset(cc.p2p.flag_loc, 0, flag_bytes);
+                (void) cudaMemset(cc.p2p.xbuf, 0, xbuf_bytes);
+            }
             (void) cudaMemset(cc.p2p.seq_dev, 0, (k_ar_blocks + 1) * sizeof(uint32_t));
-            (void) cudaMemset(cc.p2p.xbuf, 0, 4 * k_max_b * sizeof(float));
             (void) cudaDeviceSynchronize();
         }
         cards[0].p2p.peer_buf  = cards[1].p2p.send_buf;

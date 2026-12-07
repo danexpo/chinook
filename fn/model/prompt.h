@@ -68,9 +68,10 @@ int64_t prompt_arena_bytes(int32_t chunk_rows = prompt_chunk_rows, int32_t half_
 // and PLE tensors being read where they are resident
 // TTTS3: the PLE key and value's replicas in their format (ple_kv: UD-Q4_K_XL's Q8_0), the taps F32 with ple_conv32
 // (TTTS2: twice the F16 bytes)
-int64_t prompt_replica_bytes(bool            single     = false,
-                             fn::ple::kv_fmt ple_kv     = fn::ple::kv_fmt::bf16,
-                             bool            ple_conv32 = false);
+int64_t prompt_replica_bytes(bool            single      = false,
+                             fn::ple::kv_fmt ple_kv      = fn::ple::kv_fmt::bf16,
+                             bool            ple_conv32  = false,
+                             bool            host_staged = false);
 
 // the declared bulk call sites (design note section 4): host counters, one an enqueue
 enum class psite : int32_t {

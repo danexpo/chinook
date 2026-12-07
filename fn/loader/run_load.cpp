@@ -43,6 +43,7 @@ void file_state_params(const model::model & m, model::state_params & sp) {
     sp.head_q6_k        = t_out >= 0 && std::strcmp(m.tp(t_out).format, "Q6_K") == 0;
     sp.ple_kv           = model::ple_kv_of(m);                                         // TTTS3
     sp.ple_conv32       = model::ple_conv32_of(m);
+    sp.host_staged      = !m.single && fn::xchg::peer_is_host_staged(m.device[0], m.device[1]);
 }
 
 bool fill_ex1_grids(const model::model & m, std::string & err) {

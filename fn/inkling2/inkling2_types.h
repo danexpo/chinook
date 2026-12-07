@@ -362,6 +362,7 @@ struct p2p_card {
     float *    xbuf        = nullptr; // argmax exchange slots [2][2 * k_max_b]
     float *    peer_xbuf   = nullptr;
     int64_t    slot_stride = 0;
+    bool       host_mem    = false;   // send_buf / flag_loc / xbuf in mapped pinned host memory (no P2P)
 };
 
 // ---- the LRU device cache of host-resident experts (FNFL_INK_EXP_CACHE_MIB; the mapped GPU path only) ----

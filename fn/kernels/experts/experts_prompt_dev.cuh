@@ -100,8 +100,8 @@ struct grid_spec {
     int32_t entries, eb, rep, src_off;
 };
 __host__ __device__ constexpr grid_spec grid_of(fmt f) {
-#ifdef FNFL_HIP
-    // RDNA2 64 KB LDS (vs V100 96 KB): reduce bank-private grid replication so every IQ2/IQ3 table fits <= 64 KB
+#if defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
+    // 64 KiB shared memory (RDNA2-4 LDS, Turing sm_75 vs V100 96 KiB): reduce bank-private grid replication so every IQ2/IQ3 table fits <= 64 KiB
     return f == fmt::iq2_xxs   ? grid_spec{256, 8, 16, grid_off_iq2xxs}
            : f == fmt::iq2_xs  ? grid_spec{512, 8,  8, grid_off_iq2xs}
            : f == fmt::iq2_s   ? grid_spec{1024, 8, 4, grid_off_iq2s}
@@ -136,10 +136,10 @@ constexpr int32_t ep_pascal_smem_max = 48 * 1024; // Pascal: a block's shared me
 __host__ __device__ constexpr int32_t gu_smem(fmt f) {
     return gu_tiles * a_tile + 16 * nt_threads + table_bytes(f);
 }
-#ifdef FNFL_HIP
+#if defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
 static_assert(gu_smem(fmt::iq2_s) <= 64 * 1024 && gu_smem(fmt::iq3_s) <= 64 * 1024 &&
                   gu_smem(fmt::iq2_xs) <= 64 * 1024,
-              "tables fit beside the tiles in RDNA2 64 KB LDS");
+              "tables fit beside the tiles in 64 KiB shared memory");
 #elif defined(FNFL_PASCAL)
 static_assert(gu_smem(fmt::iq2_xxs) <= ep_pascal_smem_max && gu_smem(fmt::iq2_xs) <= ep_pascal_smem_max &&
                   gu_smem(fmt::iq2_s) <= ep_pascal_smem_max && gu_smem(fmt::iq3_xxs) <= ep_pascal_smem_max &&

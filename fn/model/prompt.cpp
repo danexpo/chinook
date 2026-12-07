@@ -22,6 +22,7 @@
 #include "fn/model/ladder.h"
 #include "fn/model/shapes.h"
 #include "fn/xchg/prompt_xchg.h"
+#include "fn/xchg/xchg.h"
 
 #include <cuda_runtime.h>
 
@@ -366,9 +367,9 @@ constexpr bool k_p2p_direct_replicas = true;
 constexpr bool k_p2p_direct_replicas = false;
 #endif
 
-int64_t prompt_replica_bytes(bool single, fn::ple::kv_fmt ple_kv, bool ple_conv32) {
+int64_t prompt_replica_bytes(bool single, fn::ple::kv_fmt ple_kv, bool ple_conv32, bool host_staged) {
     const int64_t norms = al(int64_t(D) * 4) + al(int64_t(4) * D * 4);
-    if (single || k_p2p_direct_replicas) {
+    if (single || (k_p2p_direct_replicas && !host_staged)) {
         return norms + prep_bytes();
     }
     return int64_t(2) * fn::n_layer * al(hc_down_bytes + hc_up_bytes + hc_gamma_bytes) + al(ple_key_bytes_of(ple_kv)) +
@@ -1029,8 +1030,14 @@ bool prompt_path::init(model & m, pass_card * const p[2], draft_card * const d[2
         }
         // the replicas' places (filled below): per layer and sublayer the peer's down, up and gamma, then PLE's, then the
         // draft's full norms; ME1, one device: the peer's resident HC and PLE tensors themselves, no copy
+        const bool host_staged = !m.single && fn::xchg::peer_is_host_staged(m.device[0], m.device[1]);
+        const bool one         = m.single || (k_p2p_direct_replicas && !host_staged);
+        const reserved_class * rc_rep = m.state_class("HC and PLE replicas (PB1)");
+        if (rc_rep == nullptr ||
+            rc_rep->plan.parts[0].bytes[c] < prompt_replica_bytes(m.single, ple_kv_of(m), ple_conv32_of(m), host_staged)) {
+            return fail(err, "prompt: HC and PLE replicas reservation is too small for host-staged P2P");
+        }
         bump r{ rep };
-        const bool one = m.single || k_p2p_direct_replicas;
         a.hc_attn.resize(fn::n_layer);
         a.hc_ffn.resize(fn::n_layer);
         for (int32_t l = 0; l < fn::n_layer; ++l) {
@@ -1216,7 +1223,8 @@ bool prompt_path::fill_replicas(std::string & err) {
             return cuda_ok(cudaMemcpyPeer(const_cast<void *>(dst), dc, src, dp, size_t(n)), what, err);
         };
         // ME1, one device (or RDNA2 P2P direct): the HC and PLE pointers are the peer's resident tensors (init); the draft's norms only
-        const bool one = m_->single || k_p2p_direct_replicas;
+        const bool host_staged = !m_->single && fn::xchg::peer_is_host_staged(m_->device[0], m_->device[1]);
+        const bool one         = m_->single || (k_p2p_direct_replicas && !host_staged);
         for (int32_t l = 0; l < fn::n_layer && !one; ++l) {
             if (!m_->win.layer(l)) {
                 continue;  // TTTS1: the other box's layer
@@ -1445,8 +1453,14 @@ bool prompt_path::chunk_begin(const prompt_chunk & c, std::string & err) {
     // the expert service, the host-backed KV tier or the HC dump (whose host copies a capture cannot hold)
     {
         const bool no_xs = p_[0]->c.ex_service == nullptr && p_[1]->c.ex_service == nullptr;
+        // On CUDA sm_75+, BLAS prefill (rows >= 32) is incompatible with --wrap prompt graphs; run eager units in auto
+        // mode so cublasGemmEx fires at full Tensor Core speed (Volta sm_70 / Pascal sm_61 have BLAS prefill off).
+        const bool blas_eager = c.rows >= 32 && force_.graph == 0 &&
+                                (fn::dense::blas_prefill_enabled(m_->device[0]) ||
+                                 fn::hc::blas_prefill_enabled(m_->device[0]));
         const bool graph_ok =
-            !m_->single && no_xs && p_[0]->c.kv == nullptr && p_[1]->c.kv == nullptr && dump_.row_stride == 0;
+            !m_->single && !blas_eager && no_xs && p_[0]->c.kv == nullptr && p_[1]->c.kv == nullptr &&
+            dump_.row_stride == 0;
         route_ = prompt_route_for(c.rows, graph_ok, force_);
         if (totals_on.load(std::memory_order_relaxed)) {
             const std::lock_guard<std::mutex> g(totals_mu);
@@ -1711,12 +1725,23 @@ bool prompt_path::unit_graph(const prompt_chunk & c, int32_t l, int32_t sub, int
     if (const auto it = ugraphs_.find(key); it != ugraphs_.end()) {
         ge = it->second;
     }
+    struct blas_graph_guard {
+        blas_graph_guard() {
+            fn::dense::set_blas_graph_suspend(true);
+            fn::hc::set_blas_graph_suspend(true);
+        }
+        ~blas_graph_guard() {
+            fn::dense::set_blas_graph_suspend(false);
+            fn::hc::set_blas_graph_suspend(false);
+        }
+    };
     cudaGraphExec_t x = nullptr;
     // APF2: the unit's graph replayed: the host code runs with every operation's arguments going into the executable
     // (graph_rec's update; no stream capture). A mismatch (another sequence of operations) captures again
     if (ge != nullptr && ge->updatable) {
         cap_rec_[0].clear();
         cap_rec_[1].clear();
+        blas_graph_guard bg;
         graph_rec rec;
         rec.begin_update(&ge->ops, ge->exec);
         capturing_       = true;
@@ -1760,12 +1785,16 @@ bool prompt_path::unit_graph(const prompt_chunk & c, int32_t l, int32_t sub, int
             return false;
         }
         auto      ne = std::make_shared<unit_graph_entry>();
-        graph_rec rec;
-        rec.begin_capture(&ne->ops);
-        capturing_           = true;
-        const bool ok        = body();
-        capturing_           = false;
-        ne->updatable        = rec.end();
+        bool      ok = false;
+        {
+            blas_graph_guard bg;
+            graph_rec rec;
+            rec.begin_capture(&ne->ops);
+            capturing_    = true;
+            ok            = body();
+            capturing_    = false;
+            ne->updatable = rec.end();
+        }
         cudaGraph_t       g  = nullptr;
         const cudaError_t ce = (cudaSetDevice(m_->device[0]), cudaStreamEndCapture(st[0], &g));
         if (!ok || ce != cudaSuccess || g == nullptr) {
