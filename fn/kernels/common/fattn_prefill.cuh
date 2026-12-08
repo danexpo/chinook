@@ -5,12 +5,12 @@
 // - Supports HEAD_DIM = 128, 256, 512, both head-major KV ([n_kv, cells, HD] with optional ring buffer
 //   and sliding-window attention, used by gemma4/glm4moe) and token-major KV ([pos, n_kv, HD] with
 //   optional fused sigmoid output gate, used by qwen35/qwen35moe).
-// - On AMD ROCm HIP (gfx1030 RDNA2, gfx11xx RDNA3, gfx12xx RDNA4): uses FP16-register Q and paired-V
-//   in bank-conflict-free LDS with hardware v_dot2_f32_f16 (__builtin_amdgcn_fdot2) for both Q@K^T
-//   and P@V with F32 accumulation (2x peak FP16->F32 throughput vs scalar FMA, zero FP16->F32 unpacks).
-// - On NVIDIA CUDA sm_70+ (Volta/Turing/Ampere/Ada): uses nvcuda::wmma 16x16x16 Tensor Cores for
-//   HD = 128/256 when n_q_rows >= 16 (experimental pending live CUDA verification), and paired-V FP16
-//   otherwise (including Pascal sm_61 and HD = 512).
+// - On AMD RDNA2 (gfx1030) and HD = 512 everywhere: uses FP16-register Q and paired-V in vectorized
+//   uint4 LDS with hardware v_dot2_f32_f16 (__builtin_amdgcn_fdot2) for both Q@K^T and P@V with F32
+//   accumulation (2x peak FP16->F32 throughput vs scalar FMA, zero FP16->F32 unpacks).
+// - On AMD RDNA3/3.5/4 (gfx11xx/gfx12xx) and NVIDIA CUDA sm_70+ (Volta/Turing/Ampere/Ada) for
+//   HD = 128/256 when n_q_rows >= 16: uses fn::wmma16 16x16x16 FP16->F32 matrix cores (experimental
+//   pending live hardware validation; set FNFL_FATTN_WMMA=0 to force the dot2 kernel).
 // - Set FNFL_FATTN_PREFILL=0 to fall back to the engine's original scalar attention prefill.
 
 #include <atomic>
@@ -220,8 +220,8 @@ __global__ __launch_bounds__(dot2_cfg<HD>::NW * 32, 2) void fattn_dot2_kernel(pa
     static_assert(HD == 128 || HD == 256 || HD == 512, "fattn_dot2_kernel supports HD 128, 256, 512");
     using C = dot2_cfg<HD>;
 
-    __shared__ uint32_t s_k[C::BC * (HD >> 1)];
-    __shared__ uint32_t s_vp[(C::BC >> 1) * HD];
+    __shared__ alignas(16) uint32_t s_k[C::BC * (HD >> 1)];
+    __shared__ alignas(16) uint32_t s_vp[(C::BC >> 1) * HD];
 
     const int32_t g_ratio = p.n_q / p.n_kv;
     const int32_t kh      = static_cast<int32_t>(blockIdx.y);
@@ -537,10 +537,10 @@ __global__ __launch_bounds__((HD == 128 ? 4 : 2) * 32) void fattn_wmma_kernel(pa
     constexpr int BC    = 16;
     constexpr int NFRAG = HD / 16;
 
-    __shared__ uint16_t s_q[BQ * HD];
-    __shared__ uint16_t s_kv[BC * HD];
-    __shared__ float    s_sc[NW * 16 * 16];
-    __shared__ uint16_t s_p[NW * 16 * 16];
+    __shared__ alignas(16) uint16_t s_q[BQ * HD];
+    __shared__ alignas(16) uint16_t s_kv[BC * HD];
+    __shared__ alignas(16) float    s_sc[NW * 16 * 16];
+    __shared__ alignas(16) uint16_t s_p[NW * 16 * 16];
 
     const int32_t g_ratio = p.n_q / p.n_kv;
     const int32_t kh      = static_cast<int32_t>(blockIdx.y);
@@ -741,11 +741,73 @@ __global__ __launch_bounds__((HD == 128 ? 4 : 2) * 32) void fattn_wmma_kernel(pa
         __syncwarp();
     }
 #else
-    (void) p;
+    // Defensive scalar fallback if a non-WMMA PTX slice is ever JIT-executed on a WMMA-capable GPU
+    constexpr int NW      = (HD == 128) ? 4 : 2;
+    constexpr int BQ      = NW * 16;
+    const int32_t g_ratio = p.n_q / p.n_kv;
+    const int32_t kh      = static_cast<int32_t>(blockIdx.y);
+    const int32_t cta_q0  = static_cast<int32_t>(blockIdx.x) * BQ;
+    const int32_t n_q_tot = p.T * g_ratio;
+    const int32_t warp    = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t lane    = static_cast<int32_t>(threadIdx.x & 31);
+    constexpr int E       = HD >> 5;
+    for (int32_t r = 0; r < 16; ++r) {
+        const int32_t qi = cta_q0 + warp * 16 + r;
+        if (qi >= n_q_tot) {
+            continue;
+        }
+        const int32_t tok = qi / g_ratio;
+        const int32_t qh  = kh * g_ratio + (qi - tok * g_ratio);
+        const int32_t qp  = p.host_pos + tok;
+        const int32_t hi  = qp - p.excl;
+        const int32_t lo  = (p.n_swa > 0) ? max(0, qp - p.n_swa + 1) : 0;
+        const float * qptr = p.q + static_cast<int64_t>(tok) * p.ldq + static_cast<int64_t>(qh) * HD + lane * E;
+        float qr[E], or_v[E];
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            qr[e]   = qptr[e] * p.scale;
+            or_v[e] = 0.0f;
+        }
+        float m = -1e30f, l = 0.0f;
+        for (int32_t k = lo; k <= hi; ++k) {
+            const int64_t    off = kv_row_offset<HD, HEAD_MAJOR_KV>(p, kh, k);
+            const uint16_t * kp  = p.k_cache + off + lane * E;
+            const uint16_t * vp  = p.v_cache + off + lane * E;
+            float            dot = 0.0f;
+#pragma unroll
+            for (int e = 0; e < E; ++e) {
+                dot = fmaf(qr[e], __half2float(__ushort_as_half(kp[e])), dot);
+            }
+            const float sc   = warp_sum(dot);
+            const float mn   = fmaxf(m, sc);
+            const float corr = expf(m - mn);
+            const float w    = expf(sc - mn);
+            l = l * corr + w;
+            m = mn;
+#pragma unroll
+            for (int e = 0; e < E; ++e) {
+                or_v[e] = fmaf(w, __half2float(__ushort_as_half(vp[e])), or_v[e] * corr);
+            }
+        }
+        const float   inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        float *       dst = p.out + static_cast<int64_t>(tok) * p.ldo + static_cast<int64_t>(qh) * HD + lane * E;
+        const float * gp  = HAS_GATE ? (p.gate + (static_cast<int64_t>(tok) * p.n_q + qh) * HD + lane * E) : nullptr;
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            float v = or_v[e] * inv;
+            if constexpr (HAS_GATE) {
+                v *= sigmoid_f(gp[e]);
+            }
+            dst[e] = v;
+        }
+    }
 #endif
 }
 
 inline bool device_has_wmma() {
+#if defined(FNFL_PASCAL)
+    return false;
+#else
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         return false;
@@ -754,6 +816,7 @@ inline bool device_has_wmma() {
     return fn::arch_caps::has_rdna_wmma(dev);
 #else
     return fn::arch_caps::has_fp16_matrix_cores(dev);
+#endif
 #endif
 }
 

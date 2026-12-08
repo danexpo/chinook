@@ -4444,6 +4444,9 @@ void moe_prefill_expert_blas(void * blas, const qexp & gate, const qexp & up, co
                              int32_t cnt, const float * x_f32, const int32_t * grp_tok, const int32_t * grp_slot,
                              float * moe_y, uint16_t * w_f16, uint16_t * a_f16, float * gu_buf, float * y_tmp,
                              void * stream) {
+    if (cnt <= 0) {
+        return;
+    }
     const cudaStream_t st   = static_cast<cudaStream_t>(stream);
     auto *             bh   = static_cast<cublasHandle_t>(blas);
     const int32_t      n_ff = gate.rows;

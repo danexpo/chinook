@@ -10,14 +10,15 @@
 // - On NVIDIA CUDA (sm_70+): cublasGemmEx with CUDA_R_32F output and CUBLAS_GEMM_DEFAULT_TENSOR_OP
 //   runs at full Tensor Core speed with exact F32 output (no FP16 staging needed).
 
-#include <cublas_v2.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
+
+#include <cublas_v2.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 namespace fn::blas_prefill {
 
@@ -113,21 +114,21 @@ inline uint16_t * hsh_tmp_buf(int dev) {
     if (dev < 0 || dev >= 16) {
         return nullptr;
     }
-    static std::mutex mu;
-    static uint16_t * bufs[16]  = {};
-    static bool       tried[16] = {};
-    if (tried[dev]) {
+    static std::mutex        mu;
+    static uint16_t *        bufs[16]  = {};
+    static std::atomic<bool> tried[16] = {};
+    if (tried[dev].load(std::memory_order_acquire)) {
         return bufs[dev];
     }
     std::lock_guard<std::mutex> lk(mu);
-    if (!tried[dev]) {
+    if (!tried[dev].load(std::memory_order_relaxed)) {
         uint16_t * p = nullptr;
         if (cudaMalloc(&p, static_cast<size_t>(k_hsh_tmp_elems) * sizeof(uint16_t)) == cudaSuccess) {
             bufs[dev] = p;
         } else {
             (void) cudaGetLastError();
         }
-        tried[dev] = true;
+        tried[dev].store(true, std::memory_order_release);
     }
     return bufs[dev];
 }
@@ -155,7 +156,8 @@ inline void gemm_f16_to_f32(cublasHandle_t blas, const uint16_t * w_f16, const u
             }
             if (tile_r >= 16) {
                 const float h_alpha = detail::k_hsh_alpha;
-                const bool  vec4_ok = ((M & 3) == 0) && ((ldy & 3) == 0);
+                const bool  vec4_ok = ((M & 3) == 0) && ((ldy & 3) == 0) &&
+                                      ((reinterpret_cast<uintptr_t>(y_f32) & 15u) == 0u);
                 bool        ok      = true;
                 for (int32_t r0 = 0; r0 < T && ok; r0 += tile_r) {
                     const int32_t tr = std::min(tile_r, T - r0);

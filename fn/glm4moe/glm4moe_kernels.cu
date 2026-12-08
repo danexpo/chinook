@@ -2737,6 +2737,9 @@ void moe_prefill_expert_blas(void * blas, const moe_gu & g, const moe_down & dn,
                              const float * x, const int32_t * grp_tok, const int32_t * grp_slot, const float * sel_w,
                              float * moe_y, uint16_t * w_f16, uint16_t * a_f16, float * a_scale, float * gu_buf,
                              float * y_tmp, const uint32_t * grid, void * stream) {
+    if (cnt <= 0) {
+        return;
+    }
     const cudaStream_t st = to_stream(stream);
     auto *             bh = static_cast<cublasHandle_t>(blas);
 

@@ -6,9 +6,9 @@
 // round-trips into 1. On NVIDIA CUDA, volatile 16-byte loads overlap naturally via hardware
 // scoreboarding until first use.
 
-#include <cuda_runtime.h>
-
 #include <cstdint>
+
+#include <cuda_runtime.h>
 
 namespace fn::p2p {
 
