@@ -6,6 +6,7 @@
 #include "fn/glm4moe/glm4moe_kernels.cuh"
 #include "fn/glm4moe/glm4moe_types.h"
 #include "fn/borrowed/gguf_meta.h"
+#include "fn/dflash2/dflash2.h"
 #include "fn/runtime/think_budget.h"
 
 #include <algorithm>
@@ -52,6 +53,14 @@ int32_t glm4_moe_blas_min(int device) {
 bool env_flag(const char * name, bool def) {
     const char * v = std::getenv(name);
     return v != nullptr ? std::atoi(v) != 0 : def;
+}
+
+int32_t env_switch(const char * name) {
+    const char * v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') {
+        return -1;
+    }
+    return std::atoi(v) != 0 ? 1 : 0;
 }
 
 // one host thread a card, so the two cards' all-reduce kernels are launched together
@@ -235,6 +244,7 @@ struct engine::impl {
     int32_t               lookup_n  = 0;
     int32_t               look_max  = k_max_b - 1; // the longest lookup burst (FNFL_GLM_LOOKUP_MAX, 1..k_max_b - 1)
     bool                  look_full = false;       // the last lookup step accepted every draft
+    fn::dflash2::depth_policy adapt;               // adaptive base lookup depth in [1, spec_d] (off: spec_d)
     bool                  use_graph = true;
     float                 attn_scale = 1.0f;
     std::vector<int32_t>  eog_ids;
@@ -695,6 +705,9 @@ struct engine::impl {
         bootstrap = false;
         tokens.assign(full.begin(), full.begin() + from);
         look_full = false;
+        if (from == 0) {
+            adapt.reset();
+        }
         return FNFL_OK;
     }
 
@@ -724,6 +737,7 @@ struct engine::impl {
         bootstrap = false;
         budget    = 0;
         look_full = false;
+        adapt.reset();
         rj        = read_state{};
     }
 
@@ -764,6 +778,25 @@ struct engine::impl {
                      static_cast<double>(st_tokens) / s, static_cast<long long>(st_look_acc),
                      static_cast<long long>(st_look_prop), static_cast<long long>(st_look_long),
                      static_cast<long long>(st_look_long_acc), pr_gpu_ms / s, pr_host_ms / s);
+        if (adapt.on) {
+            int64_t n = 0, sum = 0;
+            char    hist[192] = {};
+            int     off       = 0;
+            for (int32_t j = 1; j < fn::dflash2::depth_policy::k_n; ++j) {
+                n += adapt.hist[j];
+                sum += adapt.hist[j] * j;
+                if (adapt.hist[j] > 0 && off < static_cast<int>(sizeof(hist)) - 24) {
+                    off += std::snprintf(hist + off, sizeof(hist) - static_cast<size_t>(off), " d%d=%lld", j,
+                                         static_cast<long long>(adapt.hist[j]));
+                }
+            }
+            std::fprintf(stderr,
+                         "FNFL glm4moe PROFILE: adaptive d [%d..%d]: avg d=%.2f over %lld lookup steps (%s ) | now "
+                         "d=%d | up=%lld down=%lld\n",
+                         adapt.lo, adapt.hi, n > 0 ? static_cast<double>(sum) / static_cast<double>(n) : 0.0,
+                         static_cast<long long>(n), off > 0 ? hist : " -", adapt.d, static_cast<long long>(adapt.ups),
+                         static_cast<long long>(adapt.downs));
+        }
     }
 
     // the n-gram lookup drafter (--fnfl-lookup N): the latest earlier match of the last N tokens; ctx (optional): how
@@ -854,6 +887,12 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     if (const char * lm = std::getenv("FNFL_GLM_LOOKUP_MAX")) {
         p.look_max = std::max(1, std::min(k_max_b - 1, std::atoi(lm)));
     }
+    {
+        const int32_t env_ad = env_switch("FNFL_GLM4_ADAPTIVE_D");
+        if (p.lookup_n > 0 && p.spec_d > 1 && (env_ad == 1 || (env_ad < 0 && params.config.adaptive_d))) {
+            p.adapt.arm(1, p.spec_d, p.spec_d);
+        }
+    }
     p.eog_ids = params.eog_ids;
     for (int32_t e : params.config.test_eog) {
         p.eog_ids.push_back(e);
@@ -922,7 +961,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
                  "FNFL glm4moe: loaded %dL (+%d NextN skipped; D=%d, %d heads / %d KV x %d, rope %d of %d, %d dense + %d "
                  "MoE layers: %d experts top-%d + %d shared, ff %d, %s, norm %d, scale %.2f, qk-norm %s, qkv-bias %s, "
                  "experts %s / %s) on %d GPU(s) [%s] in %.2f s | ctx %d | weights %.2f GiB/card | free %.2f / %.2f GiB | "
-                 "lookup=%d (bursts <= %d) graphs=%s\n",
+                 "lookup=%d (bursts <= %d%s) graphs=%s\n",
                  p.hp.n_layer, p.hp.n_nextn, p.hp.n_embd, p.hp.n_head, p.hp.n_head_kv[0], p.hp.hd, p.hp.n_rot, p.hp.hd,
                  p.hp.n_dense_lead, p.hp.n_layer - p.hp.n_dense_lead, p.hp.n_expert, p.hp.n_expert_used,
                  p.hp.n_expert_shared, p.hp.n_ff_exp, p.hp.gating == 2 ? "sigmoid" : "softmax", p.hp.w_norm ? 1 : 0,
@@ -931,7 +970,10 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
                  qfmt_name(c0.layers[static_cast<size_t>(il0)].exp_down.fmt), n_cards,
                  n_cards == 1 ? "TP1" : (p.lr.p2p_host ? "TP2 host all-reduce" : "TP2 P2P"), ms_since(t0) / 1000.0,
                  p.n_ctx, static_cast<double>(c0.weight_bytes) / gib, static_cast<double>(free0) / gib,
-                 static_cast<double>(free1) / gib, p.lookup_n, p.look_max, p.use_graph ? "on" : "off");
+                 static_cast<double>(free1) / gib, p.lookup_n, p.look_max,
+                 p.adapt.on ? (", adaptive [" + std::to_string(p.adapt.lo) + ".." + std::to_string(p.adapt.hi) + "]").c_str()
+                            : "",
+                 p.use_graph ? "on" : "off");
     return true;
 }
 
@@ -1041,7 +1083,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
 
     const auto    t0              = clk::now();
     const int32_t room            = std::min(p.budget - 1, p.n_ctx - 1 - p.pos);
-    const int32_t max_d           = std::min(p.spec_d, room);
+    const int32_t max_d           = std::min(p.adapt.depth(p.spec_d), room);
     int32_t       drafts[k_max_b] = {};
     int32_t       n_draft         = 0;
     if (max_d > 0 && p.lookup_n > 0) {
@@ -1091,6 +1133,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         }
     }
 
+    const int32_t verified = accepted;
     int32_t out[k_max_b];
     int32_t n_out = 0;
     for (int32_t j = 0; j < accepted; ++j) {
@@ -1153,6 +1196,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
 
     p.st_steps += 1;
     p.st_tokens += n_out;
+    const double step_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     if (used_lookup) {
         p.st_look_prop += n_draft;
         p.st_look_acc += accepted;
@@ -1160,9 +1204,10 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
             p.st_look_long += 1;
             p.st_look_long_acc += accepted;
         }
+        p.adapt.observe(n_draft, verified, step_ms);
     }
     p.look_full = used_lookup && accepted == n_draft;
-    p.pr_gpu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    p.pr_gpu_ms += step_ms;
     p.pr_host_ms += ms_since(t1);
     if (result.end) {
         p.print_profile();
@@ -1416,6 +1461,7 @@ fnfl_status engine::state_load(int32_t slot, const void * src, int64_t bytes, co
     p.tokens.assign(pfx, pfx + n_pfx);
     p.pending   = -1;
     p.bootstrap = false;
+    p.adapt.reset();
     return FNFL_OK;
 }
 
