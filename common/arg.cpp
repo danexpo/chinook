@@ -4661,15 +4661,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     // 0 off: fixed --fnfl-spec-d semantics, bit-identical.
     add_opt(common_arg(
         {"--fnfl-adaptive-d"}, "N",
-        "FNFL (J12): 0 off (default: fixed --fnfl-spec-d) | "
+        "FNFL (J12): 0 off (fixed --fnfl-spec-d) | "
         "1 on: lagging accept-rate controller adjusts speculative depth around --fnfl-spec-d "
-        "(AIMD shape, bounds 1..4, per-slot, host-side only; see --fnfl-adaptive-window/cooldown/margin)",
+        "(AIMD shape, bounds 1..4, per-slot, host-side only; auto-enabled under expert cache unless explicitly 0)",
         [](common_params & params, int value) {
             if (value != 0 && value != 1) {
                 throw std::invalid_argument("--fnfl-adaptive-d is 0|1");
             }
             params.fnfl.adaptive_d = value == 1;
+            params.fnfl.adaptive_d_explicit = true;
         }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-deterministic"},
+        "FNFL: reproducible greedy (temperature=0) outputs across repeated requests by disabling CPU expert-cache misses "
+        "(forces GPU-only misses, prompt_cpu_share=0) and using the lone router on joint batches",
+        [](common_params & params) { params.fnfl.deterministic = true; }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--fnfl-adaptive-window"}, "N",

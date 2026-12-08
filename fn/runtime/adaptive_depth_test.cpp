@@ -317,7 +317,57 @@ int main() {
         expect(d.depth_or(2) == 1 && d.changes == 1, "qwen4 low-accept prose: drops d2 -> d1 and settles");
     }
 
-    // ---- 9. Stream C: rows up to 12, the old caps unchanged ----
+    // ---- 9. Expert-cache proportional row cost (k_cached_row_frac_pm = 650) ----
+    {
+        // 9a. Slow expert-cache low-accept stream (80 ms/step, reach[2] ~ 0.30): fixed V100 delta_ms alone
+        // would underprice row 2 (~3% of wall), while proportional cost drops d2 -> d1 cleanly
+        adaptive_depth d_fixed, d_cached;
+        adaptive_cascade unused_c;
+        fnfl_arm_adaptive(d_fixed, unused_c, true, 32, 32, 50, false, adaptive_depth::k_delta_ms_qwen4, 4, 0);
+        fnfl_arm_adaptive(d_cached, unused_c, true, 32, 32, 50, false, adaptive_depth::k_delta_ms_qwen4, 4,
+                          adaptive_depth::k_cached_row_frac_pm);
+        const profile cached_low{"cached_low", {600, 500, 350, 200}, 80.0};
+        rng r1(404), r2(404);
+        for (int i = 0; i < 300; ++i) {
+            const int32_t de1 = d_fixed.depth_or(2);
+            d_fixed.observe(2, de1, chain_accept(cached_low, de1, r1), cached_low.wall_ms);
+            const int32_t de2 = d_cached.depth_or(2);
+            d_cached.observe(2, de2, chain_accept(cached_low, de2, r2), cached_low.wall_ms);
+        }
+        expect(d_fixed.depth_or(2) == 2, "cached low-accept control: fixed V100 cost stays at d2 on 80ms steps");
+        expect(d_cached.depth_or(2) == 1 && d_cached.changes == 1,
+               "cached low-accept: proportional cost drops d2 -> d1 and settles");
+    }
+    {
+        // 9b. Slow expert-cache strong-accept stream (80 ms/step, reach[2] ~ 0.72): holds d2 with zero flapping
+        adaptive_depth d;
+        adaptive_cascade unused_c;
+        fnfl_arm_adaptive(d, unused_c, true, 64, 64, 50, false, adaptive_depth::k_delta_ms_qwen4, 4,
+                          adaptive_depth::k_cached_row_frac_pm);
+        const profile cached_good{"cached_good", {860, 840, 500, 300}, 80.0};
+        rng r(505);
+        for (int i = 0; i < 400; ++i) {
+            const int32_t de = d.depth_or(2);
+            d.observe(2, de, chain_accept(cached_good, de, r), cached_good.wall_ms);
+        }
+        expect(d.depth_or(2) == 2 && d.changes == 0, "cached good-accept: holds d2 with zero flapping");
+    }
+    {
+        // 9c. Slow expert-cache ultra-predictable stream (full d2 runway, strong row 3): widens d2 -> d3
+        adaptive_depth d;
+        adaptive_cascade unused_c;
+        fnfl_arm_adaptive(d, unused_c, true, 32, 64, 50, false, adaptive_depth::k_delta_ms_qwen4, 4,
+                          adaptive_depth::k_cached_row_frac_pm);
+        const profile cached_hi{"cached_hi", {1000, 1000, 850, 350}, 80.0};
+        rng r(606);
+        for (int i = 0; i < 300; ++i) {
+            const int32_t de = d.depth_or(2);
+            d.observe(2, de, chain_accept(cached_hi, de, r), de == 2 ? 75.0 : 90.0);
+        }
+        expect(d.depth_or(2) == 3 && d.changes == 1, "cached ultra-predictable: widens d2 -> d3 and settles");
+    }
+
+    // ---- 10. Stream C: rows up to 12, the old caps unchanged ----
     {
         expect(adaptive_depth::k_max_d == 12, "k_max_d: 12 rows");
         adaptive_depth d;
@@ -338,7 +388,7 @@ int main() {
         expect(e.max_d == 12, "arm: max_d clamps to the new 12-row cap");
     }
 
-    // ---- 10. Stream C: context-aware depth (observe_ctx) widens as the KV scan dominates the verify wall ----
+    // ---- 11. Stream C: context-aware depth (observe_ctx) widens as the KV scan dominates the verify wall ----
     {
         // a KV-bound verify: W(d, L) = 5.9 + 1.2 d + 0.20 (L / 1024) ms (2K: ~0.4 ms of KV scan; 128K: ~25.6 ms),
         // a chain continuing 85% at row 1 and 75% after: the throughput optimum (1 + sum reach) / W is d = 3 at 2K and

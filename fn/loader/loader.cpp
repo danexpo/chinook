@@ -906,13 +906,17 @@ bool draft_expert_tensor(const std::string & name) {
            name == pre + "ffn_down_exps.weight";
 }
 
-// HR3 (PR E): FNFL_DRAFT_EXPERTS_Q5K=1, read once
-static bool draft_q5k() {
-    static const bool on = [] {
-        const char * v = std::getenv("FNFL_DRAFT_EXPERTS_Q5K");
-        return v != nullptr && std::string(v) == "1";
-    }();
-    return on;
+// HR3 (PR E): FNFL_DRAFT_EXPERTS_Q5K=0|1 (default: auto-on under expert cache when n_ff_card % 256 == 0,
+// freeing ~300 MiB of VRAM for target expert-cache slots; off on resident runs unless =1)
+static bool draft_q5k(bool expert_cache) {
+    if (experts::n_ff_card % 256 != 0) {
+        return false;
+    }
+    const char * v = std::getenv("FNFL_DRAFT_EXPERTS_Q5K");
+    if (v != nullptr && *v != '\0') {
+        return std::string(v) == "1";
+    }
+    return expert_cache;
 }
 
 // ME7: a draft routed expert tensor's entry for this load. Q8_0: placement.h's, unchanged. Q2_0 (the opt-in Q2 draft:
@@ -922,10 +926,9 @@ static bool draft_q5k() {
 bool resolve_draft_expert(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std::string & err) {
     model::tensor_place & tp = m.place[size_t(t)];
     const bool q8_file = strcasecmp(g.type_name.c_str(), "Q8_0") == 0;
-    // HR3 (PR E, headroom lever, off by default): FNFL_DRAFT_EXPERTS_Q5K=1 holds the draft file's Q8_0 routed gate, up
-    // and down as Q5_K, requantized per expert at fill (convert_run q8_0_q5_k; lossy, proposals only: verify keeps
-    // the outputs)
-    const bool hr3 = q8_file && draft_q5k() && tp.ne[0] % 256 == 0;
+    // HR3 (PR E): hold the draft file's Q8_0 routed gate, up and down as Q5_K (requantized per expert at fill;
+    // lossy, proposals only: verify keeps the outputs). Auto-enabled under expert cache unless FNFL_DRAFT_EXPERTS_Q5K=0.
+    const bool hr3 = q8_file && draft_q5k(m.expert_cache) && tp.ne[0] % 256 == 0;
     if (q8_file && !hr3) {
         return true;
     }
@@ -1001,7 +1004,7 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
     src.conv                   = model::src_conv::none;
     const char * gf            = format_name(g.type_name);
     // HR3: a draft Q8_0 routed expert tensor placed Q8_0 goes on to the EX1 case (held Q5_K) when the lever is on
-    const bool hr3 = gf != nullptr && draft_q5k() && std::strcmp(gf, "Q8_0") == 0 &&
+    const bool hr3 = gf != nullptr && draft_q5k(m.expert_cache) && std::strcmp(gf, "Q8_0") == 0 &&
                      (tp.lay == layout::ex1_gate || tp.lay == layout::ex1_up || tp.lay == layout::ex1_down) &&
                      g.name.rfind("blk." + std::to_string(fn::n_layer) + ".", 0) == 0;
     if (gf != nullptr && std::strcmp(gf, tp.format) == 0 && !hr3) {
@@ -1166,11 +1169,10 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
                     break;
                 }
-                if (tp.lay == layout::ex1_down && q4k && !m.expert_cache && !is_draft) {
-                    // ggml-org Q4_K_M's Q4_K routed down, resident (no expert cache): held Q5_K, an exact widening
-                    // (convert_run q4_k_q5_k) at 176/144 of the bytes, which the Q5_K down codec reads
-                    // (codec_down.cuh, experts_prompt_dn_q5_k.cu). The expert cache keeps Q8_0 below: its CPU products'
-                    // down takes Q2_0, IQ4_NL, Q5_1 or Q8_0. In-file Q4_K drafts stay Q8_0 below to match gate/up
+                if (tp.lay == layout::ex1_down && q4k && experts::n_ff_card % 256 == 0 && !is_draft) {
+                    // Q4_K routed down (resident and expert cache when n_ff_card is a multiple of 256): held Q5_K via
+                    // exact widening (convert_run q4_k_q5_k), read by the Q5_K down codec (codec_down.cuh,
+                    // experts_prompt_dn_q5_k.cu) and CPU packed Q5_K down. In-file Q4_K drafts stay Q8_0 below
                     res = "Q5_K", rblk = 256, rbb = 176, src.conv = model::src_conv::q4_k_q5_k;
                     break;
                 }
@@ -1194,9 +1196,9 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
                     break;
                 }
-                if (is_draft && q8 && draft_q5k() && tp.ne[0] % 256 == 0) {
-                    // HR3 (PR E, headroom lever, off by default): the draft's Q8_0 routed gate, up and down held Q5_K
-                    // (the UD-Q4_K_XL draft codec), requantized at fill (lossy: proposals only; verify keeps outputs)
+                if (is_draft && q8 && draft_q5k(m.expert_cache) && tp.ne[0] % 256 == 0) {
+                    // HR3 (PR E): hold the draft's Q8_0 routed gate, up and down as Q5_K (requantized at fill;
+                    // lossy: proposals only, verify keeps outputs). Auto-enabled under expert cache unless =0.
                     res = "Q5_K", rblk = 256, rbb = 176, src.conv = model::src_conv::q8_0_q5_k;
                     break;
                 }
@@ -1625,6 +1627,11 @@ bool native_expert_layer(const model::model & m, const expert_layer & l, experts
             err = pre + names[i] + ": not the EX1 shape or the layer's format (native expert views)";
             return false;
         }
+        if (src.conv != model::src_conv::none) {
+            // Converted at load (e.g. Q4_K->Q5_K, IQ4_XS/Q6_K/IQ*->Q8_0): the file holds the source format, so leave
+            // this native pointer null and let the CPU pool read from the converted packed backing
+            continue;
+        }
         row[i] = tp.ne[0] / tp.block_elems * tp.block_bytes;
         mat[i] = row[i] * tp.ne[1];
         const int64_t want = down ? experts::cpu::dn_row_bytes(f) : experts::cpu::gu_row_bytes(f);
@@ -1640,7 +1647,12 @@ bool native_expert_layer(const model::model & m, const expert_layer & l, experts
         }
         base[i] = src.file->data() + src.offset;
     }
-    if (row[0] != row[1] || mat[0] != mat[1]) {
+    if ((base[0] == nullptr) != (base[1] == nullptr)) {
+        base[0] = base[1] = nullptr;
+        row[0] = row[1] = 0;
+        mat[0] = mat[1] = 0;
+    }
+    if (base[0] != nullptr && (row[0] != row[1] || mat[0] != mat[1])) {
         err = pre + ": gate and up rows differ (native expert views)";
         return false;
     }
@@ -1664,12 +1676,23 @@ std::string draft_expert_line(const model::model & m) {
             }
         }
     }
+    bool q8_to_q5k = false;
+    for (int32_t t = 0; t < model::n_tensors; ++t) {
+        if (draft_expert_tensor(model::tensors[t].name) && m.sources[size_t(t)].conv == model::src_conv::q8_0_q5_k) {
+            q8_to_q5k = true;
+            break;
+        }
+    }
+    const char * note = std::strcmp(m.draft_expert_format, "Q2_0") == 0
+                            ? "the draft file's; ME7's opt-in"
+                            : q8_to_q5k ? (m.expert_cache ? "Q8_0 -> Q5_K auto for expert cache" : "Q8_0 -> Q5_K via FNFL_DRAFT_EXPERTS_Q5K=1")
+                                        : "the draft file's";
     const double mib = 1048576.0;
     char b[512];
     std::snprintf(b, sizeof(b),
-                  "MTP draft routed experts: %s (the draft file's%s); packed %.1f / %.1f MiB on cards 0 / 1 (Q8_0: "
+                  "MTP draft routed experts: %s (%s); packed %.1f / %.1f MiB on cards 0 / 1 (Q8_0: "
                   "%.1f / %.1f MiB, %+.1f MiB a card); weights %.3f / %.3f GiB a card",
-                  m.draft_expert_format, std::strcmp(m.draft_expert_format, "Q2_0") == 0 ? "; ME7's opt-in" : "",
+                  m.draft_expert_format, note,
                   double(now[0]) / mib, double(now[1]) / mib, double(q8[0]) / mib, double(q8[1]) / mib,
                   double(now[0] - q8[0]) / mib, double(m.weight_bytes[0]) / 1073741824.0,
                   double(m.weight_bytes[1]) / 1073741824.0);

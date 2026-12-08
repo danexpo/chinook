@@ -1153,7 +1153,9 @@ private:
         lp.config.ple_warm       = params_base.fnfl.ple_warm;
         lp.config.spec_d            = params_base.fnfl.spec_d;
         lp.config.spec_d_explicit   = params_base.fnfl.spec_d_explicit;  // Chinook autoconfig
-        lp.config.adaptive_d        = params_base.fnfl.adaptive_d;
+        lp.config.adaptive_d          = params_base.fnfl.adaptive_d;
+        lp.config.adaptive_d_explicit = params_base.fnfl.adaptive_d_explicit;
+        lp.config.deterministic       = params_base.fnfl.deterministic;
         lp.config.adaptive_window   = params_base.fnfl.adaptive_window;
         lp.config.adaptive_cooldown = params_base.fnfl.adaptive_cooldown;
         lp.config.adaptive_margin   = params_base.fnfl.adaptive_margin;
@@ -2698,7 +2700,7 @@ private:
                 slot.n_accepted_per_pos[j] += r.a > j ? 1 : 0;
             }
             // J12 (adaptive depth): count MTP steps only (exclude --fnfl-lookup steps whose d is fixed at 4)
-            if (params_base.fnfl.adaptive_d && !r.lookup && r.d >= 1 && r.d <= 7) {
+            if ((params_base.fnfl.adaptive_d || model_meta.adaptive_d) && !r.lookup && r.d >= 1 && r.d <= 7) {
                 slot.adaptive_d_hist[(size_t) r.d]++;
                 if (slot.adaptive_prev_d != 0 && r.d != slot.adaptive_prev_d) {
                     slot.adaptive_changes++;

@@ -327,14 +327,15 @@ int32_t prompt_share::pick(int32_t layer, int32_t rows, const int32_t * ids, con
         for (int32_t q = 0; q < fill[size_t(e)]; ++q) {
             fn::experts::cpu::job & x = jobs_[size_t(j)];
             if (x.nt == 0) {
+                const uint8_t * src = res_->entry_src(layer, e, 0);
+                for (int32_t c = 0; c < 2; ++c) {
+                    x.gu[c] = src + L.gu_at(c);
+                    x.dn[c] = src + L.dn_at(c);
+                }
                 if (native_) {
                     fn::experts::cpu::set_native(res_->native(layer), e, x);
                 } else {
-                    const uint8_t * src = res_->entry_src(layer, e, 0);
-                    for (int32_t c = 0; c < 2; ++c) {
-                        x.gu[c] = src + L.gu_at(c);
-                        x.dn[c] = src + L.dn_at(c);
-                    }
+                    x.ngate = x.nup = x.ndown = nullptr;
                 }
             }
             const int32_t k = first[size_t(e)] + q;

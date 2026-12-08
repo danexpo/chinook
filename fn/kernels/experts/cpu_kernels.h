@@ -17,8 +17,9 @@
 //            gate + r gu_row, up row r at up + r gu_row (ME4: two bases, so the gate and up rows can sit in separate
 //            tensors, the model's native mappings; was one blob and an up offset); n = 2560 columns; act[t]: n / 256
 //            block_q8_k
-//   down:    out[t][r] = row r . act[t]; row r at w + r row_bytes; n = 640 columns; act[t]: the down format's
-//            activation (Q2_0: act_q, IQ4_NL and Q8_0: n / 32 block_q8_0, Q5_1: n / 32 block_q8_1)
+//   down:    out[t][r] = row r . act[t]; row r at w + r row_bytes; n = 512 columns (640 FN); act[t]: the down format's
+//            activation (Q2_0: act_q, IQ4_NL and Q8_0: n / 32 block_q8_0, Q5_1: n / 32 block_q8_1, Q5_K and Q6_K:
+//            n / 256 block_q8_k)
 // Reference: experts_cpu_test.cpp (FP64 on the same quantized operands). Compiled with -mavx2 -mfma -mf16c (Strata's
 // GCC flags); the development machine's Ryzen 5 5600 has no AVX-512 or AVX-VNNI, so Strata's copies for those are not taken.
 
@@ -43,7 +44,16 @@ struct block_q8_1 {
     uint16_t d, s; // FP16: d, and d x the sum of qs
     int8_t qs[32];
 };
-static_assert(sizeof(block_q8_k) == 292 && sizeof(block_q8_0) == 34 && sizeof(block_q8_1) == 36, "GGUF blocks");
+// Unpacked 32-weight sub-block of pack_down(fmt::q5_k): w_i = f * q_i + m, q_i in [0..31]
+struct block_q5_k_packed {
+    float f;
+    float m;
+    uint32_t qh;
+    uint8_t qs[16];
+};
+static_assert(sizeof(block_q8_k) == 292 && sizeof(block_q8_0) == 34 && sizeof(block_q8_1) == 36 &&
+                  sizeof(block_q5_k_packed) == 28,
+              "GGUF blocks");
 
 // Strata's planar 32-value activation (src/kernels/cpu/expert.hpp ActQ, the down width): codes, the chunk scale s,
 // the exact code sum, and hx = s x sum (Q2_0's -1 offset). ME6 rider: quantize_act_q also writes Strata's bit-plane
@@ -68,15 +78,25 @@ constexpr int32_t max_nt = 8;
 // gate/up of IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S (Strata iq256_gu_rows, the plain AVX2 decode)
 void iq_gu_rows(fmt f, const uint8_t * gate, const uint8_t * up, size_t gu_row, int n, const void * const * act,
                 int nt, float * const * ff, int r0, int r1);
-// gate/up of Q4_K, Q5_K (Strata kq256_gu_rows; Q5_K's dot from ggml)
+// gate/up of Q4_K, Q5_K, Q8_0 (Strata kq256_gu_rows; Q5_K and Q8_0 dots from ggml)
 void kq_gu_rows(fmt f, const uint8_t * gate, const uint8_t * up, size_t gu_row, int n, const void * const * act,
                 int nt, float * const * ff, int r0, int r1);
 // down of IQ4_NL (Strata iq4nl256_down_rows)
 void iq4nl_down_rows(const uint8_t * w, size_t row_bytes, int n, const void * const * act, int nt, float * const * out,
                      int r0, int r1);
-// down of Q5_1, Q8_0 (Strata kq256_rows)
+// down of Q5_1, Q5_K, Q6_K, Q8_0 (Strata kq256_rows)
 void kq_down_rows(fmt f, const uint8_t * w, size_t row_bytes, int n, const void * const * act, int nt,
                   float * const * out, int r0, int r1);
+// down of packed Q5_K (block_q5_k_packed rows, when native GGUF rows are absent) against block_q8_k activations
+void kq_down_packed_q5k_rows(const uint8_t * w, size_t row_bytes, int n, const void * const * act, int nt,
+                             float * const * out, int r0, int r1);
+// direct packed-layout readers (zero per-miss unpack for load-converted Q5_K down, Q8_0 down, and Q8_0 gate/up)
+void kq_down_direct_q5k_rows(const uint8_t * w0, const uint8_t * w1, int32_t d_model, int32_t n_ch, int32_t n0,
+                             int32_t n, const void * const * act, int nt, float * const * out);
+void kq_down_direct_q8_0_rows(const uint8_t * w0, const uint8_t * w1, int32_t d_model, int32_t n_ch, int32_t n0,
+                              int32_t n, const void * const * act, int nt, float * const * out);
+void kq_gu_direct_q8_0_tile(const uint8_t * tile, int32_t d_model, const void * const * act, int nt,
+                            float * const * ff);
 // down of Q2_0 (ME6 rider: Strata's bit-plane rows, 69713b61): nblocks 64-value blocks a row, nblocks / 2 ==
 // a[t]->bp_pairs; a row's output is the same bits at any nt and any [r0, r1)
 void q2_down_rows(const uint8_t * w, size_t row_bytes, int nblocks, const act_q * const * a, int nt,

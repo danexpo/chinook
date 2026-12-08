@@ -129,9 +129,11 @@ struct fnfl_config {
     // the split's follower then runs with --image-planes (X-HELLO's settings carry it). Empty: text only
     std::string                                      mmproj;
     // Chinook autoconfig & memory levers
-    bool spec_d_explicit = false; // true when --fnfl-spec-d was explicitly passed on CLI
-    bool host_embd       = false; // --fnfl-host-embd: keep untied token_embd in pinned host RAM (qwen35)
-    bool no_autoconfig   = false; // --fnfl-no-autoconfig (or CHINOOK_AUTOCONFIG=0): disable auto defaults/discovery
+    bool spec_d_explicit     = false; // true when --fnfl-spec-d was explicitly passed on CLI
+    bool adaptive_d_explicit = false; // true when --fnfl-adaptive-d was explicitly passed on CLI
+    bool deterministic       = false; // --fnfl-deterministic: GPU-only expert misses & lone joint router for exact temp=0 repeatability
+    bool host_embd           = false; // --fnfl-host-embd: keep untied token_embd in pinned host RAM (qwen35)
+    bool no_autoconfig       = false; // --fnfl-no-autoconfig (or CHINOOK_AUTOCONFIG=0): disable auto defaults/discovery
     // Context extension CLI overrides (qwen35; empty / <=0 falls back to CHINOOK_ROPE_* env vars then defaults)
     std::string rope_scale;       // none|yarn|ntk|dca
     float       rope_factor    = 0.0f;
@@ -228,6 +230,7 @@ struct fnfl_model_meta {
     int64_t pool_cells = 0;
     int32_t pool_page_cells = 0;
     bool single_resident = false; // SR1/WP1: resolved after chinook_autoconfig (one card with experts resident)
+    bool adaptive_d      = false; // J12: resolved after chinook_autoconfig (explicit or auto-enabled on expert cache)
 };
 
 // one step's result: the 1-5 accepted tokens (SP2), and whether the slot's generation ended (an end-of-generation

@@ -600,6 +600,7 @@ void quantize_q8_k(const float * x, void * vy, int64_t k) {
         if (!amax) {
             y[i].d = 0;
             std::memset(y[i].qs, 0, qk_k);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
             continue;
         }
         float mx = 0.f;

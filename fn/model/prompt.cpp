@@ -1453,8 +1453,8 @@ bool prompt_path::chunk_begin(const prompt_chunk & c, std::string & err) {
     // the expert service, the host-backed KV tier or the HC dump (whose host copies a capture cannot hold)
     {
         const bool no_xs = p_[0]->c.ex_service == nullptr && p_[1]->c.ex_service == nullptr;
-        // On CUDA sm_75+, BLAS prefill (rows >= 32) is incompatible with --wrap prompt graphs; run eager units in auto
-        // mode so cublasGemmEx fires at full Tensor Core speed (Volta sm_70 / Pascal sm_61 have BLAS prefill off).
+        // On CUDA Pascal sm_61 and sm_75+, BLAS prefill (rows >= 32) is incompatible with --wrap prompt graphs;
+        // run eager units in auto mode so cublasGemmEx fires (Volta sm_70 keeps BLAS prefill off for native HMMA.884).
         const bool blas_eager = c.rows >= 32 && force_.graph == 0 &&
                                 (fn::dense::blas_prefill_enabled(m_->device[0]) ||
                                  fn::hc::blas_prefill_enabled(m_->device[0]));

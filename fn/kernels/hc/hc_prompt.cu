@@ -1456,7 +1456,11 @@ blas_hc_ctx * hc_blas(int dev, cudaStream_t s) {
             c->handle = nullptr;
             (void) cudaGetLastError();
         } else {
+#ifdef FNFL_PASCAL
+            (void) cublasSetMathMode(c->handle, CUBLAS_DEFAULT_MATH);
+#else
             (void) cublasSetMathMode(c->handle, CUBLAS_TENSOR_OP_MATH);
+#endif
             if (cudaMalloc(&c->tmp16, size_t(blas_up_tile_rows) * NB * sizeof(uint16_t)) != cudaSuccess) {
                 cublasDestroy(c->handle);
                 c->handle = nullptr;
@@ -1487,7 +1491,7 @@ bool hc_blas_prefill_enabled(int dev) {
     return true;
 #elif defined(FNFL_PASCAL)
     (void) dev;
-    return false;
+    return true;
 #else
     if (dev < 0 || dev >= 16) {
         return false;
@@ -1553,8 +1557,13 @@ void launch_down(const hcp_args & a, const hct_weights & w, const hct_scr & sc, 
                         }
                     }
 #else
-                    // On NVIDIA sm_75+, output exact F32 directly into c->tmp16 (16 MiB = 4 x 4096 x n_down F32).
+                    // On NVIDIA Pascal sm_61 and sm_75+, output exact F32 directly into c->tmp16 (16 MiB = 4 x 4096 x n_down F32).
                     const float   alpha  = 1.0f;
+#ifdef FNFL_PASCAL
+                    constexpr cublasGemmAlgo_t gemm_algo = CUBLAS_GEMM_DEFAULT;
+#else
+                    constexpr cublasGemmAlgo_t gemm_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+#endif
                     float * const tmp32  = reinterpret_cast<float *>(c->tmp16);
                     const int32_t tile_r = std::min(blas_dn_tile_rows / 2, a.rows);
                     for (int32_t r0 = 0; r0 < a.rows && ok; r0 += tile_r) {
@@ -1566,7 +1575,7 @@ void launch_down(const hcp_args & a, const hct_weights & w, const hct_scr & sc, 
                                  c->handle, CUBLAS_OP_T, CUBLAS_OP_N, n_down, tr, D, &alpha, w.down, CUDA_R_16F, D,
                                  int64_t(J) * D, b_ptr, CUDA_R_16F, b_ld, b_stride, &beta,
                                  tmp32, CUDA_R_32F, n_down, int64_t(tr) * n_down, 4, CUBLAS_COMPUTE_32F,
-                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+                                 gemm_algo) == CUBLAS_STATUS_SUCCESS;
                         if (ok) {
                             hct_down_scale_f32_kernel<<<dim3((n_down + 255) / 256, static_cast<uint32_t>(tr), 4), 256,
                                                         0, s>>>(a.mom, tmp32, sc.x_s, w.down_s, r0, tr);
@@ -1636,8 +1645,13 @@ void launch_up(const hcp_args & a, const hct_weights & w, const hct_scr & sc, cu
                         }
                     }
 #else
-                    // On NVIDIA sm_75+, always output exact F32 into c->tmp16 (16 MiB = 512 x NB F32).
+                    // On NVIDIA Pascal sm_61 and sm_75+, always output exact F32 into c->tmp16 (16 MiB = 512 x NB F32).
                     const float   alpha1    = 1.0f;
+#ifdef FNFL_PASCAL
+                    constexpr cublasGemmAlgo_t gemm_algo = CUBLAS_GEMM_DEFAULT;
+#else
+                    constexpr cublasGemmAlgo_t gemm_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+#endif
                     float * const tmp32     = reinterpret_cast<float *>(c->tmp16);
                     const int32_t up_tile_r = blas_up_tile_rows / 2;
                     for (int32_t r0 = 0; r0 < a.rows && ok; r0 += up_tile_r) {
@@ -1645,7 +1659,7 @@ void launch_up(const hcp_args & a, const hct_weights & w, const hct_scr & sc, cu
                         ok = cublasGemmEx(c->handle, CUBLAS_OP_T, CUBLAS_OP_N, NB, tr, n_down, &alpha1, w.up,
                                           CUDA_R_16F, n_down, sc.l16 + int64_t(r0) * n_down, CUDA_R_16F, n_down,
                                           &beta, tmp32, CUDA_R_32F, NB, CUBLAS_COMPUTE_32F,
-                                          CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+                                          gemm_algo) == CUBLAS_STATUS_SUCCESS;
                         if (ok) {
                             hct_up_epi_f32_kernel<<<dim3((D + 255) / 256, static_cast<uint32_t>(tr)), 256, 0, s>>>(
                                 a, w, sc, tmp32, r0, tr);

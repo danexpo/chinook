@@ -300,8 +300,13 @@ ninja -C build-fnfl-dev -j "$(nproc)" llama-server fnfl-safety fnfl-adaptive-tes
 ./build-fnfl-dev/bin/fnfl-safety state-blob-test
 ./build-fnfl-dev/bin/fnfl-adaptive-test
 
-# Launch Qwen4-35B-A3B (UD-Q8_K_XL + MTP Q8_0 + CPU vision)
+# Launch Qwen4-35B-A3B (UD-Q8_K_XL + MTP Q8_0 + CPU vision, defaults to SPEC_D=3)
 MODEL_DIR=/path/to/qwen4-35b-a3b-q8 ./fnfl-qwen4-run.sh
+
+# Update existing Unsloth Qwen4-35B-A3B GGUF / standalone mtp-*.gguf files with the Dec 7 MTP weights
+# (zero pip dependencies; downloads only blk.40.* bytes and verifies SHA-256 before writing in place)
+python3 scripts/graft-qwen4-mtp.py /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+python3 scripts/graft-qwen4-mtp.py /path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf
 
 # Launch Gemma 4 26B-A4B + MTP Assistant (auto-dispatched; add --fnfl-single-card 0 for 1× V100)
 ./build-fnfl-dev/bin/llama-server \
@@ -326,7 +331,7 @@ MODEL_DIR=/path/to/qwen4-35b-a3b-q8 ./fnfl-qwen4-run.sh
 
 Chinook includes a native CUDA implementation of the **DFlash2** parallel block speculative drafter (`fn/dflash2/`), tested against [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`L=5`, `D=2048`, `FFN=6144`, `16Q/2KV` GQA, `W=2048` sliding-window FP16 KV ring, dynamic grouped causal conv `k=2, g=16`, and host-resident BF16 rank-256 top-16 candidate selector):
 
-- **Pure MTP (default):** `./fnfl-qwen4-run.sh` (`SPEC_D=2`, `ADAPTIVE_D=1`, `MTP_TAU=ev`, `LOOKUP=6`).
+- **Pure MTP (default):** `./fnfl-qwen4-run.sh` (`SPEC_D=3`, `ADAPTIVE_D=1`, `MTP_TAU=ev`, `LOOKUP=6`; updated Dec 7 MTP weights push 2x V100 single-slot decode from 293.7 to 337.5 t/s mean across code/math/refactor/prose, and 2x RX 6900 XT `UD-Q4_K_XL` at `d=4` from 204.4 to 252.3 t/s mean).
 - **Pure DFlash2 + 32K Retrieval:** `FNFL_DFLASH2=/path/to/dflash2 ./fnfl-qwen4-run.sh` (`SPEC_D=7`, `DFLASH2_TAU=ev`, `DFLASH2_RETRIEVE=32`).
 - **Hybrid Dual-Drafter:** `FNFL_DFLASH2=/path/to/dflash2 FNFL_HYBRID=1 ./fnfl-qwen4-run.sh` (online bandit routing between MTP and DFlash2 per request).
 

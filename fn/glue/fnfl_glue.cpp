@@ -547,8 +547,8 @@ int64_t sr1_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g
 }
 
 // ADM2: the host bytes the expert cache holds for the core engine (fn/runtime/cache_residency.cpp): the pinned
-// backing of every routed expert in the cache's formats (a down the CPU products do not take is held Q8_0, 34 bytes
-// a 32 values) and the native views' file pages, held resident for the CPU experts. -1 (err set) when a GGUF cannot
+// backing of every routed expert in the cache's formats and the native views' file pages (held resident only for
+// unconverted tensors; converted tensors serve CPU misses from the pinned backing). -1 (err set) when a GGUF cannot
 // be read
 int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t & native, std::string & err) {
     backing = native = 0;
@@ -557,6 +557,7 @@ int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t 
         return -1;
     }
     const std::string draft_pfx = "blk." + std::to_string(fn::n_layer) + ".";
+    constexpr bool k_down_ok = (fn::n_ff_expert / 2) % 256 == 0;
     for (const std::string & path : shards) {
         fnfl_gguf_dir dir;
         if (!fnfl_gguf_read_dir(path, dir, err)) {
@@ -567,15 +568,30 @@ int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t 
                 t.name.find("_exps.") == std::string::npos) {
                 continue;
             }
-            native += int64_t(t.bytes);
             const bool down = t.name.find("ffn_down_exps") != std::string::npos;
-            const bool cpu_down = t.type_name == "q8_0" || t.type_name == "q5_1" || t.type_name == "iq4_nl" ||
-                                  t.type_name == "q2_0";
+            const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
+            const bool dn_small = down && (t.type_name == "q8_0" || t.type_name == "q5_1" ||
+                                           t.type_name == "iq4_nl" || t.type_name == "q2_0");
+            const bool dn_k_native = down && k_down_ok && (t.type_name == "q5_K" || t.type_name == "q6_K");
+            const bool dn_q4k_widen = down && k_down_ok && t.type_name == "q4_K";
+            const bool dn_to_q8 = down && !dn_small && !dn_k_native && !dn_q4k_widen;
             const bool gu_to_q8 = !down && (t.type_name == "q6_K" || t.type_name == "iq4_xs" ||
                                             t.type_name == "iq1_s" || t.type_name == "iq1_m" ||
                                             t.type_name == "bf16");
-            const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
-            backing += (down && !cpu_down) || gu_to_q8 ? n / 32 * 34 : int64_t(t.bytes);
+            if (!dn_q4k_widen && !dn_to_q8 && !gu_to_q8) {
+                native += int64_t(t.bytes);
+            }
+            if (dn_k_native || dn_q4k_widen) {
+                // Packed Q5_K / Q6_K down: 56 bytes per 64 weights = 224 bytes per 256
+                backing += (n / 256) * 224;
+            } else if (dn_to_q8 || gu_to_q8) {
+                backing += (n / 32) * 34;
+            } else if (!down && (t.type_name == "q4_K" || t.type_name == "q5_K")) {
+                // Packed Q4_K / Q5_K gate/up adds 4 bytes per 256-weight super-block (unpacked scales)
+                backing += int64_t(t.bytes) + (n / 256) * 4;
+            } else {
+                backing += int64_t(t.bytes);
+            }
         }
     }
     return backing + native;
@@ -704,23 +720,34 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
             why += " mmproj-BF16.gguf sibling, CPU vision;";
         }
     }
+    const bool cached_core = core && ((c.single_card >= 0 && c.single_resident != 1) || c.cached_tp);
     if (auto_on && !c.spec_d_explicit) {
 #ifdef FNFL_HIP
         const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 4)
                              : (ink2 && !p.draft_path.empty()) ? 3
                              : (q35 || q35m) ? 3
-                             : core ? 4
+                             : (core && fn::n_layer == 40) ? (cached_core ? 2 : 4)
                                     : c.spec_d;
 #else
         const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 3)
                              : (ink2 && !p.draft_path.empty()) ? 4
                              : (q35 || q35m) ? 4
+                             : (core && fn::n_layer == 40) ? (cached_core ? 2 : 3)
                                              : c.spec_d;
 #endif
         if (d != c.spec_d) {
             c.spec_d = d;
             why += " spec_d per arch/backend;";
+        } else if (cached_core && fn::n_layer == 40) {
+            why += " spec_d=2 (expert cache);";
         }
+    }
+    bool adaptive_d_auto = false;
+    if (auto_on && cached_core && !c.adaptive_d_explicit && !c.adaptive_d &&
+        c.dflash2_path.empty() && c.mtp_tau == 0.0f) {
+        c.adaptive_d    = true;
+        adaptive_d_auto = true;
+        why += " adaptive_d (expert cache);";
     }
     // qwen35 / qwen35moe + --fnfl-dflash2: the engine drafts a whole block (spec_d = k_dflash2_spec_d) unless
     // --fnfl-spec-d is explicit, with or without the autoconfig; the plan reports the depth that runs
@@ -852,11 +879,12 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     std::string lookup_txt = c.lookup >= 0 ? std::to_string(c.lookup) + (lookup_auto ? " (auto)" : " (explicit)")
                                            : std::string(lookup_env ? "FNFL_LOOKUP" : "engine default");
     std::fprintf(stderr,
-                 "CHINOOK_PLAN: gpus=%d [%s] arch=%s ftype=%s size=%.1fGiB engine=%s%s spec_d=%d (%s) lookup=%s "
+                 "CHINOOK_PLAN: gpus=%d [%s] arch=%s ftype=%s size=%.1fGiB engine=%s%s spec_d=%d (%s) adaptive_d=%s lookup=%s "
                  "host_embd=%s md=%s%s mmproj=%s%s draft_subset=%s single_resident=%s host_avail=%s autoconfig=%s\n",
                  n_dev, gpus.c_str(), g.arch.c_str(), g.format_name.c_str(), double(g.size) / 1073741824.0, engine,
                  c.single_card >= 0 ? (" card " + std::to_string(c.single_card)).c_str() : "", c.spec_d,
                  c.spec_d_explicit ? "explicit" : spec_d_df2 ? "auto: dflash2" : auto_on ? "auto" : "default",
+                 c.adaptive_d ? (adaptive_d_auto ? "on (auto)" : "on") : "off",
                  lookup_txt.c_str(),
                  c.host_embd ? (embd_auto ? "on (auto)" : "on") : "off",
                  p.draft_path.empty() ? (no_mtp_subset ? "none" : "bundled/none") : p.draft_path.c_str(),
@@ -1139,6 +1167,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     // SR1: one card with the routed experts resident (both logical cards on the device, no expert cache)
     const bool resident_one = one >= 0 && params.config.single_resident == 1;
     meta.single_resident    = resident_one;
+    meta.adaptive_d         = params.config.adaptive_d;
     const bool cached = (one >= 0 && !resident_one) || params.config.cached_tp;
     // ME3: the settings table (fn/cache_settings.h), as the driver parses it, read back at startup
     fn::settings::values sv;
@@ -1154,6 +1183,19 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         c.joint_router_tc = false;
         fprintf(stderr, "FNFL: joint router on the lone (bitwise) launch (FNFL_JOINT_ROUTER_TC=0)\n");
     }
+    if (params.config.deterministic) {
+        c.joint_router_tc = false;
+        if (cached) {
+            sv.split_fixed      = 1.0;
+            sv.split_auto       = 0;
+            sv.prompt_cpu_share = 0.0;
+            fprintf(stderr,
+                    "FNFL: deterministic mode (--fnfl-deterministic): GPU-only expert misses "
+                    "(split_fixed=1, prompt_cpu_share=0), lone joint router\n");
+        } else {
+            fprintf(stderr, "FNFL: deterministic mode (--fnfl-deterministic): lone joint router\n");
+        }
+    }
     c.short_read = cached ? sv.short_read : 0;
     c.prompt_chunk = std::min(sv.prompt_chunk, fn::model::prompt_chunk_rows);
     if (cached) { // ME1: one device or cached TP, the routed experts from the expert cache
@@ -1165,7 +1207,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             fn::runtime::apply_settings(sv, o);
             o.pool_bytes = cf.expert_pool_mib >= 0 ? int64_t(cf.expert_pool_mib) << 20 : -1;
             o.device_cap_bytes = cf.device_cap_mib >= 0 ? int64_t(cf.device_cap_mib) << 20 : -1;
-            o.cpu_workers = cf.expert_cpu;
+            o.cpu_workers = (cf.deterministic && cf.expert_cpu < 0 && o.worker_cpus.empty()) ? 0 : cf.expert_cpu;
             o.profile = cf.expert_profile;
             o.profile_save = cf.expert_profile_save;
             o.swap_overlap = cf.expert_swap_overlap;
