@@ -44,13 +44,13 @@ static_assert(k_dflash2_spec_d >= 1 && k_dflash2_spec_d <= k_max_verify - 1,
 // Default minimum n-gram copy length (draft tokens) that takes a verify wider than spec_d
 constexpr int32_t k_lookup_burst_min_default = 6;
 
-int32_t q35m_moe_blas_min(int device) {
+int32_t q35m_moe_blas_min(int device, int32_t n_expert) {
     const char * en = std::getenv("FNFL_Q35M_MOE_BLAS");
     if (en != nullptr && en[0] != '\0') {
         if (en[0] == '0') {
             return 0;
         }
-    } else if (!fn::arch_caps::has_fp16_matrix_cores(device)) {
+    } else if (!fn::arch_caps::has_fp16_matrix_cores(device) || n_expert > 128) {
         return 0;
     }
     const char * mn = std::getenv("FNFL_Q35M_MOE_BLAS_MIN");
@@ -569,7 +569,7 @@ struct engine::impl {
         const int32_t mt       = moe_max_tiles(T, top_k, hp.n_expert, nb);
         const int32_t n_ff_c   = lw.exp_gate.rows;
         const bool    has_sh   = lw.has_shexp;
-        const int32_t blas_min = q35m_moe_blas_min(cc.device);
+        const int32_t blas_min = q35m_moe_blas_min(cc.device, hp.n_expert);
         const bool    use_blas = prefill && blas_min > 0 && T >= 64 && cc.ev_route != nullptr;
         const cudaStream_t cst = static_cast<cudaStream_t>(st);
 

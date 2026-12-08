@@ -516,12 +516,16 @@ __global__ __launch_bounds__(dot2_cfg<HD>::NW * 32, 2) void fattn_dot2_kernel(pa
     if (valid1) store_out(t1, h1, l1, o1_r);
 }
 
-inline bool wmma_enabled() {
-    static const bool en = [] {
+// Tri-state: 0 = forced off, 1 = forced on, -1 = auto
+inline int wmma_mode() {
+    static const int mode = [] {
         const char * e = std::getenv("FNFL_FATTN_WMMA");
-        return e == nullptr || e[0] == '\0' || e[0] != '0';
+        if (e == nullptr || e[0] == '\0') {
+            return -1;
+        }
+        return e[0] == '0' ? 0 : 1;
     }();
-    return en;
+    return mode;
 }
 
 // Unified Tensor-Core / RDNA3-4 WMMA FlashAttention-2 prefill (HD = 128 or 256).
@@ -820,6 +824,18 @@ inline bool device_has_wmma() {
 #endif
 }
 
+inline bool device_is_volta_sm70() {
+#if defined(FNFL_PASCAL) || defined(FNFL_HIP)
+    return false;
+#else
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        return false;
+    }
+    return fn::arch_caps::is_volta_sm70(dev);
+#endif
+}
+
 } // namespace detail
 
 template <int HD, bool HEAD_MAJOR_KV, bool HAS_GATE>
@@ -830,7 +846,10 @@ inline void launch_prefill(const params & p, cudaStream_t st) {
     const int32_t g_ratio = p.n_q / p.n_kv;
     const int32_t n_q_tot = p.T * g_ratio;
     if constexpr (HD == 128 || HD == 256) {
-        if (n_q_tot >= 16 && detail::wmma_enabled() && detail::device_has_wmma()) {
+        const int  wm             = detail::wmma_mode();
+        const bool skip_volta_swa = (wm < 0) && HEAD_MAJOR_KV && (HD == 256) && (p.n_swa > 0) &&
+                                    detail::device_is_volta_sm70();
+        if (n_q_tot >= 16 && wm != 0 && !skip_volta_swa && detail::device_has_wmma()) {
             constexpr int NW = (HD == 128) ? 4 : 2;
             constexpr int BQ = NW * 16;
             const dim3    gr(static_cast<uint32_t>((n_q_tot + BQ - 1) / BQ), static_cast<uint32_t>(p.n_kv));
