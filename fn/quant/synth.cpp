@@ -56,6 +56,7 @@ constexpr d_range deployed[] = {
     {wfmt::q5_k, iq4_w_lo / 1953, iq4_w_hi / 1953, iq4_w_lo / 63, iq4_w_hi / 63},
     {wfmt::q5_1, iq4_w_lo / 31, iq4_w_hi / 31, iq4_w_lo / 2, iq4_w_hi / 2},
     {wfmt::q8_0, iq4_w_lo / 127, iq4_w_hi / 127},
+    {wfmt::iq4_xs, iq4_w_lo / (32 * 127), iq4_w_hi / (32 * 127)},
 };
 
 // an F16 scale: magnitude log-uniform in [lo_v, hi_v], rounded to F16 (Amendment 1's range is always a normal F16

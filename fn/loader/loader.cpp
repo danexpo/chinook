@@ -417,7 +417,8 @@ bool ex1_fmt(const char * name, experts::fmt & f) {
         {"IQ2_XXS", experts::fmt::iq2_xxs}, {"IQ2_XS", experts::fmt::iq2_xs}, {"IQ2_S", experts::fmt::iq2_s},
         {"IQ3_XXS", experts::fmt::iq3_xxs}, {"IQ3_S", experts::fmt::iq3_s},   {"Q2_0", experts::fmt::q2_0},
         {"IQ4_NL", experts::fmt::iq4_nl},   {"Q8_0", experts::fmt::q8_0},     {"Q4_K", experts::fmt::q4_k},
-        {"Q5_K", experts::fmt::q5_k},       {"Q5_1", experts::fmt::q5_1}, {"Q6_K", experts::fmt::q6_k}, // ME1 + Qwen4 UD-Q4_K_XL
+        {"Q5_K", experts::fmt::q5_k},       {"Q5_1", experts::fmt::q5_1}, {"Q6_K", experts::fmt::q6_k},
+        {"IQ4_XS", experts::fmt::iq4_xs}, // ME1 + Qwen4 UD-Q4_K_XL / UD-IQ4_XS / GSQ-RCO
     };
     for (const auto & e : table) {
         if (std::strcmp(e.first, name) == 0) {
@@ -1163,9 +1164,9 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
                     break;
                 }
-                if (tp.lay != layout::ex1_down && (iq4xs || q6k) && placed_q8) {
-                    // IQ4_XS (Flash-Next Coder L47) and Q6_K (ggml-org Q6_K) routed gate/up: no gate/up codec, held
-                    // Q8_0
+                if (tp.lay != layout::ex1_down && (q6k || (iq4xs && is_draft)) && placed_q8) {
+                    // Q6_K (ggml-org Q6_K) and draft IQ4_XS routed gate/up: no gate/up codec, held Q8_0;
+                    // target IQ4_XS routed gate/up stays native (gu_codec<fmt::iq4_xs>)
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
                     break;
                 }
@@ -1182,11 +1183,12 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
                     break;
                 }
-                // GSQ-RCO (placement-independent: the resident format is the conversion's, EX1 sizes follow it):
-                // IQ1_S / IQ1_M routed gate/up and down (no IQ1 codec) and IQ2 / IQ3 routed down (no IQ down codec,
-                // codec_down.cuh) held Q8_0, each expert converted by fill_unit; IQ2 / IQ3 gate/up stay native (the
-                // GSQ-RCO profile's (IQ, Q8_0, Q8_0) triples, profiles.h)
-                if (iq_q8 != model::src_conv::none && (iq1 || tp.lay == layout::ex1_down)) {
+                // GSQ-RCO / Unsloth Dynamic: IQ1_S / IQ1_M routed gate/up and down (no IQ1 codec) and IQ2 / IQ3_XXS
+                // routed down (no down codec) held Q8_0. IQ3_S routed down stays native when n_ff_card is a multiple
+                // of 256 (Qwen4); Flash-Next (n_ff_card = 320) and drafts still hold IQ3_S down as Q8_0.
+                const bool iq3s_dn_native = tp.lay == layout::ex1_down && iq_q8 == model::src_conv::iq3_s_q8_0 &&
+                                            experts::n_ff_card % 256 == 0 && !is_draft;
+                if (iq_q8 != model::src_conv::none && !iq3s_dn_native && (iq1 || tp.lay == layout::ex1_down)) {
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = iq_q8;
                     break;
                 }

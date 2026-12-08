@@ -75,6 +75,8 @@ static_assert(n_ff_card == fn::n_ff_expert / 2 && D == fn::n_embd && n_expert ==
 //                  mtp_pack.py q2_0 / ggml-quants.c: weight t's code at byte 2 + t / 4, bits 2 (t % 4); (code - 1) d)
 //   Q5_K   (C 10, ME1): Q4_K's with each row's high bits, 4 B a row (bit t: bit 4 of weight t): [qh of rows 0..3]
 //                  [r0][r1][r2][r3] [qh of rows 4..7][r4]..[r7]; the tile is 4 bytes a 256 weights over GGUF's
+//   IQ4_XS (C 8):  chunk m = row m's 16 qs bytes of sub-block j (byte t = weight t low nibble, t + 16 high nibble);
+//                  aux8 = row m's 6-bit scale ls (0..63) as a byte; d [sb][rs] of 16 B (the 8 rows' FP16 d): 138 B/256
 constexpr int32_t gu_threads = 8 * n_sub; // 640: one thread a record
 constexpr int32_t gu_warps = gu_threads / 32;
 constexpr int32_t red_stride = gu_warps + 1; // floats per row of the reduction buffer (21: conflict-free columns)
@@ -82,6 +84,7 @@ constexpr int32_t red_stride = gu_warps + 1; // floats per row of the reduction 
 // TTTS3: the gate/up packed layouts (gu_layout_of, gu_layout_k, tile_bytes and the plane offsets) are the codecs'
 // (codec.cuh)
 constexpr int32_t kvalues_off = 17408;
+constexpr int32_t iq3s_grid_off = 15360;
 
 // ---- down packed layout ------------------------------------------------------------------------------------------
 // Per expert: item j5 (0..4) covers input columns 64 j5 .. 64 j5 + 63 of every output row n.
@@ -90,14 +93,16 @@ constexpr int32_t kvalues_off = 17408;
 //   Q8_0 (DR1): chunks [j5][c][n] 16 B (c = 0..3: block 2 j5 + c / 2's int8 weights 16 (c & 1) ..), then d as IQ4_NL
 //   Q5_1 (ME1): chunks as IQ4_NL (block j10's qs: byte t = weight t (low) and t + 16 (high)), then [j5][n] of 16 B:
 //               the two blocks' qh words, then FP16 d0, m0, d1, m1
+//   IQ3_S (n_ff_card % 256 == 0): chunk [j5][n] 16 B (qs[16*j..+15]), then d [j5][n] 16 B:
+//               signs[8*j..+7] (8 B), qh[2*j..+1] (2 B), scales[j] (1 B), pad (1 B), FP16 d (2 B), pad (2 B)
 constexpr int32_t n_item_k = n_ff_card / 64;
 
 __host__ __device__ constexpr int32_t down_chunks(fmt f) {
-    return f == fmt::q2_0 ? 1 : f == fmt::q8_0 ? 4 : f == fmt::q6_k ? 3 : 2;
+    return f == fmt::q2_0 || f == fmt::iq3_s ? 1 : f == fmt::q8_0 ? 4 : f == fmt::q6_k ? 3 : 2;
 }
 // bytes of item j5's d entry of one output row
 __host__ __device__ constexpr int32_t down_d_bytes(fmt f) {
-    return f == fmt::q2_0 ? 2 : f == fmt::q5_1 ? 16 : f == fmt::q5_k ? 24 : f == fmt::q6_k ? 8 : 4;
+    return f == fmt::q2_0 ? 2 : f == fmt::q5_1 || f == fmt::iq3_s ? 16 : f == fmt::q5_k ? 24 : f == fmt::q6_k ? 8 : 4;
 }
 
 // ---- the distinct experts of the launch (both kernels): experts_meta.cuh's meta, read at entry (XB2) ----------
@@ -255,6 +260,7 @@ bool gate_up_q8_0(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate
 bool gate_up_q2_0(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 bool gate_up_q4_k(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 bool gate_up_q5_k(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
+bool gate_up_iq4_xs(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 // ME10: the pair launches (gate_up_pair) of the IQ2 and IQ3 bodies at B = 4 and 5; the caller checked the arguments
 bool gate_up_pair_iq2(fmt f, fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_pair_args & a,
                       cudaStream_t st);
@@ -282,6 +288,7 @@ bool gate_up_lanes_iq3(fmt                        f,
 bool gate_up_body_q4_k(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 bool gate_up_body_q5_k(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 bool gate_up_body_q8_0(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
+bool gate_up_body_iq4_xs(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 bool gate_up_lanes_q4_k(fmt                        f,
                         fn::dense::fmt             fg,
                         fn::dense::fmt             fu,
@@ -303,5 +310,12 @@ bool gate_up_lanes_q8_0(fmt                        f,
                         int32_t                    rows,
                         const gate_up_lanes_args & a,
                         cudaStream_t               st);
+bool gate_up_lanes_iq4_xs(fmt                        f,
+                          fn::dense::fmt             fg,
+                          fn::dense::fmt             fu,
+                          int32_t                    lanes,
+                          int32_t                    rows,
+                          const gate_up_lanes_args & a,
+                          cudaStream_t               st);
 
 } // namespace fn::experts::detail

@@ -157,7 +157,7 @@ template <fmt F> struct el_dn_b {
         const uint32_t kv[4] = { 0u, 0u, 0u, 0u };  // IQ4_NL's table: unused by Q5_1 and Q8_0
 #pragma unroll
         for (int32_t l = 0; l < 4; ++l) {
-            fn::tc::detail::sts128(sb + fn::tc::lsw(c, l), dn_chunk<F>(x.r, kv, l));
+            fn::tc::detail::sts128(sb + fn::tc::lsw(c, l), dn_chunk<F>(x.r, kv, nullptr, l));
         }
     }
 };

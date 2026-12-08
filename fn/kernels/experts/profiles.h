@@ -117,8 +117,8 @@ inline constexpr expert_profile expert_profiles[] = {
       profile_src::gu_cat(profile_src::gu_shared_q8_of(profile_src::deployed_gu), profile_src::q4_gu),
       profile_src::dn_of(profile_src::q4_dn, -1) },
 #ifdef FNFL_MODEL_FLASH_NEXT_CODER
-    // Flash-Next Coder L47 converts IQ4_XS routed gate/up to Q8_0 while keeping IQ4_NL routed down + Q8_0 shared down.
-    { "FN-Coder",   profile_src::gu_of(profile_src::deployed_gu, -1), profile_src::dn_of(profile_src::deployed_dn, -1) },
+    // Flash-Next Coder L47 keeps IQ4_XS routed gate/up native with IQ4_NL routed down + Q8_0 shared down.
+    { "FN-Coder",   profile_src::gu_cat(profile_src::gu_of(profile_src::deployed_gu, -1), profile_src::q4_gu), profile_src::dn_of(profile_src::deployed_dn, -1) },
 #endif
 };
 inline constexpr int32_t n_expert_profiles = int32_t(sizeof(expert_profiles) / sizeof(expert_profiles[0]));
@@ -146,12 +146,14 @@ constexpr bool profile_has_dn(const expert_profile & p, fmt f, fmt s) {
     return false;
 }
 
-static_assert(expert_profiles[5].gu.n == 8 && expert_profiles[5].dn.n == n_q4_down_inst &&
+static_assert(expert_profiles[5].gu.n == 9 && expert_profiles[5].dn.n == n_q4_down_inst &&
                   profile_has_dn(expert_profiles[5], fmt::q8_0, fmt::q8_0) &&
+                  profile_has_dn(expert_profiles[5], fmt::iq3_s, fmt::q8_0) &&
                   profile_has_gu(expert_profiles[5], fmt::iq2_xxs, fn::dense::fmt::q8_0, fn::dense::fmt::q8_0) &&
                   profile_has_gu(expert_profiles[5], fmt::iq3_s, fn::dense::fmt::q8_0, fn::dense::fmt::q8_0) &&
+                  profile_has_gu(expert_profiles[5], fmt::iq4_xs, fn::dense::fmt::q8_0, fn::dense::fmt::q8_0) &&
                   profile_has_gu(expert_profiles[5], fmt::q8_0, fn::dense::fmt::q8_0, fn::dense::fmt::q8_0),
-              "GSQ-RCO: the five IQ triples with a Q8_0 shared expert, the Q8_0 triple and the two K-quant triples");
+              "GSQ-RCO: the IQ triples with a Q8_0 shared expert, the Q8_0 triple and the K-quant/IQ4_XS triples");
 
 // the first compiled profile holding a layer's gate/up triple and down pair, or -1 (the loader's check, once a layer)
 constexpr int32_t profile_of(fmt f, fn::dense::fmt g, fn::dense::fmt u, fmt d, fmt s) {
@@ -165,9 +167,9 @@ constexpr int32_t profile_of(fmt f, fn::dense::fmt g, fn::dense::fmt u, fmt d, f
 
 // every compiled profile's gate/up triples and down pairs as flat sets, built at compile time: the launches' checks
 // are one indexed read (TTTS3 Amendment 1 line 3: no search over the profiles a launch)
-constexpr int32_t n_fmts  = int32_t(fmt::q6_k) + 1;
+constexpr int32_t n_fmts  = int32_t(fmt::iq4_xs) + 1;
 constexpr int32_t n_dfmts = int32_t(fn::dense::fmt::f32) + 1;
-static_assert(n_fmts == 12 && n_dfmts == 10, "the format enums (experts.h, dense.h)");
+static_assert(n_fmts == 13 && n_dfmts == 10, "the format enums (experts.h, dense.h)");
 
 struct compiled_sets {
     bool gu[n_fmts][n_dfmts][n_dfmts] = {};

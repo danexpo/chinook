@@ -72,14 +72,16 @@
 // 2); its shared expert is Q8_0 (gate, up and down) in every layer. Not the deployed model's: the kernels and the
 // tests take them, the bench does not. First layer: the candidate's.
 #define FN_EXPERTS_Q4_GATE_UP_INSTANCES(X)                                                                             \
-    X(q4_k, q8_0, q8_0, 0) /* layers 0,1,3-47 */                                                                       \
-    X(q5_k, q8_0, q8_0, 2) /* layer 2 */
+    X(q4_k, q8_0, q8_0, 0)   /* layers 0,1,3-47 */                                                                     \
+    X(q5_k, q8_0, q8_0, 2)   /* layer 2 */                                                                             \
+    X(iq4_xs, q8_0, q8_0, 0) /* Unsloth Dynamic / GSQ-RCO / Coder IQ4_XS gate/up layers */
 
 #define FN_EXPERTS_Q4_DOWN_INSTANCES(X)                                                                                \
-    X(q5_1, q8_0, 0) /* 43 layers */                                                                                   \
-    X(q5_k, q8_0, 0) /* Qwen4 UD-Q4_K_XL Q5_K down layers + draft */                                                   \
-    X(q6_k, q8_0, 1) /* Qwen4 UD-Q4_K_XL Q6_K down layers */                                                           \
-    X(q8_0, q8_0, 2) /* layers 2,4,30,46,47 (the deployed list's draft entry, at B = 5 too) */
+    X(q5_1, q8_0, 0)  /* 43 layers */                                                                                  \
+    X(q5_k, q8_0, 0)  /* Qwen4 UD-Q4_K_XL Q5_K down layers + draft */                                                  \
+    X(q6_k, q8_0, 1)  /* Qwen4 UD-Q4_K_XL Q6_K down layers */                                                          \
+    X(iq3_s, q8_0, 1) /* Qwen4 UD-IQ3_S / GSQ-RCO IQ3_S down layers (n_ff_card % 256 == 0) */                          \
+    X(q8_0, q8_0, 2)  /* layers 2,4,30,46,47 (the deployed list's draft entry, at B = 5 too) */
 
 // ME7: the Q2 draft's routed pairs (work/ME7's splice of Strata-V100 69713b61's Q2_0 experts into our MTP draft): Q2_0
 // gate/up and down with the draft's shared expert in Q8_0, as the Q8 draft's. Opt-in (the draft file's formats choose
