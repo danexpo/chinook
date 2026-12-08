@@ -4,6 +4,7 @@
 
 #include "fn/qwen35moe/qwen35moe_kernels.cuh"
 #include "fn/kernels/common/blas_prefill.cuh"
+#include "fn/kernels/common/fattn_prefill.cuh"
 #include "fn/kernels/common/iq4nl.cuh"
 #include "fn/kernels/common/load_2al.cuh"
 #include "fn/kernels/common/p2p_batch.cuh"
@@ -4273,6 +4274,27 @@ void attn_prefill(const float * q, const float * gate,
                   float * out, int32_t host_pos, int32_t T,
                   int32_t n_head, int32_t n_kv, int32_t head_dim, void * stream) {
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (fn::fattn::enabled() && (head_dim == 256 || head_dim == 128)) {
+        fn::fattn::params fp;
+        fp.q        = q;
+        fp.ldq      = n_head * head_dim;
+        fp.gate     = gate;
+        fp.k_cache  = k_cache;
+        fp.v_cache  = v_cache;
+        fp.out      = out;
+        fp.ldo      = n_head * head_dim;
+        fp.n_q      = n_head;
+        fp.n_kv     = n_kv;
+        fp.host_pos = host_pos;
+        fp.T        = T;
+        fp.scale    = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        if (head_dim == 256) {
+            fn::fattn::launch_prefill<256, false, true>(fp, st);
+        } else {
+            fn::fattn::launch_prefill<128, false, true>(fp, st);
+        }
+        return;
+    }
     if (head_dim == 256 || head_dim == 128) {
         const int32_t g_ratio = n_head / n_kv;
         const int32_t n_q     = T * g_ratio;

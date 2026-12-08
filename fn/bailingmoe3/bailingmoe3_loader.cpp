@@ -301,6 +301,7 @@ void free_card(card_ctx & c) {
     c.mla_cache.clear();
     dfree(c.kda_S);
     dfree(c.kda_conv);
+    dfree(c.kda_prefill_ws);
     dfree(c.ckpt_S);
     dfree(c.ckpt_conv);
     dfree(c.rec_x);
@@ -993,7 +994,12 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
         const size_t s_n  = static_cast<size_t>(cc.n_kda) * n_h * hd * hd;
         const size_t cv_n = static_cast<size_t>(cc.n_kda) * 3 * 3 * ch;
         const size_t rb   = static_cast<size_t>(cc.n_kda) * k_max_b;
+        // Chunk-32 WY KDA prefill workspace: per (chunk, head): W[32,128] + U[32,128] + Q_sc[32,128] +
+        // K_end[32,128] + P[32,32] + eg_end[128] = 17,536 floats
+        const size_t wy_chunks = static_cast<size_t>((k_prefill_chunk + 31) / 32);
+        const size_t kda_ws_n  = (cc.n_kda > 0 && hd == 128) ? wy_chunks * static_cast<size_t>(n_h) * 17536 : 0;
         if (!alloc(cc.kda_S, s_n, "KDA state") || !alloc(cc.kda_conv, cv_n, "KDA conv") ||
+            !alloc(cc.kda_prefill_ws, kda_ws_n, "KDA prefill ws") ||
             !alloc(cc.ckpt_S, s_n, "KDA checkpoint") || !alloc(cc.ckpt_conv, cv_n, "KDA conv checkpoint") ||
             !alloc(cc.rec_x, rb * 3 * ch, "rec_x") || !alloc(cc.rec_k, rb * ch, "rec_k") ||
             !alloc(cc.rec_v, rb * ch, "rec_v") || !alloc(cc.rec_g, rb * ch, "rec_g") ||

@@ -2,6 +2,7 @@
 
 #include "fn/qwen35/qwen35_kernels.cuh"
 #include "fn/kernels/common/blas_prefill.cuh"
+#include "fn/kernels/common/fattn_prefill.cuh"
 #include "fn/kernels/common/iq4nl.cuh"
 #include "fn/kernels/common/load_2al.cuh"
 #include "fn/kernels/common/p2p_batch.cuh"
@@ -3747,6 +3748,27 @@ void attn_prefill(const float * q, const float * gate,
             const fn::kv::decode_args a = make_decode_args(q + off, k_cache, v_cache, part, nullptr, host_pos + r0,
                                                            n_head, n_kv, head_dim, cfg, n_rot, rope_freq_base);
             dispatch_decode_x(fmt_id(cfg.fmt), head_dim, a, true, gate + off, out + off, nb, st);
+        }
+        return;
+    }
+    if (fn::fattn::enabled() && cfg.fmt == kv_fmt::f16 && (head_dim == 256 || head_dim == 128)) {
+        fn::fattn::params fp;
+        fp.q        = q;
+        fp.ldq      = n_head * head_dim;
+        fp.gate     = gate;
+        fp.k_cache  = k_cache;
+        fp.v_cache  = v_cache;
+        fp.out      = out;
+        fp.ldo      = n_head * head_dim;
+        fp.n_q      = n_head;
+        fp.n_kv     = n_kv;
+        fp.host_pos = host_pos;
+        fp.T        = T;
+        fp.scale    = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        if (head_dim == 256) {
+            fn::fattn::launch_prefill<256, false, true>(fp, st);
+        } else {
+            fn::fattn::launch_prefill<128, false, true>(fp, st);
         }
         return;
     }

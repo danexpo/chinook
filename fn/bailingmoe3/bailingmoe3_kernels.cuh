@@ -84,6 +84,7 @@ struct kda_args {
     float * beta = nullptr;   // [B, n_h]
     float * out = nullptr;    // [B, ch] gated RMSNorm output
     uint8_t * out_q8 = nullptr; // [B] q8 rows of out (ch / 32 blocks)
+    float * prefill_ws = nullptr; // optional chunk-32 WY workspace (prefill only)
 };
 // the whole KDA mixer of B (decode / verify) or T (prefill) rows: conv1d + SiLU, L2 norms, gates, the recurrence,
 // the gated output RMSNorm

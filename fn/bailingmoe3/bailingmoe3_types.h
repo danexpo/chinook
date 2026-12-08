@@ -357,6 +357,7 @@ struct card_ctx {
     int32_t n_kda     = 0;
     float * kda_S     = nullptr; // [n_kda][n_h][hd (v row j)][hd (k col i)]
     float * kda_conv  = nullptr; // [n_kda][d_conv - 1][3 ch] the last d_conv - 1 raw inputs (oldest first)
+    float * kda_prefill_ws = nullptr; // chunk-32 WY KDA prefill workspace
     float * ckpt_S    = nullptr; // the prompt checkpoint (same layout)
     float * ckpt_conv = nullptr;
     // the verify's records (B >= 2 rows): what a commit of n accepted rows replays

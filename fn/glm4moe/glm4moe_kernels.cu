@@ -12,6 +12,7 @@
 
 #include "fn/glm4moe/glm4moe_kernels.cuh"
 #include "fn/kernels/common/blas_prefill.cuh"
+#include "fn/kernels/common/fattn_prefill.cuh"
 #include "fn/kernels/common/iq4nl.cuh"
 #include "fn/kernels/common/load_2al.cuh"
 #include "fn/kernels/common/p2p_batch.cuh"
@@ -2682,7 +2683,29 @@ void attention_decode(const attn_args & a, int32_t B, int32_t n_split, float * p
 }
 
 void attention_prefill(const attn_args & a, int32_t T, float * out, int32_t ldo, void * stream) {
-    launch_attention_hd(a, T, 1, nullptr, out, ldo, true, to_stream(stream));
+    const cudaStream_t st = to_stream(stream);
+    if (fn::fattn::enabled() && a.d_pos == nullptr && (a.hd == 128 || a.hd == 256)) {
+        fn::fattn::params fp;
+        fp.q        = a.q;
+        fp.ldq      = a.ldq;
+        fp.k_cache  = a.kc;
+        fp.v_cache  = a.vc;
+        fp.out      = out;
+        fp.ldo      = ldo;
+        fp.cells    = a.cells;
+        fp.n_q      = a.n_q;
+        fp.n_kv     = a.n_kv;
+        fp.host_pos = a.host_pos;
+        fp.T        = T;
+        fp.scale    = a.scale;
+        if (a.hd == 256) {
+            fn::fattn::launch_prefill<256, true, false>(fp, st);
+        } else {
+            fn::fattn::launch_prefill<128, true, false>(fp, st);
+        }
+        return;
+    }
+    launch_attention_hd(a, T, 1, nullptr, out, ldo, true, st);
 }
 
 void argmax_rows(const float * logits, int32_t B, int32_t n, int32_t vocab_off, int32_t * d_id, float * d_val,

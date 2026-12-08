@@ -6,6 +6,7 @@
 
 #include "fn/gemma4/gemma4_kernels.cuh"
 #include "fn/kernels/common/blas_prefill.cuh"
+#include "fn/kernels/common/fattn_prefill.cuh"
 #include "fn/kernels/common/iq4nl.cuh"
 #include "fn/kernels/common/load_2al.cuh"
 #include "fn/kernels/common/p2p_batch.cuh"
@@ -2348,6 +2349,30 @@ void attention_decode(const attn_args & a, int32_t B, int32_t n_split, float * p
 
 void attention_prefill(const attn_args & a, int32_t T, float * out, int32_t ldo, void * stream) {
     const cudaStream_t st = to_stream(stream);
+    if (fn::fattn::enabled() && a.d_pos == nullptr && !a.same_pos && (a.hd == 256 || a.hd == 512)) {
+        fn::fattn::params fp;
+        fp.q        = a.q;
+        fp.ldq      = a.ldq;
+        fp.k_cache  = a.kc;
+        fp.v_cache  = a.vc;
+        fp.out      = out;
+        fp.ldo      = ldo;
+        fp.cells    = a.cells;
+        fp.n_q      = a.n_q;
+        fp.n_kv     = a.n_kv;
+        fp.host_pos = a.host_pos;
+        fp.T        = T;
+        fp.n_swa    = a.n_swa;
+        fp.excl     = a.excl;
+        fp.scale    = a.scale;
+        fp.ring     = a.ring;
+        if (a.hd == 512) {
+            fn::fattn::launch_prefill<512, true, false>(fp, st);
+        } else {
+            fn::fattn::launch_prefill<256, true, false>(fp, st);
+        }
+        return;
+    }
     if (a.hd == 512) {
         launch_attention<512>(a, T, 1, nullptr, out, ldo, true, st);
     } else {

@@ -321,8 +321,9 @@ struct engine::impl {
         a.conv_o = cc.conv_o;
         a.g      = cc.gbuf;
         a.beta   = cc.bbuf;
-        a.out    = cc.mix_o;
-        a.out_q8 = q8 ? cc.q8_o : nullptr;
+        a.out        = cc.mix_o;
+        a.out_q8     = q8 ? cc.q8_o : nullptr;
+        a.prefill_ws = spec ? nullptr : cc.kda_prefill_ws;
         return a;
     }
 
