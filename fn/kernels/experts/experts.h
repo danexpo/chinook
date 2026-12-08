@@ -351,8 +351,8 @@ constexpr int32_t n_down_inst = 5;
 bool gate_up_inst(int32_t i, fmt & f, fn::dense::fmt & fg, fn::dense::fmt & fu, int32_t & first_layer);
 bool down_inst(int32_t i, fmt & f, fmt & fs, int32_t & first_layer);
 // ME1: the Q4 candidate's instantiations (experts_inst.h FN_EXPERTS_Q4_*), not deployed: the tests' list
-constexpr int32_t n_q4_gate_up_inst = 3;
-constexpr int32_t n_q4_down_inst = 5;
+constexpr int32_t n_q4_gate_up_inst = 4;
+constexpr int32_t n_q4_down_inst = 7;
 bool q4_gate_up_inst(int32_t i, fmt & f, fn::dense::fmt & fg, fn::dense::fmt & fu, int32_t & first_layer);
 bool q4_down_inst(int32_t i, fmt & f, fmt & fs, int32_t & first_layer);
 // ME7: the Q2 draft's instantiations (experts_inst.h FN_EXPERTS_DRAFT_Q2_*), opt-in: the tests' list

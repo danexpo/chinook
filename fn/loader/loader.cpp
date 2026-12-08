@@ -1164,22 +1164,15 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
                     break;
                 }
-                if (tp.lay != layout::ex1_down && (q6k || (iq4xs && is_draft)) && placed_q8) {
-                    // Q6_K (ggml-org Q6_K) and draft IQ4_XS routed gate/up: no gate/up codec, held Q8_0;
-                    // target IQ4_XS routed gate/up stays native (gu_codec<fmt::iq4_xs>)
+                if (tp.lay != layout::ex1_down && (q6k || iq4xs) && is_draft && placed_q8) {
+                    // Draft Q6_K / IQ4_XS routed gate/up held Q8_0; target Q6_K and IQ4_XS gate/up stay native
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
                     break;
                 }
-                if (tp.lay == layout::ex1_down && q4k && experts::n_ff_card % 256 == 0 && !is_draft) {
-                    // Q4_K routed down (resident and expert cache when n_ff_card is a multiple of 256): held Q5_K via
-                    // exact widening (convert_run q4_k_q5_k), read by the Q5_K down codec (codec_down.cuh,
-                    // experts_prompt_dn_q5_k.cu) and CPU packed Q5_K down. In-file Q4_K drafts stay Q8_0 below
-                    res = "Q5_K", rblk = 256, rbb = 176, src.conv = model::src_conv::q4_k_q5_k;
-                    break;
-                }
-                if (tp.lay == layout::ex1_down && (q4k || iq4xs) && placed_q8) {
-                    // ggml-org Q4_K_M's Q4_K routed down (the layers llama.cpp does not raise to Q6_K): no down codec
-                    // (codec_down.cuh), held Q8_0 (the UD-Q4_K_XL profile's Q8_0 down); fill_unit converts each expert
+                const bool dn256_native = tp.lay == layout::ex1_down && experts::n_ff_card % 256 == 0 && !is_draft;
+                if (tp.lay == layout::ex1_down && (q4k || iq4xs) && !dn256_native && placed_q8) {
+                    // Q4_K / IQ4_XS routed down stay native when n_ff_card is a multiple of 256 (Qwen4);
+                    // Flash-Next (n_ff_card = 320) and drafts hold Q4_K / IQ4_XS down as Q8_0
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
                     break;
                 }

@@ -108,8 +108,8 @@ inline constexpr expert_profile expert_profiles[] = {
     { "UD-Q4_K_XL", profile_src::gu_of(profile_src::q4_gu,       -1), profile_src::dn_of(profile_src::q4_dn,       -1) },
     { "Q8_0 draft", profile_src::gu_of(profile_src::deployed_gu, 1),  profile_src::dn_of(profile_src::deployed_dn, 1)  },
     { "Q2_0 draft", profile_src::gu_of(profile_src::q2d_gu,      -1), profile_src::dn_of(profile_src::q2d_dn,      -1) },
-    // Q6_K / UD-Q6_K_XL: routed gate/up converted Q6_K->Q8_0 (deployed_gu draft=1) with Q6_K/Q5_K/Q8_0 routed down (q4_dn).
-    { "Q6_K",       profile_src::gu_of(profile_src::deployed_gu, 1),  profile_src::dn_of(profile_src::q4_dn,       -1) },
+    // Q6_K / UD-Q6_K_XL: native Q6_K/Q5_K/Q4_K/IQ4_XS and Q8_0 routed gate/up with Q6_K/Q5_K/Q4_K/IQ4_XS/Q8_0 routed down.
+    { "Q6_K",       profile_src::gu_cat(profile_src::gu_of(profile_src::deployed_gu, 1), profile_src::q4_gu), profile_src::dn_of(profile_src::q4_dn, -1) },
     // ISTA-DASLab Qwen4-35B-A3B-GSQ-RCO (IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S builds): IQ2_XXS .. IQ3_S routed gate/up
     // native (IQ1_S / IQ1_M held Q8_0) with the Q8_0 shared expert, every routed down held Q8_0 (fn/loader); the
     // in-file Q4_K MTP draft held Q8_0 throughout. The UD-Q4_K_XL lists join so K-quant gate/up meet the same downs
@@ -146,12 +146,15 @@ constexpr bool profile_has_dn(const expert_profile & p, fmt f, fmt s) {
     return false;
 }
 
-static_assert(expert_profiles[5].gu.n == 9 && expert_profiles[5].dn.n == n_q4_down_inst &&
+static_assert(expert_profiles[5].gu.n == 10 && expert_profiles[5].dn.n == n_q4_down_inst &&
                   profile_has_dn(expert_profiles[5], fmt::q8_0, fmt::q8_0) &&
+                  profile_has_dn(expert_profiles[5], fmt::q4_k, fmt::q8_0) &&
                   profile_has_dn(expert_profiles[5], fmt::iq3_s, fmt::q8_0) &&
+                  profile_has_dn(expert_profiles[5], fmt::iq4_xs, fmt::q8_0) &&
                   profile_has_gu(expert_profiles[5], fmt::iq2_xxs, fn::dense::fmt::q8_0, fn::dense::fmt::q8_0) &&
                   profile_has_gu(expert_profiles[5], fmt::iq3_s, fn::dense::fmt::q8_0, fn::dense::fmt::q8_0) &&
                   profile_has_gu(expert_profiles[5], fmt::iq4_xs, fn::dense::fmt::q8_0, fn::dense::fmt::q8_0) &&
+                  profile_has_gu(expert_profiles[5], fmt::q6_k, fn::dense::fmt::q8_0, fn::dense::fmt::q8_0) &&
                   profile_has_gu(expert_profiles[5], fmt::q8_0, fn::dense::fmt::q8_0, fn::dense::fmt::q8_0),
               "GSQ-RCO: the IQ triples with a Q8_0 shared expert, the Q8_0 triple and the K-quant/IQ4_XS triples");
 

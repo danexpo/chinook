@@ -276,19 +276,20 @@ bool ep_prompt_attributes() {
     // IQ2_XS / IQ2_S / IQ3_S replicate 64 KB lookup tables + activation tiles (> 64 KB RDNA2 LDS);
     // Qwen4 uses Q4_K / Q5_K / Q6_K / Q8_0 / IQ4_XS (0 B lookup table -> ~10 KB LDS).
     return detail::ep_gate_up_attr_iq2_xxs() && detail::ep_gate_up_attr_iq3_xxs() &&
-           detail::ep_gate_up_attr_q4_k() && detail::ep_gate_up_attr_q5_k() && detail::ep_gate_up_attr_q8_0() &&
-           detail::ep_gate_up_attr_iq4_xs() &&
+           detail::ep_gate_up_attr_q4_k() && detail::ep_gate_up_attr_q5_k() && detail::ep_gate_up_attr_q6_k() &&
+           detail::ep_gate_up_attr_q8_0() && detail::ep_gate_up_attr_iq4_xs() &&
            detail::ep_down_attr_q2_0() && detail::ep_down_attr_iq4_nl() && detail::ep_down_attr_q5_1() &&
-           detail::ep_down_attr_q5_k() && detail::ep_down_attr_q6_k() && detail::ep_down_attr_q8_0() &&
-           detail::ep_down_attr_iq3_s();
+           detail::ep_down_attr_q4_k() && detail::ep_down_attr_q5_k() && detail::ep_down_attr_q6_k() &&
+           detail::ep_down_attr_q8_0() && detail::ep_down_attr_iq3_s() && detail::ep_down_attr_iq4_xs();
 #else
     return detail::ep_gate_up_attr_iq2_xxs() && detail::ep_gate_up_attr_iq2_xs() &&
            detail::ep_gate_up_attr_iq2_s() && detail::ep_gate_up_attr_iq3_xxs() &&
            detail::ep_gate_up_attr_iq3_s() && detail::ep_gate_up_attr_q4_k() && detail::ep_gate_up_attr_q5_k() &&
-           detail::ep_gate_up_attr_q8_0() && detail::ep_gate_up_attr_iq4_xs() &&
+           detail::ep_gate_up_attr_q6_k() && detail::ep_gate_up_attr_q8_0() && detail::ep_gate_up_attr_iq4_xs() &&
            detail::ep_down_attr_q2_0() && detail::ep_down_attr_iq4_nl() &&
-           detail::ep_down_attr_q5_1() && detail::ep_down_attr_q5_k() && detail::ep_down_attr_q6_k() &&
-           detail::ep_down_attr_q8_0() && detail::ep_down_attr_iq3_s();
+           detail::ep_down_attr_q5_1() && detail::ep_down_attr_q4_k() && detail::ep_down_attr_q5_k() &&
+           detail::ep_down_attr_q6_k() && detail::ep_down_attr_q8_0() && detail::ep_down_attr_iq3_s() &&
+           detail::ep_down_attr_iq4_xs();
 #endif
 }
 
@@ -387,6 +388,8 @@ bool ep_gate_up(fmt f, int32_t rows, const ep_gate_up_args & a, void * stream) {
             return detail::ep_launch_gate_up_q8_0(a, st);
         case fmt::iq4_xs:
             return detail::ep_launch_gate_up_iq4_xs(a, st);
+        case fmt::q6_k:
+            return detail::ep_launch_gate_up_q6_k(a, st);
         default:
             return false;
     }
@@ -416,6 +419,10 @@ bool ep_down(fmt f, int32_t rows, const ep_down_args & a, void * stream) {
             return detail::ep_launch_down_q8_0(a, st);
         case fmt::iq3_s:
             return n_ff_card % 256 == 0 && detail::ep_launch_down_iq3_s(a, st);
+        case fmt::q4_k:
+            return n_ff_card % 256 == 0 && detail::ep_launch_down_q4_k(a, st);
+        case fmt::iq4_xs:
+            return n_ff_card % 256 == 0 && detail::ep_launch_down_iq4_xs(a, st);
         default:
             return false;
     }

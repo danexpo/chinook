@@ -68,6 +68,7 @@ constexpr layout layout_of(fmt f) {
            : f == fmt::iq3_s   ? layout{110, 6, true, true}
            : f == fmt::q4_k    ? layout{148, 8, false, false}
            : f == fmt::q5_k    ? layout{180, 10, false, false}
+           : f == fmt::q6_k    ? layout{210, 13, false, false}
            : f == fmt::q8_0    ? layout{272, 16, false, false}
            : f == fmt::iq4_xs  ? layout{138, 8, true, false}
                                : layout{0, 0, false, false};
@@ -99,6 +100,7 @@ static_assert(d_off(fmt::q8_0) + gu_threads * 16 == tile_bytes(fmt::q8_0), "Q8_0
 static_assert(dmin_off(fmt::q4_k) + n_sbk * 8 * 16 == tile_bytes(fmt::q4_k), "Q4_K tile");
 static_assert(dmin_off(fmt::q5_k) + n_sbk * 8 * 16 == tile_bytes(fmt::q5_k), "Q5_K tile");
 static_assert(d_off(fmt::iq4_xs) + n_sbk * 8 * 16 == tile_bytes(fmt::iq4_xs), "IQ4_XS tile");
+static_assert(d_off(fmt::q6_k) + n_sbk * 8 * 16 == tile_bytes(fmt::q6_k), "Q6_K tile");
 
 // Packed Q5_K down scratch row stride (n_ff / 32 sub-blocks of block_q5_k_packed)
 constexpr int64_t dn_packed_q5k_row_bytes = int64_t(n_ff / 32) * int64_t(sizeof(block_q5_k_packed));
@@ -123,7 +125,7 @@ inline void cp(uint8_t * dst, const uint8_t * src, size_t n) {
 template <fmt F> void unpack_tile(const uint8_t * tile, uint8_t * dst) {
     constexpr int32_t bb = gguf_block(F);
     constexpr int64_t rb = int64_t(n_sbk) * bb;
-    if constexpr (is_kq(F) || F == fmt::iq4_xs) {
+    if constexpr (is_kq(F) || F == fmt::iq4_xs || F == fmt::q6_k) {
         std::memset(dst, 0, size_t(64 * rb)); // the scale bytes and nibbles are set field by field
     }
     for (int32_t rec = 0; rec < gu_threads; ++rec) {
@@ -168,6 +170,39 @@ template <fmt F> void unpack_tile(const uint8_t * tile, uint8_t * dst) {
                 const uint8_t ls = tile[aux8_off(F) + int64_t(rec) * 8 + mrow];
                 blk[4 + ib / 2] = static_cast<uint8_t>(blk[4 + ib / 2] | ((ls & 0xfu) << (4 * (ib & 1))));
                 blk[2 + ib / 4] = static_cast<uint8_t>(blk[2 + ib / 4] | (((ls >> 4) & 3u) << (2 * (ib & 3))));
+            } else if constexpr (F == fmt::q6_k) {
+                blk[192 + 2 * ib] = *mc(0, mrow);
+                blk[192 + 2 * ib + 1] = *mc(0, 8 + mrow);
+                uint32_t hw[2];
+                std::memcpy(hw, mc(1 + 3 * (mrow / 2), 8 * (mrow & 1)), 8);
+                const uint8_t * ql_pk = mc(2 + 3 * (mrow / 2) + (mrow & 1), 0);
+                uint8_t q32[32];
+                for (int32_t t = 0; t < 16; ++t) {
+                    q32[t] = static_cast<uint8_t>(ql_pk[t] & 0xfu);
+                    q32[t + 16] = static_cast<uint8_t>(ql_pk[t] >> 4);
+                }
+                for (int32_t sub = 0; sub < 2; ++sub) {
+                    const uint32_t hword = hw[sub];
+                    for (int32_t wi = 0; wi < 4; ++wi) {
+                        for (int32_t b = 0; b < 4; ++b) {
+                            q32[16 * sub + 4 * wi + b] = static_cast<uint8_t>(
+                                q32[16 * sub + 4 * wi + b] | (((hword >> (8 * b + 2 * wi)) & 3u) << 4));
+                        }
+                    }
+                }
+                const int32_t half = ib >> 2;
+                const int32_t quad = ib & 3;
+                uint8_t * ql = blk + half * 64 + ((quad & 1) ? 32 : 0);
+                uint8_t * qh = blk + 128 + half * 32;
+                const int32_t ql_sh = (quad >= 2) ? 4 : 0;
+                const int32_t qh_sh = 2 * quad;
+                for (int32_t l = 0; l < 32; ++l) {
+                    ql[l] = static_cast<uint8_t>(ql[l] | ((q32[l] & 0xfu) << ql_sh));
+                    qh[l] = static_cast<uint8_t>(qh[l] | (((q32[l] >> 4) & 3u) << qh_sh));
+                }
+                if (ib == 0) {
+                    cp(blk + 208, tile + d_off(F) + (sbk * 8 + rs) * 16 + 2 * mrow, 2);
+                }
             } else { // Q4_K, Q5_K
                 constexpr bool q5 = F == fmt::q5_k;
                 const int32_t chunk = q5 ? (mrow < 4 ? 1 + mrow : 2 + mrow) : mrow;
@@ -201,7 +236,7 @@ template <fmt F> void unpack_tile(const uint8_t * tile, uint8_t * dst) {
                     cp(blk + 2, tile + dmin_off(F) + (sbk * 8 + rs) * 16 + 2 * mrow, 2);
                 }
             }
-            if constexpr (F != fmt::q8_0) {
+            if constexpr (F != fmt::q8_0 && F != fmt::q6_k) {
                 if (ib == 0) {
                     cp(blk, tile + d_off(F) + (sbk * 8 + rs) * 16 + 2 * mrow, 2); // d
                 }
@@ -229,6 +264,77 @@ void unpack_down_card(fmt f, const uint8_t * w, int32_t n0, int32_t n, uint8_t *
                     blk[106 + j] = de[10];             // scales[j]
                     if (j == 0) {
                         cp(blk, de + 12, 2);           // FP16 d
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (f == fmt::iq4_xs) { // exact inverse of pack_down(iq4_xs) into GGUF block_iq4_xs (136 B per 256 weights)
+        constexpr int32_t n_sb = n_ch / 256;
+        const int64_t d_plane = int64_t(n_item_k) * 2 * d_model * 16;
+        for (int32_t sb = 0; sb < n_sb; ++sb) {
+            for (int32_t i = 0; i < n; ++i) {
+                const int32_t nn = n0 + i;
+                uint8_t * blk = dst + i * rb + col_off + int64_t(sb) * 136;
+                std::memset(blk, 0, 136);
+                for (int32_t j = 0; j < 4; ++j) {
+                    const int32_t j5 = sb * 4 + j;
+                    const int32_t r0 = 2 * j;
+                    const uint8_t * c0 = w + ((int64_t(j5) * 2 + 0) * d_model + nn) * 16;
+                    const uint8_t * c1 = w + ((int64_t(j5) * 2 + 1) * d_model + nn) * 16;
+                    const uint8_t * de = w + d_plane + (int64_t(j5) * d_model + nn) * 4;
+                    cp(blk + 8 + 16 * r0, c0, 16);
+                    cp(blk + 8 + 16 * (r0 + 1), c1, 16);
+                    for (int32_t k = 0; k < 2; ++k) {
+                        const int32_t ib = r0 + k;
+                        const uint8_t ls = de[2 + k];
+                        blk[4 + ib / 2] = static_cast<uint8_t>(blk[4 + ib / 2] | ((ls & 0xfu) << (4 * (ib & 1))));
+                        blk[2 + ib / 4] = static_cast<uint8_t>(blk[2 + ib / 4] | (((ls >> 4) & 3u) << (2 * (ib & 3))));
+                    }
+                    if (j == 0) {
+                        cp(blk, de, 2);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (f == fmt::q4_k) { // exact inverse of pack_down(q4_k) into GGUF block_q4_K (144 B per 256 weights)
+        constexpr int32_t n_sb = n_ch / 256;
+        const int64_t d_plane = int64_t(n_item_k) * 2 * d_model * 16;
+        for (int32_t sb = 0; sb < n_sb; ++sb) {
+            for (int32_t i = 0; i < n; ++i) {
+                const int32_t nn = n0 + i;
+                uint8_t * blk = dst + i * rb + col_off + int64_t(sb) * 144;
+                std::memset(blk, 0, 144);
+                for (int32_t j = 0; j < 4; ++j) {
+                    const int32_t j5 = sb * 4 + j;
+                    const int32_t r0 = 2 * j;
+                    const uint8_t * c0 = w + ((int64_t(j5) * 2 + 0) * d_model + nn) * 16;
+                    const uint8_t * c1 = w + ((int64_t(j5) * 2 + 1) * d_model + nn) * 16;
+                    const uint8_t * de = w + d_plane + (int64_t(j5) * d_model + nn) * 8;
+                    uint8_t * qs = blk + 16 + j * 32;
+                    for (int32_t t = 0; t < 16; ++t) {
+                        qs[t] = static_cast<uint8_t>((c0[t] & 0xfu) | ((c1[t] & 0xfu) << 4));
+                        qs[t + 16] = static_cast<uint8_t>((c0[t] >> 4) | ((c1[t] >> 4) << 4));
+                    }
+                    uint8_t * q = blk + 4;
+                    for (int32_t k = 0; k < 2; ++k) {
+                        const int32_t ib = r0 + k;
+                        const uint32_t sc = de[4 + 2 * k];
+                        const uint32_t mn = de[4 + 2 * k + 1];
+                        if (ib < 4) {
+                            q[ib] = static_cast<uint8_t>(q[ib] | sc);
+                            q[ib + 4] = static_cast<uint8_t>(q[ib + 4] | mn);
+                        } else {
+                            q[ib + 4] = static_cast<uint8_t>((sc & 0xfu) | ((mn & 0xfu) << 4));
+                            q[ib - 4] = static_cast<uint8_t>(q[ib - 4] | ((sc >> 4) << 6));
+                            q[ib] = static_cast<uint8_t>(q[ib] | ((mn >> 4) << 6));
+                        }
+                    }
+                    if (j == 0) {
+                        cp(blk, de, 4);
                     }
                 }
             }
@@ -372,7 +478,7 @@ bool down_supported(fmt f) {
     if (f == fmt::q2_0 || f == fmt::iq4_nl || f == fmt::q5_1 || f == fmt::q8_0) {
         return true;
     }
-    if (f == fmt::q5_k || f == fmt::q6_k || f == fmt::iq3_s) {
+    if (f == fmt::q4_k || f == fmt::q5_k || f == fmt::q6_k || f == fmt::iq3_s || f == fmt::iq4_xs) {
         return n_ff_card % 256 == 0 && n_ch % 256 == 0 && down_bytes(f) > 0;
     }
     return false;
@@ -387,9 +493,11 @@ int64_t dn_row_bytes(fmt f) {
            : f == fmt::iq4_nl ? (n_ff / 32) * 18
            : f == fmt::q5_1   ? (n_ff / 32) * 24
            : f == fmt::q8_0   ? (n_ff / 32) * 34
+           : f == fmt::q4_k   ? (down_supported(f) ? (n_ff / 256) * 144 : 0)
            : f == fmt::q5_k   ? (down_supported(f) ? (n_ff / 256) * 176 : 0)
            : f == fmt::q6_k   ? (down_supported(f) ? (n_ff / 256) * 210 : 0)
            : f == fmt::iq3_s  ? (down_supported(f) ? (n_ff / 256) * 110 : 0)
+           : f == fmt::iq4_xs ? (down_supported(f) ? (n_ff / 256) * 136 : 0)
                               : 0;
 }
 
@@ -418,6 +526,8 @@ void unpack_gate_up_tile(fmt f, const uint8_t * w, int32_t g, uint8_t * dst) {
             return unpack_tile<fmt::q4_k>(tile, dst);
         case fmt::q5_k:
             return unpack_tile<fmt::q5_k>(tile, dst);
+        case fmt::q6_k:
+            return unpack_tile<fmt::q6_k>(tile, dst);
         case fmt::q8_0:
             return unpack_tile<fmt::q8_0>(tile, dst);
         case fmt::iq4_xs:
@@ -520,10 +630,11 @@ bool to_f16(const float * x, int64_t n, uint16_t * out) {
 }
 
 int64_t dn_act_bytes(fmt f) {
-    return f == fmt::q2_0                                       ? int64_t(sizeof(act_q))
-           : f == fmt::q5_1                                     ? int64_t(n_ff / 32) * int64_t(sizeof(block_q8_1))
-           : f == fmt::q5_k || f == fmt::q6_k || f == fmt::iq3_s ? int64_t(n_ff / 256) * int64_t(sizeof(block_q8_k))
-                                                                : int64_t(n_ff / 32) * int64_t(sizeof(block_q8_0));
+    return f == fmt::q2_0                                                                      ? int64_t(sizeof(act_q))
+           : f == fmt::q5_1                                                                    ? int64_t(n_ff / 32) * int64_t(sizeof(block_q8_1))
+           : f == fmt::q4_k || f == fmt::q5_k || f == fmt::q6_k || f == fmt::iq3_s || f == fmt::iq4_xs
+               ? int64_t(n_ff / 256) * int64_t(sizeof(block_q8_k))
+               : int64_t(n_ff / 32) * int64_t(sizeof(block_q8_0));
 }
 // ME6 rider: act_q's bit-plane image sizes the slot; its aligned loads take the slot's 64-byte alignment
 static_assert(sizeof(act_q) <= dn_act_max && alignof(act_q) <= 64 && (n_ff / 32) * sizeof(block_q8_1) <= dn_act_max &&
@@ -535,7 +646,7 @@ void down_act(fmt f, const float * h, void * act) {
         quantize_act_q(h, n_ff, *static_cast<act_q *>(act));
     } else if (f == fmt::q5_1) {
         quantize_q8_1(h, act, n_ff);
-    } else if (f == fmt::q5_k || f == fmt::q6_k || f == fmt::iq3_s) {
+    } else if (f == fmt::q4_k || f == fmt::q5_k || f == fmt::q6_k || f == fmt::iq3_s || f == fmt::iq4_xs) {
         quantize_q8_k(h, act, n_ff);
     } else {
         quantize_q8_0(h, act, n_ff);
@@ -546,7 +657,7 @@ void gate_up_tile(fmt f, const uint8_t * gate, const uint8_t * up, int64_t row_b
                   int32_t nt, float * const * ff) {
     const size_t rb = size_t(row_bytes);
     const void * const * a = reinterpret_cast<const void * const *>(act);
-    if (is_kq(f) || f == fmt::q8_0) {
+    if (is_kq(f) || f == fmt::q6_k || f == fmt::q8_0) {
         kq_gu_rows(f, gate, up, rb, d_model, a, nt, ff, 0, 32);
     } else {
         iq_gu_rows(f, gate, up, rb, d_model, a, nt, ff, 0, 32);
@@ -562,6 +673,8 @@ void down_rows(fmt f, const uint8_t * rows, int64_t row_bytes, int32_t n, const 
         iq4nl_down_rows(rows, rb, n_ff, act, nt, out, 0, n);
     } else if (f == fmt::iq3_s) {
         iq3s_down_rows(rows, rb, n_ff, act, nt, out, 0, n);
+    } else if (f == fmt::iq4_xs) {
+        iq4xs_down_rows(rows, rb, n_ff, act, nt, out, 0, n);
     } else {
         kq_down_rows(f, rows, rb, n_ff, act, nt, out, 0, n);
     }

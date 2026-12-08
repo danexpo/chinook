@@ -537,6 +537,7 @@ using gu_q4_k   = gu_family<fmt::q4_k>;
 using gu_q5_k   = gu_family<fmt::q5_k>;
 using gu_q8_0   = gu_family<fmt::q8_0>;
 using gu_iq4_xs = gu_family<fmt::iq4_xs>;
+using gu_q6_k   = gu_family<fmt::q6_k>;
 static_assert(gu_iq2::table == gu_u_table && gu_iq3::table == gu_u3_table && gu_iq2::b_min == 1 && gu_iq3::b_min == 4,
               "the IQ bodies' table regions and B");
 // the IQ bodies' pair switches (experts_gu_u_body.inc) list exactly their profiles' pairs, in order
@@ -1481,7 +1482,7 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
             using FC = decltype(fc);
             constexpr int32_t CC = FC::CC;
             constexpr int32_t QQ = 2 * CC; // a unit's chunks: two records
-            constexpr bool SPLIT = FC::f == fmt::iq2_xs || FC::f == fmt::iq2_s;
+            constexpr bool SPLIT = gu_codec<FC::f>::split;
             constexpr bool SGN = signed_words(FC::f);
             // The block's routed unit i, then its next one (none: -1); the ring slot of chunk q2 is (P + q2) %
             // gp_depth, a constant, and the last refills target the next unit (or this tile again after the last)
@@ -2097,7 +2098,7 @@ template <fmt F> bool gate_up_for(dfmt fg, dfmt fu, int32_t rows, const gate_up_
         FN_EXPERTS_DRAFT_Q2_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
 #undef FN_EXPERTS_GU_CASE
         return false;
-    } else if constexpr (is_kq(F) || F == fmt::iq4_xs) {
+    } else if constexpr (is_kq(F) || F == fmt::iq4_xs || F == fmt::q6_k) {
 #define FN_EXPERTS_GU_CASE(rf, sgf, suf, layer)                                                                        \
     if constexpr (F == fmt::rf) {                                                                                      \
         if (fg == dfmt::sgf && fu == dfmt::suf) {                                                                      \

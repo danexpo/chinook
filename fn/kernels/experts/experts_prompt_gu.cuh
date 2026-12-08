@@ -158,6 +158,23 @@ template <bool X, fmt F> __global__ void __launch_bounds__(nt_threads, 1) ep_gat
                     iq4xs_chunks(raw[P], kv, 1, c1, c3);
                     mma_chunk_dyn<RT>(acc, nt, c1, ar, 1);
                     mma_chunk_dyn<RT>(acc, nt, c3, ar, 3);
+                } else if constexpr (F == fmt::q6_k) {
+                    if (j + 2 < n_steps) {
+                        x_stage(x_load(j + 2), srow_a + ((T + 2) & 3) * a_tile);
+                    }
+                    const a_rows ar = {arow.even + T * a_tile, arow.odd + T * a_tile};
+                    uint4 c0, c2;
+                    q6k_chunks(raw[P], 0, c0, c2);
+                    mma_chunk_dyn<RT>(acc, nt, c0, ar, 0);
+                    mma_chunk_dyn<RT>(acc, nt, c2, ar, 2);
+                    if (j + 1 < n_steps) {
+                        const int4 o = ld_ofs(ofs + 16 * tid);
+                        raw[P ^ 1] = raw_load<F>(wb, o, j + 1);
+                    }
+                    uint4 c1, c3;
+                    q6k_chunks(raw[P], 1, c1, c3);
+                    mma_chunk_dyn<RT>(acc, nt, c1, ar, 1);
+                    mma_chunk_dyn<RT>(acc, nt, c3, ar, 3);
                 } else if constexpr (is_kq(F)) {
                     if (j + 2 < n_steps) {
                         x_stage(x_load(j + 2), srow_a + ((T + 2) & 3) * a_tile);
@@ -301,6 +318,29 @@ template <bool X, fmt F> __global__ void __launch_bounds__(nt_threads, 1) ep_gat
                     }
                     uint4 c1, c3;
                     iq4xs_chunks(raw[P], kv, 1, c1, c3);
+                    mma_chunk<NT>(acc, c1, ar, 1);
+                    mma_chunk<NT>(acc, c3, ar, 3);
+                    if constexpr ((T & 1) != 0) {
+                        __syncthreads();
+                    }
+                } else if constexpr (F == fmt::q6_k) {
+                    if (j + 2 < n_steps) {
+                        x_stage(x_load(j + 2), srow_a + ((T + 2) & 3) * a_tile);
+                    }
+                    const a_rows ar = {arow.even + T * a_tile, arow.odd + T * a_tile};
+                    uint4 c0, c2;
+                    q6k_chunks(raw[P], 0, c0, c2);
+                    mma_chunk<NT>(acc, c0, ar, 0);
+                    mma_chunk<NT>(acc, c2, ar, 2);
+                    if (j + 1 < n_steps) {
+                        const int4 o = ld_ofs(ofs + 16 * tid);
+                        raw[P ^ 1] = raw_load<F>(wb, o, j + 1);
+                        if (j + 2 < n_steps) {
+                            raw_prefetch<F>(wb, o, j + 2);
+                        }
+                    }
+                    uint4 c1, c3;
+                    q6k_chunks(raw[P], 1, c1, c3);
                     mma_chunk<NT>(acc, c1, ar, 1);
                     mma_chunk<NT>(acc, c3, ar, 3);
                     if constexpr ((T & 1) != 0) {
