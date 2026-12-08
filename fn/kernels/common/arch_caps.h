@@ -16,6 +16,7 @@ struct device_caps {
     bool    rdna_wmma        = false; // HIP gfx11xx (RDNA3/3.5) or gfx12xx (RDNA4) Wave32 WMMA
     bool    unified_apu      = false; // integrated APU / unified CPU-GPU memory (e.g. Strix Halo gfx1151)
     bool    fp8_tc           = false; // CUDA sm_89+ (Ada/Hopper) or HIP gfx12xx (RDNA4)
+    bool    volta_sm70       = false; // CUDA sm_70 (Volta)
     int32_t max_smem_optin   = 49152; // bytes per block (48 KiB Pascal, 64 KiB RDNA/Turing, 96+ KiB Volta/Ampere/Ada)
 };
 
@@ -30,6 +31,7 @@ inline device_caps query_caps(int device) {
             c.rdna_wmma        = ((p >> 2) & 1u) != 0u;
             c.unified_apu      = ((p >> 3) & 1u) != 0u;
             c.fp8_tc           = ((p >> 4) & 1u) != 0u;
+            c.volta_sm70       = ((p >> 5) & 1u) != 0u;
             c.max_smem_optin   = static_cast<int32_t>(p >> 8) * 1024;
             return c;
         }
@@ -54,6 +56,7 @@ inline device_caps query_caps(int device) {
         c.rdna_wmma        = false;
         c.unified_apu      = prop.integrated != 0;
         c.fp8_tc           = (prop.major > 8) || (prop.major == 8 && prop.minor >= 9);
+        c.volta_sm70       = (prop.major == 7 && prop.minor == 0);
         int optin          = 0;
         if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess && optin > 0) {
             c.max_smem_optin = optin;
@@ -66,7 +69,7 @@ inline device_caps query_caps(int device) {
     if (device >= 0 && device < 16 && c.valid) {
         const uint32_t kb = static_cast<uint32_t>(c.max_smem_optin / 1024);
         const uint32_t p  = 1u | (c.fp16_matrix_core ? 2u : 0u) | (c.rdna_wmma ? 4u : 0u) |
-                            (c.unified_apu ? 8u : 0u) | (c.fp8_tc ? 16u : 0u) | (kb << 8);
+                            (c.unified_apu ? 8u : 0u) | (c.fp8_tc ? 16u : 0u) | (c.volta_sm70 ? 32u : 0u) | (kb << 8);
         packed_cache[device].store(p, std::memory_order_relaxed);
     }
     return c;
@@ -89,6 +92,10 @@ inline bool is_unified_memory_apu(int device) {
 
 inline bool has_fp8_tc(int device) {
     return query_caps(device).fp8_tc;
+}
+
+inline bool is_volta_sm70(int device) {
+    return query_caps(device).volta_sm70;
 }
 
 inline int32_t max_optin_smem_bytes(int device) {

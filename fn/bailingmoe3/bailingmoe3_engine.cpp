@@ -36,13 +36,13 @@ namespace {
 
 using clk = std::chrono::steady_clock;
 
-int32_t bailing_moe_blas_min(int device) {
+int32_t bailing_moe_blas_min(int device, int32_t n_expert) {
     const char * en = std::getenv("FNFL_BM3_MOE_BLAS");
     if (en != nullptr && en[0] != '\0') {
         if (en[0] == '0') {
             return 0;
         }
-    } else if (!fn::arch_caps::has_fp16_matrix_cores(device)) {
+    } else if (!fn::arch_caps::has_fp16_matrix_cores(device) || n_expert > 128) {
         return 0;
     }
     const char * mn = std::getenv("FNFL_BM3_MOE_BLAS_MIN");
@@ -745,7 +745,7 @@ struct engine::impl {
                     ra.w_scale      = hp.w_scale;
                     ra.e0           = cc.exp_off;
                     ra.e_n          = cc.exp_n;
-                    const int32_t blas_min     = bailing_moe_blas_min(cc.device);
+                    const int32_t blas_min     = bailing_moe_blas_min(cc.device, hp.n_expert);
                     const bool    use_moe_blas = blas_min > 0 && T >= 64 && cc.ev_route != nullptr;
                     if (use_moe_blas) {
                         kern::moe_route_grouped(cc.rlogits, T, ra, k_moe_tb, mt, blas_min, cc.sel_e, cc.sel_w,

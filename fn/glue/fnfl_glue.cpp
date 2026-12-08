@@ -747,11 +747,15 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         }
     }
     bool adaptive_d_auto = false;
-    if (auto_on && cached_core && !c.adaptive_d_explicit && !c.adaptive_d &&
-        c.dflash2_path.empty() && c.mtp_tau == 0.0f) {
+    const bool has_spec_draft =
+        (core && (!p.draft_path.empty() || fn::n_layer == 40)) ||
+        ((g4 || ink2) && !p.draft_path.empty()) ||
+        q35 || q35m || bm3 || glm4;
+    const bool df2_tau_active = !c.dflash2_path.empty() && !c.hybrid && c.dflash2_tau != 0.0f;
+    if (auto_on && has_spec_draft && !c.adaptive_d_explicit && !c.adaptive_d && !df2_tau_active) {
         c.adaptive_d    = true;
         adaptive_d_auto = true;
-        why += " adaptive_d (expert cache);";
+        why += cached_core ? " adaptive_d (expert cache);" : " adaptive_d (auto);";
     }
     // qwen35 / qwen35moe + --fnfl-dflash2: the engine drafts a whole block (spec_d = k_dflash2_spec_d) unless
     // --fnfl-spec-d is explicit, with or without the autoconfig; the plan reports the depth that runs
