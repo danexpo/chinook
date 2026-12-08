@@ -269,6 +269,10 @@ void free_card(card_ctx & c) {
             g = nullptr;
         }
     }
+    if (c.ev_route != nullptr) {
+        (void) cudaEventDestroy(static_cast<cudaEvent_t>(c.ev_route));
+        c.ev_route = nullptr;
+    }
     if (c.blas != nullptr) {
         cublasDestroy(static_cast<cublasHandle_t>(c.blas));
         c.blas = nullptr;
@@ -297,6 +301,7 @@ void free_card(card_ctx & c) {
     c.mla_cache.clear();
     dfree(c.kda_S);
     dfree(c.kda_conv);
+    dfree(c.kda_prefill_ws);
     dfree(c.ckpt_S);
     dfree(c.ckpt_conv);
     dfree(c.rec_x);
@@ -333,6 +338,10 @@ void free_card(card_ctx & c) {
     dfree(c.sel_w);
     dfree(c.tiles);
     dfree(c.tiles_n);
+    dfree(c.moe_exp_cnt);
+    dfree(c.moe_exp_off);
+    dfree(c.moe_grp_tok);
+    dfree(c.moe_grp_slot);
     dfree(c.moe_hq);
     dfree(c.moe_gf);
     dfree(c.moe_y);
@@ -359,6 +368,8 @@ void free_card(card_ctx & c) {
     hfree(c.h_tokens);
     hfree(c.h_meta);
     hfree(c.h_argmax_id);
+    hfree(c.h_moe_cnt);
+    hfree(c.h_moe_off);
 }
 
 bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t * devices, int32_t n_ctx,
@@ -877,6 +888,11 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             err = "bailingmoe3: BLAS handle init failed";
             return false;
         }
+#ifdef FNFL_PASCAL
+        (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_DEFAULT_MATH);
+#else
+        (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_TENSOR_OP_MATH);
+#endif
         const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
         for (const auto & op : sb.ops) {
             if (!cuda_ok(cudaMemcpyAsync(cc.weight_slab + op.dst, op.src, op.bytes, cudaMemcpyHostToDevice, st),
@@ -982,7 +998,12 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
         const size_t s_n  = static_cast<size_t>(cc.n_kda) * n_h * hd * hd;
         const size_t cv_n = static_cast<size_t>(cc.n_kda) * 3 * 3 * ch;
         const size_t rb   = static_cast<size_t>(cc.n_kda) * k_max_b;
+        // Chunk-32 WY KDA prefill workspace: per (chunk, head): W[32,128] + U[32,128] + Q_sc[32,128] +
+        // K_end[32,128] + P[32,32] + eg_end[128] = 17,536 floats
+        const size_t wy_chunks = static_cast<size_t>((k_prefill_chunk + 31) / 32);
+        const size_t kda_ws_n  = (cc.n_kda > 0 && hd == 128) ? wy_chunks * static_cast<size_t>(n_h) * 17536 : 0;
         if (!alloc(cc.kda_S, s_n, "KDA state") || !alloc(cc.kda_conv, cv_n, "KDA conv") ||
+            !alloc(cc.kda_prefill_ws, kda_ws_n, "KDA prefill ws") ||
             !alloc(cc.ckpt_S, s_n, "KDA checkpoint") || !alloc(cc.ckpt_conv, cv_n, "KDA conv checkpoint") ||
             !alloc(cc.rec_x, rb * 3 * ch, "rec_x") || !alloc(cc.rec_k, rb * ch, "rec_k") ||
             !alloc(cc.rec_v, rb * ch, "rec_v") || !alloc(cc.rec_g, rb * ch, "rec_g") ||
@@ -997,8 +1018,8 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
 
         // scratch
         const size_t mr      = static_cast<size_t>(k_prefill_chunk);
-        int32_t      nff_max = 1;
-        size_t       wf16    = 0;
+        int32_t      nff_max = std::max(1, hp.n_ff_exp);
+        size_t       wf16    = 2 * static_cast<size_t>(hp.n_ff_exp) * D;
         for (const layer_weights & lw : cc.layers) {
             nff_max = std::max({nff_max, lw.n_ff, lw.n_ff_sh});
             wf16    = std::max({wf16, static_cast<size_t>(kda_ld) * D, static_cast<size_t>(mla_ld) * D,
@@ -1032,6 +1053,10 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             !alloc(cc.sel_w, mr * top_k, "sel_w") ||
             !alloc(cc.tiles, static_cast<size_t>(cc.max_tiles) * (2 + 2 * k_moe_tb), "tiles") ||
             !alloc(cc.tiles_n, 1, "tiles_n") ||
+            !alloc(cc.moe_exp_cnt, static_cast<size_t>(cc.exp_n + 1), "moe_exp_cnt") ||
+            !alloc(cc.moe_exp_off, static_cast<size_t>(cc.exp_n), "moe_exp_off") ||
+            !alloc(cc.moe_grp_tok, mr * top_k, "moe_grp_tok") ||
+            !alloc(cc.moe_grp_slot, mr * top_k, "moe_grp_slot") ||
             !alloc(cc.moe_hq, static_cast<size_t>(cc.max_tiles) * k_moe_tb * q8a_row_bytes(hp.n_ff_exp), "moe_hq") ||
             !alloc(cc.moe_gf, static_cast<size_t>(cc.max_tiles) * k_moe_tb * hp.n_ff_exp, "moe_gf") ||
             !alloc(cc.moe_y, mr * top_k * D, "moe_y") ||
@@ -1043,11 +1068,18 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             !alloc(cc.d_final_id, k_max_b, "d_final_id")) {
             return false;
         }
+        cudaEvent_t ev = nullptr;
         if (!cuda_ok(cudaMallocHost(&cc.h_tokens, k_max_b * sizeof(int32_t)), "h_tokens", err) ||
             !cuda_ok(cudaMallocHost(&cc.h_meta, 4 * sizeof(int32_t)), "h_meta", err) ||
-            !cuda_ok(cudaMallocHost(&cc.h_argmax_id, k_max_b * sizeof(int32_t)), "h_argmax_id", err)) {
+            !cuda_ok(cudaMallocHost(&cc.h_argmax_id, k_max_b * sizeof(int32_t)), "h_argmax_id", err) ||
+            !cuda_ok(cudaMallocHost(&cc.h_moe_cnt, static_cast<size_t>(cc.exp_n + 1) * sizeof(int32_t)), "h_moe_cnt",
+                     err) ||
+            !cuda_ok(cudaMallocHost(&cc.h_moe_off, static_cast<size_t>(cc.exp_n) * sizeof(int32_t)), "h_moe_off",
+                     err) ||
+            !cuda_ok(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "ev_route", err)) {
             return false;
         }
+        cc.ev_route = ev;
         (void) cudaMemset(cc.d_pos, 0, sizeof(int32_t));
         (void) cudaMemset(cc.d_tokens, 0, k_max_b * sizeof(int32_t));
         (void) cudaMemset(cc.part_f, 0, mr * D * sizeof(float));

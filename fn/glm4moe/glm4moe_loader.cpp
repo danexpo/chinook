@@ -263,6 +263,10 @@ void free_card(card_ctx & c) {
             g = nullptr;
         }
     }
+    if (c.ev_route != nullptr) {
+        (void) cudaEventDestroy(static_cast<cudaEvent_t>(c.ev_route));
+        c.ev_route = nullptr;
+    }
     if (c.blas != nullptr) {
         cublasDestroy(static_cast<cublasHandle_t>(c.blas));
         c.blas = nullptr;
@@ -315,6 +319,10 @@ void free_card(card_ctx & c) {
     dfree(c.sel_w);
     dfree(c.tiles);
     dfree(c.tiles_n);
+    dfree(c.moe_exp_cnt);
+    dfree(c.moe_exp_off);
+    dfree(c.moe_grp_tok);
+    dfree(c.moe_grp_slot);
     dfree(c.moe_hq);
     dfree(c.moe_y);
     dfree(c.logits);
@@ -341,6 +349,8 @@ void free_card(card_ctx & c) {
     hfree(c.h_tokens);
     hfree(c.h_meta);
     hfree(c.h_argmax_id);
+    hfree(c.h_moe_cnt);
+    hfree(c.h_moe_off);
 }
 
 bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t * devices, int32_t n_ctx,
@@ -785,6 +795,11 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             err = "glm4moe: BLAS handle init failed";
             return false;
         }
+#ifdef FNFL_PASCAL
+        (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_DEFAULT_MATH);
+#else
+        (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_TENSOR_OP_MATH);
+#endif
         const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
         for (const auto & op : sb.ops) {
             if (!cuda_ok(cudaMemcpyAsync(cc.weight_slab + op.dst, op.src, op.bytes, cudaMemcpyHostToDevice, st),
@@ -887,6 +902,10 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             k_max = std::max({k_max, lw.n_q * hp.hd, lw.n_ff});
         }
         const int32_t top_k = hp.n_expert_used;
+        qkv_ld              = std::max(qkv_ld, D);
+        nff_max             = std::max(nff_max, hp.n_ff_exp);
+        wf16                = std::max(wf16, 2 * static_cast<size_t>(hp.n_ff_exp) * D);
+        k_max               = std::max(k_max, hp.n_ff_exp);
         cc.max_tiles        = static_cast<int32_t>(mr) * top_k / k_moe_tb + cc.exp_n + 1;
         const size_t q8_d   = q8a_row_bytes(D);
         if (!alloc(cc.x, mr * D, "x") || !alloc(cc.xn_a, mr * D, "xn_a") || !alloc(cc.xn_m, mr * D, "xn_m") ||
@@ -909,15 +928,26 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             !alloc(cc.sel_e, mr * top_k, "sel_e") || !alloc(cc.sel_w, mr * top_k, "sel_w") ||
             !alloc(cc.tiles, static_cast<size_t>(cc.max_tiles) * (2 + 2 * k_moe_tb), "tiles") ||
             !alloc(cc.tiles_n, 1, "tiles_n") ||
+            !alloc(cc.moe_exp_cnt, static_cast<size_t>(cc.exp_n + 1), "moe_exp_cnt") ||
+            !alloc(cc.moe_exp_off, static_cast<size_t>(cc.exp_n), "moe_exp_off") ||
+            !alloc(cc.moe_grp_tok, mr * top_k, "moe_grp_tok") ||
+            !alloc(cc.moe_grp_slot, mr * top_k, "moe_grp_slot") ||
             !alloc(cc.moe_hq, static_cast<size_t>(cc.max_tiles) * k_moe_tb * q8a_row_bytes(hp.n_ff_exp), "moe_hq") ||
             !alloc(cc.moe_y, mr * top_k * D, "moe_y")) {
             return false;
         }
+        cudaEvent_t ev = nullptr;
         if (!cuda_ok(cudaMallocHost(&cc.h_tokens, (k_max_b + 1) * sizeof(int32_t)), "h_tokens", err) ||
             !cuda_ok(cudaMallocHost(&cc.h_meta, 4 * sizeof(int32_t)), "h_meta", err) ||
-            !cuda_ok(cudaMallocHost(&cc.h_argmax_id, k_max_b * sizeof(int32_t)), "h_argmax_id", err)) {
+            !cuda_ok(cudaMallocHost(&cc.h_argmax_id, k_max_b * sizeof(int32_t)), "h_argmax_id", err) ||
+            !cuda_ok(cudaMallocHost(&cc.h_moe_cnt, static_cast<size_t>(cc.exp_n + 1) * sizeof(int32_t)), "h_moe_cnt",
+                     err) ||
+            !cuda_ok(cudaMallocHost(&cc.h_moe_off, static_cast<size_t>(cc.exp_n) * sizeof(int32_t)), "h_moe_off",
+                     err) ||
+            !cuda_ok(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "ev_route", err)) {
             return false;
         }
+        cc.ev_route = ev;
         (void) cudaMemset(cc.d_pos, 0, sizeof(int32_t));
         (void) cudaMemset(cc.d_tokens, 0, (k_max_b + 1) * sizeof(int32_t));
 

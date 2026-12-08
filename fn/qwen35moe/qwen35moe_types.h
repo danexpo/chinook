@@ -421,7 +421,11 @@ struct card_ctx {
     float *    moe_sh_w      = nullptr; // [mr] sigmoid(shared gate)
     int32_t *  moe_tiles     = nullptr; // [max_tiles(mr) * k_tile_ints]
     int32_t *  moe_tiles_n   = nullptr; // [1]
-    float *    moe_h         = nullptr; // [mr * top_k, n_ff_card] routed SwiGLU hidden
+    int32_t *  moe_exp_cnt   = nullptr; // [n_expert + 1] grouped-MoE counts (+ cold tile count)
+    int32_t *  moe_exp_off   = nullptr; // [n_expert] grouped-MoE offsets in grp_tok/grp_slot
+    int32_t *  moe_grp_tok   = nullptr; // [mr * top_k]
+    int32_t *  moe_grp_slot  = nullptr; // [mr * top_k]
+    float *    moe_h         = nullptr; // [max(mr * top_k, 2 * mr), n_ff_card] routed SwiGLU hidden / grouped gu
     uint8_t *  moe_hq8       = nullptr; // [mr * top_k, n_ff_card] Q8_1
     float *    moe_y         = nullptr; // [mr * top_k, D] routed down outputs (unweighted)
 
@@ -438,11 +442,14 @@ struct card_ctx {
     int32_t * h_tokens    = nullptr; // [k_max_verify]
     int32_t * h_argmax_id = nullptr; // [k_max_verify]
     float *   h_argmax_v  = nullptr; // [k_max_verify]
+    int32_t * h_moe_cnt   = nullptr; // [n_expert + 1]
+    int32_t * h_moe_off   = nullptr; // [n_expert]
 
     p2p_card p2p;
 
     void * stream   = nullptr; // cudaStream_t / hipStream_t
     void * blas     = nullptr; // cublasHandle_t / hipblasHandle_t
+    void * ev_route = nullptr; // cudaEvent_t / hipEvent_t (grouped MoE route sync)
     // Captured graphs for target decode/verify B = 1..k_max_verify and MTP draft B = 1
     void * graph_exec[k_max_verify + 1] = {};
     void * mtp_exec                     = nullptr;

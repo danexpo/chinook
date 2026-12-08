@@ -827,6 +827,11 @@ bool load_weights(const std::string & model_path,
             err = "qwen35: blas handle init failed";
             return false;
         }
+#ifdef FNFL_PASCAL
+        (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_DEFAULT_MATH);
+#else
+        (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_TENSOR_OP_MATH);
+#endif
 
         const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
         for (const auto & op : sb.ops) {

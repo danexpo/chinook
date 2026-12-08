@@ -24,6 +24,7 @@
 #include <thread>
 
 #include <cuda_runtime.h>
+#include "fn/kernels/common/arch_caps.h"
 
 namespace fn::qwen35moe {
 namespace {
@@ -42,6 +43,23 @@ static_assert(k_dflash2_spec_d >= 1 && k_dflash2_spec_d <= k_max_verify - 1,
 
 // Default minimum n-gram copy length (draft tokens) that takes a verify wider than spec_d
 constexpr int32_t k_lookup_burst_min_default = 6;
+
+int32_t q35m_moe_blas_min(int device) {
+    const char * en = std::getenv("FNFL_Q35M_MOE_BLAS");
+    if (en != nullptr && en[0] != '\0') {
+        if (en[0] == '0') {
+            return 0;
+        }
+    } else if (!fn::arch_caps::has_fp16_matrix_cores(device)) {
+        return 0;
+    }
+    const char * mn = std::getenv("FNFL_Q35M_MOE_BLAS_MIN");
+    if (mn != nullptr && mn[0] != '\0') {
+        const int v = std::atoi(mn);
+        return v > 0 ? v : 16;
+    }
+    return 16;
+}
 
 bool env_flag(const char * name) {
     const char * v = std::getenv(name);
@@ -551,13 +569,28 @@ struct engine::impl {
         const int32_t mt       = moe_max_tiles(T, top_k, hp.n_expert, nb);
         const int32_t n_ff_c   = lw.exp_gate.rows;
         const bool    has_sh   = lw.has_shexp;
+        const int32_t blas_min = q35m_moe_blas_min(cc.device);
+        const bool    use_blas = prefill && blas_min > 0 && T >= 64 && cc.ev_route != nullptr;
+        const cudaStream_t cst = static_cast<cudaStream_t>(st);
 
-        // router (+ shared gate row) -> top-k weights, shared gate, expert tiles
+        // router (+ shared gate row) -> top-k weights, shared gate, expert tiles / grouped offsets
         kern::router_f32(lw.router, cc.x_norm, cc.router_logits, T, st);
-        kern::moe_route(cc.router_logits, T, hp.n_expert, top_k, hp.expert_norm, hp.expert_scale, has_sh, nb, mt,
-                        cc.moe_sel_e, cc.moe_sel_w, cc.moe_sh_w, cc.moe_tiles, cc.moe_tiles_n, st);
+        if (use_blas) {
+            kern::moe_route_grouped(cc.router_logits, T, hp.n_expert, top_k, hp.expert_norm, hp.expert_scale, has_sh,
+                                    nb, mt, blas_min, cc.moe_sel_e, cc.moe_sel_w, cc.moe_sh_w, cc.moe_tiles,
+                                    cc.moe_tiles_n, cc.moe_exp_cnt, cc.moe_exp_off, cc.moe_grp_tok, cc.moe_grp_slot,
+                                    st);
+            (void)cudaMemcpyAsync(cc.h_moe_cnt, cc.moe_exp_cnt,
+                                  static_cast<size_t>(hp.n_expert + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, cst);
+            (void)cudaMemcpyAsync(cc.h_moe_off, cc.moe_exp_off,
+                                  static_cast<size_t>(hp.n_expert) * sizeof(int32_t), cudaMemcpyDeviceToHost, cst);
+            (void)cudaEventRecord(static_cast<cudaEvent_t>(cc.ev_route), cst);
+        } else {
+            kern::moe_route(cc.router_logits, T, hp.n_expert, top_k, hp.expert_norm, hp.expert_scale, has_sh, nb, mt,
+                            cc.moe_sel_e, cc.moe_sel_w, cc.moe_sh_w, cc.moe_tiles, cc.moe_tiles_n, st);
+        }
 
-        // shared expert -> partial (unscaled; moe_combine applies sh_w)
+        // shared expert -> partial (unscaled; moe_combine applies sh_w). Overlaps with router D2H copy above.
         if (has_sh) {
             if (!prefill) {
                 kern::qgemv_swiglu_decode(lw.sh_gate, lw.sh_up, cc.x_norm, cc.x_q8, cc.ffn_g, cc.ffn_u, cc.sh_q8, T,
@@ -569,6 +602,28 @@ struct engine::impl {
                 kern::swiglu_f32(cc.ffn_g, cc.ffn_u, cc.ffn_g, T * lw.sh_gate.rows, st);
                 kern::qgemm_prefill(cc.blas, lw.sh_down, cc.ffn_g, cc.partial, cc.w_f16, cc.a_f16, T, st);
             }
+        }
+
+        if (use_blas) {
+            (void)cudaEventSynchronize(static_cast<cudaEvent_t>(cc.ev_route));
+            const int32_t cold_tiles = cc.h_moe_cnt[hp.n_expert];
+            if (cold_tiles > 0) {
+                kern::moe_gate_up(lw.exp_gate, lw.exp_up, cc.moe_tiles, cc.moe_tiles_n, cold_tiles, nb, cc.x_q8,
+                                  cc.moe_h, st);
+                kern::quantize_q8(cc.moe_h, cc.moe_hq8, T * top_k, n_ff_c, st);
+                kern::moe_down(lw.exp_down, cc.moe_tiles, cc.moe_tiles_n, cold_tiles, nb, cc.moe_hq8, cc.moe_y, st);
+            }
+            for (int32_t e = 0; e < hp.n_expert; ++e) {
+                const int32_t cnt = cc.h_moe_cnt[e];
+                if (cnt >= blas_min) {
+                    const int32_t off = cc.h_moe_off[e];
+                    kern::moe_prefill_expert_blas(cc.blas, lw.exp_gate, lw.exp_up, lw.exp_down, e, cnt, cc.x_norm,
+                                                  cc.moe_grp_tok + off, cc.moe_grp_slot + off, cc.moe_y, cc.w_f16,
+                                                  cc.a_f16, cc.moe_h, cc.mtp_eh, st);
+                }
+            }
+            kern::moe_combine(cc.moe_y, cc.moe_sel_w, cc.moe_sh_w, cc.partial, T, top_k, D, has_sh, st);
+            return;
         }
 
         // routed experts: h = silu(gate . x) * (up . x) per (token, expert) slot, Q8_1, down -> y, combine
