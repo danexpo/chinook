@@ -35,9 +35,9 @@
 
 namespace fn::experts::cpu {
 
-constexpr int32_t d_model = 2048;
-constexpr int32_t n_ch = 256; // channels of one card's half
-constexpr int32_t n_ff = 512; // an expert's channels
+constexpr int32_t d_model = fn::n_embd;
+constexpr int32_t n_ch = fn::n_ff_expert / 2; // channels of one card's half
+constexpr int32_t n_ff = fn::n_ff_expert;     // an expert's channels
 constexpr int32_t n_tiles = 2 * (n_ch / 32); // gate/up tiles of an expert (both cards)
 constexpr int32_t down_piece = 128;          // output rows a down job
 constexpr int32_t n_pieces = d_model / down_piece;
@@ -52,7 +52,7 @@ int64_t gu_row_bytes(fmt f);
 int64_t dn_row_bytes(fmt f);
 int64_t gu_scratch_bytes(fmt f); // 64 rows
 int64_t dn_scratch_bytes(fmt f); // down_piece rows
-constexpr int64_t scratch_bytes = 139264; // the largest of either over the supported formats (Q8_0 gate/up tile: 64 x 2,176)
+constexpr int64_t scratch_bytes = 64 * int64_t(d_model / 256) * 272; // Q8_0 gate/up tile (139,264 Qwen4; 174,080 FN)
 
 // pack_gate_up's inverse for tile g (0..9) of one card's packed gate/up (w: gate_up_bytes(f)): dst row r (0..63) at
 // r x gu_row_bytes(f) holds GGUF row 32 g + r of the card's gate (r < 32) or up (r >= 32), bitwise

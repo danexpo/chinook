@@ -1162,6 +1162,8 @@ struct engine::impl {
         pos       = 0;
         mtp_pos   = 0;
         pending   = -1;
+        budget    = 0;
+        gen_count = 0;
         bootstrap = false;
     }
 
@@ -1681,6 +1683,10 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     if (p_->budget <= 0 || p_->pos >= p_->n_ctx - 1) {
         result.end = true;
         return FNFL_OK;
+    }
+    if (p_->pending < 0) {
+        p_->last_err = "qwen35moe: step without a prefill";
+        return FNFL_BAD_REQUEST;
     }
 
     // 1. Bootstrap step: emit the token already sampled from the last prompt token's logits

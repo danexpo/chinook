@@ -672,6 +672,9 @@ bool target::capture_target(int32_t v, int32_t b, int32_t c, std::string & err) 
     if (!cuda_ok(cudaGraphInstantiate(&x, g, 0), "instantiate", err) ||
         !cuda_ok(cudaGraphUpload(x, s), "graph upload", err) ||
         !cuda_ok(cudaStreamSynchronize(s), "graph upload", err)) {
+        if (x != nullptr) {
+            (void) cudaGraphExecDestroy(x);
+        }
         return false;
     }
     exec_[v][b][c] = x;
@@ -857,6 +860,9 @@ bool target::capture_draft(int32_t card, int32_t kind, int32_t rows, std::string
     if (!cuda_ok(cudaGraphInstantiate(&x, g, 0), "instantiate", err) ||
         !cuda_ok(cudaGraphUpload(x, s), "graph upload", err) ||
         !cuda_ok(cudaStreamSynchronize(s), "graph upload", err)) {
+        if (x != nullptr) {
+            (void) cudaGraphExecDestroy(x);
+        }
         return false;
     }
     dexec_[mode][v][k][rows][card] = x;

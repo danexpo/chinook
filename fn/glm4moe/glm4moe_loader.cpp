@@ -506,7 +506,8 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             std::fprintf(stderr, "FNFL glm4moe: no GPU peer access: the all-reduce goes through mapped host memory\n");
         }
     }
-    if (std::getenv("FNFL_GLM_HOST_AR") != nullptr && n_cards == 2) {
+    if (const char * fx = std::getenv("FNFL_GLM_HOST_AR"); fx != nullptr && *fx != '\0' && std::strcmp(fx, "0") != 0 &&
+        n_cards == 2) {
         host_mem = true; // force the fallback (testing)
     }
     lr.p2p_host = host_mem;

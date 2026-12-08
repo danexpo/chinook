@@ -531,7 +531,6 @@ bool kv_tier::enable_lru(int32_t slots, std::string & err) {
     if (graph_) {
         return fail(err, "LRU: cannot enable or resize while graph mode is active (disable graph mode and re-capture)");
     }
-    free_lru();
     if (slots < std::max(tier::min_cache_slots, tier::max_gather) || slots > tier::max_cache_slots || slots % 32 != 0) {
         return fail(err, "LRU: " + std::to_string(slots) + " slots (a multiple of 32 in " +
                              std::to_string(std::max(tier::min_cache_slots, tier::max_gather)) + " .. " +
@@ -548,6 +547,7 @@ bool kv_tier::enable_lru(int32_t slots, std::string & err) {
                                  " (arena_cells(W, cells, slots))");
         }
     }
+    free_lru();
     const int64_t layer = lru_layer_bytes(slots, n_cells_);
     const int64_t bytes = int64_t(n_attn) * layer + al(int64_t(tier::max_gather) * 4);
     lru_slots_ = slots;

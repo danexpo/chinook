@@ -2459,8 +2459,7 @@ bool prefiller::state_adopt(target & t, const uint8_t * blob, int64_t bytes, con
                 continue;
             }
             if (sec.cls == ctx_cls_state) {
-                if (!cuda_ok(cudaMemcpyAsync(ck_[e][c], blob + sec.offset, size_t(sec.bytes), cudaMemcpyHostToDevice,
-                                             s),
+                if (!cuda_ok(cudaMemcpyAsync(ck_[e][c], blob + sec.offset, size_t(sec.bytes), cudaMemcpyDefault, s),
                              "state adopt: checkpoint", err)) {
                     return false;
                 }

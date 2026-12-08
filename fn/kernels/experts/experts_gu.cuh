@@ -1985,7 +1985,7 @@ template <fmt F> bool gate_up_deployed(dfmt fg, dfmt fu, int32_t rows, const gat
 #else
     // SP4 (map 1): B = 4 and 5 of the target formats on the paired 320-thread kernel, the IQ2 formats in its IQ2 body
     if constexpr (F != fmt::q8_0) {
-        if (rows >= 4 && a.map == 1) {
+        if ((rows == 4 || rows == 5) && a.map == 1) {
             bool deployed = false;
 #define FN_EXPERTS_GU_CASE(rf, sgf, suf, layer)                                                                        \
     deployed = deployed || (F == fmt::rf && fg == dfmt::sgf && fu == dfmt::suf);
@@ -2018,7 +2018,7 @@ template <fmt F> bool gate_up_deployed(dfmt fg, dfmt fu, int32_t rows, const gat
         }
     }
     if constexpr (is_iq2(F)) {
-        if (rows >= 4 && a.map != 2 && a.map != 3) { // SP2: B = 5 as B = 4, the per-triple instantiations
+        if ((rows == 4 || rows == 5) && a.map != 2 && a.map != 3) { // SP2: B = 5 as B = 4, the per-triple instantiations
 #define FN_EXPERTS_GU_CASE(rf, sgf, suf, layer)                                                                        \
     if constexpr (F == fmt::rf) {                                                                                      \
         if (fg == dfmt::sgf && fu == dfmt::suf) {                                                                      \
@@ -2053,12 +2053,29 @@ template <fmt F> bool gate_up_deployed(dfmt fg, dfmt fu, int32_t rows, const gat
                 return launch_gate_up_u<4>(u, st);
             case 5:
                 return launch_gate_up_u<5>(u, st);
+#ifndef FNFL_MODEL_FN
+            case 6:
+                if constexpr (gu_u_smem_bytes<6, gu_iq2>() <= 96 * 1024) {
+                    return launch_gate_up_u<6>(u, st);
+                }
+                return false;
+            case 7:
+                if constexpr (gu_u_smem_bytes<7, gu_iq2>() <= 96 * 1024) {
+                    return launch_gate_up_u<7>(u, st);
+                }
+                return false;
+            case 8:
+                if constexpr (gu_u_smem_bytes<8, gu_iq2>() <= 96 * 1024) {
+                    return launch_gate_up_u<8>(u, st);
+                }
+                return false;
+#endif
             default:
                 return false;
         }
     } else {
         if constexpr (F == fmt::iq3_xxs || F == fmt::iq3_s) {
-            if (rows >= 4 && a.map == 3) { // XB3 C1: the IQ3 body, the triple in its arguments
+            if ((rows == 4 || rows == 5) && a.map == 3) { // XB3 C1: the IQ3 body, the triple in its arguments
                 bool deployed = false;
 #define FN_EXPERTS_GU_CASE(rf, sgf, suf, layer)                                                                        \
     deployed = deployed || (F == fmt::rf && fg == dfmt::sgf && fu == dfmt::suf);

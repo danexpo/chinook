@@ -412,9 +412,9 @@ bool ep_down(fmt f, int32_t rows, const ep_down_args & a, void * stream) {
         case fmt::q5_1:
             return detail::ep_launch_down_q5_1(a, st);
         case fmt::q5_k:
-            return detail::ep_launch_down_q5_k(a, st);
+            return n_ff_card % 256 == 0 && detail::ep_launch_down_q5_k(a, st);
         case fmt::q6_k:
-            return detail::ep_launch_down_q6_k(a, st);
+            return n_ff_card % 256 == 0 && detail::ep_launch_down_q6_k(a, st);
         case fmt::q8_0:
             return detail::ep_launch_down_q8_0(a, st);
         case fmt::iq3_s:

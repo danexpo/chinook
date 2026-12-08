@@ -380,7 +380,7 @@ __device__ __forceinline__ void decode_split_core(const decode_args & a, decode_
                 }
                 qv[c][e] = v;
             }
-            if constexpr (FMT != kv_f16) fwht_warp<E>(qv[c], lane);
+            if constexpr (FMT == kv_q4 || FMT == kv_q3) fwht_warp<E>(qv[c], lane);
 #pragma unroll
             for (int32_t e = 0; e < E; ++e) qv[c][e] *= scale;
         }

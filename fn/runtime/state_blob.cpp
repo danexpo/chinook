@@ -237,12 +237,14 @@ bool ctx_blob_adopt_check(const ctx_blob_head & head, const std::vector<ctx_blob
         err = "state blob: class count";
         return false;
     }
+    bool have_state_card[2] = {false, false};
     for (const auto & s : secs) {
         if (s.cls == ctx_cls_state) {
-            if (s.bytes != s.cap || s.cap != state_bytes || s.card > 1) {
+            if (s.bytes != s.cap || s.cap != state_bytes || (s.card != 0 && s.card != 1)) {
                 err = "state blob: a state section is not the engine's checkpoint size";
                 return false;
             }
+            have_state_card[s.card] = true;
             continue;
         }
         if (s.cls < 0 || size_t(s.cls) >= classes.size() || classes[size_t(s.cls)] == nullptr ||
@@ -256,6 +258,10 @@ bool ctx_blob_adopt_check(const ctx_blob_head & head, const std::vector<ctx_blob
                   std::to_string(s.cap) + " into " + std::to_string(cap) + ")";
             return false;
         }
+    }
+    if (state_bytes > 0 && (!have_state_card[0] || !have_state_card[1])) {
+        err = "state blob: missing checkpoint state section for card 0 or card 1";
+        return false;
     }
     // the draft travels or it does not: a draft-reserving engine refuses a blob carrying no draft
     // KV (its restored draft would sit over zeroed rows); a blob with one into an engine without

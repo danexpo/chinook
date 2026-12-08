@@ -153,6 +153,24 @@ struct adaptive_depth {
     // Positions beyond d are not measured (a row not paid for is not sampled): their EMA keeps its
     // value, the memory the up-rule consults. Returns 1 when the policy changed (telemetry counts it);
     // one step-change per observation.
+    // Integer EMA step that always moves by at least 1 toward target when cur != target,
+    // avoiding the (window - 1) truncation deadband (e.g. reach stalling at 937 < 950 for window = 64).
+    static int64_t ema_step(int64_t cur, int64_t target, int32_t win) {
+        if (cur < 0) {
+            return target;
+        }
+        const int64_t diff = target - cur;
+        if (diff == 0) {
+            return cur;
+        }
+        const int32_t w     = std::max(win, 1);
+        int64_t       delta = diff / w;
+        if (delta == 0) {
+            delta = diff > 0 ? 1 : -1;
+        }
+        return cur + delta;
+    }
+
     int32_t observe(int32_t config_d, int32_t d, int32_t a, double wall_ms) {
         if (!on) {
             return 0;
@@ -163,12 +181,12 @@ struct adaptive_depth {
         ++d_used[dj];
         ++seen;
         const int64_t x_acc = int64_t(std::min(std::max(a, 0), cap)) * 1000;
-        ema_acc     = ema_acc < 0 ? x_acc : ema_acc + (x_acc - ema_acc) / window;
+        ema_acc     = ema_step(ema_acc, x_acc, window);
         const int64_t x_wall = wall_ms < 1.0 ? 1000 : int64_t(wall_ms * 1000.0);
-        ema_wall_ms = ema_wall_ms < 0 ? x_wall : ema_wall_ms + (x_wall - ema_wall_ms) / window;
+        ema_wall_ms = ema_step(ema_wall_ms, x_wall, window);
         for (int32_t j = 1; j <= dj; ++j) {
             const int64_t r = a >= j ? 1000 : 0;
-            reach[j] = reach[j] < 0 ? r : reach[j] + (r - reach[j]) / window;
+            reach[j] = ema_step(reach[j], r, window);
         }
         if (depth <= 0) {
             depth = dj; // the first observation adopts the depth the engine just ran (the config's)
@@ -313,12 +331,12 @@ struct adaptive_depth {
         ++d_used[dj];
         ++seen;
         const int64_t x_acc = int64_t(std::min(std::max(a, 0), cap)) * 1000;
-        ema_acc     = ema_acc < 0 ? x_acc : ema_acc + (x_acc - ema_acc) / window;
+        ema_acc     = ema_step(ema_acc, x_acc, window);
         const int64_t x_wall = wall_ms < 1.0 ? 1000 : int64_t(wall_ms * 1000.0);
-        ema_wall_ms = ema_wall_ms < 0 ? x_wall : ema_wall_ms + (x_wall - ema_wall_ms) / window;
+        ema_wall_ms = ema_step(ema_wall_ms, x_wall, window);
         for (int32_t j = 1; j <= dj; ++j) {
             const int64_t r = a >= j ? 1000 : 0;
-            reach[j] = reach[j] < 0 ? r : reach[j] + (r - reach[j]) / window;
+            reach[j] = ema_step(reach[j], r, window);
         }
         // a remembered row not paid for drifts toward the chain's geometric continuation over ~8 time constants (a
         // step of 1 / window every 8th observation): a failed probe is a settled decision for a while, not forever -
@@ -326,7 +344,7 @@ struct adaptive_depth {
         if (seen % 8 == 0) {
             for (int32_t j = dj + 1; j <= cap; ++j) {
                 if (reach[j] >= 0) {
-                    reach[j] += (reach_geo(j) - reach[j]) / window;
+                    reach[j] = ema_step(reach[j], reach_geo(j), window);
                 }
             }
         }
@@ -334,8 +352,8 @@ struct adaptive_depth {
         // the per-depth walls track the context faster than the policy EMAs (a quarter time constant): a depth's
         // wall and context must move together for their difference to be the row's cost
         const int32_t w4 = std::max(window / 4, 1);
-        ema_wall_d[dj] = ema_wall_d[dj] < 0 ? x_wall : ema_wall_d[dj] + (x_wall - ema_wall_d[dj]) / w4;
-        ema_ctx_d[dj]  = ema_ctx_d[dj] < 0 ? ctx_now : ema_ctx_d[dj] + (ctx_now - ema_ctx_d[dj]) / w4;
+        ema_wall_d[dj] = ema_step(ema_wall_d[dj], x_wall, w4);
+        ema_ctx_d[dj]  = ema_step(ema_ctx_d[dj], ctx_now, w4);
         const double keep = 1.0 - 1.0 / double(fit_window());
         const double x[3] = {1.0, double(dj), double(ctx_now) / 1024.0};
         const double y = double(x_wall) / 1000.0;
@@ -410,11 +428,11 @@ struct adaptive_cascade {
             return 0;
         }
         const int64_t xf = fired ? 1000 : 0;
-        ema_fire = ema_fire < 0 ? xf : ema_fire + (xf - ema_fire) / window;
+        ema_fire = adaptive_depth::ema_step(ema_fire, xf, window);
         if (fired) {
             ++fires;
             const int64_t xh = committed ? 1000 : 0;
-            ema_hit = ema_hit < 0 ? xh : ema_hit + (xh - ema_hit) / window;
+            ema_hit = adaptive_depth::ema_step(ema_hit, xh, window);
         }
         if (order <= 0) {
             order = config_min_order; // the first observation adopts the config's gate

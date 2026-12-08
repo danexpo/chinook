@@ -183,6 +183,7 @@ vit_graph vit_build(fng_enc_t e, const enc_weights & w, double eps, int32_t gw, 
          (!(vg.in_cos = fng_g_inp3d(vg.g, FNG_T_F32, HD / 2, P, 1, w.pos.data())) ||
           !(vg.in_sin = fng_g_inp3d(vg.g, FNG_T_F32, HD / 2, P, 1, w.pos.data()))))) {
         err = fng_enc_error(e);
+        vit_free(vg);
         return vg;
     }
 
@@ -192,11 +193,14 @@ vit_graph vit_build(fng_enc_t e, const enc_weights & w, double eps, int32_t gw, 
     x       = x ? fng_add(vg.g, x, vg.in_pos) : nullptr;
     if (!x) {
         err = fng_enc_error(e);
+        vit_free(vg);
         return vg;
     }
     if (stage == VIT_EMBED) {
-        if (!fng_g_finish(vg.g, x)) {
+        if (fng_g_finish(vg.g, x) != 0) {
             err = fng_enc_error(e);
+            vit_free(vg);
+            return vg;
         }
         vg.nodes = fng_g_nodes(vg.g);
         vg.bytes = fng_g_bytes(vg.g);
@@ -225,11 +229,14 @@ vit_graph vit_build(fng_enc_t e, const enc_weights & w, double eps, int32_t gw, 
         qkv       = qkv ? fng_add(vg.g, qkv, bq) : nullptr;
         if (!qkv) {
             err = fng_enc_error(e);
+            vit_free(vg);
             return vg;
         }
         if (stage == VIT_QKV) {
-            if (!fng_g_finish(vg.g, qkv)) {
+            if (fng_g_finish(vg.g, qkv) != 0) {
                 err = fng_enc_error(e);
+                vit_free(vg);
+                return vg;
             }
             vg.nodes = fng_g_nodes(vg.g);
             vg.bytes = fng_g_bytes(vg.g);
@@ -244,6 +251,7 @@ vit_graph vit_build(fng_enc_t e, const enc_weights & w, double eps, int32_t gw, 
         fng_t V = fng_view_3d(vg.g, qkv, HD, P, NH, ps, hs, 2 * size_t(WD) * F4);
         if (!Q || !K || !V) {
             err = fng_enc_error(e);
+            vit_free(vg);
             return vg;
         }
         if (rope_mode == 0) {
@@ -251,6 +259,7 @@ vit_graph vit_build(fng_enc_t e, const enc_weights & w, double eps, int32_t gw, 
             K = rope_head(vg.g, K, vg.in_cos, vg.in_sin, P, nodes);
             if (!Q || !K) {
                 err = fng_enc_error(e);
+                vit_free(vg);
                 return vg;
             }
         }
@@ -262,12 +271,15 @@ vit_graph vit_build(fng_enc_t e, const enc_weights & w, double eps, int32_t gw, 
         x        = o ? fng_add(vg.g, x, o) : nullptr;   // residual
         if (!x) {
             err = fng_enc_error(e);
+            vit_free(vg);
             return vg;
         }
         if (stage == VIT_ATTN && b == 0) {
             // stop exactly where the attention half ends: rope -> flash -> A1 reshape -> o-proj -> residual.
-            if (!fng_g_finish(vg.g, x)) {
+            if (fng_g_finish(vg.g, x) != 0) {
                 err = fng_enc_error(e);
+                vit_free(vg);
+                return vg;
             }
             vg.nodes = fng_g_nodes(vg.g);
             vg.bytes = fng_g_bytes(vg.g);
@@ -281,12 +293,15 @@ vit_graph vit_build(fng_enc_t e, const enc_weights & w, double eps, int32_t gw, 
         x        = dn ? fng_add(vg.g, x, dn) : nullptr;
         if (!x) {
             err = fng_enc_error(e);
+            vit_free(vg);
             return vg;
         }
         nodes += 45;
         if (stage == VIT_BLOCK1 && b == 0) {
-            if (!fng_g_finish(vg.g, x)) {
+            if (fng_g_finish(vg.g, x) != 0) {
                 err = fng_enc_error(e);
+                vit_free(vg);
+                return vg;
             }
             vg.nodes = fng_g_nodes(vg.g);
             vg.bytes = fng_g_bytes(vg.g);
@@ -295,8 +310,10 @@ vit_graph vit_build(fng_enc_t e, const enc_weights & w, double eps, int32_t gw, 
     }
 
     if (stage == VIT_BLOCKS) {
-        if (!fng_g_finish(vg.g, x)) {
+        if (fng_g_finish(vg.g, x) != 0) {
             err = fng_enc_error(e);
+            vit_free(vg);
+            return vg;
         }
         vg.nodes = fng_g_nodes(vg.g);
         vg.bytes = fng_g_bytes(vg.g);
@@ -319,10 +336,13 @@ vit_graph vit_build(fng_enc_t e, const enc_weights & w, double eps, int32_t gw, 
     fng_t out = ga ? fng_add(vg.g, fng_mul_mat(vg.g, w_mm2, ga), b_mm2) : nullptr;
     if (!out) {
         err = fng_enc_error(e);
+        vit_free(vg);
         return vg;
     }
-    if (!fng_g_finish(vg.g, out)) {
+    if (fng_g_finish(vg.g, out) != 0) {
         err = fng_enc_error(e);
+        vit_free(vg);
+        return vg;
     }
     vg.nodes = fng_g_nodes(vg.g);
     vg.bytes = fng_g_bytes(vg.g);
@@ -376,6 +396,7 @@ vit_graph vit_build_range(fng_enc_t e, const enc_weights & w, double eps, int32_
     // the residual arrives as an input tensor; the placeholder pointer is rewired per run by vit_run_range
     if (!(vg.in_res = fng_g_inp2d(vg.g, FNG_T_F32, WD, P, w.pos.data()))) {
         err = fng_enc_error(e);
+        vit_free(vg);
         return vg;
     }
     fng_t x = vg.in_res;
@@ -384,6 +405,7 @@ vit_graph vit_build_range(fng_enc_t e, const enc_weights & w, double eps, int32_
         if (!(vg.in_cos = fng_g_inp3d(vg.g, FNG_T_F32, HD / 2, P, 1, w.pos.data())) ||
             !(vg.in_sin = fng_g_inp3d(vg.g, FNG_T_F32, HD / 2, P, 1, w.pos.data()))) {
             err = fng_enc_error(e);
+            vit_free(vg);
             return vg;
         }
         int nodes = 0;
@@ -407,6 +429,7 @@ vit_graph vit_build_range(fng_enc_t e, const enc_weights & w, double eps, int32_
             qkv       = qkv ? fng_add(vg.g, qkv, bq) : nullptr;
             if (!qkv) {
                 err = fng_enc_error(e);
+                vit_free(vg);
                 return vg;
             }
             const size_t hs = size_t(HD) * F4, ps = size_t(QKV) * F4;
@@ -415,12 +438,14 @@ vit_graph vit_build_range(fng_enc_t e, const enc_weights & w, double eps, int32_
             fng_t      V = fng_view_3d(vg.g, qkv, HD, P, NH, ps, hs, 2 * size_t(WD) * F4);
             if (!Q || !K || !V) {
                 err = fng_enc_error(e);
+                vit_free(vg);
                 return vg;
             }
             Q = rope_head(vg.g, Q, vg.in_cos, vg.in_sin, P, nodes);
             K = rope_head(vg.g, K, vg.in_cos, vg.in_sin, P, nodes);
             if (!Q || !K) {
                 err = fng_enc_error(e);
+                vit_free(vg);
                 return vg;
             }
             fng_t ac = fng_cont(vg.g, fng_flash_attn(vg.g, Q, K, V, kqs));
@@ -429,6 +454,7 @@ vit_graph vit_build_range(fng_enc_t e, const enc_weights & w, double eps, int32_
             x        = o ? fng_add(vg.g, x, o) : nullptr;
             if (!x) {
                 err = fng_enc_error(e);
+                vit_free(vg);
                 return vg;
             }
             fng_t n2 = layer_norm(vg.g, x, gw2, gb2, float(eps));
@@ -438,12 +464,15 @@ vit_graph vit_build_range(fng_enc_t e, const enc_weights & w, double eps, int32_
             x        = dn ? fng_add(vg.g, x, dn) : nullptr;
             if (!x) {
                 err = fng_enc_error(e);
+                vit_free(vg);
                 return vg;
             }
             nodes += 45;
         }
-        if (!fng_g_finish(vg.g, x)) {
+        if (fng_g_finish(vg.g, x) != 0) {
             err = fng_enc_error(e);
+            vit_free(vg);
+            return vg;
         }
         vg.nodes = fng_g_nodes(vg.g);
         vg.bytes = fng_g_bytes(vg.g);
@@ -466,10 +495,13 @@ vit_graph vit_build_range(fng_enc_t e, const enc_weights & w, double eps, int32_
     fng_t out    = ga ? fng_add(vg.g, fng_mul_mat(vg.g, w_mm2, ga), b_mm2) : nullptr;
     if (!out) {
         err = fng_enc_error(e);
+        vit_free(vg);
         return vg;
     }
-    if (!fng_g_finish(vg.g, out)) {
+    if (fng_g_finish(vg.g, out) != 0) {
         err = fng_enc_error(e);
+        vit_free(vg);
+        return vg;
     }
     vg.nodes = fng_g_nodes(vg.g);
     vg.bytes = fng_g_bytes(vg.g);

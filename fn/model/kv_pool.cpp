@@ -747,9 +747,18 @@ bool kv_pool::ensure(int32_t slot, int64_t cells, std::string & err, bool * capa
             return false;
         }
     }
+    const auto rollback_new = [&]() {
+        std::string e2;
+        for (int32_t j = 0; j < static_cast<int32_t>(taken.size()); ++j) {
+            unmap_page(slot, first + j, e2);
+        }
+        std::vector<int32_t> back;
+        pages_.give(slot, first, back);
+    };
     const size_t nc = cls_.size();
     for (int32_t c = 0; c < 2; ++c) {
         if (cudaSetDevice(dev_[c]) != cudaSuccess) {
+            rollback_new();
             return fail(err, "KV pool: cudaSetDevice");
         }
         for (int32_t j = 0; j < static_cast<int32_t>(taken.size()); ++j) {
@@ -758,11 +767,13 @@ bool kv_pool::ensure(int32_t slot, int64_t cells, std::string & err, bool * capa
                     va_[c][size_t(slot) * nc + size_t(s.cls)] + uint64_t(s.off + int64_t(first + j) * s.stride);
                 // reason: the mapped virtual address as the runtime's pointer
                 if (cudaMemset(reinterpret_cast<void *>(at), 0, size_t(s.bytes)) != cudaSuccess) {
+                    rollback_new();
                     return fail(err, "KV pool: zeroing a new page");
                 }
             }
         }
         if (cudaDeviceSynchronize() != cudaSuccess) {
+            rollback_new();
             return fail(err, "KV pool: zeroing a new page");
         }
     }
@@ -998,6 +1009,7 @@ bool kv_pool::cow_break(int32_t slot, int64_t cell, std::string & err) {
     }
     std::string e2;
     if (!unmap_page(slot, l, err)) {
+        map_page(slot, l, old_phys, e2); // restore any partially unmapped card
         pages_.cow_revert(slot, l, old_phys, new_phys);
         return false;
     }

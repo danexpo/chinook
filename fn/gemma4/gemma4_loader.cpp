@@ -445,6 +445,18 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
         err = "gemma4: missing token_embd.weight or output_norm.weight";
         return false;
     }
+    if (!supported_fmt(t_embd->fmt)) {
+        err = "gemma4: unsupported type '" + t_embd->info.type_name + "' of token_embd.weight";
+        return false;
+    }
+    if (t_on->fmt != qfmt::f32 || t_on->info.ne[0] != hp.n_embd) {
+        err = "gemma4: output_norm.weight is not F32 [" + std::to_string(hp.n_embd) + "]";
+        return false;
+    }
+    if (t_rf != nullptr && (t_rf->fmt != qfmt::f32 || t_rf->info.ne[0] * 2 != hp.n_rot_full)) {
+        err = "gemma4: rope_freqs.weight is not F32 [n_rot / 2]";
+        return false;
+    }
     if (t_out != nullptr && t_out->fmt != t_embd->fmt) {
         err = "gemma4: an untied output.weight in a format other than token_embd's is not supported";
         return false;
@@ -652,11 +664,16 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
                 return false;
             }
             const tensor_loc * t_v = tf.get(p + "attn_v.weight");
+            if (t_v != nullptr && !supported_fmt(t_v->fmt)) {
+                err = "gemma4: unsupported type '" + t_v->info.type_name + "' of " + p + "attn_v.weight";
+                return false;
+            }
             lw.has_v               = t_v != nullptr;
             const int32_t qr = lw.n_q * hd, kr = lw.n_kv * hd;
             if (t_q->info.ne[1] != static_cast<int64_t>(hp.n_head) * hd ||
                 t_k->info.ne[1] != static_cast<int64_t>(hp.n_head_kv[il]) * hd ||
-                (t_v != nullptr && t_v->info.ne[1] != t_k->info.ne[1]) || t_q->info.ne[0] != D ||
+                (t_v != nullptr && (t_v->info.ne[1] != t_k->info.ne[1] || t_v->info.ne[0] != D)) ||
+                t_q->info.ne[0] != D ||
                 t_o->info.ne[0] != static_cast<int64_t>(hp.n_head) * hd || t_o->info.ne[1] != D) {
                 err = "gemma4: layer " + std::to_string(il) + ": attention shapes do not match the header";
                 return false;
@@ -819,6 +836,10 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
             aw.lm_head   = rows_of(*t_ae, cc.vocab_off, cc.vocab_n, sb, o_ahead);
             const tensor_loc * t_arf = af.get("rope_freqs.weight");
             if (t_arf != nullptr) {
+                if (t_arf->fmt != qfmt::f32 || t_arf->info.ne[0] * 2 != ahp.n_rot_full) {
+                    err = "gemma4: assistant rope_freqs.weight is not F32 [n_rot_full / 2]";
+                    return false;
+                }
                 o_arf   = sb.add_raw(t_arf->base, static_cast<size_t>(t_arf->info.ne[0]) * 4);
                 has_arf = true;
             }

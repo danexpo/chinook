@@ -4474,7 +4474,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             if (value == "f16") {
                 params.fnfl.vision_host_f16 = true;
-            } else if (value != "f32") {
+            } else if (value == "f32") {
+                params.fnfl.vision_host_f16 = false;
+            } else {
                 throw std::invalid_argument("--fnfl-vision-host-weights is f32 or f16");
             }
         }
@@ -4742,7 +4744,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.fnfl.dflash2_tau = -1.0f;
             } else {
                 const float v = std::stof(value);
-                if (v < -2.0f || v > 1.0f) {
+                if (!std::isfinite(v) || v < -2.0f || v > 1.0f) {
                     throw std::invalid_argument("--fnfl-dflash2-tau: expected 0, (0..1], or [-2..0) / ev");
                 }
                 params.fnfl.dflash2_tau = v;
@@ -4787,7 +4789,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.fnfl.mtp_tau = -1.0f;
             } else {
                 const float v = std::stof(value);
-                if (v < -2.0f || v > 1.0f) {
+                if (!std::isfinite(v) || v < -2.0f || v > 1.0f) {
                     throw std::invalid_argument("--fnfl-mtp-tau: expected 0, (0..1], or [-2..0) / ev");
                 }
                 params.fnfl.mtp_tau = v;

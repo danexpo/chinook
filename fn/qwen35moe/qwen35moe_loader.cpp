@@ -1187,12 +1187,14 @@ bool load_weights(const std::string & model_path,
                 void * sb_h = nullptr;
                 void * fl_h = nullptr;
                 if (!cuda_ok(cudaHostAlloc(&sb_h, 4 * mr * D * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped),
-                             "cudaHostAlloc p2p.send_buf", err) ||
-                    !cuda_ok(cudaHostAlloc(&fl_h, 2048, cudaHostAllocPortable | cudaHostAllocMapped),
-                             "cudaHostAlloc p2p.flag_loc", err)) {
+                             "cudaHostAlloc p2p.send_buf", err)) {
                     return false;
                 }
                 cc.p2p.send_buf = static_cast<float *>(sb_h);
+                if (!cuda_ok(cudaHostAlloc(&fl_h, 2048, cudaHostAllocPortable | cudaHostAllocMapped),
+                             "cudaHostAlloc p2p.flag_loc", err)) {
+                    return false;
+                }
                 cc.p2p.flag_loc = static_cast<uint32_t *>(fl_h);
                 std::memset(fl_h, 0, 2048);
             } else {

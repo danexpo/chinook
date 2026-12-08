@@ -703,7 +703,8 @@ struct dspark_drafter::impl {
     int32_t     device = 0, n_vocab_out = 0, n_visits = 0, max_ctx = 0;
     int32_t     B = 0, beg = 1, nd_max = 0;
     int32_t     kv_pos = 0;
-    int32_t     ring_hi = 0; // the highest position (+ 1) any sliding ring cell was written with
+    int32_t     ring_lo   = 0; // lowest valid position still held in sliding ring caches
+    int32_t     swa_cells = 0; // ring cell count for sliding layers (0 if no sliding layers)
     bool        loaded = false;
 
     std::vector<void *> allocs;
@@ -735,7 +736,7 @@ struct dspark_drafter::impl {
     int64_t base_ld = 0;
     float * am_v = nullptr;
     int32_t * am_i = nullptr, * d_prev = nullptr, * d_tok = nullptr;
-    int32_t * d_meta = nullptr; // [0] block pos, [1] ring_hi (forward_block), [2] f_rnn ring slot (Markov), [3] spare
+    int32_t * d_meta = nullptr; // [0] block pos, [1] ring_lo (forward_block), [2] f_rnn ring slot (Markov), [3] spare
 
     // graphs (see inkling2_dspark.h): forward_block per attention split bucket key, Markov per n_draft
     bool use_graphs   = true;
@@ -935,6 +936,9 @@ bool dspark_drafter::load(const std::string & path, int32_t device, int32_t n_em
         const int32_t full_cells = max_ctx + s.B;
         dl.cells = dl.swa ? std::min(full_cells, in.n_swa + k_ring_margin) : full_cells;
         dl.ring  = dl.cells < full_cells;
+        if (dl.ring) {
+            s.swa_cells = dl.cells;
+        }
         const size_t n = static_cast<size_t>(KV) * dl.cells * hd;
         if (!s.alloc(dl.kc, n, err) || !s.alloc(dl.vc, n, err)) {
             return fail();
@@ -1078,7 +1082,7 @@ std::string dspark_drafter::summary() const {
     return buf;
 }
 
-bool dspark_drafter::fold_head(const qmat & lm, int32_t row0, void * stream, std::string & err) {
+bool dspark_drafter::fold_head(const qmat & lm, int32_t row0, void * stream, std::string & err, int32_t lm_device) {
     impl & s = *p_;
     if (!s.loaded || !s.info.needs_fold) {
         err = "dspark: no head fold needed";
@@ -1094,27 +1098,84 @@ bool dspark_drafter::fold_head(const qmat & lm, int32_t row0, void * stream, std
     if (!s.fold_tmp && !s.alloc(s.fold_tmp, static_cast<size_t>(R) * k_fold_rows, err)) {
         return false;
     }
+    const bool         remote = lm_device >= 0 && lm_device != s.device;
+    const cudaStream_t st     = static_cast<cudaStream_t>(stream);
+    uint8_t *          stage  = nullptr;
+    float *            s_sc   = nullptr;
+    auto cleanup = [&]() {
+        if (stage != nullptr || s_sc != nullptr) {
+            (void) cudaStreamSynchronize(st);
+            if (stage != nullptr) {
+                (void) cudaFree(stage);
+            }
+            if (s_sc != nullptr) {
+                (void) cudaFree(s_sc);
+            }
+        }
+    };
+    if (remote) {
+        if (!cu_ok(cudaMalloc(&stage, static_cast<size_t>(k_fold_rows) * static_cast<size_t>(lm.row_bytes)),
+                   "fold stage", err)) {
+            return false;
+        }
+        if (lm.scale != nullptr && lm.scale_n > 0) {
+            const size_t sc_cnt = static_cast<size_t>(lm.scale_n > 1 ? k_fold_rows : 1);
+            if (!cu_ok(cudaMalloc(&s_sc, sc_cnt * sizeof(float)), "fold scale stage", err)) {
+                cleanup();
+                return false;
+            }
+        }
+    }
     const int32_t n_rows = std::min(lm.rows, s.n_vocab_out - row0); // padded rows past the vocabulary are dropped
     for (int32_t r0 = 0; r0 < n_rows; r0 += k_fold_rows) {
-        const int32_t n = std::min(k_fold_rows, n_rows - r0);
+        const int32_t n   = std::min(k_fold_rows, n_rows - r0);
         qmat          sub = lm;
-        sub.data          = lm.data + static_cast<int64_t>(r0) * lm.row_bytes;
         sub.rows          = n;
+        if (remote) {
+            if (!cu_ok(cudaMemcpyPeerAsync(stage, s.device, lm.data + static_cast<int64_t>(r0) * lm.row_bytes,
+                                           lm_device, static_cast<size_t>(n) * static_cast<size_t>(lm.row_bytes), st),
+                       "fold peer copy", err)) {
+                cleanup();
+                return false;
+            }
+            sub.data = stage;
+            if (lm.scale != nullptr && lm.scale_n > 0) {
+                const int32_t sc_off = lm.scale_n > 1 ? r0 : 0;
+                const int32_t sc_n   = lm.scale_n > 1 ? n : 1;
+                if (!cu_ok(cudaMemcpyPeerAsync(s_sc, s.device, lm.scale + sc_off, lm_device,
+                                               static_cast<size_t>(sc_n) * sizeof(float), st),
+                           "fold scale peer copy", err)) {
+                    cleanup();
+                    return false;
+                }
+                sub.scale   = s_sc;
+                sub.scale_n = sc_n;
+            }
+        } else {
+            sub.data = lm.data + static_cast<int64_t>(r0) * lm.row_bytes;
+            if (lm.scale != nullptr && lm.scale_n > 1) {
+                sub.scale   = lm.scale + r0;
+                sub.scale_n = n;
+            }
+        }
         // fold[v][r] = lm[v] . hidden_out[:, r]: 8 activation rows (columns of hidden_out) a pass
         for (int32_t k0 = 0; k0 < R; k0 += 8) {
             const int32_t nb = std::min(8, R - k0);
             if (!dk::gemv(sub, s.hout_t + static_cast<int64_t>(k0) * C, C, s.fold_tmp + static_cast<int64_t>(k0) * n, n,
                           nb, stream)) {
+                cleanup();
                 err = "dspark: fold gemv failed";
                 return false;
             }
         }
         dk::transpose_to_bf16(s.fold_tmp, n, R, n, s.fold_w + static_cast<int64_t>(row0 + r0) * R, stream);
         if (!dk::gemv(sub, s.hout_b, C, s.fold_b + row0 + r0, n, 1, stream)) {
+            cleanup();
             err = "dspark: fold bias gemv failed";
             return false;
         }
     }
+    cleanup();
     s.folded += std::max(0, n_rows);
     return cu_ok(cudaGetLastError(), "fold", err);
 }
@@ -1144,7 +1205,7 @@ bool dspark_drafter::finish_fold(void * stream, std::string & err) {
 void dspark_drafter::reset(void * /*stream*/) {
     impl & s  = *p_;
     s.kv_pos  = 0;
-    s.ring_hi = 0;
+    s.ring_lo = 0;
     for (int32_t & fp : s.frnn_pos) {
         fp = -1;
     }
@@ -1162,7 +1223,11 @@ void dspark_drafter::truncate(int32_t new_pos, void * /*stream*/) {
             fp = -1;
         }
     }
-    // sliding rings: ring_hi stays - forward_block masks every position a later write may have overwritten
+    // If new_pos is at or below the sliding ring's valid floor, all positions < new_pos were already
+    // evicted and subsequent writes starting at new_pos will be valid in the ring.
+    if (new_pos <= s.ring_lo) {
+        s.ring_lo = new_pos;
+    }
 }
 
 bool dspark_drafter::ingest_context(int32_t pos_start, int32_t n_tok, const float * const * h_taps, int32_t ld,
@@ -1218,8 +1283,10 @@ bool dspark_drafter::ingest_context(int32_t pos_start, int32_t n_tok, const floa
             }
         }
     }
-    s.kv_pos  = pos_start + n_tok;
-    s.ring_hi = std::max(s.ring_hi, s.kv_pos);
+    s.kv_pos = pos_start + n_tok;
+    if (s.swa_cells > 0) {
+        s.ring_lo = std::max(s.ring_lo, s.kv_pos - s.swa_cells);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1245,7 +1312,9 @@ bool dspark_drafter::forward_block(int32_t pos, const float * anchor_embd, bool 
 
     // the step's host rule (also evaluated on the device from d_meta): keys [lo, pos + B) a layer; the attention split
     // count is the power-of-two bucket of the key count, so one graph serves every position of a bucket
-    s.ring_hi = std::max(s.ring_hi, pos + B);
+    if (s.swa_cells > 0) {
+        s.ring_lo = std::max(s.ring_lo, pos + B - s.swa_cells);
+    }
     int32_t  n_split[k_dspark_max_layer] = {};
     uint64_t key                         = 0;
     for (size_t l = 0; l < s.L.size(); ++l) {
@@ -1255,7 +1324,7 @@ bool dspark_drafter::forward_block(int32_t pos, const float * anchor_embd, bool 
             // block_uniform window of the anchor: keys [pos - W, pos); never below what the ring still holds
             lo = std::max(pos - in.n_swa, 0);
             if (dl.ring) {
-                lo = std::max(lo, s.ring_hi - dl.cells);
+                lo = std::max(lo, s.ring_lo);
             }
         }
         n_split[l] = dk::attn_splits_pow2(pos + B - lo);
@@ -1266,8 +1335,8 @@ bool dspark_drafter::forward_block(int32_t pos, const float * anchor_embd, bool 
         key |= static_cast<uint64_t>(lg) << (3 * l);
     }
 
-    // eager prep: the anchor row (any anchor_embd pointer) and {pos, ring_hi}
-    dk::block_prep(s.x, anchor_embd, anchor_is_raw ? s.tok_norm : nullptr, in.rms_eps, C, s.d_meta, pos, s.ring_hi,
+    // eager prep: the anchor row (any anchor_embd pointer) and {pos, ring_lo}
+    dk::block_prep(s.x, anchor_embd, anchor_is_raw ? s.tok_norm : nullptr, in.rms_eps, C, s.d_meta, pos, s.ring_lo,
                    stream);
 
     // rows 1 .. B - 1: the mask rows; then the layers (every position-dependent value read from d_meta)

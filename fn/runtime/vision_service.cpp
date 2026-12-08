@@ -48,6 +48,11 @@ vision_service::~vision_service() {
 }
 
 void vision_service::release() {
+    // VISH: clean up host resources even if init() failed before m_ was bound
+    host_v_.reset();
+    hw_enc_ = vision::host::enc_weights();
+    host_rows_.clear();
+    host_   = false;
     if (m_ == nullptr) {
         return;
     }
@@ -55,12 +60,6 @@ void vision_service::release() {
         enc_[c].release();  // synchronizes its stream
         w_[c].release();
     }
-    // VISH: the host encoder's graphs and the F32 weights they wrap, plus the merger's staging. reset() is
-    // cheap and empty when the flag was off, so this is the same path either way.
-    host_v_.reset();
-    hw_enc_ = vision::host::enc_weights();
-    host_rows_.clear();
-    host_   = false;
     for (int32_t c = 0; c < 2; ++c) {
         if (tok_dev_[c] != nullptr) {
             cudaSetDevice(m_->device[c]);
@@ -147,6 +146,7 @@ bool vision_service::init(model::model & m, const std::string & path, std::strin
         mode_ = mode::encoder;
         m_    = &m;
         if (!own_stream(err) || !attach(m, err)) {
+            release();
             return false;
         }
         std::fprintf(stderr,

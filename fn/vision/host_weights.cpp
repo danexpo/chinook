@@ -40,11 +40,12 @@ uint16_t f32_to_f16(float f) {
     std::memcpy(&u, &f, sizeof(u));
     const uint32_t sign = (u >> 16) & 0x8000u;
     const uint32_t mag  = u & 0x7fffffffu;
-    const int32_t  e    = int32_t((mag >> 23) & 0xffu) - 127 + 15;  // F32 bias 127 -> F16 bias 15
-    uint32_t       m    = mag & 0x7fffffu;                          // 23 mantissa bits
+    const uint32_t exp32 = (mag >> 23) & 0xffu;
+    const int32_t  e     = int32_t(exp32) - 127 + 15;               // F32 bias 127 -> F16 bias 15
+    uint32_t       m     = mag & 0x7fffffu;                         // 23 mantissa bits
 
     if (e >= 31) {                                                  // overflow, or already inf/NaN
-        return uint16_t(sign | 0x7c00u | (m == 0 ? 0u : 0x200u));
+        return uint16_t(sign | 0x7c00u | (exp32 == 0xffu && m != 0 ? 0x200u : 0u));
     }
     if (e <= 0) {                                                   // F16 subnormal
         if (e < -10) {
@@ -78,13 +79,13 @@ float f16_to_f32(uint16_t h) {
         if (m == 0) {
             u = sign;
         } else {                                                    // subnormal: normalise it
-            int32_t sh = 10;
+            int32_t sh = 0;
             uint32_t mm = m;
             while ((mm & 0x400u) == 0) {
                 mm <<= 1;
-                --sh;
+                ++sh;
             }
-            u = sign | (uint32_t(127 - 15 - sh) << 23) | ((mm & 0x3ffu) << 13);
+            u = sign | (uint32_t(127 - 14 - sh) << 23) | ((mm & 0x3ffu) << 13);
         }
     } else if (e == 0x1f) {
         u = sign | 0x7f800000u | (m << 13);

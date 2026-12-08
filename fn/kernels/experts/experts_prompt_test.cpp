@@ -1340,9 +1340,10 @@ case_in skewed_inputs(int32_t rows) {
     c.cfg = case_cfg{ rows, 0, 0, rows, 0 };
     std::mt19937                    rng(0x47525031u + static_cast<uint32_t>(rows));
     std::normal_distribution<float> nd(0.0f, 1.0f);
+    constexpr int32_t spread = NE >= 512 ? 400 : (NE - 4) * 3 / 4;
     for (int32_t r = 0; r < rows; ++r) {
         for (int32_t k = 0; k < NU; ++k) {
-            c.ids.push_back(k < 4 ? k : 4 + (r * 37 + k * 61) % 400);
+            c.ids.push_back(k < 4 ? k : 4 + (r * 37 + k * 61) % spread);
         }
     }
     c.xh.resize(size_t(rows) * D);

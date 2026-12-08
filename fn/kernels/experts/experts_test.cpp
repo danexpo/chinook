@@ -54,7 +54,13 @@ constexpr int32_t NFF = fn::n_ff_expert;    // 640: both cards
 constexpr int32_t NU = fn::n_expert_used;   // 10
 constexpr int32_t NE = fn::n_expert;        // 512
 constexpr int32_t n_group = n_ff_card / 32; // 32-channel groups a card owns
+#if defined(FNFL_HIP)
+constexpr int32_t n_sm = 80;                // matches experts_dev.cuh on RDNA2/HIP
+#elif defined(FNFL_PASCAL)
+constexpr int32_t n_sm = 30;                // matches experts_dev.cuh on Pascal
+#else
 constexpr int32_t n_sm = 72;                // the gate/up grid: the snake deal turns every 72 ranks (XB2 (d))
+#endif
 
 fn::quant::wfmt to_quant(fmt f) {
     using fn::quant::wfmt;
@@ -1342,8 +1348,9 @@ void me1_two_pass(test_ctx & c, const gu_inst_t & g, const row_case & rc, int32_
                 return false;
             }
         }
-        for (int32_t i = 0; i < 80; ++i) {
-            const size_t at = glu_sc + size_t(sl) * 80 + size_t(i);
+        constexpr size_t sc_slot = fn::act::scales_bytes(1, n_ff_card);
+        for (size_t i = 0; i < sc_slot; ++i) {
+            const size_t at = glu_sc + size_t(sl) * sc_slot + i;
             if (v[at] != (want != nullptr ? want[at] : fill)) {
                 return false;
             }
@@ -1415,6 +1422,7 @@ void me1_gate_up(test_ctx & c, const gu_inst_t & g, const row_case & rc) {
         check(c, glu_t == glu_r && f_t == f_r,
               name + " card " + std::to_string(card) + ": table GLU bitwise the bank's");
         bool gpu_same = true;
+        constexpr size_t sc_slot = fn::act::scales_bytes(1, n_ff_card);
         for (int32_t sl = 0; sl < rc.m.n_slots + rc.rows; ++sl) { // the routed GPU slots, then the shared expert's
             if (sl < rc.m.n_slots && ((slots >> sl) & 1) != 0) {
                 continue;
@@ -1422,8 +1430,8 @@ void me1_gate_up(test_ctx & c, const gu_inst_t & g, const row_case & rc) {
             gpu_same = gpu_same &&
                        std::memcmp(glu_s.data() + size_t(sl) * n_ff_card, glu_r.data() + size_t(sl) * n_ff_card,
                                    n_ff_card) == 0 &&
-                       std::memcmp(glu_s.data() + glu_sc + size_t(sl) * 80, glu_r.data() + glu_sc + size_t(sl) * 80,
-                                   80) == 0;
+                       std::memcmp(glu_s.data() + glu_sc + size_t(sl) * sc_slot,
+                                   glu_r.data() + glu_sc + size_t(sl) * sc_slot, sc_slot) == 0;
         }
         printf("ex-test: %s card %d: table GLU %s; split (%zu CPU experts): GPU slots %s\n", name.c_str(), card,
                glu_t == glu_r && f_t == f_r ? "bitwise" : "DIFFER", cpu.size(), gpu_same ? "bitwise" : "DIFFER");
@@ -1682,19 +1690,20 @@ void me2_policy(test_ctx & c) {
         o.max_swaps = 2;
         const std::vector<pol::swap> s2 = pol::choose_swaps(2, use.data(), slot.data(), o);
         const bool cap2 = s2.size() == 2 && s2[0].in == 10 && s2[1].in == 11;
-        // 128 residents at 0 against 200 candidates 2.0 + 0.1 i: 128 pass, the 96 largest gains kept
+        // 128 residents at 0 against up to 200 candidates (NE - 128 on NE = 256): the 96 largest gains kept
         std::vector<float> u3(NE, 0.0f);
         std::vector<int32_t> sl3(NE, -1);
         for (int32_t e = 0; e < 128; ++e) {
             sl3[size_t(e)] = e;
         }
-        for (int32_t i = 0; i < 200; ++i) {
+        const int32_t n_cand = std::min<int32_t>(200, NE - 128);
+        for (int32_t i = 0; i < n_cand; ++i) {
             u3[size_t(128 + i)] = 2.0f + 0.1f * float(i);
         }
         const std::vector<pol::swap> s3 = pol::choose_swaps(1, u3.data(), sl3.data(), pol::adapt_options());
         bool cap = s3.size() == 96;
         for (const pol::swap & x : s3) {
-            cap = cap && x.in >= 128 + 104 && x.out < 128;
+            cap = cap && x.in >= 128 + (n_cand - 96) && x.out < 128;
         }
         std::vector<float> du = {1.0f, 2.0f};
         std::vector<double> dh = {0.0, 1.0};
@@ -2032,7 +2041,7 @@ void me2b_lent(test_ctx & c, int device) {
 // expert is resident; the slot and run words zeroed. apply: 4,096 pairs, the others kept.
 void me1_resolve(test_ctx & c) {
     constexpr size_t n_words = size_t(NE) + 8 * NE + 2;
-    dev_mem words(n_words * 8), flags(8), ids(size_t(max_rows) * 10 * 4);
+    dev_mem words(n_words * 8), flags(8), ids(size_t(max_rows) * NU * 4);
     std::vector<uint64_t> res(NE, 0), init(n_words);
     for (int32_t e = 0; e < NE; e += 3) {
         res[size_t(e)] = 0x700000000000ull + uint64_t(e) * 0x10000ull;
@@ -2046,10 +2055,10 @@ void me1_resolve(test_ctx & c) {
     for (int32_t parts : {2, 4}) {
         for (int32_t rows : {1, 5}) {
             for (int32_t kind = 0; kind < 3; ++kind) { // all resident, mixed, an invalid ID
-                std::vector<int32_t> id(size_t(rows) * 10);
+                std::vector<int32_t> id(size_t(rows) * NU);
                 for (int32_t b = 0; b < rows; ++b) {
                     std::set<int32_t> used;
-                    for (int32_t k = 0; k < 10; ++k) {
+                    for (int32_t k = 0; k < NU; ++k) {
                         int32_t e = 0;
                         do {
                             e = int32_t(r() % NE);
@@ -2058,14 +2067,14 @@ void me1_resolve(test_ctx & c) {
                             }
                         } while (used.count(e) != 0);
                         used.insert(e);
-                        id[size_t(b) * 10 + size_t(k)] = e;
+                        id[size_t(b) * NU + size_t(k)] = e;
                     }
                 }
                 if (kind == 1) {
                     id[0] = id[0] - id[0] % 3 + 1 < NE ? id[0] - id[0] % 3 + 1 : 1; // at least one miss
                 }
                 if (kind == 2) {
-                    id[size_t(rows) * 10 - 1] = NE + 7;
+                    id[size_t(rows) * NU - 1] = NE + 7;
                 }
                 std::vector<uint64_t> w = init;
                 std::copy(res.begin(), res.end(), w.begin());
@@ -2155,7 +2164,7 @@ void me1_resolve(test_ctx & c) {
 void me3_graph_replay(test_ctx & c) {
     constexpr size_t n_words = size_t(NE) + 8 * NE + 2;
     constexpr int32_t parts = 4, n_replay = 8;
-    dev_mem words(n_words * 8), flags(8), ids(size_t(max_rows) * 10 * 4), di(size_t(NE) * 4), dv(size_t(NE) * 8);
+    dev_mem words(n_words * 8), flags(8), ids(size_t(max_rows) * NU * 4), di(size_t(NE) * 4), dv(size_t(NE) * 8);
     cudaStream_t cs = nullptr;
     if (!check(c, cuda_ok(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "stream") && words.p != nullptr &&
                       flags.p != nullptr && ids.p != nullptr && di.p != nullptr && dv.p != nullptr,
@@ -2219,16 +2228,16 @@ void me3_graph_replay(test_ctx & c) {
                 val.push_back(res[size_t(e)]);
             }
             const int32_t kind = q % 3; // all resident, mixed, an invalid ID
-            std::vector<int32_t> id(size_t(rows) * 10);
+            std::vector<int32_t> id(size_t(rows) * NU);
             for (int32_t b = 0; b < rows; ++b) {
                 std::set<int32_t> used;
-                for (int32_t k = 0; k < 10; ++k) {
+                for (int32_t k = 0; k < NU; ++k) {
                     int32_t e = 0;
                     do {
                         e = int32_t(r() % NE);
                     } while (used.count(e) != 0 || (kind == 0 && res[size_t(e)] == 0));
                     used.insert(e);
-                    id[size_t(b) * 10 + size_t(k)] = e;
+                    id[size_t(b) * NU + size_t(k)] = e;
                 }
             }
             if (kind == 1) {
@@ -2240,7 +2249,7 @@ void me3_graph_replay(test_ctx & c) {
                 }
             }
             if (kind == 2) {
-                id[size_t(rows) * 10 - 1] = NE + 7;
+                id[size_t(rows) * NU - 1] = NE + 7;
             }
             // junk in the outputs, so the replay must write what it reports
             std::vector<uint64_t> junk(n_words - size_t(NE));
@@ -3435,7 +3444,7 @@ void me10_pair(test_ctx & c, const std::vector<gu_inst_t> & gus, const row_case 
             continue;
         }
         for (const int32_t B : Bs) {
-            if (B < 4) {
+            if (B != 4 && B != 5) {
                 continue;
             }
             std::vector<row_case> cases = {prefix(master, B)};
@@ -3861,8 +3870,9 @@ void fmu2_lanes(test_ctx &                     c,
     int32_t        n_iq3_alone = 0;  // FMS13: IQ3 sets at R <= 3, gate_up_lanes refused and each lane's own gate_up run
     int64_t n_x16_finite = 0; // FMS2 item 7: halves compared whose value is finite within FP16's range
     void * const s = cudaStreamPerThread;
-    const row_case full         = prefix(master, max_rows);  // the five-row buffers' sizes
-    for (int32_t rr = 2; rr <= max_rows; ++rr) {
+    constexpr int32_t jmax      = fn::xchg::joint_max_rows;
+    const row_case full         = prefix(master, jmax);  // the five-row buffers' sizes
+    for (int32_t rr = 2; rr <= jmax; ++rr) {
         std::mt19937          rng(0x464d5532u + uint32_t(rr));
         std::vector<row_case> cases = { prefix(master, rr) };
         for (row_case & rc : sp4_route_cases(c, master, rr, rng)) {
@@ -3874,7 +3884,7 @@ void fmu2_lanes(test_ctx &                     c,
                 continue;
             }
             const gu_inst_t g = *gi;
-            n_formats += rr == max_rows ? 1 : 0;
+            n_formats += rr == jmax ? 1 : 0;
             const class_table cw = class_weights(g.f, g.fg, g.fu);
             for (const int32_t map : { 3, 2 }) {
                 if (map == 2 && !is_iq2(f)) {
@@ -4087,7 +4097,7 @@ void fmu2_lanes(test_ctx &                     c,
                             // (fn/xchg/x16_ref.h), every other half the sentinel, the error word err_x16_range exactly
                             // when a value is beyond FP16's range
                             constexpr int32_t hw = fn::xchg::words_half;
-                            constexpr int32_t pr = max_lanes * max_rows;
+                            constexpr int32_t pr = max_lanes * jmax;
                             dev_mem           peer(size_t(pr) * hw * 4);
                             dev_mem           xerr(4);
                             for (int32_t xh = 0; xh < 4 && dok; ++xh) {
@@ -4108,10 +4118,10 @@ void fmu2_lanes(test_ctx &                     c,
                                     return static_cast<uint16_t>(got[i / 2] >> (16 * (i % 2)));
                                 };
                                 for (int32_t k = 0; k < lanes && dok; ++k) {
-                                    std::vector<float> o(size_t(max_rows) * D);
+                                    std::vector<float> o(size_t(jmax) * D);
                                     dok = out[1][k]->get(o.data(), o.size() * 4);
-                                    for (int32_t b = 0; b < max_rows && dok; ++b) {
-                                        const size_t r = size_t(k * max_rows + b);
+                                    for (int32_t b = 0; b < jmax && dok; ++b) {
+                                        const size_t r = size_t(k * jmax + b);
                                         if (b >= rr) {  // FMS13: rows R .. 4 of the lane's stride stay the sentinel
                                             for (int32_t q = 0; q < (x16 ? fn::xchg::x16_row_halves : hw); ++q) {
                                                 bad += x16 ? (half_at(r * fn::xchg::x16_row_halves + q) !=
@@ -4305,7 +4315,7 @@ void fmu2_lanes(test_ctx &                     c,
         const fmt     fd = r.kind == 4 ? fmt::q5_1 : dq.f, fsd = r.kind == 4 ? fmt::q2_0 : dq.fs;
         // map 1 refuses gate_up only, an unprofiled down pair down only: the other side is not called
         const bool want_g = r.kind != 4, want_d = r.kind != 5;
-        const int32_t rows = r.kind == 6 ? 1 : r.kind == 7 ? max_rows + 1 : max_rows;  // FMS13: rows outside 2 .. 5
+        const int32_t rows = r.kind == 6 ? 1 : r.kind == 7 ? jmax + 1 : jmax;  // FMS13: rows outside 2 .. 5
         const bool    gs   = want_g && (gate_up_lanes_supported(g.f, g.fg, g.fu, r.lanes, rows, la) ||
                                         gate_up_lanes(g.f, g.fg, g.fu, r.lanes, rows, la, s));
         const bool    ds =
@@ -4635,19 +4645,25 @@ int fnfl_ex_test(int device, uint32_t rows_mask, const char * formats, const cha
     std::vector<row_case> turns;
     {
         std::mt19937 tr(0x58423254u);
-        const int32_t spec[4][3] = {{3, 7, 3}, {3, 7, 2}, {4, 7, 4}, {4, 7, 3}}; // B, n_many, many_rows
+        constexpr int32_t n_many_turn = n_sm / n_group;
+        const int32_t spec[4][3] = {
+            {3, n_many_turn, 3}, {3, n_many_turn, 2}, {4, n_many_turn, 4}, {4, n_many_turn, 3}
+        }; // B, n_many, many_rows
         for (const auto & t : spec) {
             if ((rows_mask >> (t[0] - 1)) & 1u) {
                 turns.push_back(turn_case(c, master, t[0], t[1], t[2], tr));
             }
         }
     }
+    constexpr bool can_straddle_turn = (n_sm % n_group) != 0;
     for (const row_case & t : turns) {
         bool bad = false, straddles = false;
         const int32_t s0 = shared_start(t, turn_w, straddles);
         printf("ex-test: turn case B %d (U %d): shared ranks %d-%d, %s\n", t.rows, t.m.n_u, s0, s0 + n_group - 1,
-               straddles ? "across a snake turn" : "NOT across a turn: FAIL");
-        check(c, meta_matches(t, turn_w, bad) && straddles, "routing meta turn B " + std::to_string(t.rows));
+               straddles ? "across a snake turn"
+                         : (can_straddle_turn ? "NOT across a turn: FAIL" : "n_sm divisible by n_group (no turn straddle)"));
+        check(c, meta_matches(t, turn_w, bad) && (!can_straddle_turn || straddles),
+              "routing meta turn B " + std::to_string(t.rows));
     }
     // gate/up: every instantiation at each B, the order of B rotating from one instantiation to the next (a launch's
     // B differs from the one before it)
@@ -4774,14 +4790,17 @@ int fnfl_ex_test(int device, uint32_t rows_mask, const char * formats, const cha
         std::mt19937 sr(0x53503455u);
         std::vector<row_case> sp4_cases[max_rows + 1];
         for (const int32_t B : Bs) {
-            if (B < 4) {
+            if (B != 4 && B != 5) {
                 continue;
             }
             sp4_cases[B] = sp4_route_cases(c, master, B, sr);
-            sp4_cases[B].push_back(spot_case(master, B,
-                                             B == 5 ? std::vector<int32_t>{319, 320, 399}
-                                                    : std::vector<int32_t>{79, 80, 319},
-                                             sr));
+            constexpr int32_t n_sub = D / 32;
+            constexpr int32_t stride_sub = 4 * n_sub;
+            sp4_cases[B].push_back(spot_case(
+                master, B,
+                B >= 5 ? std::vector<int32_t>{stride_sub - 1, stride_sub, B * n_sub - 1}
+                       : std::vector<int32_t>{n_sub - 1, n_sub, B * n_sub - 1},
+                sr));
             std::set<int32_t> masks; // the row masks the cases' experts hold, all nonempty ones expected
             printf("ex-test: sp4 cases B %d: %zu (U:", B, sp4_cases[B].size());
             for (const row_case & rc : sp4_cases[B]) {
