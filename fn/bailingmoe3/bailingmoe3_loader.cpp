@@ -888,7 +888,11 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             err = "bailingmoe3: BLAS handle init failed";
             return false;
         }
+#ifdef FNFL_PASCAL
+        (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_DEFAULT_MATH);
+#else
         (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_TENSOR_OP_MATH);
+#endif
         const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
         for (const auto & op : sb.ops) {
             if (!cuda_ok(cudaMemcpyAsync(cc.weight_slab + op.dst, op.src, op.bytes, cudaMemcpyHostToDevice, st),

@@ -184,9 +184,14 @@ inline void gemm_f16_to_f32(cublasHandle_t blas, const uint16_t * w_f16, const u
         }
     }
 #endif
+#ifdef FNFL_PASCAL
+    constexpr cublasGemmAlgo_t gemm_algo = CUBLAS_GEMM_DEFAULT;
+#else
+    constexpr cublasGemmAlgo_t gemm_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+#endif
     const float alpha = 1.0f;
     (void) cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, M, T, K, &alpha, w_f16, CUDA_R_16F, K, a_f16, CUDA_R_16F, K,
-                        &beta, y_f32, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        &beta, y_f32, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F, gemm_algo);
     if (a_scale != nullptr) {
         const dim3 gr(static_cast<uint32_t>((M + 255) / 256), static_cast<uint32_t>(T));
         detail::rescale_f32_rows_kernel<<<gr, 256, 0, st>>>(y_f32, ldy, M, a_scale);
@@ -223,11 +228,15 @@ inline void gemm_f16_to_f32_strided_batched(cublasHandle_t blas, const uint16_t 
         }
     }
 #endif
+#ifdef FNFL_PASCAL
+    constexpr cublasGemmAlgo_t gemm_algo = CUBLAS_GEMM_DEFAULT;
+#else
+    constexpr cublasGemmAlgo_t gemm_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+#endif
     const float alpha = 1.0f;
     (void) cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, M, T, K, &alpha, w_f16, CUDA_R_16F, K, stride_w,
                                       a_f16, CUDA_R_16F, K, stride_a, &beta, y_f32, CUDA_R_32F, ldy,
-                                      static_cast<long long>(y_hs), n_heads, CUBLAS_COMPUTE_32F,
-                                      CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                                      static_cast<long long>(y_hs), n_heads, CUBLAS_COMPUTE_32F, gemm_algo);
     if (a_scale != nullptr) {
         const dim3 gr(static_cast<uint32_t>((M * n_heads + 255) / 256), static_cast<uint32_t>(T));
         detail::rescale_f32_heads_kernel<<<gr, 256, 0, st>>>(y_f32, ldy, y_hs, M, n_heads, a_scale);
