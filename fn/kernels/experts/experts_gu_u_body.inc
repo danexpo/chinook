@@ -48,7 +48,7 @@
     // sectors). Thread i < 80 B takes run (b, j) = (i / 80, i % 80) of the rows. They land in shared memory after the
     // first weight chunks are issued.
     // the routed table (run-time data in the IQ2 body): a signed table is copied after the ring is primed
-    const gu_layout gl = gu_layout_of(U ? static_cast<fmt>(a.u_f) : F);
+    const gu_layout gl = FAM::n_f == 1 ? gu_layout_c<FAM::f0>() : gu_layout_of(U ? static_cast<fmt>(a.u_f) : F);
     const bool ex_iq3s =
         U ? (gu_u_sgrid_of<FAM> > 0 && (a.u_fg == int32_t(dfmt::iq3_s) || a.u_fu == int32_t(dfmt::iq3_s)))
           : extra_iq3s<F, FG, FU>();

@@ -58,8 +58,9 @@ constexpr int32_t n_sm = 72;                // the gate/up grid: the snake deal 
 
 fn::quant::wfmt to_quant(fmt f) {
     using fn::quant::wfmt;
-    static const wfmt q[12] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s, wfmt::q2_0,
-                               wfmt::iq4_nl,  wfmt::q8_0,   wfmt::q4_k,  wfmt::q5_k,    wfmt::q5_1,  wfmt::q6_k}; // fmt's order
+    static const wfmt q[13] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s,
+                               wfmt::q2_0,    wfmt::iq4_nl, wfmt::q8_0,  wfmt::q4_k,    wfmt::q5_k,
+                               wfmt::q5_1,    wfmt::q6_k,   wfmt::iq4_xs}; // fmt's order
     return q[static_cast<int32_t>(f)];
 }
 
@@ -94,7 +95,7 @@ template <typename F> void parallel_for(int32_t n, const F & fn) {
 
 bool load_synth(fmt f, const std::string & dir, synth & out, bool deployed, bool down, bool gu) {
     const fn::quant::wfmt q = to_quant(f);
-    const bool alt_down = down && (f == fmt::q8_0 || f == fmt::q5_k); // Q8_0 and Q5_K down shapes, own files and seeds
+    const bool alt_down = down && (f == fmt::q8_0 || f == fmt::q5_k || f == fmt::iq3_s); // dual-role down shapes, own files and seeds
     const bool q2_gu = gu && f == fmt::q2_0;     // ME7: Q2_0's gate/up shape, likewise
     const bool dn = (is_down(f) && !q2_gu) || alt_down;
     const int64_t n_per_row = dn ? NFF : D;
@@ -815,7 +816,7 @@ bool is_kq(fmt f) {
 // and Q8_0 run SP2's kernels under it). TTTS3 item 3: map 3 also the K-quants, at every B (their family bodies); ME1's
 // gate_up_kernel under maps 0-2
 bool map_covers(int32_t map, fmt f) {
-    return map == 1 ? f != fmt::q8_0 && f != fmt::q2_0 && !is_kq(f) :
+    return map == 1 ? f != fmt::q8_0 && f != fmt::q2_0 && !is_kq(f) && f != fmt::iq4_xs :
            map == 3 ? f != fmt::q8_0 && f != fmt::q2_0 :
                       map == 2 && is_iq2(f);  // ME7: Q2_0 (the draft's) as Q8_0
 }
@@ -4479,7 +4480,7 @@ int fnfl_ex_test(int device, uint32_t rows_mask, const char * formats, const cha
         dn_inst_t d{};
         int32_t layer = 0;
         q4_down_inst(i, d.f, d.fs, layer);
-        if (real_layer < 0 || d.f == real_dn) {
+        if ((real_layer < 0 || d.f == real_dn) && down_bytes(d.f) > 0) {
             dns.push_back(d);
         }
     }
@@ -4533,10 +4534,18 @@ int fnfl_ex_test(int device, uint32_t rows_mask, const char * formats, const cha
         fprintf(stderr, "ex-test: synthetic Q2_0 gate/up failed\n");
         return 1;
     }
-    for (const fmt f : {fmt::q4_k, fmt::q5_k, fmt::q5_1}) { // ME1: the Q4 candidate's routed formats
+    for (const fmt f : {fmt::q4_k, fmt::q5_k, fmt::q5_1, fmt::iq4_xs}) { // ME1 + IQ4_XS routed formats
         if (q4 && !load_synth(f, dir, c.routed[rkey(f, is_down(f))])) {
             fprintf(stderr, "ex-test: synthetic %s failed\n", fmt_name(f));
             return 1;
+        }
+    }
+    if (q4 && n_ff_card % 256 == 0) {
+        for (const fmt f : {fmt::q5_k, fmt::q6_k, fmt::iq3_s}) {
+            if (!load_synth(f, dir, c.routed[rkey(f, true)], false, true)) {
+                fprintf(stderr, "ex-test: synthetic %s down failed\n", fmt_name(f));
+                return 1;
+            }
         }
     }
     // TTTS3 step 8: layer real_layer's routed experts in place of the synthetic ones of its two formats

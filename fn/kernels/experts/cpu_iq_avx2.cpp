@@ -417,10 +417,58 @@ template <int NT> inline void row_dot_iq2xs(const uint8_t * row, int nblocks, co
     }
 }
 
+// IQ4_XS (20): 256-weight block of 136 bytes (FP16 d, u16 scales_h, scales_l[4], qs[128]).
+// Each 32-value sub-block ib has 6-bit scale ls -> signed sc = ls - 32 in [-32, 31], and 16 nibble bytes decoded via kvalues_iq4nl.
+template <int NT>
+inline void row_dot_iq4xs(const uint8_t * row, int nblocks, const block_q8_k * const * y, float * res) {
+    const __m128i values = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kvalues_iq4nl));
+    const __m128i m4b = _mm_set1_epi8(0x0f);
+    const int pf = prefetch_distance;
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) {
+        accf[t] = _mm256_setzero_ps();
+    }
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t * blk = row + static_cast<size_t>(i) * 136;
+        rows_ahead(blk, pf);
+        const uint32_t sh = u16(blk + 2);
+        const uint8_t * scales_l = blk + 4;
+        const uint8_t * qs = blk + 8;
+        __m256i acci[NT];
+        for (int t = 0; t < NT; ++t) {
+            acci[t] = _mm256_setzero_si256();
+        }
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ls = static_cast<int>(((scales_l[ib / 2] >> (4 * (ib & 1))) & 0xfu) | (((sh >> (2 * ib)) & 3u) << 4));
+            const __m256i sc = _mm256_set1_epi16(static_cast<short>(ls - 32));
+            const __m128i bits = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qs + 16 * ib));
+            const __m128i lo = _mm_and_si128(bits, m4b);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(bits, 4), m4b);
+            const __m256i q4 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(values, lo)),
+                                                       _mm_shuffle_epi8(values, hi), 1);
+            const __m256i aq = _mm256_sign_epi8(q4, q4);
+            const int off = 32 * ib;
+            for (int t = 0; t < NT; ++t) {
+                const __m256i q8 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y[t][i].qs + off));
+                acci[t] = madd_add(acci[t], _mm256_maddubs_epi16(aq, _mm256_sign_epi8(q8, q4)), sc);
+            }
+        }
+        const float dx = h2f(u16(blk));
+        for (int t = 0; t < NT; ++t) {
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        res[t] = hsum8(accf[t]);
+    }
+}
+
 template <int TY, int NT>
 inline void row_dot_any(const uint8_t * row, int nblocks, const block_q8_k * const * y, float * res) {
     if constexpr (TY == 17) {
         row_dot_iq2xs<NT>(row, nblocks, y, res);
+    } else if constexpr (TY == 20) {
+        row_dot_iq4xs<NT>(row, nblocks, y, res);
     } else {
         row_dot<TY, NT>(row, nblocks, y, res);
     }
@@ -563,6 +611,9 @@ void iq_gu_rows(fmt f, const uint8_t * gate, const uint8_t * up, size_t gu_row, 
         case fmt::iq2_s:
             gu_rows_nt<22>(nt, gate, up, gu_row, n, act, ff, r0, r1);
             break;
+        case fmt::iq4_xs:
+            gu_rows_nt<20>(nt, gate, up, gu_row, n, act, ff, r0, r1);
+            break;
         default:
             break;
     }
@@ -575,6 +626,57 @@ void iq4nl_down_rows(const uint8_t * w, size_t row_bytes, int n, const void * co
         y[t] = static_cast<const block_q8_0 *>(act[t]);
     }
     iq4nl_nt(w, row_bytes, n, y, nt, out, r0, r1);
+}
+
+namespace {
+
+template <int NT>
+void iq3s_dn_rows(const uint8_t * w, size_t row_bytes, int n, const block_q8_k * const * y, float * const * out, int r0,
+                  int r1) {
+    const int nb = n / qk_k;
+    float res[NT];
+    for (int r = r0; r < r1; ++r) {
+        row_dot<21, NT>(w + static_cast<size_t>(r) * row_bytes, nb, y, res);
+        for (int t = 0; t < NT; ++t) {
+            out[t][r] = res[t];
+        }
+    }
+}
+
+} // namespace
+
+void iq3s_down_rows(const uint8_t * w, size_t row_bytes, int n, const void * const * act, int nt, float * const * out,
+                    int r0, int r1) {
+    const block_q8_k * y[max_nt];
+    for (int t = 0; t < nt; ++t) {
+        y[t] = static_cast<const block_q8_k *>(act[t]);
+    }
+    switch (nt) {
+        case 1:
+            iq3s_dn_rows<1>(w, row_bytes, n, y, out, r0, r1);
+            break;
+        case 2:
+            iq3s_dn_rows<2>(w, row_bytes, n, y, out, r0, r1);
+            break;
+        case 3:
+            iq3s_dn_rows<3>(w, row_bytes, n, y, out, r0, r1);
+            break;
+        case 4:
+            iq3s_dn_rows<4>(w, row_bytes, n, y, out, r0, r1);
+            break;
+        case 5:
+            iq3s_dn_rows<5>(w, row_bytes, n, y, out, r0, r1);
+            break;
+        case 6:
+            iq3s_dn_rows<6>(w, row_bytes, n, y, out, r0, r1);
+            break;
+        case 7:
+            iq3s_dn_rows<7>(w, row_bytes, n, y, out, r0, r1);
+            break;
+        default:
+            iq3s_dn_rows<8>(w, row_bytes, n, y, out, r0, r1);
+            break;
+    }
 }
 
 // ggml's quantize_row_q8_K_ref (ggml-quants.c) in AVX2 (Strata q8k_quant_avx2): the same per-value arithmetic, one

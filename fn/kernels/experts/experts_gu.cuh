@@ -44,7 +44,7 @@ template <fmt F, dfmt FG, dfmt FU> __host__ __device__ constexpr bool extra_iq3s
     return (FG == dfmt::iq3_s || FU == dfmt::iq3_s) && F != fmt::iq3_s;
 }
 template <fmt F, dfmt FG, dfmt FU> __host__ __device__ constexpr int32_t gu_grid_len() {
-    return gu_layout_of(F).grid_len + (extra_iq3s<F, FG, FU>() ? 2048 : 0);
+    return gu_codec<F>::grid_len + (extra_iq3s<F, FG, FU>() ? 2048 : 0);
 }
 // XB2 (d): a block's units in its rank order, routed then shared (U16 each, at most gu_max_ranks: 410 units over 72
 // blocks; SP2, capacity 5: 510 units, 8 ranks), then the routed count and the total (U16)
@@ -452,7 +452,7 @@ __device__ __forceinline__ void shared_unit(const gate_up_args & a, int32_t g, i
 // A routed format's compile-time constants (gate_up_kernel's sections take them through with_f, XB3 part 6)
 template <fmt F> struct gu_fc {
     static constexpr fmt f = F;
-    static constexpr gu_layout L = gu_layout_of(F);
+    static constexpr gu_layout L = gu_layout_k(F);
     static constexpr int32_t   NA = gu_codec<F>::NA;  // the aux chunk (aux8 in x, y and sc8 in z, w); the K-quants' two
     static constexpr int32_t   CC = gu_codec<F>::CC;  // the d chunk, the aux chunk(s), then the main chunks
     static constexpr int64_t   T  = gu_codec<F>::T;
@@ -533,9 +533,10 @@ template <fmt... Fs> struct gu_family {
 using gu_iq2  = gu_family<fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s>;
 using gu_iq3  = gu_family<fmt::iq3_xxs, fmt::iq3_s>;
 // TTTS3 item 3: the K-quants (UD-Q4_K_XL's routed gate/up), one format a family, B = 1-5
-using gu_q4_k = gu_family<fmt::q4_k>;
-using gu_q5_k = gu_family<fmt::q5_k>;
-using gu_q8_0 = gu_family<fmt::q8_0>;
+using gu_q4_k   = gu_family<fmt::q4_k>;
+using gu_q5_k   = gu_family<fmt::q5_k>;
+using gu_q8_0   = gu_family<fmt::q8_0>;
+using gu_iq4_xs = gu_family<fmt::iq4_xs>;
 static_assert(gu_iq2::table == gu_u_table && gu_iq3::table == gu_u3_table && gu_iq2::b_min == 1 && gu_iq3::b_min == 4,
               "the IQ bodies' table regions and B");
 // the IQ bodies' pair switches (experts_gu_u_body.inc) list exactly their profiles' pairs, in order
@@ -1061,7 +1062,14 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel(gate_up_args a) 
                 uint32_t act1[8];
                 float da1;
                 row_act(b0, act1, da1);
-                if constexpr (B == 5) {
+                if constexpr (B > 5) {
+                    float *        red1 = red_buf + b0 * 64 * red_stride;
+                    const uint32_t rest = mask & (mask - 1u);
+                    chunks([&](const row_dec & rd, int32_t r) {
+                        row_out1<SPLIT, SGN>(rd, act1, da1, red1, r, w, lane);
+                        row_out_c<SPLIT, SGN>(rd, sv.xs, sv.xm, j, rest, red_buf, r, w, lane);
+                    });
+                } else if constexpr (B == 5) {
                     // SP2: the rows after b0 read from shared memory at each record (row_out_s), so the live
                     // activation registers stay act1's (B = 4's actr beside act1 already sat at the cap)
                     chunks([&](const row_dec & rd, int32_t r) {
@@ -2089,7 +2097,7 @@ template <fmt F> bool gate_up_for(dfmt fg, dfmt fu, int32_t rows, const gate_up_
         FN_EXPERTS_DRAFT_Q2_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
 #undef FN_EXPERTS_GU_CASE
         return false;
-    } else if constexpr (is_kq(F)) {
+    } else if constexpr (is_kq(F) || F == fmt::iq4_xs) {
 #define FN_EXPERTS_GU_CASE(rf, sgf, suf, layer)                                                                        \
     if constexpr (F == fmt::rf) {                                                                                      \
         if (fg == dfmt::sgf && fu == dfmt::suf) {                                                                      \

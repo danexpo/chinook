@@ -58,8 +58,9 @@ constexpr double gamma_k = 128 * u32;
 
 fn::quant::wfmt qf(fmt f) {
     using fn::quant::wfmt;
-    static const wfmt q[12] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s, wfmt::q2_0,
-                               wfmt::iq4_nl,  wfmt::q8_0,   wfmt::q4_k,  wfmt::q5_k,    wfmt::q5_1,  wfmt::q6_k}; // fmt's order
+    static const wfmt q[13] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s,
+                               wfmt::q2_0,    wfmt::iq4_nl, wfmt::q8_0,  wfmt::q4_k,    wfmt::q5_k,
+                               wfmt::q5_1,    wfmt::q6_k,   wfmt::iq4_xs}; // fmt's order
     return q[static_cast<int32_t>(f)];
 }
 
@@ -296,7 +297,7 @@ void act_values(fmt df, const void * a, std::vector<double> & x, std::vector<dou
         }
         return;
     }
-    if (df == fmt::q5_k || df == fmt::q6_k) {
+    if (df == fmt::q5_k || df == fmt::q6_k || df == fmt::iq3_s) {
         for (int32_t i = 0; i < NFF; ++i) {
             const cpu::block_q8_k & q = static_cast<const cpu::block_q8_k *>(a)[i / 256];
             x[size_t(i)] = double(q.d) * q.qs[i % 256];
@@ -1667,8 +1668,9 @@ int fnfl_ex_cpu_test(const char * dir, const char * cases) {
     std::map<int32_t, fn::experts::synth> sg, sd;
     std::map<int32_t, bool> good_gu, good_dn;
     bool ok = true;
-    const fmt gus[8] = {fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s, fmt::iq3_xxs, fmt::iq3_s, fmt::q4_k, fmt::q5_k, fmt::q8_0};
-    const fmt dns[6] = {fmt::q2_0, fmt::iq4_nl, fmt::q5_1, fmt::q5_k, fmt::q6_k, fmt::q8_0};
+    const fmt gus[9] = {fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s, fmt::iq3_xxs, fmt::iq3_s,
+                        fmt::q4_k,    fmt::q5_k,   fmt::q8_0,  fmt::iq4_xs};
+    const fmt dns[7] = {fmt::q2_0, fmt::iq4_nl, fmt::q5_1, fmt::q5_k, fmt::q6_k, fmt::iq3_s, fmt::q8_0};
     const bool synth  = on["formats"] || on["throughput"];
     for (const fmt f : gus) {
         const bool r = !synth || (cpu::gate_up_supported(f) && load(f, dir, false, sg[int32_t(f)]) &&
@@ -1694,7 +1696,7 @@ int fnfl_ex_cpu_test(const char * dir, const char * cases) {
             return 1;
         }
         // every gate/up format once, every down format at least once
-        const fmt pairs[8][2] = {
+        const fmt pairs[9][2] = {
             { fmt::iq2_xxs, fmt::q2_0   },
             { fmt::iq2_xs,  fmt::iq4_nl },
             { fmt::iq2_s,   fmt::q5_1   },
@@ -1702,7 +1704,8 @@ int fnfl_ex_cpu_test(const char * dir, const char * cases) {
             { fmt::iq3_s,   fmt::q5_k   },
             { fmt::q4_k,    fmt::q5_k   },
             { fmt::q5_k,    fmt::q6_k   },
-            { fmt::q8_0,    fmt::q6_k   }
+            { fmt::q8_0,    fmt::q6_k   },
+            { fmt::iq4_xs,  fmt::iq3_s  }
         };
         for (const auto & p : pairs) {
             const bool r = fp64_pair(sg[int32_t(p[0])], sd[int32_t(p[1])], pl);
@@ -1726,6 +1729,7 @@ int fnfl_ex_cpu_test(const char * dir, const char * cases) {
         ok = me4_partial_native(sg[int32_t(fmt::q4_k)], sd[int32_t(fmt::q5_k)], pl) && ok;
         ok = me4_partial_native(sg[int32_t(fmt::q8_0)], sd[int32_t(fmt::q6_k)], pl) && ok;
         ok = me4_partial_native(sg[int32_t(fmt::iq3_s)], sd[int32_t(fmt::q8_0)], pl) && ok;
+        ok = me4_partial_native(sg[int32_t(fmt::iq4_xs)], sd[int32_t(fmt::iq3_s)], pl) && ok;
     }
     if (on["extents"]) {
         ok = me4_extents() && ok;  // ME4: the extent rule

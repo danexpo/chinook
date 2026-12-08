@@ -46,9 +46,9 @@ static_assert(sizeof(dn_d_q5k) == 24, "Q5_K down d entry is 24 bytes");
 
 template <fmt F> struct dn_slot {
     uint4 c[down_chunks(F)];
-    // FP16 d (Q2_0: low half; IQ4_NL and Q8_0: both blocks); Q5_1: uint4; Q5_K: dn_d_q5k (24 B); Q6_K: uint2 (4 int8 sc + FP16 d)
+    // FP16 d (Q2_0: low half; IQ4_NL and Q8_0: both blocks); Q5_1/IQ3_S: uint4; Q5_K: dn_d_q5k (24 B); Q6_K: uint2
     std::conditional_t<
-        F == fmt::q5_1, uint4,
+        F == fmt::q5_1 || F == fmt::iq3_s, uint4,
         std::conditional_t<F == fmt::q5_k, dn_d_q5k, std::conditional_t<F == fmt::q6_k, uint2, uint32_t>>>
         d;
 };
@@ -99,8 +99,14 @@ template <> struct dn_codec<fmt::iq4_nl> {
     }
 
     template <int B, bool ALL, typename S>
-    static __device__ __forceinline__ void
-    item(S & s, const slot_t & v, int32_t j5, int32_t n, uint32_t mask, int32_t slot, const uint32_t (&kv)[4]) {
+    static __device__ __forceinline__ void item(S &            s,
+                                                const slot_t & v,
+                                                int32_t        j5,
+                                                int32_t        n,
+                                                uint32_t       mask,
+                                                int32_t        slot,
+                                                const uint32_t (&kv)[4],
+                                                [[maybe_unused]] const uint32_t * iq3s_g) {
         const int32_t kb = 2 * j5;  // the 32-value runs of this item
         // block kb + c's weights 0..15 (lo) and 16..31 (hi): the table values of its nibbles
         uint32_t      lo[8], hi[8];
@@ -158,7 +164,8 @@ template <> struct dn_codec<fmt::q2_0> {
                                                 int32_t        n,
                                                 uint32_t       mask,
                                                 int32_t        slot,
-                                                [[maybe_unused]] const uint32_t (&kv)[4]) {
+                                                [[maybe_unused]] const uint32_t (&kv)[4],
+                                                [[maybe_unused]] const uint32_t * iq3s_g) {
         const int32_t kb = 2 * j5;  // the 32-value runs of this item
         uint32_t      x[16];        // x[4 i + s] = 2-bit field s of each byte of word i
 #pragma unroll
@@ -217,7 +224,8 @@ template <> struct dn_codec<fmt::q8_0> {
                                                 int32_t        n,
                                                 uint32_t       mask,
                                                 int32_t        slot,
-                                                [[maybe_unused]] const uint32_t (&kv)[4]) {
+                                                [[maybe_unused]] const uint32_t (&kv)[4],
+                                                [[maybe_unused]] const uint32_t * iq3s_g) {
         const int32_t kb = 2 * j5;  // the 32-value runs of this item
         // block kb + c's weights 0..15 (lo) and 16..31 (hi): its own int8
         uint32_t      lo[8], hi[8];
@@ -276,7 +284,8 @@ template <> struct dn_codec<fmt::q5_1> {
                                                 int32_t        n,
                                                 uint32_t       mask,
                                                 int32_t        slot,
-                                                [[maybe_unused]] const uint32_t (&kv)[4]) {
+                                                [[maybe_unused]] const uint32_t (&kv)[4],
+                                                [[maybe_unused]] const uint32_t * iq3s_g) {
         const int32_t kb = 2 * j5;  // the 32-value runs of this item
         // ME1: block kb + c's weights 0..15 (lo) and 16..31 (hi), 0..31 with bit 4 from the block's qh word; row b's
         // partial is (d_c da_c) is_c + (m_c da_c) asum_c a block (asum: the run's exact code sum), one fused rounding
@@ -350,7 +359,8 @@ template <> struct dn_codec<fmt::q5_k> {
                                                 int32_t        n,
                                                 uint32_t       mask,
                                                 int32_t        slot,
-                                                [[maybe_unused]] const uint32_t (&kv)[4]) {
+                                                [[maybe_unused]] const uint32_t (&kv)[4],
+                                                [[maybe_unused]] const uint32_t * iq3s_g) {
         const int32_t kb = 2 * j5;
         uint32_t      lo[8], hi[8];
 #pragma unroll
@@ -412,7 +422,8 @@ template <> struct dn_codec<fmt::q6_k> {
                                                 int32_t        n,
                                                 uint32_t       mask,
                                                 int32_t        slot,
-                                                [[maybe_unused]] const uint32_t (&kv)[4]) {
+                                                [[maybe_unused]] const uint32_t (&kv)[4],
+                                                [[maybe_unused]] const uint32_t * iq3s_g) {
         const int32_t kb = 2 * j5;
         uint32_t      lo[8], hi[8];
 #pragma unroll
@@ -451,6 +462,74 @@ template <> struct dn_codec<fmt::q6_k> {
     }
 };
 
+// IQ3_S (n_ff_card % 256 == 0): 1 chunk (qs[16]) + 16 B d entry (signs[8], qh[2], scales[1], pad, FP16 d, pad)
+template <> struct dn_codec<fmt::iq3_s> {
+    static constexpr fmt     f      = fmt::iq3_s;
+    static constexpr int32_t chunks = 1, d_bytes = 16, threads = dn_fixed_threads, depth = 2;
+    static constexpr int64_t expert_bytes = int64_t(n_item_k) * (chunks * 16 + d_bytes) * D;
+    static constexpr bool    strided = false, transposed = false, kvalues = false;
+    static constexpr bool    lanes = true;
+    using slot_t                   = dn_slot<f>;
+
+    static __device__ __forceinline__ slot_t load(const uint8_t * pc, const uint8_t * pd, uint32_t z) {
+        slot_t v;
+        v.c[0] = __ldcs(reinterpret_cast<const uint4 *>(pc + z));
+        v.d    = __ldcs(reinterpret_cast<const uint4 *>(pd + z));
+        return v;
+    }
+
+    template <int B, bool ALL, typename S>
+    static __device__ __forceinline__ void item(S &            s,
+                                                const slot_t & v,
+                                                int32_t        j5,
+                                                int32_t        n,
+                                                uint32_t       mask,
+                                                int32_t        slot,
+                                                [[maybe_unused]] const uint32_t (&kv)[4],
+                                                const uint32_t * iq3s_g) {
+        const int32_t kb   = 2 * j5;
+        const float   d_sb = half_lo(v.d.w);
+        const float   dw0  = d_sb * static_cast<float>(1 + 2 * static_cast<int32_t>((v.d.z >> 16) & 0xfu));
+        const float   dw1  = d_sb * static_cast<float>(1 + 2 * static_cast<int32_t>((v.d.z >> 20) & 0xfu));
+        uint32_t      gw[16];
+#pragma unroll
+        for (int32_t c = 0; c < 2; ++c) {
+            const uint32_t q0 = c == 0 ? v.c[0].x : v.c[0].z;
+            const uint32_t q1 = c == 0 ? v.c[0].y : v.c[0].w;
+            const uint32_t sg = c == 0 ? v.d.x : v.d.y;
+            const uint32_t qh = c == 0 ? (v.d.z & 0xffu) : ((v.d.z >> 8) & 0xffu);
+#pragma unroll
+            for (int32_t i = 0; i < 8; ++i) {
+                const uint32_t lo = __byte_perm(i < 4 ? q0 : q1, 0, 0x4440 + (i & 3));
+                gw[8 * c + i]     = __ldg(iq3s_g + (lo | ((qh << (8 - i)) & 0x100u)));
+            }
+#pragma unroll
+            for (int32_t l = 0; l < 4; ++l) {
+                const uint32_t sb = (sg >> (8 * l)) & 0xffu;
+                gw[8 * c + 2 * l]     ^= sign_lo(sb) & 0xfefefefeu;
+                gw[8 * c + 2 * l + 1] ^= sign_hi(sb) & 0xfefefefeu;
+            }
+        }
+        dn_rows<B, ALL>(mask, slot, [&](int32_t slot) {
+            const uint4 * ap    = reinterpret_cast<const uint4 *>(s.act + slot * act_stride + j5 * 64);
+            int32_t       is[2] = { 0, 0 };
+#pragma unroll
+            for (int32_t c = 0; c < 2; ++c) {
+                const uint4 a0 = ap[2 * c], a1 = ap[2 * c + 1];
+#pragma unroll
+                for (int32_t wi = 0; wi < 4; ++wi) {
+                    is[c] = __dp4a(static_cast<int32_t>(gw[8 * c + wi]), static_cast<int32_t>(word_of(a0, wi)), is[c]);
+                    is[c] =
+                        __dp4a(static_cast<int32_t>(gw[8 * c + 4 + wi]), static_cast<int32_t>(word_of(a1, wi)), is[c]);
+                }
+            }
+            const float dot = (dw0 * s.da[slot][kb]) * static_cast<float>(is[0]) +
+                              (dw1 * s.da[slot][kb + 1]) * static_cast<float>(is[1]);
+            s.part[slot][j5][n] = dot;
+        });
+    }
+};
+
 template <fmt F> constexpr bool dn_codec_ok() {
     using C = dn_codec<F>;
     return C::chunks == down_chunks(F) && C::d_bytes == down_d_bytes(F) &&
@@ -458,7 +537,8 @@ template <fmt F> constexpr bool dn_codec_ok() {
 }
 
 static_assert(dn_codec_ok<fmt::iq4_nl>() && dn_codec_ok<fmt::q2_0>() && dn_codec_ok<fmt::q8_0>() &&
-                  dn_codec_ok<fmt::q5_1>() && dn_codec_ok<fmt::q5_k>() && dn_codec_ok<fmt::q6_k>(),
+                  dn_codec_ok<fmt::q5_1>() && dn_codec_ok<fmt::q5_k>() && dn_codec_ok<fmt::q6_k>() &&
+                  dn_codec_ok<fmt::iq3_s>(),
               "the down codecs' bytes are the packed layout's");
 
 // routed down format f has a lanes form (its codec's lanes), for the host's checks: one switch over the codecs
@@ -476,6 +556,8 @@ constexpr bool dn_lanes(fmt f) {
             return dn_codec<fmt::q5_k>::lanes;
         case fmt::q6_k:
             return dn_codec<fmt::q6_k>::lanes;
+        case fmt::iq3_s:
+            return dn_codec<fmt::iq3_s>::lanes;
         default:
             return false;
     }

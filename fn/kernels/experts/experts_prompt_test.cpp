@@ -34,14 +34,10 @@ constexpr int32_t NE = fn::n_expert;      // 512
 
 fn::quant::wfmt to_quant(fmt f) {
     using fn::quant::wfmt;
-    static const wfmt q[12] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s, wfmt::q2_0,
-                               wfmt::iq4_nl,  wfmt::q8_0,   wfmt::q4_k,  wfmt::q5_k,    wfmt::q5_1,  wfmt::q6_k}; // fmt's order
+    static const wfmt q[13] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s,
+                               wfmt::q2_0,    wfmt::iq4_nl, wfmt::q8_0,  wfmt::q4_k,    wfmt::q5_k,
+                               wfmt::q5_1,    wfmt::q6_k,   wfmt::iq4_xs}; // fmt's order
     return q[static_cast<int32_t>(f)];
-}
-
-// ME1: Q5_1 and Q8_0 are the Q4 candidate's down formats (Q8_0 in its down shape, load_synth's down)
-bool is_down(fmt f) {
-    return f == fmt::q2_0 || f == fmt::iq4_nl || f == fmt::q5_1 || f == fmt::q8_0;
 }
 
 // runs fn(i) for i in [0, n) on up to 12 threads
@@ -144,22 +140,29 @@ struct case_cfg {
 };
 const case_cfg k_cases[] = {{128, 5, 100, 1, 0}, {128, 5, 100, 1, 1}, {512, 17, 1000, 4, 0}, {1536, 33, 2000, 8, 0}};
 
-// the deployed formats ("all"), then ME1's Q4 candidate's ("q4": gate/up Q4_K, Q5_K; down Q5_1, Q8_0)
-const fmt k_gu[7] = {fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s, fmt::iq3_xxs, fmt::iq3_s, fmt::q4_k, fmt::q5_k};
-const fmt k_dn[4] = {fmt::q2_0, fmt::iq4_nl, fmt::q5_1, fmt::q8_0};
-constexpr int32_t n_fmt = 11;
+// the deployed formats ("all"), then ME1's Q4 candidate + IQ4_XS / IQ3_S down ("q4")
+const fmt k_gu[8] = {fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s, fmt::iq3_xxs, fmt::iq3_s, fmt::q4_k, fmt::q5_k, fmt::iq4_xs};
+const fmt k_dn[5] = {fmt::q2_0, fmt::iq4_nl, fmt::q5_1, fmt::q8_0, fmt::iq3_s};
+constexpr int32_t n_fmt = 13;
 
-bool is_q4(fmt f) {
-    return f == fmt::q4_k || f == fmt::q5_k || f == fmt::q5_1 || f == fmt::q8_0;
+int32_t syn_key(fmt f, bool dn) {
+    return static_cast<int32_t>(f) + (dn ? 64 : 0);
+}
+
+bool is_q4_gu(fmt f) {
+    return f == fmt::q4_k || f == fmt::q5_k || f == fmt::iq4_xs;
+}
+bool is_q4_dn(fmt f) {
+    return f == fmt::q5_1 || f == fmt::q8_0 || (f == fmt::iq3_s && n_ff_card % 256 == 0);
 }
 // f's index in k_dn
 int32_t dn_index(fmt f) {
-    return f == fmt::q2_0 ? 0 : f == fmt::iq4_nl ? 1 : f == fmt::q5_1 ? 2 : 3;
+    return f == fmt::q2_0 ? 0 : f == fmt::iq4_nl ? 1 : f == fmt::q5_1 ? 2 : f == fmt::q8_0 ? 3 : 4;
 }
 
 const char * lname(fmt f) {
-    static const char * names[n_fmt] = {"iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "q2_0",
-                                        "iq4_nl",  "q8_0",   "q4_k",  "q5_k",    "q5_1"};
+    static const char * names[n_fmt] = {"iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "q2_0",  "iq4_nl",
+                                        "q8_0",    "q4_k",   "q5_k",  "q5_1",    "q6_k",  "iq4_xs"};
     return names[static_cast<int32_t>(f)];
 }
 
@@ -267,7 +270,7 @@ template <typename T> bool read_vec(const std::string & path, std::vector<T> & v
 // [16][2560][320]
 std::vector<float> dequant_card(const synth & s, int32_t card) {
     const fn::quant::wfmt q = to_quant(s.f);
-    const bool dn = is_down(s.f);
+    const bool dn = s.down;
     std::vector<float> out(size_t(n_synth) * (dn ? size_t(D) * n_ff_card : size_t(NFF) * D));
     parallel_for(n_synth, [&](int32_t i) {
         const uint8_t * e = s.expert(i);
@@ -338,10 +341,16 @@ int fnfl_ep_prep(const char * dir, const char * syn_dir, const char * routes, co
         return 1;
     }
     std::map<int32_t, synth> syn;
-    for (int32_t i = 0; i < n_fmt; ++i) {
-        const fmt f = static_cast<fmt>(i);
-        if (is_q4(f) == q4 && !load_synth(f, syn_dir, syn[i], true, f == fmt::q8_0)) {
+    for (const fmt f : k_gu) {
+        if (is_q4_gu(f) == q4 && !load_synth(f, syn_dir, syn[syn_key(f, false)], true, false)) {
             fprintf(stderr, "ep-prep: synthetic %s failed\n", fmt_name(f));
+            return 1;
+        }
+    }
+    for (const fmt f : k_dn) {
+        if ((f != fmt::iq3_s || n_ff_card % 256 == 0) && is_q4_dn(f) == q4 &&
+            !load_synth(f, syn_dir, syn[syn_key(f, true)], true, true)) {
+            fprintf(stderr, "ep-prep: synthetic %s down failed\n", fmt_name(f));
             return 1;
         }
     }
@@ -349,17 +358,17 @@ int fnfl_ep_prep(const char * dir, const char * syn_dir, const char * routes, co
         const case_in c = make_inputs(fr, cfg, false);
         printf("ep-prep: R %d card %d: layer %d rows %d.., %d experts touched (most rows %d), %d sampled pairs\n",
                cfg.rows, cfg.card, cfg.layer, cfg.start, c.touched, c.max_rows, c.n_sp());
-        std::vector<float> wdn[4];
-        for (int32_t d = 0; d < 4; ++d) {
-            if (is_q4(k_dn[d]) == q4) {
-                wdn[d] = dequant_card(syn[static_cast<int32_t>(k_dn[d])], cfg.card);
+        std::vector<float> wdn[5];
+        for (int32_t d = 0; d < 5; ++d) {
+            if ((k_dn[d] != fmt::iq3_s || n_ff_card % 256 == 0) && is_q4_dn(k_dn[d]) == q4) {
+                wdn[d] = dequant_card(syn[syn_key(k_dn[d], true)], cfg.card);
             }
         }
         for (const fmt gu : k_gu) {
-            if (is_q4(gu) != q4) {
+            if (is_q4_gu(gu) != q4) {
                 continue;
             }
-            const std::vector<float> wg = dequant_card(syn[static_cast<int32_t>(gu)], cfg.card);
+            const std::vector<float> wg = dequant_card(syn[syn_key(gu, false)], cfg.card);
             std::vector<double> glu(size_t(c.n_sp()) * n_ff_card);
             parallel_for(c.n_sp(), [&](int32_t i) {
                 const int32_t p = c.sp_pair(i), b = p / NU;
@@ -382,21 +391,20 @@ int fnfl_ep_prep(const char * dir, const char * syn_dir, const char * routes, co
             for (size_t i = 0; i < g16.size(); ++i) {
                 in[i] = f16_to_double(g16[i]);
             }
-            for (int32_t d = 0; d < 4; ++d) {
-                if (is_q4(k_dn[d]) != q4) {
-                    continue;
-                }
-                std::vector<float> p4;
-                std::vector<double> sum;
-                down_refs(c, wdn[d], in, p4, sum);
-                FILE * fp = fopen(ref_name(dir, cfg, gu, d).c_str(), "wb");
-                bool ok = fp != nullptr;
-                ok = ok && fwrite(p4.data(), 4, p4.size(), fp) == p4.size() &&
-                     fwrite(sum.data(), 8, sum.size(), fp) == sum.size();
-                ok = (fp != nullptr && fclose(fp) == 0) && ok;
-                if (!ok) {
-                    fprintf(stderr, "ep-prep: cannot write %s\n", ref_name(dir, cfg, gu, d).c_str());
-                    return 1;
+            for (int32_t d = 0; d < 5; ++d) {
+                if ((k_dn[d] != fmt::iq3_s || n_ff_card % 256 == 0) && is_q4_dn(k_dn[d]) == q4) {
+                    std::vector<float> p4;
+                    std::vector<double> sum;
+                    down_refs(c, wdn[d], in, p4, sum);
+                    FILE * fp = fopen(ref_name(dir, cfg, gu, d).c_str(), "wb");
+                    bool ok = fp != nullptr;
+                    ok = ok && fwrite(p4.data(), 4, p4.size(), fp) == p4.size() &&
+                         fwrite(sum.data(), 8, sum.size(), fp) == sum.size();
+                    ok = (fp != nullptr && fclose(fp) == 0) && ok;
+                    if (!ok) {
+                        fprintf(stderr, "ep-prep: cannot write %s\n", ref_name(dir, cfg, gu, d).c_str());
+                        return 1;
+                    }
                 }
             }
             printf("ep-prep:   %s: GLU and down references written\n", fmt_name(gu));
@@ -728,7 +736,7 @@ void run_case(ctx & x, const case_in & c, const std::vector<fmt> & gus, const st
             return;
         }
         std::vector<uint8_t> wh;
-        if (!packed(x.syn[static_cast<int32_t>(gu)], card, wh)) {
+        if (!packed(x.syn[syn_key(gu, false)], card, wh)) {
             x.ok = false;
             return;
         }
@@ -848,7 +856,7 @@ void run_case(ctx & x, const case_in & c, const std::vector<fmt> & gus, const st
             const std::string td = tg + "/" + fmt_name(dn);
             const int32_t di = dn_index(dn);
             std::vector<uint8_t> dh;
-            if (!packed(x.syn[static_cast<int32_t>(dn)], card, dh)) {
+            if (!packed(x.syn[syn_key(dn, true)], card, dh)) {
                 x.ok = false;
                 return;
             }
@@ -958,7 +966,7 @@ void zero_case(ctx & x, const ep_fn4 & fr, fmt gu, fmt dn) {
     std::vector<uint8_t> wh, dh;
     if (!ids.put(c.ids.data(), ids.n, x.st) || !wts.put(c.wts.data(), wts.n, x.st) ||
         !xh.put(c.xh.data(), xh.n, x.st) || !run_group(x, c, ep_task_rows(gu), ids, rd, pos) ||
-        !packed(x.syn[static_cast<int32_t>(gu)], 0, wh) || !packed(x.syn[static_cast<int32_t>(dn)], 0, dh) ||
+        !packed(x.syn[syn_key(gu, false)], 0, wh) || !packed(x.syn[syn_key(dn, true)], 0, dh) ||
         !glu.fill(0xff, x.st)) {
         x.ok = false;
         return;
@@ -997,7 +1005,7 @@ void bad_id_case(ctx & x, const ep_fn4 & fr, fmt gu) {
     route_dev rd;
     std::vector<uint8_t> wh;
     if (!ids.put(c.ids.data(), ids.n, x.st) || !wts.put(c.wts.data(), wts.n, x.st) ||
-        !xh.put(c.xh.data(), xh.n, x.st) || !packed(x.syn[static_cast<int32_t>(gu)], 0, wh) || !glu.fill(0xa5, x.st) ||
+        !xh.put(c.xh.data(), xh.n, x.st) || !packed(x.syn[syn_key(gu, false)], 0, wh) || !glu.fill(0xa5, x.st) ||
         !out.fill(0xa5, x.st) || !status.fill(0, x.st)) {
         x.ok = false;
         return;
@@ -1037,8 +1045,8 @@ void grouped_case(ctx & x, const ep_fn4 & fr, fmt gu, fmt dn, const case_cfg & c
     std::vector<int32_t> pos;
     std::vector<uint8_t> wh, dh;
     if (!ids.put(c.ids.data(), ids.n, x.st) || !xh.put(c.xh.data(), xh.n, x.st) ||
-        !run_group(x, c, tr, ids, rd, pos) || !packed(x.syn[static_cast<int32_t>(gu)], c.cfg.card, wh) ||
-        !packed(x.syn[static_cast<int32_t>(dn)], c.cfg.card, dh)) {
+        !run_group(x, c, tr, ids, rd, pos) || !packed(x.syn[syn_key(gu, false)], c.cfg.card, wh) ||
+        !packed(x.syn[syn_key(dn, true)], c.cfg.card, dh)) {
         x.ok = false;
         return;
     }
@@ -1059,7 +1067,7 @@ void grouped_case(ctx & x, const ep_fn4 & fr, fmt gu, fmt dn, const case_cfg & c
     for (const int32_t id : c.ids) {
         ++pe[size_t(id)];
     }
-    const int32_t cuts[5] = {0, 100, 101, 400, NE};
+    const int32_t cuts[5] = {0, NE / 5, NE / 5 + 1, (NE * 4) / 5, NE};
     std::vector<uint16_t> glu_h[3];
     std::vector<float> part_h[3];
     for (int32_t way = 0; way < 3; ++way) {
@@ -1250,8 +1258,8 @@ void ladder_case(ctx & x, fmt gu, fmt dn, const case_in & c, const std::string &
     route_dev            rd;
     std::vector<uint8_t> wh, dh;
     if (!ids.put(c.ids.data(), ids.n, x.st) || !xh.put(c.xh.data(), xh.n, x.st) ||
-        !packed(x.syn[static_cast<int32_t>(gu)], c.cfg.card, wh) ||
-        !packed(x.syn[static_cast<int32_t>(dn)], c.cfg.card, dh)) {
+        !packed(x.syn[syn_key(gu, false)], c.cfg.card, wh) ||
+        !packed(x.syn[syn_key(dn, true)], c.cfg.card, dh)) {
         x.ok = false;
         return;
     }
@@ -1336,17 +1344,29 @@ case_in skewed_inputs(int32_t rows) {
 
 bool parse_formats(const char * s, std::vector<fmt> & gus, std::vector<fmt> & dns) {
     const std::string str(s);
-    for (int32_t i = 0; i < n_fmt; ++i) {
-        const fmt f = static_cast<fmt>(i);
-        bool want = (str == "all" && !is_q4(f)) || (str == "q4" && is_q4(f));
+    const auto listed = [&](const std::string & tok) {
         size_t p = 0;
-        while (!want && p <= str.size()) {
+        while (p <= str.size()) {
             const size_t e = std::min(str.find(',', p), str.size());
-            want = str.substr(p, e - p) == lname(f);
+            if (str.substr(p, e - p) == tok) {
+                return true;
+            }
             p = e + 1;
         }
-        if (want) {
-            (is_down(f) ? dns : gus).push_back(f);
+        return false;
+    };
+    for (const fmt f : k_gu) {
+        if ((str == "all" && !is_q4_gu(f)) || (str == "q4" && is_q4_gu(f)) || listed(lname(f))) {
+            gus.push_back(f);
+        }
+    }
+    for (const fmt f : k_dn) {
+        if (f == fmt::iq3_s && n_ff_card % 256 != 0) {
+            continue;
+        }
+        const std::string tok = f == fmt::iq3_s ? "iq3_s_dn" : lname(f);
+        if ((str == "all" && !is_q4_dn(f)) || (str == "q4" && is_q4_dn(f)) || listed(tok)) {
+            dns.push_back(f);
         }
     }
     return !gus.empty() && !dns.empty();
@@ -1381,11 +1401,14 @@ int fnfl_ep_test(int device, const char * rows, const char * formats, const char
         !cuda_ok(cudaStreamCreateWithFlags(&x.st, cudaStreamNonBlocking), "stream")) {
         return 1;
     }
-    for (const std::vector<fmt> * v : {&gus, &dns}) {
-        for (const fmt f : *v) {
-            if (!load_synth(f, syn_dir, x.syn[static_cast<int32_t>(f)], true, f == fmt::q8_0)) {
-                return 1;
-            }
+    for (const fmt f : gus) {
+        if (!load_synth(f, syn_dir, x.syn[syn_key(f, false)], true, false)) {
+            return 1;
+        }
+    }
+    for (const fmt f : dns) {
+        if (!load_synth(f, syn_dir, x.syn[syn_key(f, true)], true, true)) {
+            return 1;
         }
     }
     std::vector<uint8_t> g;
@@ -1417,9 +1440,13 @@ int fnfl_ep_test(int device, const char * rows, const char * formats, const char
     }
     // APF2: the ladder's grouped gate/up and down (Q4_K / Q5_K with Q5_1 / Q8_0, loaded here when not listed) on a
     // skewed route (hot, cold and empty experts) against the per-task kernels
-    for (const fmt f : { fmt::q4_k, fmt::q5_k, fmt::q5_1, fmt::q8_0 }) {
-        if (x.syn.count(static_cast<int32_t>(f)) == 0 &&
-            !load_synth(f, syn_dir, x.syn[static_cast<int32_t>(f)], true, f == fmt::q8_0)) {
+    for (const fmt f : { fmt::q4_k, fmt::q5_k }) {
+        if (x.syn.count(syn_key(f, false)) == 0 && !load_synth(f, syn_dir, x.syn[syn_key(f, false)], true, false)) {
+            return 1;
+        }
+    }
+    for (const fmt f : { fmt::q5_1, fmt::q8_0 }) {
+        if (x.syn.count(syn_key(f, true)) == 0 && !load_synth(f, syn_dir, x.syn[syn_key(f, true)], true, true)) {
             return 1;
         }
     }

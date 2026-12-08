@@ -84,6 +84,9 @@ void kq_gu_rows(fmt f, const uint8_t * gate, const uint8_t * up, size_t gu_row, 
 // down of IQ4_NL (Strata iq4nl256_down_rows)
 void iq4nl_down_rows(const uint8_t * w, size_t row_bytes, int n, const void * const * act, int nt, float * const * out,
                      int r0, int r1);
+// down of IQ3_S against block_q8_k activations
+void iq3s_down_rows(const uint8_t * w, size_t row_bytes, int n, const void * const * act, int nt, float * const * out,
+                    int r0, int r1);
 // down of Q5_1, Q5_K, Q6_K, Q8_0 (Strata kq256_rows)
 void kq_down_rows(fmt f, const uint8_t * w, size_t row_bytes, int n, const void * const * act, int nt,
                   float * const * out, int r0, int r1);
