@@ -4281,8 +4281,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "FNFL (qwen35): RoPE extension factor >= 1.0 for --fnfl-rope-scale yarn|ntk (default: 1.0)",
         [](common_params & params, const std::string & value) {
             const float f = std::stof(value);
-            if (f < 1.0f) {
-                throw std::invalid_argument("--fnfl-rope-factor must be >= 1.0");
+            if (!std::isfinite(f) || f < 1.0f) {
+                throw std::invalid_argument("--fnfl-rope-factor must be a finite number >= 1.0");
             }
             params.fnfl.rope_factor = f;
         }
@@ -4758,8 +4758,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "FNFL: DFlash2 far-KV archive capacity in tokens (0=default 32768 resident; 32769..1048576 enables 2-level hierarchical host-backed retrieval)",
         [](common_params & params, const std::string & value) {
             const int32_t n = std::stoi(value);
-            if (n != 0 && (n < 16 || n > 1048576)) {
-                throw std::invalid_argument("--fnfl-dflash2-far-cap: expected 0 or 16..1048576");
+            if (n != 0 && (n <= 32768 || n > 1048576)) {
+                throw std::invalid_argument("--fnfl-dflash2-far-cap: expected 0 or 32769..1048576");
             }
             params.fnfl.dflash2_far_cap = n;
         }

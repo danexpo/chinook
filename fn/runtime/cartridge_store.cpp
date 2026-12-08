@@ -164,7 +164,12 @@ bool parse_name(const char * name, cart_key & k) {
     unsigned long long a = 0, b = 0;
     long long          n = 0;
     int                used = 0;
-    if (std::sscanf(name, "%16llx-%16llx-%lld.fnc%n", &a, &b, &n, &used) != 3 || name[used] != '\0') {
+    if (std::sscanf(name, "%16llx-%16llx-%lld.fnc%n", &a, &b, &n, &used) != 3 || name[used] != '\0' || n < 0) {
+        return false;
+    }
+    char canon[96];
+    std::snprintf(canon, sizeof canon, "%016llx-%016llx-%lld.fnc", a, b, n);
+    if (std::strcmp(name, canon) != 0) {
         return false;
     }
     k.model_fp = a;
@@ -389,12 +394,20 @@ bool cartridge_store::put(const cart_key & key, const void * payload, int64_t by
         prev = idx_[size_t(old)];
         drop(size_t(old), false);  // rename(2) replaces the file itself
     }
+    auto restore_prev = [&]() {
+        if (had_prev) {
+            // no rename happened: the old file is untouched (it left the index, so eviction never unlinked it)
+            used_ += uint64_t(prev.size_bytes);
+            idx_.push_back(std::move(prev));
+        }
+    };
     evict_to(file_bytes);
 
     const std::string tmp = cfg_.dir + "/.tmp-" + std::to_string(::getpid()) + "-" + std::to_string(tmp_seq_++);
     const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) {
         err = "cartridge: create " + tmp + ": " + std::strerror(errno);
+        restore_prev();
         return false;
     }
     cart_head h;
@@ -421,11 +434,7 @@ bool cartridge_store::put(const cart_key & key, const void * payload, int64_t by
     if (!ok) {
         err = "cartridge: write " + tmp + ": " + std::strerror(saved ? saved : errno);
         ::unlink(tmp.c_str());
-        if (had_prev) {
-            // no rename happened: the old file is untouched (it left the index, so eviction never unlinked it)
-            used_ += uint64_t(prev.size_bytes);
-            idx_.push_back(std::move(prev));
-        }
+        restore_prev();
         return false;
     }
     if (cfg_.durable) fsync_dir(cfg_.dir);

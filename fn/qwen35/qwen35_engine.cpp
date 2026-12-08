@@ -1172,16 +1172,23 @@ struct engine::impl {
     }
 
     // 0 for the default (so FP16 blobs written before the opt-in switches still match), else an FNV-1a hash of every
-    // field that changes the KV rows' bytes
+    // field that changes the KV rows' bytes (ignoring unused RoPE fields for the active mode)
     int32_t kv_layout_id() const {
         if (acfg.is_default()) return 0;
         const fn::kv::rope_cfg & r = acfg.rope;
-        uint32_t f[8] = {static_cast<uint32_t>(acfg.fmt), static_cast<uint32_t>(r.mode), 0u,
-                         static_cast<uint32_t>(r.orig_ctx), 0u, 0u, static_cast<uint32_t>(r.dca_chunk),
-                         static_cast<uint32_t>(r.dca_local)};
-        std::memcpy(&f[2], &r.factor, 4);
-        std::memcpy(&f[4], &r.beta_fast, 4);
-        std::memcpy(&f[5], &r.beta_slow, 4);
+        uint32_t f[8] = {static_cast<uint32_t>(acfg.fmt), static_cast<uint32_t>(r.mode), 0u, 0u, 0u, 0u, 0u, 0u};
+        if (r.mode == fn::kv::rope_yarn) {
+            std::memcpy(&f[2], &r.factor, 4);
+            f[3] = static_cast<uint32_t>(r.orig_ctx);
+            std::memcpy(&f[4], &r.beta_fast, 4);
+            std::memcpy(&f[5], &r.beta_slow, 4);
+        } else if (r.mode == fn::kv::rope_ntk) {
+            std::memcpy(&f[2], &r.factor, 4);
+            f[3] = static_cast<uint32_t>(r.orig_ctx);
+        } else if (r.mode == fn::kv::rope_dca) {
+            f[6] = static_cast<uint32_t>(r.dca_chunk);
+            f[7] = static_cast<uint32_t>(r.dca_local);
+        }
         uint32_t h = 2166136261u;
         for (uint32_t v : f) {
             for (int b = 0; b < 4; ++b) {

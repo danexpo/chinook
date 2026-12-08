@@ -200,8 +200,7 @@ score_kernel(const T * __restrict__ a, const T * __restrict__ b, int32_t n_tok, 
             if (metric == 0) {
                 sc = s0[tid];
             } else {
-                const float nn  = s1[tid] * s2[tid];
-                const float den = sqrt_rn(nn);
+                const float den = sqrt_rn(s1[tid]) * sqrt_rn(s2[tid]);
                 sc = den > 0.0f ? 1.0f - div_rn(s0[tid], den) : ((s1[tid] == 0.0f && s2[tid] == 0.0f) ? 0.0f : 1.0f);
             }
             scores[t] = sc;
@@ -300,8 +299,9 @@ select_kernel(const float * __restrict__ scores, int32_t n, int32_t k, int32_t *
     // ties (the first rem in index order are taken), a second scan places every thread's output; pass 2 writes.
     const int32_t seg = (((n + kSelBlock - 1) / kSelBlock) + 7) & ~7;
     const int32_t i0 = min(n, tid * seg), i1 = min(n, i0 + seg);
+    const bool scores_aligned16 = (reinterpret_cast<uintptr_t>(scores) & 15u) == 0;
     auto load8 = [&](int32_t i, uint32_t (&k8)[8]) {
-        if (i + 8 <= i1) {
+        if (scores_aligned16 && i + 8 <= i1) {
             const float4 a4 = *reinterpret_cast<const float4 *>(scores + i);
             const float4 b4 = *reinterpret_cast<const float4 *>(scores + i + 4);
             k8[0] = fkey(a4.x); k8[1] = fkey(a4.y); k8[2] = fkey(a4.z); k8[3] = fkey(a4.w);
@@ -568,8 +568,7 @@ void score_stitch_divergence_ref(const void * cached, const void * fresh, stitch
         if (metric == diverge_metric::l2) {
             sc = s0[0];
         } else {
-            const float nn = s1[0] * s2[0];
-            const float den = std::sqrt(nn);
+            const float den = std::sqrt(s1[0]) * std::sqrt(s2[0]);
             sc = den > 0.0f ? 1.0f - s0[0] / den : ((s1[0] == 0.0f && s2[0] == 0.0f) ? 0.0f : 1.0f);
         }
         scores[size_t(t)] = sc;

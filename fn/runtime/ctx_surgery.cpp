@@ -30,6 +30,7 @@ span_registry::span_registry(int32_t capacity) {
     live_cov_.assign(size_t(capacity_), 0);
     dead_cov_.assign(size_t(capacity_), 0);
     tomb_.assign(size_t((capacity_ / ctx_block_cells + 31) / 32), 0u);
+    lost_.assign(tomb_.size(), 0u);
 }
 
 bool span_registry::extend(int32_t n) {
@@ -84,12 +85,12 @@ int32_t span_registry::register_span(int32_t start_tok, int32_t end_tok, bool pi
             return -1; // too many spans over one cell
         }
     }
-    // a live span over dead cells revives their blocks: refused when one of those is in a reclaimed page
+    // a live span over dead cells revives their blocks: refused when one of those was reclaimed/lost
     if (reclaim_page_cells_ > 0) {
         const int32_t b0 = start_tok / ctx_block_cells;
         const int32_t b1 = (end_tok + ctx_block_cells - 1) / ctx_block_cells;
         for (int32_t b = b0; b < b1 && b * ctx_block_cells < length_; ++b) {
-            if (block_dead(b) && page_reclaimed(b * ctx_block_cells / reclaim_page_cells_)) {
+            if (block_dead(b) && (block_lost(b) || page_reclaimed(b * ctx_block_cells / reclaim_page_cells_))) {
                 return -1;
             }
         }
@@ -163,7 +164,7 @@ bool span_registry::restore_span(int32_t id) {
             for (int32_t c = b * ctx_block_cells; c < (b + 1) * ctx_block_cells && dead; ++c) {
                 dead = cell_dead(c);
             }
-            ok = dead || !page_reclaimed(b * ctx_block_cells / reclaim_page_cells_);
+            ok = dead || (!block_lost(b) && !page_reclaimed(b * ctx_block_cells / reclaim_page_cells_));
         }
         cover(s.start_tok, s.end_tok, -1, +1);
         if (!ok) {
@@ -240,6 +241,11 @@ bool span_registry::mark_reclaimed(int32_t page_cells, const std::vector<int32_t
     }
     for (const int32_t pg : pages) {
         reclaimed_[size_t(pg)] = 1;
+        const int32_t b0 = pg * (page_cells / ctx_block_cells);
+        const int32_t b1 = b0 + page_cells / ctx_block_cells;
+        for (int32_t b = b0; b < b1; ++b) {
+            lost_[size_t(b) >> 5] |= 1u << (b & 31);
+        }
     }
     return true;
 }
@@ -282,6 +288,12 @@ void span_registry::truncate(int32_t new_len, std::vector<int32_t> * remap) {
             }
         }
     }
+    // blocks wholly at or past new_len will be overwritten on future growth, so clear their lost bits;
+    // blocks with any cell < new_len keep their lost bit so a straddling truncate can never revive unmapped KV.
+    const int32_t clear_lost_from = (new_len + ctx_block_cells - 1) / ctx_block_cells;
+    for (int32_t b = clear_lost_from; b < old_blocks; ++b) {
+        lost_[size_t(b) >> 5] &= ~(1u << (b & 31));
+    }
     if (reclaim_page_cells_ > 0) {
         for (int32_t pg = new_len / reclaim_page_cells_; pg < int32_t(reclaimed_.size()); ++pg) {
             if (reclaimed_[size_t(pg)] != 0) {
@@ -299,6 +311,7 @@ void span_registry::reset() {
     std::fill(live_cov_.begin(), live_cov_.end(), uint16_t(0));
     std::fill(dead_cov_.begin(), dead_cov_.end(), uint16_t(0));
     std::fill(tomb_.begin(), tomb_.end(), 0u);
+    std::fill(lost_.begin(), lost_.end(), 0u);
     dirty_lo_ = 0;
     dirty_hi_ = int32_t(tomb_.size());
     length_ = 0;

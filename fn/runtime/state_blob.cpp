@@ -2,6 +2,7 @@
 #include "fn/runtime/state_blob.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 
 namespace fn::runtime {
@@ -181,7 +182,8 @@ bool ctx_blob_read(const uint8_t * blob, int64_t total, ctx_blob_head & head, st
     }
     int64_t prev = ctx_blob_table_bytes(head.n_secs);
     for (const auto & s : secs) {
-        if (s.bytes < 0 || s.offset < prev || (s.offset & (ctx_sec_align - 1)) != 0 || s.offset + s.bytes > total) {
+        if (s.bytes < 0 || s.offset < prev || (s.offset & (ctx_sec_align - 1)) != 0 ||
+            s.offset > total || s.bytes > total - s.offset) {
             err = "state blob: section table is not monotone and inside the total";
             return false;
         }
@@ -205,6 +207,9 @@ bool ctx_blob_read(const uint8_t * blob, int64_t total, ctx_blob_head & head, st
 int64_t ctx_blob_extent(const ctx_blob_head & head, const std::vector<ctx_blob_sec> & secs) {
     int64_t end = int64_t(ctx_blob_align(ctx_blob_table_bytes(head.n_secs)));
     for (const auto & s : secs) {
+        if (s.offset < 0 || s.bytes < 0 || s.offset > INT64_MAX - s.bytes) {
+            return INT64_MAX;
+        }
         end = std::max(end, s.offset + s.bytes);
     }
     return end;
@@ -451,6 +456,19 @@ bool ctx_blob_self_test(std::string & report) {
                               h3.magic == 0 && !ctx_blob_read(nullptr, 4096, h3, s2, err) &&
                               !ctx_blob_read(b.data(), 0, h3, s2, err);
         line("a total under the header or a null blob refuses before reading", short_no);
+
+        // signed int64 overflow in section offset + bytes must be refused without UB
+        std::vector<uint8_t> ob(1024, 0);
+        ctx_blob_head oh;
+        oh.cells = 4;
+        oh.n = 2;
+        oh.state_bytes = 8;
+        const ctx_blob_sec osec{ctx_cls_state, 0, 0, 256, 256, INT64_MAX - 63};
+        ctx_blob_write(ob.data(), oh, {osec});
+        oh.n_secs = 1;
+        const bool ov_read = !ctx_blob_read(ob.data(), 1024, h2, s2, err);
+        const bool ov_ext  = ctx_blob_extent(oh, {osec}) == INT64_MAX;
+        line("section offset + bytes int64 overflow refused", ov_read && ov_ext);
     }
 
     // extent: a planned blob's extent is its total; an empty table is the aligned table alone

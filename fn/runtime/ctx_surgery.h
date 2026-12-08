@@ -90,6 +90,9 @@ class span_registry {
     const std::vector<ctx_span> & spans() const { return spans_; }
 
     bool block_dead(int32_t b) const { return (tomb_[size_t(b) >> 5] >> (b & 31)) & 1u; }
+    bool block_lost(int32_t b) const { return b >= 0 && size_t(b >> 5) < lost_.size() && ((lost_[size_t(b) >> 5] >> (b & 31)) & 1u) != 0; }
+    // true when length() % 4 != 0 lands inside a block whose KV page was already reclaimed (tail cells need recompute)
+    bool tail_lost() const { return (length_ % ctx_block_cells) != 0 && block_lost(length_ / ctx_block_cells); }
     bool cell_dead(int32_t c) const { return dead_cov_[size_t(c)] > 0 && live_cov_[size_t(c)] == 0; }
     // the mask for fn::qsa::select_args::tombstone_bits: fn::qsa::tomb_words(capacity) words, block b at bit b
     const std::vector<uint32_t> & tombstone_words() const { return tomb_; }
@@ -123,6 +126,7 @@ class span_registry {
     std::vector<ctx_span> spans_; // spans_[id]; a dropped span keeps its slot with an empty range
     std::vector<uint16_t> live_cov_, dead_cov_;
     std::vector<uint32_t> tomb_;
+    std::vector<uint32_t> lost_; // blocks whose KV page was reclaimed (cannot be revived even after a straddling truncate)
     int32_t dirty_lo_ = 0, dirty_hi_ = 0;
     int32_t reclaim_page_cells_ = 0;
     std::vector<uint8_t> reclaimed_; // a byte a page of reclaim_page_cells_

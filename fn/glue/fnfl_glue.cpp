@@ -930,6 +930,10 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             return nullptr;
         }
     }
+    if (params.config.dflash2_far_cap > 0 && params.config.dflash2_retrieve == 0) {
+        err = "FNFL: --fnfl-dflash2-far-cap requires --fnfl-dflash2-retrieve > 0";
+        return nullptr;
+    }
     fnfl_gguf_meta g;
     if (!fnfl_gguf_read_meta(params.model_path, g, err)) {
         return nullptr;
@@ -948,6 +952,12 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             return nullptr;
         }
         return eng;
+    }
+    if ((!params.config.rope_scale.empty() && params.config.rope_scale != "none") ||
+        params.config.rope_factor > 0.0f || params.config.rope_orig_ctx > 0 ||
+        params.config.rope_dca_chunk > 0 || params.config.rope_dca_local >= 0) {
+        err = "FNFL: --fnfl-rope-* flags are only supported on qwen35 models (this model arch is " + g.arch + ")";
+        return nullptr;
     }
     // Bundled MTP (e.g., Qwen4 UD-Q4_K_XL) carries blk.40.* in the main shards; if absent, open_model refuses missing draft tensors.
     // KV8: the 8-bit KV on resident TP (Config A, and KV8-1: one card with the experts resident), and its default

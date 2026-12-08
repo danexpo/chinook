@@ -259,6 +259,38 @@ static void store_tests(const std::string & dir) {
         expect(s3.init(small, err) && s3.entries().size() == 2 && s3.used_bytes() <= small.quota_bytes,
                "quota: a smaller quota at scan evicts down to it");
     }
+    // canonical filename filter + failed overwrite preserves prior index entry
+    {
+        rm_tree(dir);
+        cartridge_store s;
+        cartridge_store_cfg cfg;
+        cfg.dir = dir;
+        bool ok = s.init(cfg, err) && s.put(ka, pa.data(), int64_t(pa.size()), err);
+        // drop a non-canonical filename (leading zero on token count) alongside ka; scan must ignore it
+        const std::string noncanon = dir + "/0000000000000001-0000000000000002-01024.fnc";
+        const int fd = open(noncanon.c_str(), O_WRONLY | O_CREAT, 0600);
+        if (fd >= 0) {
+            (void)!write(fd, "junk", 4);
+            close(fd);
+        }
+        cartridge_store s2;
+        ok = ok && s2.init(cfg, err) && s2.entries().size() == 1 && s2.contains(ka) &&
+             s2.stats().n_quarantined == 0 && access(noncanon.c_str(), F_OK) == 0;
+        expect(ok, "scan: ignores non-canonical .fnc filenames without indexing or quarantining");
+        unlink(noncanon.c_str());
+
+        if (geteuid() != 0) {
+            const uint64_t prev_used = s2.used_bytes();
+            const bool ro_ok = chmod(dir.c_str(), 0500) == 0;
+            const bool put_fail = !s2.put(ka, pb.data(), int64_t(pb.size()), err);
+            (void)chmod(dir.c_str(), 0700);
+            mapped_cartridge m;
+            const bool kept = ro_ok && put_fail && s2.contains(ka) && s2.used_bytes() == prev_used &&
+                              s2.open(ka, m, true, err) && m.size() == int64_t(pa.size()) &&
+                              std::memcmp(m.data(), pa.data(), pa.size()) == 0;
+            expect(kept, "put: failed overwrite restores previous index entry and used_bytes");
+        }
+    }
     rm_tree(dir);
 }
 
@@ -747,7 +779,7 @@ static void diverge_edges(int32_t dev) {
     int32_t * dsel = nullptr;
     CK(cudaMalloc(&da, a.size() * 2));
     CK(cudaMalloc(&db, b.size() * 2));
-    CK(cudaMalloc(&dsc, size_t(n_tok) * 4));
+    CK(cudaMalloc(&dsc, size_t(n_tok + 1) * 4));
     CK(cudaMalloc(&dsel, size_t(n_tok) * 4));
     CK(cudaMemcpy(da, a.data(), a.size() * 2, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(db, b.data(), b.size() * 2, cudaMemcpyHostToDevice));
@@ -763,9 +795,21 @@ static void diverge_edges(int32_t dev) {
         select_topk_ref(sc, k, r);
         ok = ok && g == r;
     }
+    // misaligned scores pointer (4-byte aligned, not 16-byte aligned) for both L2 and cosine
+    for (diverge_metric mt : {diverge_metric::l2, diverge_metric::cosine}) {
+        ok = ok && score_stitch_divergence(da, db, stitch_dtype::f16, n_tok, dim, mt, 150, dsc + 1, dsel, nullptr, err);
+        CK(cudaDeviceSynchronize());
+        std::vector<int32_t> g(150);
+        CK(cudaMemcpy(g.data(), dsel, 150 * 4, cudaMemcpyDeviceToHost));
+        std::vector<float> sc;
+        score_stitch_divergence_ref(a.data(), b.data(), stitch_dtype::f16, n_tok, dim, mt, sc);
+        std::vector<int32_t> r;
+        select_topk_ref(sc, 150, r);
+        ok = ok && g == r;
+    }
     ok = ok && stitch_topk_count(32768, 0.15f) == 4916 && stitch_topk_count(100, 0.15f) == 15 &&
          stitch_topk_count(10, 0.0f) == 0 && stitch_topk_count(10, 1.5f) == 10;
-    expect(ok, "divergence edges: k = 0, 1, all-ties boundaries (334 / 335 of 1000), n - 1, n; topk counts", err);
+    expect(ok, "divergence edges: k = 0, 1, all-ties boundaries (334 / 335 of 1000), n - 1, n; misaligned scores; topk counts", err);
     CK(cudaFree(da));
     CK(cudaFree(db));
     CK(cudaFree(dsc));

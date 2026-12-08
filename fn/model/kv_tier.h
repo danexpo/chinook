@@ -108,9 +108,10 @@ class kv_tier {
 
     // from m's classes (host history and the device class); window: W (window_cells when serving; kv-tier-test smaller)
     bool init(const model & m, int32_t window, std::string & err, void * const * streams = nullptr);
-    // LRU (opt-in, after init, outside a capture): every layer's block-4 clock-LRU cache of slots blocks
+    // LRU (opt-in, after init, before any graph capture): every layer's block-4 clock-LRU cache of slots blocks
     // (min_cache_slots .. max_cache_slots, a multiple of 32, at least tier::max_gather: a round's distinct blocks);
-    // false (and nothing changed) when the arena has no room (arena_cells(W, cells, slots)) or an allocation fails
+    // false (and nothing changed) when graph mode is active, the arena has no room, or an allocation fails.
+    // Call disable_lru() only when graph mode is off (captured graphs hold raw pointers to the LRU tables).
     bool enable_lru(int32_t slots, std::string & err);
     void disable_lru();
     bool lru() const { return lru_slots_ > 0; }
@@ -197,6 +198,7 @@ class kv_tier {
     // LRU: card c's layer a tables (bound views into lru_mem) and every layer's invalidation from block b0 (0: reset)
     bool lru_view(int32_t c, int32_t a, fn::qsa::tier::lru_tables & out) const;
     bool lru_drop(int64_t b0, bool reset, void * stream, std::string & err);
+    void free_lru();
 
     int32_t device_[2] = {-1, -1};
     void * streams_[2] = {nullptr, nullptr}; // bound compute streams; null uses the call stream (single-device tests)

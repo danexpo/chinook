@@ -192,6 +192,24 @@ void registry_tests() {
         expect(r.register_span(0, 64) == 0 && r.evict_span(0) && r.stats().tombstoned_blocks == 16,
                "reset: usable again, ids from 0");
     }
+    // straddling truncate over a reclaimed page keeps surviving blocks lost and marks partial tail
+    {
+        span_registry r(64);
+        const int32_t s = r.register_span(0, 16, false, "tool");
+        expect(s == 0 && r.evict_span(s) && r.mark_reclaimed(16, {0}), "reclaim-straddle: mark page 0");
+        std::vector<int32_t> remap;
+        r.truncate(8, &remap);
+        expect(remap.size() == 1 && remap[0] == 0 && r.block_lost(0) && r.block_lost(1) && !r.block_lost(2) &&
+                   !r.tail_lost(),
+               "reclaim-straddle: truncate(8) keeps blocks 0..1 lost and clears block 2");
+        expect(!r.restore_span(s) && r.register_span(0, 4) == -1 && r.register_span(8, 12) >= 0,
+               "reclaim-straddle: restore and register over surviving lost blocks stay refused");
+        r.truncate(6);
+        expect(r.block_lost(1) && r.tail_lost(), "reclaim-straddle: unaligned cut into lost block sets tail_lost");
+        r.truncate(0);
+        expect(!r.block_lost(0) && !r.tail_lost() && r.register_span(0, 4) >= 0,
+               "reclaim-straddle: truncate(0) clears lost state and allows reuse");
+    }
     // randomized: many overlapping spans, evict / restore / truncate, against the brute force
     {
         std::mt19937_64 rng(7);

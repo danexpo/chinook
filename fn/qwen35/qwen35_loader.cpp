@@ -9,6 +9,7 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1037,8 +1038,8 @@ bool env_num(const char * name, double & out, std::string & err) {
     if (!env_str(name, v)) return true;
     char *       end = nullptr;
     const double r   = std::strtod(v.c_str(), &end);
-    if (end == v.c_str() || *end != '\0' || !(r == r)) {
-        err = std::string("qwen35: ") + name + "=" + v + " is not a number";
+    if (end == v.c_str() || *end != '\0' || !std::isfinite(r)) {
+        err = std::string("qwen35: ") + name + "=" + v + " is not a finite number";
         return false;
     }
     out = r;
@@ -1061,6 +1062,10 @@ bool attn_cfg_from_env(const hparams & hp, attn_cfg & cfg, std::string & err, co
             cfg.fmt = kv_fmt::fwht_q4;
         } else if (v == "fwht_q3") {
             cfg.fmt = kv_fmt::fwht_q3;
+        } else if (has_cli_kv && (v == "bf16" || v == "q8")) {
+            std::fprintf(stderr, "qwen35: warning: --fnfl-kv-format %s is not used by qwen35; keeping fp16\n",
+                         v.c_str());
+            cfg.fmt = kv_fmt::f16;
         } else {
             err = std::string("qwen35: ") + (has_cli_kv ? "--fnfl-kv-format " : "CHINOOK_QWEN35_KV_FMT=") + v +
                   " is not fp16, fwht_q4 or fwht_q3";
@@ -1099,9 +1104,19 @@ bool attn_cfg_from_env(const hparams & hp, attn_cfg & cfg, std::string & err, co
         if (cli->rope_dca_chunk > 0) chunk = static_cast<double>(cli->rope_dca_chunk);
         if (cli->rope_dca_local >= 0) local = static_cast<double>(cli->rope_dca_local);
     }
-    if (factor < 1.0 || orig < 1.0 || bf <= bs) {
-        err = "qwen35: rope factor must be >= 1, orig_ctx >= 1, beta_fast > beta_slow";
+    if (!std::isfinite(factor) || !std::isfinite(orig) || !std::isfinite(bf) || !std::isfinite(bs) ||
+        factor < 1.0 || orig < 1.0 || bf <= bs) {
+        err = "qwen35: rope factor must be finite >= 1, orig_ctx >= 1, beta_fast > beta_slow";
         return false;
+    }
+    if (r.mode == fn::kv::rope_none) {
+        std::string tmp;
+        const bool has_orig_override =
+            (cli != nullptr && cli->rope_orig_ctx > 0) || env_str("CHINOOK_ROPE_ORIG_CTX", tmp);
+        if (factor > 1.0 || has_orig_override || chunk > 0.0 || local >= 0.0) {
+            std::fprintf(stderr,
+                         "qwen35: warning: RoPE numeric overrides were set while rope_scale is none; ignoring them\n");
+        }
     }
     r.factor    = static_cast<float>(factor);
     r.orig_ctx  = static_cast<int32_t>(orig);

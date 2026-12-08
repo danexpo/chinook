@@ -108,10 +108,23 @@ struct adaptive_depth {
         ema_acc     = -1;
         ema_wall_ms = -1;
         for (int32_t j = 1; j <= k_max_d; ++j) {
-            reach[j] = -1;
+            reach[j]      = -1;
+            ema_wall_d[j] = -1;
+            ema_ctx_d[j]  = -1;
         }
         cool_left = 0;
         seen      = 0;
+        ctx_now   = 0;
+        for (int i = 0; i < 3; ++i) {
+            fit_xy[i] = 0.0;
+            for (int j = 0; j < 3; ++j) {
+                fit_xx[i][j] = 0.0;
+            }
+        }
+        fit_n = 0.0;
+        fit_a = 0.0;
+        fit_r = 0.0;
+        fit_b = 0.0;
     }
 
     // the depth the next spec step runs with; off or unstarted: the config's, exactly

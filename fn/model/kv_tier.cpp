@@ -506,7 +506,7 @@ bool kv_tier::write_back_keys(int32_t c, int32_t a, int64_t first, int64_t n, vo
 }
 
 kv_tier::~kv_tier() {
-    disable_lru();
+    free_lru();
 }
 
 namespace {
@@ -528,7 +528,10 @@ bool kv_tier::lru_view(int32_t c, int32_t a, tier::lru_tables & out) const {
 }
 
 bool kv_tier::enable_lru(int32_t slots, std::string & err) {
-    disable_lru();
+    if (graph_) {
+        return fail(err, "LRU: cannot enable or resize while graph mode is active (disable graph mode and re-capture)");
+    }
+    free_lru();
     if (slots < std::max(tier::min_cache_slots, tier::max_gather) || slots > tier::max_cache_slots || slots % 32 != 0) {
         return fail(err, "LRU: " + std::to_string(slots) + " slots (a multiple of 32 in " +
                              std::to_string(std::max(tier::min_cache_slots, tier::max_gather)) + " .. " +
@@ -586,6 +589,13 @@ bool kv_tier::invalidate_lru(int64_t first_cell, void * stream, std::string & er
 }
 
 void kv_tier::disable_lru() {
+    if (graph_) {
+        return; // captured graphs hold raw pointers to lru_mem; caller must leave graph mode first
+    }
+    free_lru();
+}
+
+void kv_tier::free_lru() {
     for (int32_t c = 0; c < 2; ++c) {
         card & k = cards_[c];
         if (k.lru_mem != nullptr) {

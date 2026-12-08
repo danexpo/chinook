@@ -421,6 +421,9 @@ int main() {
         int32_t last = c.depth_or(launch_d);
         // phase 3: a new short conversation on the same slot: back to 2K narrows again (memory reset as runtime does)
         c.reset_memory();
+        expect(c.ctx_now == 0 && c.fit_n == 0 && c.fit_a == 0.0 && c.fit_r == 0.0 && c.fit_b == 0.0 &&
+                   c.ema_wall_d[d_long] == -1 && c.ema_ctx_d[d_long] == -1,
+               "reset_memory: clears context-aware fit and per-depth wall/ctx EMAs");
         for (int i = 0; i < 1500; ++i) {
             const int64_t ctx = 2048;
             const int32_t de = c.depth_or(launch_d);
