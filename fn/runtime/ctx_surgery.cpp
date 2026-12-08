@@ -90,7 +90,7 @@ int32_t span_registry::register_span(int32_t start_tok, int32_t end_tok, bool pi
         const int32_t b0 = start_tok / ctx_block_cells;
         const int32_t b1 = (end_tok + ctx_block_cells - 1) / ctx_block_cells;
         for (int32_t b = b0; b < b1 && b * ctx_block_cells < length_; ++b) {
-            if (block_dead(b) && (block_lost(b) || page_reclaimed(b * ctx_block_cells / reclaim_page_cells_))) {
+            if (block_lost(b) || (block_dead(b) && page_reclaimed(b * ctx_block_cells / reclaim_page_cells_))) {
                 return -1;
             }
         }
@@ -155,16 +155,22 @@ bool span_registry::restore_span(int32_t id) {
         cover(s.start_tok, s.end_tok, +1, -1);
         bool ok = true;
         const int32_t b0 = s.start_tok / ctx_block_cells;
-        const int32_t b1 = std::min((s.end_tok + ctx_block_cells - 1) / ctx_block_cells, length_ / ctx_block_cells);
+        const int32_t b1 = std::min((s.end_tok + ctx_block_cells - 1) / ctx_block_cells,
+                                    (length_ + ctx_block_cells - 1) / ctx_block_cells);
         for (int32_t b = b0; b < b1 && ok; ++b) {
+            if (block_lost(b)) {
+                ok = false;
+                break;
+            }
             if (!block_dead(b)) {
                 continue;
             }
             bool dead = true;
-            for (int32_t c = b * ctx_block_cells; c < (b + 1) * ctx_block_cells && dead; ++c) {
+            const int32_t c_end = std::min((b + 1) * ctx_block_cells, length_);
+            for (int32_t c = b * ctx_block_cells; c < c_end && dead; ++c) {
                 dead = cell_dead(c);
             }
-            ok = dead || (!block_lost(b) && !page_reclaimed(b * ctx_block_cells / reclaim_page_cells_));
+            ok = dead || !page_reclaimed(b * ctx_block_cells / reclaim_page_cells_);
         }
         cover(s.start_tok, s.end_tok, -1, +1);
         if (!ok) {

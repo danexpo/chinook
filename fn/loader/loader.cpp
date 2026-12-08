@@ -1170,9 +1170,11 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                     break;
                 }
                 const bool dn256_native = tp.lay == layout::ex1_down && experts::n_ff_card % 256 == 0 && !is_draft;
-                if (tp.lay == layout::ex1_down && (q4k || iq4xs) && !dn256_native && placed_q8) {
-                    // Q4_K / IQ4_XS routed down stay native when n_ff_card is a multiple of 256 (Qwen4);
-                    // Flash-Next (n_ff_card = 320) and drafts hold Q4_K / IQ4_XS down as Q8_0
+                const bool q5k_draft_native = is_draft && q5k && experts::n_ff_card % 256 == 0;
+                if (tp.lay == layout::ex1_down && (q4k || iq4xs || q5k || q6k) && !dn256_native && !q5k_draft_native) {
+                    // 256-block routed down formats (Q4_K, IQ4_XS, Q5_K, Q6_K) stay native when n_ff_card is a
+                    // multiple of 256 (Qwen4 target, plus Q5_K draft); Flash-Next (n_ff_card = 320) and other drafts
+                    // hold them as Q8_0.
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
                     break;
                 }
@@ -1742,17 +1744,33 @@ std::string router_f16_line(const model::model & m) {
         }
         const model::tensor_source & s = m.sources[size_t(t)];
         const uint8_t * b = s.file->data() + s.offset;
-        // TTTS2: an F32 router narrowed to BF16 (f32_bf16) reads each value's high half
-        const bool                   wide = s.conv == model::src_conv::f32_bf16;
-        const int64_t                n    = p.stored_bytes / (wide ? 4 : 2);
-        for (int64_t i = 0; i < n; ++i) {
-            uint16_t v;
-            std::memcpy(&v, b + (wide ? 4 * i + 2 : 2 * i), 2);
-            const int32_t c = f16_inexact(v);
-            below += c == 1 ? 1 : 0;
-            beyond += c == 2 ? 1 : 0;
+        // TTTS2: F32->BF16 reads each value's high half; quantized routers convert via convert_run()
+        if (s.conv == model::src_conv::none || s.conv == model::src_conv::f32_bf16) {
+            const bool    wide = s.conv == model::src_conv::f32_bf16;
+            const int64_t n    = p.stored_bytes / (wide ? 4 : 2);
+            for (int64_t i = 0; i < n; ++i) {
+                uint16_t v;
+                std::memcpy(&v, b + (wide ? 4 * i + 2 : 2 * i), 2);
+                const int32_t c = f16_inexact(v);
+                below += c == 1 ? 1 : 0;
+                beyond += c == 2 ? 1 : 0;
+            }
+            total += n;
+        } else {
+            const int64_t n = p.ne[0] * p.ne[1];
+            std::vector<uint8_t> conv(size_t(n) * 2);
+            const int64_t out_b = convert_run(s.conv, b, p.stored_bytes, conv.data());
+            if (out_b == n * 2) {
+                for (int64_t i = 0; i < n; ++i) {
+                    uint16_t v;
+                    std::memcpy(&v, conv.data() + 2 * i, 2);
+                    const int32_t c = f16_inexact(v);
+                    below += c == 1 ? 1 : 0;
+                    beyond += c == 2 ? 1 : 0;
+                }
+                total += n;
+            }
         }
-        total += n;
         ++ts;
     }
     char out[256];
@@ -2000,6 +2018,7 @@ bool hash_gguf_slices(const model::model & m, int32_t threads, std::vector<card_
         return m.tp(a.first).card[a.second].bytes > m.tp(b.first).card[b.second].bytes;
     });
     std::atomic<size_t> next{0};
+    std::atomic<bool>   failed{false};
     const auto worker = [&]() {
         for (size_t j; (j = next.fetch_add(1)) < jobs.size();) {
             const slice_info s = info_of(m, jobs[j].first, jobs[j].second);
@@ -2012,7 +2031,11 @@ bool hash_gguf_slices(const model::model & m, int32_t threads, std::vector<card_
                 }
                 conv.resize(size_t(len) * 6);  // the largest growth: IQ1_S to Q8_0, 50 to 272 bytes
                 const int64_t n = convert_run(s.conv, p, len, conv.data());
-                h.update(conv.data(), size_t(std::max<int64_t>(n, 0)));
+                if (n < 0) {
+                    failed.store(true);
+                    return;
+                }
+                h.update(conv.data(), size_t(n));
             });
             out[jobs[j].first][jobs[j].second] = h.finish();
         }
@@ -2025,7 +2048,7 @@ bool hash_gguf_slices(const model::model & m, int32_t threads, std::vector<card_
         th.join();
     }
     seconds = seconds_since(t0);
-    return true;
+    return !failed.load();
 }
 
 std::string source_fingerprint(const model::model & m) {
@@ -2154,13 +2177,15 @@ using perm_map = std::map<std::tuple<int32_t, bool, int64_t>, ex1_perm>;
 // the pack permutations, one per (format, gate/up or down, GGUF row bytes)
 bool build_perms(const model::model & m, perm_map & perms, std::string & err) {
     for (const model::region_place & rg : m.regions[0]) {
-        if (rg.bytes == 0 || (rg.lay != layout::ex1_gate && rg.lay != layout::ex1_down)) {
+        if (rg.bytes == 0 || rg.cached || rg.absent || (rg.lay != layout::ex1_gate && rg.lay != layout::ex1_down)) {
             continue;
         }
+        const model::tensor_place & tp = m.tp(rg.members[0]);
         experts::fmt f{};
-        ex1_fmt(m.tp(rg.members[0]).format, f);
+        ex1_fmt(tp.format, f);
         const bool gu = rg.lay == layout::ex1_gate;
-        const auto key = std::make_tuple((int32_t)f, gu, m.sources[rg.members[0]].row_bytes);
+        const int64_t grb = tp.ne[0] / tp.block_elems * tp.block_bytes;
+        const auto key = std::make_tuple((int32_t)f, gu, grb);
         if (perms.count(key) == 0 && !derive_perm(f, gu, std::get<2>(key), perms[key], err)) {
             return false;
         }

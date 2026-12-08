@@ -1772,6 +1772,15 @@ private:
 
         splice_answers(slot, task);
 
+        // PC1: a diverged task will wipe this idle slot's engine state at begin; snapshot it
+        // first unless the task extends it (checked after validation and splice_answers)
+        if (params_base.fnfl.prompt_cache && !slot.prompt.tokens.empty()
+                && fnfl_slot_held(engine, slot.id) > 0) {
+            if (slot.prompt.tokens.get_common_prefix(task.tokens) < slot.prompt.tokens.size()) {
+                fnfl_pc_dump(slot, "evict");
+            }
+        }
+
         slot.task  = std::make_unique<const server_task>(std::move(task));
         slot.state = SLOT_STATE_STARTED;
         // (ticket TU2, Amendment 1) the prefix its read will reuse, once per task; no turn yet
@@ -2290,16 +2299,6 @@ private:
                         break;
                     }
 
-                    // PC1: a diverged task will wipe this idle slot's engine state at begin; snapshot it
-                    // first unless the task extends it (an extension keeps the state where it is)
-                    if (params_base.fnfl.prompt_cache && !slot->prompt.tokens.empty()
-                            && fnfl_slot_held(engine, slot->id) > 0) {
-                        if (slot->prompt.tokens.get_common_prefix(task.tokens)
-                                < slot->prompt.tokens.size()) { // a divergence wipes the slot's state at begin
-                            fnfl_pc_dump(*slot, "evict");
-                        }
-                    }
-
                     if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
                         break; // drop the task
@@ -2402,7 +2401,7 @@ private:
                         json js = slot.to_json(slots_debug == 0);
                         if (engine != nullptr) {
                             js["fnfl_held"] = fnfl_slot_held(engine, slot.id);
-                            if (have_pool && slot.id >= 0 && slot.id < 4) {
+                            if (have_pool && slot.id >= 0 && slot.id < (int) std::size(pool_rep.mapped)) {
                                 js["fnfl_pool_cells"] = (int64_t) pool_rep.mapped[slot.id] * pool_rep.page_cells;
                             }
                         }
@@ -4264,7 +4263,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "model_ftype",                 meta.model_ftype },
         { "model_path",                  meta.model_path },
         { "modalities",                  json {
-            {"vision", false},
+            {"vision", meta.chat_params.allow_image},
             {"video",  false},
             {"audio",  false},
         } },

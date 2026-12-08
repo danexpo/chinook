@@ -1557,8 +1557,11 @@ __global__ __launch_bounds__(k_ar_threads) void all_reduce_kernel(p2p_card p2p, 
         p2p.seq_dev[blk]   = seq;
         s_seq              = seq;
         if (seq >= 3u) {
-            while (p2p_load_u32(p2p.flag_rem + blk * k_flag_stride + 1) < seq - 2u) {
+            while (static_cast<int32_t>(p2p_load_u32(p2p.flag_rem + blk * k_flag_stride + 1) - (seq - 2u)) < 0) {
             }
+#ifndef FNFL_HIP
+            __threadfence_system();
+#endif
         }
     }
     __syncthreads();
@@ -1580,8 +1583,11 @@ __global__ __launch_bounds__(k_ar_threads) void all_reduce_kernel(p2p_card p2p, 
     __syncthreads();
     if (tid == 0) {
         p2p_store_u32(p2p.flag_loc + blk * k_flag_stride, seq);
-        while (p2p_load_u32(p2p.flag_rem + blk * k_flag_stride) < seq) {
+        while (static_cast<int32_t>(p2p_load_u32(p2p.flag_rem + blk * k_flag_stride) - seq) < 0) {
         }
+#ifndef FNFL_HIP
+        __threadfence_system();
+#endif
     }
     __syncthreads();
     int32_t i = lo + tid;
@@ -2420,8 +2426,11 @@ __global__ void argmax_exchange_kernel(p2p_card p2p, const int32_t * d_id, const
         p2p.seq_dev[ch]    = seq;
         s_seq              = seq;
         if (seq >= 3u) {
-            while (p2p_load_u32(p2p.flag_rem + ch * k_flag_stride + 1) < seq - 2u) {
+            while (static_cast<int32_t>(p2p_load_u32(p2p.flag_rem + ch * k_flag_stride + 1) - (seq - 2u)) < 0) {
             }
+#ifndef FNFL_HIP
+            __threadfence_system();
+#endif
         }
     }
     __syncthreads();
@@ -2439,8 +2448,11 @@ __global__ void argmax_exchange_kernel(p2p_card p2p, const int32_t * d_id, const
     __syncthreads();
     if (lane == 0) {
         p2p_store_u32(p2p.flag_loc + ch * k_flag_stride, seq);
-        while (p2p_load_u32(p2p.flag_rem + ch * k_flag_stride) < seq) {
+        while (static_cast<int32_t>(p2p_load_u32(p2p.flag_rem + ch * k_flag_stride) - seq) < 0) {
         }
+#ifndef FNFL_HIP
+        __threadfence_system();
+#endif
     }
     __syncthreads();
     if (lane < B) {

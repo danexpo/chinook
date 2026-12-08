@@ -96,6 +96,11 @@ bool vit_run_range(vit_graph & vg, const float * res, const vit_tables & t, cons
 // bounds the time the encoder holds the thread, which is the whole point of slicing in the first place.
 class encoder_host final {
   public:
+    encoder_host() = default;
+    ~encoder_host() { reset(); }
+    encoder_host(const encoder_host &) = delete;
+    encoder_host & operator=(const encoder_host &) = delete;
+
     // cpus (--fnfl-vision-host-cpus N): 0 leaves placement alone. See host_affinity.h for what N does and for
     // the two reasons it is a measured knob rather than a guarantee.
     bool init(const enc_weights & w, double eps, int32_t threads, int32_t cpus, std::string & err);

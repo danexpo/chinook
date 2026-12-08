@@ -395,7 +395,8 @@ __device__ __forceinline__ void gemv_acc(const uint8_t * __restrict__ W, int64_t
 template <qfmt F, int NB, int LPR, bool CO>
 __global__ void __launch_bounds__(k_gv_threads)
     k_gemv(const uint8_t * __restrict__ W, int64_t rb, int32_t rows, int32_t K, const float * __restrict__ x,
-           int32_t ldx, float * __restrict__ y, int32_t ldy, int32_t B) {
+           int32_t ldx, float * __restrict__ y, int32_t ldy, int32_t B,
+           const float * __restrict__ scale, int32_t scale_n) {
     constexpr int32_t RPW  = 32 / LPR;
     const int32_t     lane = static_cast<int32_t>(threadIdx.x & 31);
     const int32_t     warp = static_cast<int32_t>(threadIdx.x >> 5);
@@ -405,10 +406,11 @@ __global__ void __launch_bounds__(k_gv_threads)
     float             acc[NB];
     gemv_acc<F, NB, LPR, CO>(W, rb, K, x, ldx, B, r, ok, gl, acc);
     if (ok && gl == 0) {
+        const float sc = scale != nullptr ? scale[scale_n > 1 ? r : 0] : 1.0f;
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
             if (b < B) {
-                y[static_cast<int64_t>(b) * ldy + r] = acc[b];
+                y[static_cast<int64_t>(b) * ldy + r] = scale != nullptr ? acc[b] * sc : acc[b];
             }
         }
     }
@@ -554,12 +556,12 @@ __global__ void __launch_bounds__(k_at_threads) k_attn(attn_args a, int32_t B, i
 
     int32_t lo = a.lo, hi = a.hi;
     if (a.d_meta) {
-        // graph replay: {pos, ring_hi} of this block (inkling2_dspark.cpp forward_block's host rule)
-        const int32_t pos = a.d_meta[0], ring_hi = a.d_meta[1];
+        // graph replay: {pos, ring_lo} of this block (inkling2_dspark.cpp forward_block's host rule)
+        const int32_t pos = a.d_meta[0], ring_lo = a.d_meta[1];
         hi                = pos + B;
         lo                = a.swa_w > 0 ? max(pos - a.swa_w, 0) : 0;
         if (a.swa_w > 0 && a.ring) {
-            lo = max(lo, ring_hi - a.cells);
+            lo = max(lo, ring_lo);
         }
     }
     const int32_t n_keys = max(hi - lo, 0);
@@ -946,19 +948,19 @@ bool gemv(const qmat & w, const float * x, int32_t ldx, float * y, int32_t ldy, 
                 const uint32_t grid = blocks_for(w.rows, k_gv_warps);
                 if (co) {
                     k_gemv<F, NB, 32, true><<<grid, k_gv_threads, 0, st>>>(w.data, w.row_bytes, w.rows, w.cols, x, ldx,
-                                                                         y, ldy, B);
+                                                                         y, ldy, B, w.scale, w.scale_n);
                 } else {
                     k_gemv<F, NB, 32, false><<<grid, k_gv_threads, 0, st>>>(w.data, w.row_bytes, w.rows, w.cols, x,
-                                                                          ldx, y, ldy, B);
+                                                                          ldx, y, ldy, B, w.scale, w.scale_n);
                 }
             } else {
                 const uint32_t grid = blocks_for(w.rows, k_gv_warps * 4);
                 if (co) {
                     k_gemv<F, NB, 8, true><<<grid, k_gv_threads, 0, st>>>(w.data, w.row_bytes, w.rows, w.cols, x, ldx,
-                                                                        y, ldy, B);
+                                                                        y, ldy, B, w.scale, w.scale_n);
                 } else {
                     k_gemv<F, NB, 8, false><<<grid, k_gv_threads, 0, st>>>(w.data, w.row_bytes, w.rows, w.cols, x,
-                                                                         ldx, y, ldy, B);
+                                                                         ldx, y, ldy, B, w.scale, w.scale_n);
                 }
             }
         });

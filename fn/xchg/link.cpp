@@ -943,11 +943,27 @@ bool link::start(const options & o, std::string & err) {
                 if (rs.req != nullptr) {
                     ucp_request_cancel(m.worker, rs.req);
                 }
+                if (ss.req != nullptr) {
+                    ucp_request_cancel(m.worker, ss.req);
+                }
+                if (m.ep != nullptr) {
+                    ucp_request_param_t prm = {};
+                    prm.op_attr_mask        = UCP_OP_ATTR_FIELD_FLAGS;
+                    prm.flags               = UCP_EP_CLOSE_FLAG_FORCE;
+                    ucs_status_ptr_t cr     = ucp_ep_close_nbx(m.ep, &prm);
+                    if (cr != nullptr && UCS_PTR_IS_PTR(cr)) {
+                        while (ucp_request_check_status(cr) == UCS_INPROGRESS && since(t1) < std::max(2.0, o.retire_s)) {
+                            ucp_worker_progress(m.worker);
+                        }
+                        ucp_request_free(cr);
+                    }
+                    m.ep = nullptr;
+                }
                 while ((rs.req != nullptr || ss.req != nullptr) && since(t1) < std::max(2.0, o.retire_s)) {
                     ucp_worker_progress(m.worker);
                 }
                 if (rs.req != nullptr || ss.req != nullptr) {
-                    return fail(e, "refused to start: an X-HELLO request did not end after its cancel");
+                    return fail(e, "link: an X-HELLO request did not end after its cancel");
                 }
                 unarm(rs);
                 unarm(ss);
@@ -1298,6 +1314,20 @@ void link::stop() {
     }
 #endif
     if (m.worker != nullptr) {
+        if (m.ep != nullptr) {
+            ucp_request_param_t prm = {};
+            prm.op_attr_mask        = UCP_OP_ATTR_FIELD_FLAGS;
+            prm.flags               = UCP_EP_CLOSE_FLAG_FORCE;
+            ucs_status_ptr_t cr     = ucp_ep_close_nbx(m.ep, &prm);
+            if (cr != nullptr && UCS_PTR_IS_PTR(cr)) {
+                const auto t0 = clk::now();
+                while (ucp_request_check_status(cr) == UCS_INPROGRESS && since(t0) < 2.0) {
+                    ucp_worker_progress(m.worker);
+                }
+                ucp_request_free(cr);
+            }
+            m.ep = nullptr;
+        }
         if (m.listener != nullptr) {
             ucp_listener_destroy(m.listener);
             m.listener = nullptr;

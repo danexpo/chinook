@@ -318,7 +318,7 @@ inline bool parse(int32_t i, const std::string & text, values & v, std::string &
     } else if (n == "refill-overlap") {
         ok = to_int(text, 0, 1, k) && ((v.refill_overlap = int32_t(k)), true);
     } else if (n == "refill-batch-layers") {
-        ok = to_int(text, 1, 64, k) && ((v.refill_batch_layers = int32_t(k)), true);
+        ok = to_int(text, 1, 48, k) && ((v.refill_batch_layers = int32_t(k)), true);
     } else if (n == "ring-mib") {
         ok = to_int(text, 0, 4096, k) && ((v.ring_mib = int32_t(k)), true);
     } else if (n == "group-mib") {

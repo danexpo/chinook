@@ -161,7 +161,7 @@ public:
     bool needs_head_fold() const;     // inkling2-mtp until finish_fold() succeeded
     // inkling2-mtp: fold the target head's rows [row0, row0 + lm.rows) (one call a vocab slice; lm's data readable
     // from the drafter's device; formats F32 / F16 / BF16 / Q8_0 / Q4_0 / Q4_K / Q5_K / Q6_K). Then finish_fold().
-    bool fold_head(const qmat & lm, int32_t row0, void * stream, std::string & err);
+    bool fold_head(const qmat & lm, int32_t row0, void * stream, std::string & err, int32_t lm_device = -1);
     bool finish_fold(void * stream, std::string & err); // every row [0, n_vocab_out) folded?
 
     // Reset the context to empty.
@@ -258,8 +258,8 @@ void head_norm_rope(const head_args & a, int32_t B, void * stream);
 
 // the block attention: queries q [B][n_q * hd] (all B rows at positions pos0 .. pos0 + B - 1, non-causal), keys /
 // values the FP16 caches [n_kv][cells][hd] at positions [lo, pos0 + B) (the block's own rows stored there already).
-// d_meta != nullptr (graph-replay safe): the key range comes from the device block metadata {pos, ring_hi}:
-// hi = pos + B, lo = swa_w > 0 ? max(pos - swa_w, 0) : 0, on a ring also >= ring_hi - cells; n_split must be set.
+// d_meta != nullptr (graph-replay safe): the key range comes from the device block metadata {pos, ring_lo}:
+// hi = pos + B, lo = swa_w > 0 ? max(pos - swa_w, 0) : 0, on a ring also >= ring_lo; n_split must be set.
 struct attn_args {
     const float *    q = nullptr; int32_t ldq = 0;
     const uint16_t * kc = nullptr; const uint16_t * vc = nullptr;
@@ -297,9 +297,9 @@ void transpose_to_bf16(const float * src, int64_t ld, int32_t R, int32_t rows, u
 void fill_i32(int32_t * dst, int32_t v, int32_t n, void * stream);
 
 // ---- Graph prep (eager, right before a graph launch; by-value arguments) ----
-// x row 0 = anchor (g != nullptr: rms(anchor) * g); d_meta[0] = pos, d_meta[1] = ring_hi
+// x row 0 = anchor (g != nullptr: rms(anchor) * g); d_meta[0] = pos, d_meta[1] = ring_lo
 void block_prep(float * x, const float * anchor, const float * g, float eps, int32_t C, int32_t * d_meta, int32_t pos,
-                int32_t ring_hi, void * stream);
+                int32_t ring_lo, void * stream);
 // *d_prev = anchor, state[0, R) = 0, *d_slot = slot
 void markov_prep(int32_t * d_prev, int32_t anchor, float * state, int32_t R, int32_t * d_slot, int32_t slot,
                  void * stream);

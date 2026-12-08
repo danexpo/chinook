@@ -1256,9 +1256,11 @@ __global__ void k_far_gather_rerope(const int8_t * __restrict__ far_k_q, const _
     __half2 hk0[2], hk1[2], hv0[2], hv1[2];
 #pragma unroll
     for (int32_t u = 0; u < 4; ++u) {
-        const float ang = dp * sInvF[d0 + u];
-        float sn, cs;
-        __sincosf(ang, &sn, &cs);
+        const double ang = static_cast<double>(dp) * static_cast<double>(sInvF[d0 + u]);
+        double sn_d, cs_d;
+        sincos(ang, &sn_d, &cs_d);
+        const float sn = static_cast<float>(sn_d);
+        const float cs = static_cast<float>(cs_d);
         const float a = static_cast<float>(klo[u]) * ks;
         const float b = static_cast<float>(khi[u]) * ks;
         const __half rk0 = __float2half(a * cs - b * sn);
@@ -3683,6 +3685,13 @@ bool engine::init(const std::string & model_path, int32_t n_slots, int32_t devic
                   int32_t dev1, int32_t retrieve_chunks, int32_t prompt_lanes, int32_t far_capacity) {
     destroy();
     p_ = std::make_unique<impl>();
+    struct init_guard {
+        engine * self;
+        bool     armed = true;
+        ~init_guard() {
+            if (armed) self->destroy();
+        }
+    } guard{this};
     impl & I = *p_;
     I.dev = device;
     I.dev1 = (dev1 >= 0) ? dev1 : device;
@@ -4175,6 +4184,7 @@ bool engine::init(const std::string & model_path, int32_t n_slots, int32_t devic
         return false;
     }
     I.ok = true;
+    guard.armed = false;
     return true;
 }
 
@@ -4602,6 +4612,13 @@ bool engine::select_tokens_sampled(int32_t anchor_tok, int32_t d_want, const flo
 
     int32_t pred = anchor_tok;
     for (int32_t i = 0; i < d_want; ++i) {
+        if (pred < 0 || pred >= V) {
+            for (int32_t j = i; j < d_want; ++j) {
+                prop_out[j] = -1;
+                if (q_n_out) q_n_out[j] = 0;
+            }
+            break;
+        }
         const float * hpi = hp_host + static_cast<size_t>(i) * R;
         const uint16_t * a_row = A + static_cast<size_t>(pred) * R;
         for (int32_t r = 0; r < R; ++r) {
@@ -4703,11 +4720,21 @@ bool engine::top16_reduce(const float * logits, int32_t rows, int32_t n_cols, in
     if (!cu_ok(cudaGetDevice(&dev), "getDevice", err)) return false;
     scratch_t & s = sc[dev & 7];
     if (s.cap < rows) {
-        if (s.pv) (void) cudaFree(s.pv);
-        if (s.pi) (void) cudaFree(s.pi);
+        if (s.pv || s.pi) {
+            (void) cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+            if (s.pv) { (void) cudaFree(s.pv); s.pv = nullptr; }
+            if (s.pi) { (void) cudaFree(s.pi); s.pi = nullptr; }
+            s.cap = 0;
+        }
         const int32_t cap = std::max(rows, 8);
-        if (!cu_ok(cudaMalloc(&s.pv, static_cast<size_t>(cap) * kTop16Parts * 16 * sizeof(float)), "top16 pv", err) ||
-            !cu_ok(cudaMalloc(&s.pi, static_cast<size_t>(cap) * kTop16Parts * 16 * sizeof(int32_t)), "top16 pi", err)) {
+        if (!cu_ok(cudaMalloc(&s.pv, static_cast<size_t>(cap) * kTop16Parts * 16 * sizeof(float)), "top16 pv", err)) {
+            s.pv = nullptr;
+            return false;
+        }
+        if (!cu_ok(cudaMalloc(&s.pi, static_cast<size_t>(cap) * kTop16Parts * 16 * sizeof(int32_t)), "top16 pi", err)) {
+            (void) cudaFree(s.pv);
+            s.pv = nullptr;
+            s.pi = nullptr;
             return false;
         }
         s.cap = cap;
@@ -4896,12 +4923,22 @@ bool engine::q4_lm_head_top16(const uint8_t * q4_qs, const uint16_t * q4_d, int3
     if (!cu_ok(cudaGetDevice(&dev), "getDevice", err)) return false;
     q4_scratch_t & s = sc[dev & 7];
     if (s.cap < rows) {
-        if (s.pv) (void) cudaFree(s.pv);
-        if (s.pi) (void) cudaFree(s.pi);
+        if (s.pv || s.pi) {
+            (void) cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+            if (s.pv) { (void) cudaFree(s.pv); s.pv = nullptr; }
+            if (s.pi) { (void) cudaFree(s.pi); s.pi = nullptr; }
+            s.cap = 0;
+        }
         const int32_t cap = std::max(rows, max_draft_out);
         const size_t  el  = static_cast<size_t>(cap) * kQ4Top16Parts * selector_k;
-        if (!cu_ok(cudaMalloc(&s.pv, el * sizeof(float)), "q4 top16 pv", err) ||
-            !cu_ok(cudaMalloc(&s.pi, el * sizeof(int32_t)), "q4 top16 pi", err)) {
+        if (!cu_ok(cudaMalloc(&s.pv, el * sizeof(float)), "q4 top16 pv", err)) {
+            s.pv = nullptr;
+            return false;
+        }
+        if (!cu_ok(cudaMalloc(&s.pi, el * sizeof(int32_t)), "q4 top16 pi", err)) {
+            (void) cudaFree(s.pv);
+            s.pv = nullptr;
+            s.pi = nullptr;
             return false;
         }
         s.cap = cap;
@@ -5229,6 +5266,7 @@ bool far_index::read_selection(std::vector<int32_t> & sel, std::vector<int32_t> 
                                std::string & err) {
     if (!p_) return fail(err, "far_index: not initialized");
     impl & I = *p_;
+    if (!cu_ok(cudaSetDevice(I.dev), "far_index setDevice", err)) return false;
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     sel.assign(static_cast<size_t>(I.n_kv) * k_far_max_select, -1);
     nsel.assign(static_cast<size_t>(I.n_kv), 0);
@@ -5243,6 +5281,7 @@ bool far_index::read_gather(std::vector<uint16_t> & k16, std::vector<uint16_t> &
                             void * stream, std::string & err) {
     if (!p_) return fail(err, "far_index: not initialized");
     impl & I = *p_;
+    if (!cu_ok(cudaSetDevice(I.dev), "far_index setDevice", err)) return false;
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const size_t rows = static_cast<size_t>(I.n_kv) * k_far_max_select * k_far_chunk;
     k16.resize(rows * 128);
@@ -5262,6 +5301,7 @@ bool far_index::read_chunk_means(int32_t layer, std::vector<uint16_t> & ksum, st
     if (!p_) return fail(err, "far_index: not initialized");
     impl & I = *p_;
     if (layer < 0 || layer >= I.n_layers) return fail(err, "far_index: read_chunk_means bad layer");
+    if (!cu_ok(cudaSetDevice(I.dev), "far_index setDevice", err)) return false;
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const far_view v = I.view(layer);
     ksum.resize(static_cast<size_t>(I.n_chunks) * I.n_kv * 128);

@@ -274,6 +274,7 @@ void free_card(card_ctx & c) {
     dfree(c.attn_part);
     dfree(c.gdn_prefill_ws);
     dfree(c.d_tokens);
+    dfree(c.d_prefill_tok);
     dfree(c.d_pos);
     dfree(c.d_mtp_pos);
     dfree(c.d_n_accept);
@@ -445,6 +446,10 @@ bool load_weights(const std::string & model_path,
             const qfmt f = qfmt_from_name(t.type_name);
             if (f == qfmt::unknown) {
                 err = "qwen35: unsupported quant type '" + t.type_name + "' on tensor " + t.name;
+                return false;
+            }
+            if (t.offset > shards[s].size || t.bytes > shards[s].size - t.offset) {
+                err = "qwen35: tensor '" + t.name + "' exceeds shard size in " + shard_paths[s];
                 return false;
             }
             uint64_t nel = 1;
@@ -946,7 +951,7 @@ bool load_weights(const std::string & model_path,
             !alloc(cc.x_norm,    mr * D, "x_norm") ||
             !alloc(cc.h_nextn,   vb * D, "h_nextn") ||
             !alloc(cc.mtp_x,     vb * D, "mtp_x") ||
-            !alloc(cc.mtp_eh,    vb * 2 * D, "mtp_eh") ||
+            !alloc(cc.mtp_eh,    mr * 2 * D, "mtp_eh") ||
             !alloc(cc.q_full,    mr * n_head_card * 2 * hp.head_dim, "q_full") ||
             !alloc(cc.q_buf,     mr * n_head_card * hp.head_dim, "q_buf") ||
             !alloc(cc.gate_buf,  mr * n_head_card * hp.head_dim, "gate_buf") ||
@@ -965,8 +970,9 @@ bool load_weights(const std::string & model_path,
             !alloc(cc.a_f16,     mr * max_k, "a_f16") ||
             !alloc(cc.attn_part, vb * n_head_card * 32 * (hp.head_dim + 2), "attn_part") ||
             !alloc(cc.gdn_prefill_ws, n_gdn > 0 ? gdn_prefill_ws_floats(k_prefill_chunk, conv_ch_card, v_head_card) : 0, "gdn_prefill_ws") ||
-            !alloc(cc.d_tokens,    vb, "d_tokens") ||
-            !alloc(cc.d_pos,       1, "d_pos") ||
+            !alloc(cc.d_tokens,      vb, "d_tokens") ||
+            !alloc(cc.d_prefill_tok, mr + 1, "d_prefill_tok") ||
+            !alloc(cc.d_pos,         1, "d_pos") ||
             !alloc(cc.d_mtp_pos,   1, "d_mtp_pos") ||
             !alloc(cc.d_n_accept,  1, "d_n_accept") ||
             !alloc(cc.d_argmax_id, vb, "d_argmax_id") ||
@@ -991,7 +997,7 @@ bool load_weights(const std::string & model_path,
             if (!alloc(cc.p2p.seq_dev, 32, "p2p.seq_dev")) return false;
             if (host_mem) {
                 const unsigned fl = cudaHostAllocMapped | cudaHostAllocPortable;
-                if (!cuda_ok(cudaHostAlloc(reinterpret_cast<void **>(&cc.p2p.send_buf), 2 * mr * D * sizeof(float), fl),
+                if (!cuda_ok(cudaHostAlloc(reinterpret_cast<void **>(&cc.p2p.send_buf), 4 * mr * D * sizeof(float), fl),
                              "cudaHostAlloc p2p.send_buf", err) ||
                     !cuda_ok(cudaHostAlloc(reinterpret_cast<void **>(&cc.p2p.flag_loc), 2048, fl),
                              "cudaHostAlloc p2p.flag_loc", err)) return false;
@@ -1003,7 +1009,7 @@ bool load_weights(const std::string & model_path,
                     return false;
                 }
             } else {
-                if (!alloc(cc.p2p.send_buf, 2 * mr * D, "p2p.send_buf")) return false;
+                if (!alloc(cc.p2p.send_buf, 4 * mr * D, "p2p.send_buf")) return false; // 4 slots (see the kernels)
 #ifdef FNFL_HIP
                 if (!cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&cc.p2p.flag_loc), 2048, hipDeviceMallocUncached),
                              "hipExtMallocWithFlags p2p.flag_loc", err)) return false;

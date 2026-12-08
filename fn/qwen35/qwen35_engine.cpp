@@ -914,13 +914,12 @@ struct engine::impl {
             (void)cudaSetDevice(cc.device);
             const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
 
-            int32_t * d_tok = nullptr;
+            int32_t * d_tok = cc.d_prefill_tok;
             if (use_host_embd) {
                 // One CPU pass covers the chunk rows [0, T) and the shifted MTP rows [1, n_mtp + 1)
                 stage_host_embd(cc, tok_chunk, std::max(T, n_mtp > 0 ? n_mtp + 1 : 0));
                 upload_host_embd(cc, 0, T, cc.x_buf, st);
             } else {
-                (void)cudaMalloc(&d_tok, static_cast<size_t>(T + 1) * sizeof(int32_t));
                 (void)cudaMemcpyAsync(d_tok, tok_chunk, static_cast<size_t>(T) * sizeof(int32_t),
                                       cudaMemcpyHostToDevice, st);
                 if (n_cards == 2) {
@@ -1040,13 +1039,9 @@ struct engine::impl {
                 }
 
                 // eh_proj over n_mtp rows: concat(rms_norm(embd, enorm), rms_norm(h, hnorm)) -> eh_proj
-                // Use cc.q_full (sized mr * n_head_card * 2 * 256 >= mr * 6144; wait: 2*D = 10240 -> allocate temp if needed!)
-                float * eh_tmp = nullptr;
-                (void)cudaMalloc(&eh_tmp, static_cast<size_t>(n_mtp) * 2 * D * sizeof(float));
                 kern::mtp_norm_concat(cc.x_norm, cc.x_buf, cc.mtp.enorm, cc.mtp.hnorm,
-                                      eh_tmp, nullptr, n_mtp, D, hp.rms_eps, st);
-                kern::qgemm_prefill(cc.blas, cc.mtp.eh_proj, eh_tmp, cc.x_buf, cc.w_f16, cc.a_f16, n_mtp, st);
-                (void)cudaFree(eh_tmp);
+                                      cc.mtp_eh, nullptr, n_mtp, D, hp.rms_eps, st);
+                kern::qgemm_prefill(cc.blas, cc.mtp.eh_proj, cc.mtp_eh, cc.x_buf, cc.w_f16, cc.a_f16, n_mtp, st);
 
                 // MTP block attention only needs K, V stored into MTP KV cache! (No FFN needed during prompt KV fill!)
                 const layer_weights & mlw = cc.mtp.block;
@@ -1076,7 +1071,6 @@ struct engine::impl {
             }
 
             (void)cudaStreamSynchronize(st);
-            (void)cudaFree(d_tok);
         });
         if (!df2_err.empty()) {
             err = "qwen35: dflash2 prefill tap: " + df2_err;
@@ -1135,6 +1129,8 @@ struct engine::impl {
         pos       = 0;
         mtp_pos   = 0;
         pending   = -1;
+        budget    = 0;
+        gen_count = 0;
         bootstrap = false;
     }
 
@@ -1698,6 +1694,10 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     if (p_->budget <= 0 || p_->pos >= p_->n_ctx - 1) {
         result.end = true;
         return FNFL_OK;
+    }
+    if (p_->pending < 0) {
+        p_->last_err = "qwen35: step without a prefill";
+        return FNFL_BAD_REQUEST;
     }
 
     // 1. Bootstrap step: emit the token already sampled from the last prompt token's logits

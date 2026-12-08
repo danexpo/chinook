@@ -485,7 +485,16 @@ __global__ void embed_lookup_kernel(const uint8_t * data, qfmt f, int32_t row_by
     out[static_cast<int64_t>(b) * D_card + i] = decode_elem(row, f, i);
 }
 
-// ---- P2P All-Gather & All-Reduce (2 GPUs, 1-block coherent ping-pong) ----
+// ---- P2P All-Gather & All-Reduce (2 GPUs, 4-slot coherent ping-pong) ----
+// send_buf holds 4 slots of slot_stride floats: 0 / 1 for multi-block prefill all-reduce (lanes 1..16),
+// 2 / 3 for flag-lane-0 exchanges (all-gather and 1-block all-reduce) so lanes never race on shared slots.
+
+__device__ __forceinline__ void p2p_wait_ge(const uint32_t * f, uint32_t target) {
+    while (static_cast<int32_t>(p2p_load_u32(f) - target) < 0) {}
+#ifndef FNFL_HIP
+    __threadfence_system();
+#endif
+}
 
 __global__ void p2p_allgather_embed_kernel(p2p_card p2p, int32_t card_idx, const float * local_half,
                                            float * full_out, int32_t B, int32_t D_card) {
@@ -499,16 +508,14 @@ __global__ void p2p_allgather_embed_kernel(p2p_card p2p, int32_t card_idx, const
         const uint32_t seq = *p2p.seq_dev + 1u;
         *p2p.seq_dev = seq;
         s_seq = seq;
-        if (seq >= 2u) {
-            while (p2p_load_u32(p2p.flag_rem + 1) < seq - 1u) {}
-        }
+        p2p_wait_ge(p2p.flag_rem + 1, seq - 1u);
     }
     __syncthreads();
     const uint32_t seq  = s_seq;
     const int32_t  slot = static_cast<int32_t>(seq & 1u);
     const size_t   slot_stride = static_cast<size_t>(p2p.slot_stride);
-    float * my_send   = p2p.send_buf + slot * slot_stride;
-    const float * peer_send = p2p.peer_buf + slot * slot_stride;
+    float * my_send   = p2p.send_buf + (2 + slot) * slot_stride; // flag lane 0: slots 2 / 3
+    const float * peer_send = p2p.peer_buf + (2 + slot) * slot_stride;
 
     const int32_t total4 = total >> 2;
     for (int32_t i = tid; i < total4; i += nthr) {
@@ -523,7 +530,7 @@ __global__ void p2p_allgather_embed_kernel(p2p_card p2p, int32_t card_idx, const
 
     if (tid == 0) {
         p2p_store_u32(p2p.flag_loc + 0, seq);
-        while (p2p_load_u32(p2p.flag_rem + 0) < seq) {}
+        p2p_wait_ge(p2p.flag_rem + 0, seq);
     }
     __syncthreads();
 
@@ -570,13 +577,11 @@ __global__ void p2p_allreduce_kernel(p2p_card p2p, const float * local_in, float
         const uint32_t seq = *sq_ptr + 1u;
         *sq_ptr = seq;
         s_seq = seq;
-        if (seq >= 2u) {
-            while (p2p_load_u32(fl_rem + 1) < seq - 1u) {}
-        }
+        p2p_wait_ge(fl_rem + 1, seq - 1u);
     }
     __syncthreads();
     const uint32_t seq  = s_seq;
-    const int32_t  slot = static_cast<int32_t>(seq & 1u);
+    const int32_t  slot = static_cast<int32_t>(seq & 1u) + (lane_idx == 0 ? 2 : 0); // lane 0: slots 2 / 3
     float *       my_send   = p2p.send_buf + static_cast<size_t>(slot) * slot_stride_elems;
     const float * peer_send = p2p.peer_buf + static_cast<size_t>(slot) * slot_stride_elems;
 
@@ -592,7 +597,7 @@ __global__ void p2p_allreduce_kernel(p2p_card p2p, const float * local_in, float
 
     if (tid == 0) {
         p2p_store_u32(fl_loc + 0, seq);
-        while (p2p_load_u32(fl_rem + 0) < seq) {}
+        p2p_wait_ge(fl_rem + 0, seq);
     }
     __syncthreads();
 

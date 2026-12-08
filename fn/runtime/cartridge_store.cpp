@@ -427,12 +427,15 @@ bool cartridge_store::put(const cart_key & key, const void * payload, int64_t by
         ok = ::pwrite(fd, region, sizeof region, 0) == ssize_t(sizeof region);
     }
     if (ok && cfg_.durable) ok = ::fsync(fd) == 0;
-    const int saved = errno;
+    int saved = ok ? 0 : errno;
     ::close(fd);
     const std::string path = path_for(key);
-    if (ok) ok = ::rename(tmp.c_str(), path.c_str()) == 0;
+    if (ok) {
+        ok = ::rename(tmp.c_str(), path.c_str()) == 0;
+        if (!ok) saved = errno;
+    }
     if (!ok) {
-        err = "cartridge: write " + tmp + ": " + std::strerror(saved ? saved : errno);
+        err = "cartridge: write " + tmp + ": " + std::strerror(saved);
         ::unlink(tmp.c_str());
         restore_prev();
         return false;

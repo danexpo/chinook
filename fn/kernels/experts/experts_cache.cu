@@ -13,6 +13,7 @@ namespace {
 constexpr int32_t n_ex = fn::n_expert;
 constexpr int32_t n_used = fn::n_expert_used;
 constexpr int32_t resolve_threads = 64;
+static_assert(n_used * max_rows <= resolve_threads, "resolve_kernel needs one thread per routing slot");
 
 // resolve: thread p < 10 B takes routing entry p. Every thread of an expert writes the same values to its table
 // entries, so repeated experts store equal words. The flags and the two words follow a block barrier; the any-miss
@@ -170,7 +171,7 @@ bool aligned8(const void * p) {
 } // namespace
 
 bool resolve(const resolve_args & a, void * stream) {
-    if (a.ids == nullptr || a.rows < 1 || a.rows > 5 || a.res == nullptr || !aligned8(a.res) ||
+    if (a.ids == nullptr || a.rows < 1 || a.rows > max_rows || a.res == nullptr || !aligned8(a.res) ||
         (a.parts != 2 && a.parts != 4) || a.zero == nullptr || a.tab == nullptr || !aligned8(a.tab) ||
         a.tab2 == nullptr || !aligned8(a.tab2) || a.flags == nullptr || a.ext_slots == nullptr ||
         !aligned8(a.ext_slots) || a.run2 == nullptr || !aligned8(a.run2) || stream == nullptr) {
@@ -195,7 +196,7 @@ bool apply(uint64_t * words, const int32_t * idx, const uint64_t * val, int32_t 
 bool combine(const combine_args & a, void * stream) {
     if (a.meta == nullptr || (reinterpret_cast<uintptr_t>(a.meta) & 15u) != 0 || a.wts == nullptr ||
         a.ext_ds == nullptr || a.ext_slots == nullptr || !aligned8(a.ext_slots) || a.out == nullptr || a.rows < 1 ||
-        a.rows > 5 || stream == nullptr) {
+        a.rows > max_rows || stream == nullptr) {
         return false;
     }
     combine_kernel<<<combine_d / combine_threads, combine_threads, 0, static_cast<cudaStream_t>(stream)>>>(a);
@@ -205,7 +206,7 @@ bool combine(const combine_args & a, void * stream) {
 bool combine_finish(const combine_args & a, const float * p1, float * const half[2], void * stream) {
     if (a.meta == nullptr || (reinterpret_cast<uintptr_t>(a.meta) & 15u) != 0 || a.wts == nullptr ||
         a.ext_ds == nullptr || a.ext_slots == nullptr || !aligned8(a.ext_slots) || a.out == nullptr || a.rows < 1 ||
-        a.rows > 5 || p1 == nullptr || half == nullptr || half[0] == nullptr || half[1] == nullptr ||
+        a.rows > max_rows || p1 == nullptr || half == nullptr || half[0] == nullptr || half[1] == nullptr ||
         half[0] == half[1] || stream == nullptr) {
         return false;
     }

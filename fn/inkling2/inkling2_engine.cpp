@@ -2541,7 +2541,13 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     impl & p   = *p_;
     p.n_cards  = n_cards;
     p.spec_d   = std::max(1, std::min(k_max_b - 1, params.config.spec_d));
-    p.lookup_n = params.config.lookup > 0 ? params.config.lookup : 0;
+    if (params.config.lookup >= 0) {
+        p.lookup_n = params.config.lookup;
+    } else if (const char * fl = std::getenv("FNFL_LOOKUP")) {
+        p.lookup_n = std::max(0, std::atoi(fl));
+    } else {
+        p.lookup_n = 0;
+    }
     if (const char * lm = std::getenv("FNFL_INK_LOOKUP_MAX")) {
         p.look_max = std::max(1, std::min(k_max_b - 1, std::atoi(lm)));
     }
@@ -2680,7 +2686,8 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
             bool fold_ok = true;
             for (int32_t c = 0; c < n_cards && fold_ok; ++c) {
                 fold_ok = p.dspark.fold_head(p.cards[static_cast<size_t>(c)].lm_head,
-                                             p.cards[static_cast<size_t>(c)].vocab_off, p.cards[0].stream, derr);
+                                             p.cards[static_cast<size_t>(c)].vocab_off, p.cards[0].stream, derr,
+                                             p.cards[static_cast<size_t>(c)].device);
             }
             if (fold_ok) {
                 fold_ok = p.dspark.finish_fold(p.cards[0].stream, derr);
@@ -2898,7 +2905,7 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
     bool                 no_ctx = false;
     const fnfl_status    st     = p.plan_prefill(tokens, n_tokens, n_reuse, full, from, no_ctx);
     if (st != FNFL_OK) {
-        return st;
+        return no_ctx ? FNFL_NO_CONTEXT : st;
     }
     const int32_t total = static_cast<int32_t>(full.size());
     int32_t       done  = from;
@@ -2909,7 +2916,7 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
         done += T;
         if (!last && progress != nullptr && !progress(user, from, done, total)) {
             if (n_processed != nullptr) {
-                *n_processed = done;
+                *n_processed = done - from;
             }
             return FNFL_CANCELLED;
         }
@@ -3354,7 +3361,7 @@ fnfl_status engine::state_load(int32_t slot, const void * src, int64_t bytes, co
     std::memcpy(&h, src, sizeof(h));
     if (h.magic != k_blob_magic || h.version != k_blob_version || h.n_cards != p.n_cards ||
         h.n_slot != p.hp.n_slot() || h.swa_cells != p.lr.swa_cells || h.n_embd != p.hp.n_embd ||
-        h.conv_ch != p.cards[0].conv_ch || h.n_conv != p.hp.n_conv || h.pos <= 0 || h.pos >= p.n_ctx ||
+        h.conv_ch != p.cards[0].conv_ch || h.n_conv != p.hp.n_conv || h.pos <= 0 || h.pos > p.n_ctx ||
         static_cast<int64_t>(h.pos) != n_pfx) {
         err = "inkling2: state adopt: the blob is not this engine's state of these tokens";
         return FNFL_BAD_REQUEST;

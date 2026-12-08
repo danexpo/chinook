@@ -194,10 +194,29 @@ static std::string tc1_heal_args(const std::string & args) {
     }
     while (!out.empty() && (out.back() == ':' || out.back() == ',' || std::isspace((unsigned char) out.back()))) {
         if (out.back() == ':') {
-            // a key without a value: drop the key
+            // a key without a value: drop the key (skip any whitespace before ':' and escaped quotes)
             out.pop_back();
-            const size_t q = out.rfind('"', out.size() - 2);
-            out.erase(q == std::string::npos ? 0 : q);
+            while (!out.empty() && std::isspace((unsigned char) out.back())) {
+                out.pop_back();
+            }
+            if (out.size() >= 2 && out.back() == '"') {
+                size_t q = out.size() - 2;
+                while (q > 0) {
+                    if (out[q] == '"') {
+                        size_t bs = 0;
+                        while (q > bs && out[q - 1 - bs] == '\\') {
+                            ++bs;
+                        }
+                        if ((bs & 1u) == 0u) {
+                            break;
+                        }
+                    }
+                    --q;
+                }
+                out.erase(out[q] == '"' ? q : 0);
+            } else {
+                out.clear();
+            }
         } else {
             out.pop_back();
         }

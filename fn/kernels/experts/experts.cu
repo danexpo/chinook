@@ -1977,7 +1977,7 @@ bool down(fmt f, fmt fs, int32_t rows, const down_args & a, void * stream) {
         !act_ok(a.glu, glu_slots, n_ff_card) || !aligned4(a.ids) || !aligned16(a.meta) || !aligned4(a.wts) ||
         !aligned4(a.sg) || !aligned4(a.out) || stream == nullptr || (a.status != nullptr && !aligned4(a.status)) ||
         !null_or_aligned(a.wt, 8) || (a.wt == nullptr && (a.ext_slots != 0 || a.ext_slots_d != nullptr)) ||
-        (a.ext_slots >> (n_used * rows)) != 0 || !null_or_aligned(a.ext_slots_d, 8)) {
+        (n_used * rows < 64 && (a.ext_slots >> (n_used * rows)) != 0) || !null_or_aligned(a.ext_slots_d, 8)) {
         return false;
     }
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
@@ -2128,6 +2128,7 @@ bool down_lanes_send(fmt                     f,
     }
     FN_EXPERTS_DOWN_INSTANCES(FN_EXPERTS_DN_CASE)
     FN_EXPERTS_Q4_DOWN_INSTANCES(FN_EXPERTS_DN_CASE)  // TTTS3 item 4: Q5_1 (Q8_0's entry is the deployed one's)
+    FN_EXPERTS_DRAFT_Q2_DOWN_INSTANCES(FN_EXPERTS_DN_CASE) // ME7: keep dispatch consistent with resident_down()
 #undef FN_EXPERTS_DN_CASE
     return false;
 }

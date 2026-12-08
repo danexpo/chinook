@@ -364,7 +364,7 @@ struct card_ctx {
     float *    x_norm     = nullptr; // [max_rows, D] normalized hidden state
     float *    h_nextn    = nullptr; // [k_max_verify, D] saved target post-output_norm hidden state for MTP
     float *    mtp_x      = nullptr; // [k_max_verify, D] MTP residual stream (rows > 0 only for batched KV catch-up)
-    float *    mtp_eh     = nullptr; // [k_max_verify, 2*D] concatenated [e_norm | h_norm]
+    float *    mtp_eh     = nullptr; // [max_rows, 2*D] concatenated [e_norm | h_norm]
     float *    q_full     = nullptr; // [max_rows, n_head_card * 2 * head_dim]
     float *    q_buf      = nullptr; // [max_rows, n_head_card * head_dim]
     float *    gate_buf   = nullptr; // [max_rows, n_head_card * head_dim]
@@ -385,8 +385,9 @@ struct card_ctx {
     float *    gdn_prefill_ws = nullptr; // Preallocated GDN prefill workspace (conv_out + chunked WY items)
 
     // Device-side decode step metadata (so decode/verify graphs can be replayed with ZERO graph recaptures!)
-    int32_t * d_tokens    = nullptr; // [k_max_verify] input token IDs
-    int32_t * d_pos       = nullptr; // [1] starting position for this decode/verify step
+    int32_t * d_tokens      = nullptr; // [k_max_verify] input token IDs
+    int32_t * d_prefill_tok = nullptr; // [k_prefill_chunk + 1] preallocated prefill token IDs
+    int32_t * d_pos         = nullptr; // [1] starting position for this decode/verify step
     int32_t * d_mtp_pos   = nullptr; // [1] starting position for MTP draft step
     int32_t * d_n_accept  = nullptr; // [1] accepted token count for gdn_commit
     int32_t * d_argmax_id = nullptr; // [k_max_verify] local best token ID per row

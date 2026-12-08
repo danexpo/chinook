@@ -914,8 +914,11 @@ __global__ __launch_bounds__(k_red_threads) void fused_reduce_kernel(p2p_card p2
             p2p.seq_dev[blk]   = seq;
             s_seq              = seq;
             if (seq >= 3u) { // the peer is done reading this slot's previous round (seq - 2)
-                while (p2p_load_u32(p2p.flag_rem + blk * k_flag_stride + 1) < seq - 2u) {
+                while (static_cast<int32_t>(p2p_load_u32(p2p.flag_rem + blk * k_flag_stride + 1) - (seq - 2u)) < 0) {
                 }
+#ifndef FNFL_HIP
+                __threadfence_system();
+#endif
             }
         }
         __syncthreads();
@@ -938,8 +941,11 @@ __global__ __launch_bounds__(k_red_threads) void fused_reduce_kernel(p2p_card p2
         __syncthreads();
         if (tid == 0) {
             p2p_store_u32(p2p.flag_loc + blk * k_flag_stride, seq);
-            while (p2p_load_u32(p2p.flag_rem + blk * k_flag_stride) < seq) {
+            while (static_cast<int32_t>(p2p_load_u32(p2p.flag_rem + blk * k_flag_stride) - seq) < 0) {
             }
+#ifndef FNFL_HIP
+            __threadfence_system();
+#endif
         }
         __syncthreads();
     }

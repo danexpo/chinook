@@ -21,9 +21,9 @@
 namespace fn::wmma16 {
 
 #if defined(FNFL_HIP)
-#  if defined(__gfx1200__) || defined(__gfx1201__)
+#  if defined(__GFX12__)
 #    define FNFL_WMMA_RDNA4 1
-#  elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__)
+#  elif defined(__GFX11__)
 #    define FNFL_WMMA_RDNA3 1
 #  endif
 #elif defined(__CUDA_ARCH__)

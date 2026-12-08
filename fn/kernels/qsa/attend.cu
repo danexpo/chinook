@@ -94,9 +94,14 @@ __device__ __forceinline__ void plan_of(const kargs & a, plan & p) {
     p.depth = *a.depth;
     int32_t c = 0;
     for (int32_t t = 0; t < a.rows; ++t) {
-        p.body_word[t] = a.offsets[t] / 4;
-        p.cum[t] = c;
-        p.nch[t] = (sel_cells(p.depth + t) + chunk - 1) / chunk;
+        const int32_t bw    = a.offsets[t] / 4;
+        p.body_word[t]      = bw;
+        p.cum[t]            = c;
+        const int32_t n_k   = static_cast<int32_t>(__ldg(a.body + bw));
+        const int32_t tail  = static_cast<int32_t>(__ldg(a.body + bw + 1));
+        const int32_t n_sel = 4 * n_k + tail;
+        const int32_t nch   = (n_sel + chunk - 1) / chunk;
+        p.nch[t]            = nch > 0 ? nch : 1;
         c += p.nch[t];
     }
     p.cum[a.rows] = c;
@@ -718,7 +723,7 @@ __device__ void finish(const kargs & a, const plan & pl, int32_t fu, int32_t lan
     for (int o = 16; o > 0; o >>= 1) {
         M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
     }
-    const float f = lane < n ? expf(mj - M) : 0.0f;
+    const float f = (lane < n && isfinite(M)) ? expf(mj - M) : 0.0f;
     float L = 0.0f, A = 0.0f;
 #pragma unroll
     for (int jj = 0; jj < max_chunks; ++jj) {
@@ -729,7 +734,7 @@ __device__ void finish(const kargs & a, const plan & pl, int32_t fu, int32_t lan
         }
     }
     const float g = __ldg(a.qfull + (t * n_head + h) * q_stride + head_dim + 32 * q + lane);
-    const float y = A / L * (1.0f / (1.0f + expf(-g)));
+    const float y = L > 0.0f ? (A / L * (1.0f / (1.0f + expf(-g)))) : 0.0f;
     a.out[t * out_width + h * head_dim + 32 * q + lane] = y;
     fn::act::put_run_warp(y, lane, a.codes + t * out_width + h * head_dim + 32 * q,
                           a.scales + (t * (out_width / 32) + h * 8 + q) * 2);

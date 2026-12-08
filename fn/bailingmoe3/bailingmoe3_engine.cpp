@@ -1221,7 +1221,7 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
     bool                 no_ctx = false;
     const fnfl_status    st     = p.plan_prefill(tokens, n_tokens, n_reuse, full, from, no_ctx);
     if (st != FNFL_OK) {
-        return st;
+        return no_ctx ? FNFL_NO_CONTEXT : st;
     }
     const int32_t total = static_cast<int32_t>(full.size());
     int32_t       done  = from;
@@ -1232,7 +1232,7 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
         done += T;
         if (!last && progress != nullptr && !progress(user, from, done, total)) {
             if (n_processed != nullptr) {
-                *n_processed = done;
+                *n_processed = done - from;
             }
             return FNFL_CANCELLED;
         }
@@ -1645,7 +1645,7 @@ fnfl_status engine::state_load(int32_t slot, const void * src, int64_t bytes, co
     std::memcpy(&h, src, sizeof(h));
     if (h.magic != k_blob_magic || h.version != k_blob_version || h.n_cards != p.n_cards || h.n_layer != p.hp.n_layer ||
         h.n_mla != p.lr.n_mla || h.n_kda != p.lr.n_kda || h.n_h != p.cards[0].n_h || h.n_embd != p.hp.n_embd ||
-        h.pos <= 0 || h.pos >= p.n_ctx || static_cast<int64_t>(h.pos) != n_pfx) {
+        h.pos <= 0 || h.pos > p.n_ctx || static_cast<int64_t>(h.pos) != n_pfx) {
         err = "bailingmoe3: state adopt: the blob is not this engine's state of these tokens";
         return FNFL_BAD_REQUEST;
     }

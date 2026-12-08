@@ -2495,6 +2495,9 @@ __global__ void argmax_exchange_kernel(p2p_card p2p, int32_t use_p2p, const int3
         p2p.seq_dev[ch] = seq;
         while (static_cast<int32_t>(p2p_load_u32(p2p.flag_rem + ch * k_flag_stride + 1) - (seq - 2u)) < 0) {
         }
+#ifndef FNFL_HIP
+        __threadfence_system();
+#endif
     }
     seq                 = __shfl_sync(0xffffffffu, seq, 0);
     const int32_t  slot = static_cast<int32_t>(seq & 1u) * 16;
@@ -2513,6 +2516,9 @@ __global__ void argmax_exchange_kernel(p2p_card p2p, int32_t use_p2p, const int3
         p2p_store_u32(p2p.flag_loc + ch * k_flag_stride, seq);
         while (static_cast<int32_t>(p2p_load_u32(p2p.flag_rem + ch * k_flag_stride) - seq) < 0) {
         }
+#ifndef FNFL_HIP
+        __threadfence_system();
+#endif
     }
     __syncthreads();
     if (lane < B) {

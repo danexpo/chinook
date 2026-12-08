@@ -912,60 +912,6 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
 
 static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_meta & meta, std::string & err) {
     // refused before anything is read or loaded. MU1: 2..4 slots on resident TP (Config A); the expert-cached
-    // configurations and the host KV serve one slot
-    const bool cached_cfg = params.config.single_card >= 0 || params.config.cached_tp || params.config.kv_host;
-    // MS1: one card with the experts resident pools its slots' KV like resident TP (MU1)
-    const bool pooled_one = params.config.single_card >= 0 && params.config.single_resident == 1 &&
-                            !params.config.kv_host;
-    // TTTS1: the split (--fnfl-split-layer K) serves 1 to 8 slots on resident TP on each box
-    const int32_t split_k    = params.config.split_layer;
-    if (split_k != 0 && (split_k < 2 || split_k > fn::n_layer - 1 || cached_cfg)) {
-        err = "--fnfl-split-layer is 2 .. " + std::to_string(fn::n_layer - 1) +
-              " on resident TP (not with --fnfl-single-card, --fnfl-cached-tp or --fnfl-kv-host); it is " +
-              std::to_string(split_k);
-        return nullptr;
-    }
-    const int32_t max_slots = split_k != 0 ? fn::runtime::max_split_slots : 4;
-    if (params.n_parallel < 1 || params.n_parallel > max_slots) {
-        err = "FNFL serves 1 to " + std::to_string(max_slots) + " slots" + (split_k != 0 ? " on the split" : "") +
-              ": the slot count is " + std::to_string(params.n_parallel) + " (-np / --parallel)";
-        return nullptr;
-    }
-    // SR1/MS1: one card with the experts resident serves 1 to 4 slots, with the device's KV (no host tier, no expert cache)
-    if (params.config.single_card >= 0 && params.config.single_resident == 1) {
-        if (params.config.cached_tp) {
-            err = "--fnfl-single-resident on runs without the expert cache: not with --fnfl-cached-tp";
-            return nullptr;
-        }
-        if (params.config.kv_host) {
-            err = "--fnfl-single-resident on keeps the KV on the device: not with --fnfl-kv-host";
-            return nullptr;
-        }
-        if (params.n_parallel > 4) {
-            err = "FNFL serves 1 to 4 slots on one card with the experts resident (MS1: the shared KV pool); the "
-                  "slot count is " + std::to_string(params.n_parallel);
-            return nullptr;
-        }
-    }
-    // MXMU1: two slots on one card with the host-backed KV; every other cached or host-KV launch serves one slot
-    if (params.n_parallel > 1 && cached_cfg && !pooled_one) {
-        const fnfl_config & cf = params.config;
-        if (cf.cached_tp) {
-            err =
-                "FNFL serves one slot with --fnfl-cached-tp (multi-user cached TP is not built); launch it with -np 1";
-        } else if (cf.single_card < 0) {
-            err = "FNFL serves one slot with --fnfl-kv-host on resident TP; launch it with -np 1";
-        } else if (!cf.kv_host) {
-            err = "FNFL serves two slots on one card only with --fnfl-kv-host (each slot's history in host memory); "
-                  "add it or launch with -np 1";
-        } else if (params.n_parallel > 2) {
-            err = "FNFL serves at most two slots on one card (MXMU1): the slot count is " +
-                  std::to_string(params.n_parallel) + " (-np / --parallel)";
-        }
-        if (!err.empty()) {
-            return nullptr;
-        }
-    }
     if (params.config.dflash2_far_cap > 0 && params.config.dflash2_retrieve == 0) {
         err = "FNFL: --fnfl-dflash2-far-cap requires --fnfl-dflash2-retrieve > 0";
         return nullptr;
@@ -995,14 +941,6 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         err = "FNFL: --fnfl-rope-* flags are only supported on qwen35 models (this model arch is " + g.arch + ")";
         return nullptr;
     }
-    // Bundled MTP (e.g., Qwen4 UD-Q4_K_XL) carries blk.40.* in the main shards; if absent, open_model refuses missing draft tensors.
-    // KV8: the 8-bit KV on resident TP (Config A, and KV8-1: one card with the experts resident), and its default
-    // there (Amendment 1); the expert-cached configurations and the host KV keep BF16
-    fnfl_kv_choice kvc;
-    if (!fnfl_kv_format(params.config, kvc, err)) {
-        return nullptr;
-    }
-    const bool kv_q8 = kvc.q8;
     if (g.arch == "qwen35moe") {
         if (params.n_parallel != 1) {
             err = "qwen35moe: the Qwen3.5/3.6 MoE engine serves one slot (-np 1); the slot count is " +
@@ -1079,6 +1017,68 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         }
         return eng;
     }
+    // Core Qwen4 / Flash-Next engine checks (split-layer, single-resident, expert-cache, KV format)
+    const bool cached_cfg = params.config.single_card >= 0 || params.config.cached_tp || params.config.kv_host;
+    // MS1: one card with the experts resident pools its slots' KV like resident TP (MU1)
+    const bool pooled_one = params.config.single_card >= 0 && params.config.single_resident == 1 &&
+                            !params.config.kv_host;
+    // TTTS1: the split (--fnfl-split-layer K) serves 1 to 8 slots on resident TP on each box
+    const int32_t split_k    = params.config.split_layer;
+    if (split_k != 0 && (split_k < 2 || split_k > fn::n_layer - 1 || cached_cfg)) {
+        err = "--fnfl-split-layer is 2 .. " + std::to_string(fn::n_layer - 1) +
+              " on resident TP (not with --fnfl-single-card, --fnfl-cached-tp or --fnfl-kv-host); it is " +
+              std::to_string(split_k);
+        return nullptr;
+    }
+    const int32_t max_slots = split_k != 0 ? fn::runtime::max_split_slots : 4;
+    if (params.n_parallel < 1 || params.n_parallel > max_slots) {
+        err = "FNFL serves 1 to " + std::to_string(max_slots) + " slots" + (split_k != 0 ? " on the split" : "") +
+              ": the slot count is " + std::to_string(params.n_parallel) + " (-np / --parallel)";
+        return nullptr;
+    }
+    // SR1/MS1: one card with the experts resident serves 1 to 4 slots, with the device's KV (no host tier, no expert cache)
+    if (params.config.single_card >= 0 && params.config.single_resident == 1) {
+        if (params.config.cached_tp) {
+            err = "--fnfl-single-resident on runs without the expert cache: not with --fnfl-cached-tp";
+            return nullptr;
+        }
+        if (params.config.kv_host) {
+            err = "--fnfl-single-resident on keeps the KV on the device: not with --fnfl-kv-host";
+            return nullptr;
+        }
+        if (params.n_parallel > 4) {
+            err = "FNFL serves 1 to 4 slots on one card with the experts resident (MS1: the shared KV pool); the "
+                  "slot count is " + std::to_string(params.n_parallel);
+            return nullptr;
+        }
+    }
+    // MXMU1: two slots on one card with the host-backed KV; every other cached or host-KV launch serves one slot
+    if (params.n_parallel > 1 && cached_cfg && !pooled_one) {
+        const fnfl_config & cf = params.config;
+        if (cf.cached_tp) {
+            err =
+                "FNFL serves one slot with --fnfl-cached-tp (multi-user cached TP is not built); launch it with -np 1";
+        } else if (cf.single_card < 0) {
+            err = "FNFL serves one slot with --fnfl-kv-host on resident TP; launch it with -np 1";
+        } else if (!cf.kv_host) {
+            err = "FNFL serves two slots on one card only with --fnfl-kv-host (each slot's history in host memory); "
+                  "add it or launch with -np 1";
+        } else if (params.n_parallel > 2) {
+            err = "FNFL serves at most two slots on one card (MXMU1): the slot count is " +
+                  std::to_string(params.n_parallel) + " (-np / --parallel)";
+        }
+        if (!err.empty()) {
+            return nullptr;
+        }
+    }
+    // Bundled MTP (e.g., Qwen4 UD-Q4_K_XL) carries blk.40.* in the main shards; if absent, open_model refuses missing draft tensors.
+    // KV8: the 8-bit KV on resident TP (Config A, and KV8-1: one card with the experts resident), and its default
+    // there (Amendment 1); the expert-cached configurations and the host KV keep BF16
+    fnfl_kv_choice kvc;
+    if (!fnfl_kv_format(params.config, kvc, err)) {
+        return nullptr;
+    }
+    const bool kv_q8 = kvc.q8;
     err = check_shapes(g);
     if (!err.empty()) {
         return nullptr;
@@ -2030,8 +2030,8 @@ int32_t fnfl_read_begin_images(fnfl_engine *             engine,
     // Chinook: 1 (no room) for a prompt over the slot's context carries the typed context_over_budget numbers in the
     // last error (a busy pool's 1, which the server may wait out, keeps the engine's own reason)
     const int32_t r = read_begin_any(engine, slot, tokens, n_tokens, n_reuse, im, n_processed);
-    if (r == 1) {
-        (void) context_over(engine, n_tokens, n_reuse);
+    if (r == 1 && !context_over(engine, n_tokens, n_reuse) && engine->standalone()) {
+        enrich_no_context(engine, n_tokens, n_reuse);
     }
     return r;
 }
@@ -2052,6 +2052,9 @@ static int32_t read_begin_any(fnfl_engine *                                  eng
             engine->glm4 != nullptr ? engine->glm4->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
             engine->bm3 != nullptr  ? engine->bm3->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
                                       engine->ink2->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err);
+        if (st != FNFL_OK && !err.empty()) {
+            engine->glue_err = err;
+        }
         return st == FNFL_OK ? 0 : (st == FNFL_NO_CONTEXT ? 1 : -1);
     }
     const std::vector<fn::runtime::prompt_image> * imp = im.empty() ? nullptr : &im;
