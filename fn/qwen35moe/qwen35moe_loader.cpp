@@ -983,6 +983,7 @@ bool load_weights(const std::string & model_path,
             err = "qwen35moe: blas handle init failed";
             return false;
         }
+        (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_TENSOR_OP_MATH);
         const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
         if (!upload_slab(sb, cc.weight_slab, st, err)) return false;
 

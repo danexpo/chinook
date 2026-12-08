@@ -3,6 +3,9 @@
 // a generic 32-weight sub-block decoder) plus the routed-expert MoE (router, top-k routing, expert tiles).
 
 #include "fn/qwen35moe/qwen35moe_kernels.cuh"
+#include "fn/kernels/common/blas_prefill.cuh"
+#include "fn/kernels/common/iq4nl.cuh"
+#include "fn/kernels/common/p2p_batch.cuh"
 #include "fn/kernels/sm61_compat.cuh"
 
 #include <cuda_fp16.h>
@@ -64,11 +67,6 @@ __device__ __forceinline__ float softplus_f(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
 
-// IQ4_NL lookup table (signed int8 values)
-__device__ __constant__ int8_t c_iq4_nl[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-};
-
 // Q8_1 activation block: 36 bytes per 32 elements
 struct __align__(4) q8_1_blk {
     uint16_t d;       // FP16 scale
@@ -76,13 +74,6 @@ struct __align__(4) q8_1_blk {
     int8_t   qs[32];  // 32 int8 codes
 };
 static_assert(sizeof(q8_1_blk) == 36, "q8_1_blk size");
-
-__device__ __forceinline__ uint32_t pack4_i8(int8_t a, int8_t b, int8_t c, int8_t d) {
-    return (static_cast<uint32_t>(static_cast<uint8_t>(a))) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
-}
 
 // Coherent P2P loads/stores (RDNA2/3/4 bypasses stale L1/L2)
 __device__ __forceinline__ uint32_t p2p_load_u32(const uint32_t * p) {
@@ -255,9 +246,27 @@ __global__ void p2p_allreduce_kernel(p2p_card p2p, const float * local_in, float
     }
     __syncthreads();
 
-    for (int32_t i = i0 + tid; i < i1; i += nthr) {
+    const float4 * peer4 = reinterpret_cast<const float4 *>(peer_send);
+    int32_t        i     = i0 + tid;
+    for (; i + 3 * nthr < i1; i += 4 * nthr) {
+        const float4 * ptrs[4] = { peer4 + i, peer4 + i + nthr, peer4 + i + 2 * nthr, peer4 + i + 3 * nthr };
+        float4         pv[4];
+        fn::p2p::load_f4_batch<4>(ptrs, pv);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int32_t idx = i + u * nthr;
+            const float4  lv  = reinterpret_cast<const float4 *>(local_in)[idx];
+            float4        sum = make_float4(lv.x + pv[u].x, lv.y + pv[u].y, lv.z + pv[u].z, lv.w + pv[u].w);
+            if (add_to_dst) {
+                const float4 dv = reinterpret_cast<const float4 *>(dst)[idx];
+                sum.x += dv.x; sum.y += dv.y; sum.z += dv.z; sum.w += dv.w;
+            }
+            reinterpret_cast<float4 *>(dst)[idx] = sum;
+        }
+    }
+    for (; i < i1; i += nthr) {
         const float4 lv = reinterpret_cast<const float4 *>(local_in)[i];
-        const float4 pv = p2p_load_f4(reinterpret_cast<const float4 *>(peer_send) + i);
+        const float4 pv = p2p_load_f4(peer4 + i);
         float4 sum = make_float4(lv.x + pv.x, lv.y + pv.y, lv.z + pv.z, lv.w + pv.w);
         if (add_to_dst) {
             const float4 dv = reinterpret_cast<const float4 *>(dst)[i];
@@ -434,12 +443,10 @@ __global__ void mtp_norm_concat_kernel(const float * embd, const float * h,
 // 16B uint4 header loads for Q4_K/Q5_K, and fused single-pass SwiGLU (shared xq across gate+up).
 
 __device__ __forceinline__ uint32_t iq4_nibbles_lo(uint32_t u) {
-    return pack4_i8(c_iq4_nl[u & 0xF], c_iq4_nl[(u >> 8) & 0xF],
-                    c_iq4_nl[(u >> 16) & 0xF], c_iq4_nl[(u >> 24) & 0xF]);
+    return fn::iq4nl::lut4_lo(u);
 }
 __device__ __forceinline__ uint32_t iq4_nibbles_hi(uint32_t u) {
-    return pack4_i8(c_iq4_nl[(u >> 4) & 0xF], c_iq4_nl[(u >> 12) & 0xF],
-                    c_iq4_nl[(u >> 20) & 0xF], c_iq4_nl[(u >> 28) & 0xF]);
+    return fn::iq4nl::lut4_hi(u);
 }
 
 __device__ __forceinline__ int32_t q6_signed4(uint32_t q) {
@@ -1132,15 +1139,7 @@ __device__ __forceinline__ float x_s(uint32_t ds) { return half_to_f32(static_ca
 // 4 IQ4_NL codes for the low nibbles of the 4 bytes of n, packed as int8 (== iq4_nibbles_lo bit for bit). HIP: two
 // v_perm_b32 table lookups + a byte select instead of 4 divergent constant-memory byte loads.
 __device__ __forceinline__ uint32_t iq4_lut4(uint32_t n) {
-#ifdef FNFL_HIP
-    const uint32_t sel = n & 0x07070707u;
-    const uint32_t lo  = __builtin_amdgcn_perm(0xF6EADDCFu, 0xBFAD9881u, sel); // c_iq4_nl[0..7]
-    const uint32_t hi  = __builtin_amdgcn_perm(0x71594535u, 0x26190D01u, sel); // c_iq4_nl[8..15]
-    const uint32_t m   = ((n & 0x08080808u) >> 3) * 0xFFu;
-    return (lo & ~m) | (hi & m);
-#else
-    return iq4_nibbles_lo(n);
-#endif
+    return fn::iq4nl::lut4_lo(n);
 }
 
 // Scheduling fence: keeps every load of a step issued ahead of its first use. Without it gfx1030's occupancy-first
@@ -4130,25 +4129,8 @@ void qgemm_prefill(void * blas, const qmat & w, const float * x_f32, float * y_f
     const int64_t a_n4 = (static_cast<int64_t>(T) * w.cols) >> 2;
     f32_to_f16_vec4_kernel<<<static_cast<uint32_t>((a_n4 + 255) / 256), 256, 0, st>>>(x_f32, a_f16, a_n4);
 
-    // Row-major Y[T, M] = X[T, K] @ W[M, K]^T
-    // In column-major BLAS: Y^T[M, T] = W_cm[M, K] (W^T transposed -> opA=T, lda=K) @ X_cm[K, T] (opB=N, ldb=K)
-    const float alpha = 1.0f;
-    const float beta  = 0.0f;
-    (void)cublasGemmEx(static_cast<cublasHandle_t>(blas),
-                 CUBLAS_OP_T, CUBLAS_OP_N,
-                 w.rows, T, w.cols,
-                 &alpha,
-                 wa, CUDA_R_16F, w.cols,
-                 a_f16, CUDA_R_16F, w.cols,
-                 &beta,
-                 y_f32, CUDA_R_32F, w.rows,
-                 CUBLAS_COMPUTE_32F,
-#ifdef FNFL_HIP
-                 HIPBLAS_GEMM_DEFAULT
-#else
-                 CUBLAS_GEMM_DEFAULT
-#endif
-    );
+    fn::blas_prefill::gemm_f16_to_f32(static_cast<cublasHandle_t>(blas), wa, a_f16, w.rows, T, w.cols, y_f32,
+                                      w.rows, nullptr, st);
 }
 
 void swiglu_f32(const float * g, const float * u, float * out, int32_t n_elems, void * stream) {

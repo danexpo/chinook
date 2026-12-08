@@ -20,6 +20,9 @@
 //                  picks, / max(sum, 6.1035e-5) when normalized, x expert_weights_scale
 
 #include "fn/bailingmoe3/bailingmoe3_kernels.cuh"
+#include "fn/kernels/common/blas_prefill.cuh"
+#include "fn/kernels/common/iq4nl.cuh"
+#include "fn/kernels/common/p2p_batch.cuh"
 #include "fn/kernels/dense/iq3s.cuh"
 #include "fn/kernels/sm61_compat.cuh"
 
@@ -141,16 +144,12 @@ __device__ __forceinline__ uint32_t pack4_i8(int32_t a, int32_t b, int32_t c, in
            ((static_cast<uint32_t>(c) & 0xffu) << 16) | ((static_cast<uint32_t>(d) & 0xffu) << 24);
 }
 
-__device__ __constant__ int8_t c_iq4_nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                               1,    13,   25,  38,  53,  69,  89,  113};
-
 __device__ __forceinline__ uint32_t iq4_nibbles_lo(uint32_t u) {
-    return pack4_i8(c_iq4_nl[u & 0xF], c_iq4_nl[(u >> 8) & 0xF], c_iq4_nl[(u >> 16) & 0xF], c_iq4_nl[(u >> 24) & 0xF]);
+    return fn::iq4nl::lut4_lo(u);
 }
 
 __device__ __forceinline__ uint32_t iq4_nibbles_hi(uint32_t u) {
-    return pack4_i8(c_iq4_nl[(u >> 4) & 0xF], c_iq4_nl[(u >> 12) & 0xF], c_iq4_nl[(u >> 20) & 0xF],
-                    c_iq4_nl[(u >> 28) & 0xF]);
+    return fn::iq4nl::lut4_hi(u);
 }
 
 __device__ __forceinline__ int32_t q6_signed4(uint32_t q) {
@@ -282,19 +281,6 @@ __device__ __forceinline__ void p2p_store_u32(uint32_t * p, uint32_t v) {
 #endif
 }
 
-__device__ __forceinline__ float4 p2p_load_f4(const float4 * p) {
-    uint4 v;
-#ifdef FNFL_HIP
-    v = fnfl_hip_load_u128_coherent(p);
-#else
-    asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(p)
-                 : "memory");
-#endif
-    return make_float4(__uint_as_float(v.x), __uint_as_float(v.y), __uint_as_float(v.z), __uint_as_float(v.w));
-}
-
 __device__ __forceinline__ void p2p_store_f4(float4 * p, float4 val) {
 #ifdef FNFL_HIP
     fnfl_hip_store_f4_coherent(p, val);
@@ -336,7 +322,7 @@ __device__ float decode_elem(const uint8_t * row, qfmt f, int32_t col, const uin
             const uint8_t   byte = b[2 + (i & 15)];
             const int32_t   q    = (i < 16) ? (byte & 0xF) : (byte >> 4);
             const float     d    = half_to_f32(ld_u16(b));
-            return f == qfmt::q4_0 ? d * static_cast<float>(q - 8) : d * static_cast<float>(c_iq4_nl[q]);
+            return f == qfmt::q4_0 ? d * static_cast<float>(q - 8) : d * static_cast<float>(fn::iq4nl::val(q));
         }
         case qfmt::q4_k:
         case qfmt::q5_k: {
@@ -377,7 +363,7 @@ __device__ float decode_elem(const uint8_t * row, qfmt f, int32_t col, const uin
             const int32_t   ls   = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4);
             const uint8_t   byte = b[8 + 16 * ib + (j & 15)];
             const int32_t   q    = (j < 16) ? (byte & 0xF) : (byte >> 4);
-            return d * static_cast<float>(ls - 32) * static_cast<float>(c_iq4_nl[q]);
+            return d * static_cast<float>(ls - 32) * static_cast<float>(fn::iq4nl::val(q));
         }
         case qfmt::iq3_s: {
             const uint8_t * b  = row + (col >> 8) * 110;
@@ -1304,15 +1290,25 @@ __global__ __launch_bounds__(k_red_threads) void fused_reduce_kernel(p2p_card p2
         // the segments in a fixed order, each the same sum (local + peer) on both cards: the residual streams stay
         // bitwise equal across the cards
         for (int32_t seg = 0; seg < a.nseg; ++seg) {
+            float4 pv[k_red_v4];
+            if (use_p2p) {
+                const float4 * p_seg =
+                    reinterpret_cast<const float4 *>(peer_send + b * slot_rows + seg * static_cast<int64_t>(D));
+                const float4 * ptrs[k_red_v4];
+#pragma unroll
+                for (int j = 0; j < k_red_v4; ++j) {
+                    const int32_t i4 = j * k_red_threads + tid;
+                    ptrs[j]          = p_seg + (i4 < D4 ? i4 : 0);
+                }
+                fn::p2p::load_f4_batch<k_red_v4>(ptrs, pv);
+            }
 #pragma unroll
             for (int j = 0; j < k_red_v4; ++j) {
                 const int32_t i4 = j * k_red_threads + tid;
                 if (i4 < D4) {
                     float4 v = reduce_local(a, seg, b, i4);
                     if (use_p2p) {
-                        const float4 pv = p2p_load_f4(
-                            reinterpret_cast<const float4 *>(peer_send + b * slot_rows + seg * static_cast<int64_t>(D)) + i4);
-                        v = f4_add(v, pv); // a + b == b + a: both cards get the same bits
+                        v = f4_add(v, pv[j]); // a + b == b + a: both cards get the same bits
                     }
                     y[j] = f4_add(y[j], v);
                 }
@@ -2641,18 +2637,6 @@ __global__ void act_to_f16_kernel(const float * x, int32_t ldx, int32_t K, uint1
     }
 }
 
-__global__ void rescale_rows_kernel(float * y, int32_t ldy, int32_t n, const float * a_scale) {
-    const int32_t t = static_cast<int32_t>(blockIdx.y);
-    const int32_t i = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (i >= n) {
-        return;
-    }
-    const float s = a_scale[t];
-    if (s != 1.0f) {
-        y[static_cast<int64_t>(t) * ldy + i] *= s;
-    }
-}
-
 __global__ void swiglu_rows_kernel(const float * gu, int32_t n, float * out, int32_t T, float limit) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<int64_t>(T) * n) {
@@ -2698,20 +2682,6 @@ __global__ void act_heads_to_f16_kernel(const float * x, int32_t ldx, int32_t x_
     }
     if (tid == 0) {
         a_scale[t] = scale;
-    }
-}
-
-__global__ void rescale_heads_kernel(float * y, int32_t ldy, int32_t y_hs, int32_t rows, int32_t n_heads,
-                                     const float * a_scale) {
-    const int32_t t = static_cast<int32_t>(blockIdx.y);
-    const int32_t i = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (i >= rows * n_heads) {
-        return;
-    }
-    const float s = a_scale[t];
-    if (s != 1.0f) {
-        const int32_t h = i / rows;
-        y[static_cast<int64_t>(t) * ldy + static_cast<int64_t>(h) * y_hs + (i - h * rows)] *= s;
     }
 }
 
@@ -2832,10 +2802,8 @@ void launch_moe_down_nb(const moe_down & dn, const int32_t * tiles, const int32_
 
 #ifdef FNFL_HIP
 #define BM3_GEMM_ALGO HIPBLAS_GEMM_DEFAULT
-#define BM3_GEMM_SB   hipblasGemmStridedBatchedEx
 #else
 #define BM3_GEMM_ALGO CUBLAS_GEMM_DEFAULT
-#define BM3_GEMM_SB   cublasGemmStridedBatchedEx
 #endif
 
 } // namespace
@@ -3022,14 +2990,8 @@ void gemm_prefill(void * blas, const qmat & w, const float * x, int32_t ldx, flo
     const cudaStream_t st = to_stream(stream);
     launch_dequant(w, w_f16, grid, st);
     act_to_f16_kernel<<<static_cast<uint32_t>(T), 256, 0, st>>>(x, ldx, w.cols, a_f16, a_scale);
-    // row-major Y[T, M] = X[T, K] W[M, K]^T; column-major: Y^T (M x T, ldc ldy) = W^T^T (op T, lda K) X^T (ldb K)
-    const float alpha = 1.0f;
-    const float beta  = 0.0f;
-    (void) cublasGemmEx(static_cast<cublasHandle_t>(blas), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, T, w.cols, &alpha, w_f16,
-                        CUDA_R_16F, w.cols, a_f16, CUDA_R_16F, w.cols, &beta, y, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F,
-                        BM3_GEMM_ALGO);
-    const dim3 gr(static_cast<uint32_t>((w.rows + 255) / 256), static_cast<uint32_t>(T));
-    rescale_rows_kernel<<<gr, 256, 0, st>>>(y, ldy, w.rows, a_scale);
+    fn::blas_prefill::gemm_f16_to_f32(static_cast<cublasHandle_t>(blas), w_f16, a_f16, w.rows, T, w.cols, y, ldy,
+                                      a_scale, st);
 }
 
 void gemm_prefill_heads(void * blas, const qmat & w, size_t w_hs, int32_t n_heads, const float * x, int32_t ldx,
@@ -3050,14 +3012,10 @@ void gemm_prefill_heads(void * blas, const qmat & w, size_t w_hs, int32_t n_head
     }
     act_heads_to_f16_kernel<<<static_cast<uint32_t>(T), 256, 0, st>>>(x, ldx, x_hs, n_heads, w.cols, T, a_f16,
                                                                        a_scale);
-    const float alpha = 1.0f;
-    const float beta  = 0.0f;
-    (void) BM3_GEMM_SB(static_cast<cublasHandle_t>(blas), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, T, w.cols, &alpha, w_f16,
-                       CUDA_R_16F, w.cols, static_cast<long long>(per), a_f16, CUDA_R_16F, w.cols,
-                       static_cast<long long>(T) * w.cols, &beta, y, CUDA_R_32F, ldy, static_cast<long long>(y_hs),
-                       n_heads, CUBLAS_COMPUTE_32F, BM3_GEMM_ALGO);
-    const dim3 gr(static_cast<uint32_t>((w.rows * n_heads + 255) / 256), static_cast<uint32_t>(T));
-    rescale_heads_kernel<<<gr, 256, 0, st>>>(y, ldy, y_hs, w.rows, n_heads, a_scale);
+    fn::blas_prefill::gemm_f16_to_f32_strided_batched(static_cast<cublasHandle_t>(blas), w_f16,
+                                                      static_cast<long long>(per), a_f16,
+                                                      static_cast<long long>(T) * w.cols, w.rows, T, w.cols, y, ldy,
+                                                      y_hs, n_heads, a_scale, st);
 }
 
 void gemm_f32(void * blas, const qmat & w, const float * x, int32_t ldx, float * y, int32_t T, void * stream) {

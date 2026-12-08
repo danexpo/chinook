@@ -6,6 +6,9 @@
 // Every kernel's static shared memory stays under 48 KiB (Pascal); no sm_70-only intrinsic is used.
 
 #include "fn/inkling2/inkling2_kernels.cuh"
+#include "fn/kernels/common/blas_prefill.cuh"
+#include "fn/kernels/common/iq4nl.cuh"
+#include "fn/kernels/common/p2p_batch.cuh"
 #include "fn/kernels/experts/grids.h"
 #include "fn/kernels/sm61_compat.cuh"
 
@@ -264,9 +267,6 @@ __device__ __forceinline__ uint32_t ksigns(uint32_t i) {
     return i | ((static_cast<uint32_t>(__popc(i)) & 1u) << 7);
 }
 
-__device__ __constant__ int8_t c_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                              1,    13,   25,  38,  53,  69,  89,  113};
-
 // ---- Coherent P2P access (RDNA2/3/4 bypasses local caches; CUDA volatile) ----
 
 __device__ __forceinline__ uint32_t p2p_load_u32(const uint32_t * p) {
@@ -376,8 +376,8 @@ __device__ __forceinline__ void dec32(const uint8_t * __restrict__ rw, int32_t s
                     w[2 * i + k]      = d * static_cast<float>(static_cast<int32_t>(byte & 0xFu) - 8);
                     w[16 + 2 * i + k] = d * static_cast<float>(static_cast<int32_t>(byte >> 4) - 8);
                 } else {
-                    w[2 * i + k]      = d * static_cast<float>(c_iq4nl[byte & 0xFu]);
-                    w[16 + 2 * i + k] = d * static_cast<float>(c_iq4nl[byte >> 4]);
+                    w[2 * i + k]      = d * static_cast<float>(fn::iq4nl::val(byte & 0xFu));
+                    w[16 + 2 * i + k] = d * static_cast<float>(fn::iq4nl::val(byte >> 4));
                 }
             }
         }
@@ -448,8 +448,8 @@ __device__ __forceinline__ void dec32(const uint8_t * __restrict__ rw, int32_t s
 #pragma unroll
             for (int k = 0; k < 2; ++k) {
                 const uint32_t byte = (u >> (8 * k)) & 0xffu;
-                w[2 * i + k]        = dl * static_cast<float>(c_iq4nl[byte & 0xFu]);
-                w[16 + 2 * i + k]   = dl * static_cast<float>(c_iq4nl[byte >> 4]);
+                w[2 * i + k]        = dl * static_cast<float>(fn::iq4nl::val(byte & 0xFu));
+                w[16 + 2 * i + k]   = dl * static_cast<float>(fn::iq4nl::val(byte >> 4));
             }
         }
     } else if constexpr (F == qfmt::iq3_s) {
@@ -627,10 +627,9 @@ __device__ __forceinline__ void dec32(const uint8_t * __restrict__ rw, int32_t s
 // bit for bit dec32<F>'s w[8 t .. 8 t + 8) (the same expressions), with no 32-float array. Loads stay coalesced: the 4
 // lanes of a sub-block read adjacent bytes, and the warp's 8 sub-blocks a K-quant / IQ super-block are one block ----
 
-// kvalues_iq4nl[nib] (c_iq4nl) from two packed int8 octets: ALU only (a divergent __constant__ read serializes)
+// kvalues_iq4nl[nib] via register-packed ALU lookup (avoids divergent __constant__ serialization)
 __device__ __forceinline__ int32_t iq4nl_value(uint32_t nib) {
-    const uint64_t tab = (nib & 8u) ? 0x7159453526190D01ull : 0xF6EADDCFBFAD9881ull;
-    return static_cast<int8_t>(static_cast<uint32_t>(tab >> (8u * (nib & 7u))) & 0xffu);
+    return fn::iq4nl::val(nib);
 }
 
 // the IQ grid tables through the read-only data cache
@@ -1169,12 +1168,7 @@ __device__ __forceinline__ int32_t sub_bytes(uint32_t v, uint32_t k4) {
 
 // 4 nibbles (one a byte) to kvalues_iq4nl bytes
 __device__ __forceinline__ int32_t iq4nl_pack4(uint32_t u) {
-    uint32_t r = 0;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        r |= (static_cast<uint32_t>(iq4nl_value((u >> (8 * k)) & 0xFu)) & 0xffu) << (8 * k);
-    }
-    return static_cast<int32_t>(r);
+    return static_cast<int32_t>(fn::iq4nl::lut4_lo(u));
 }
 
 // 4 E2M1 nibbles (in the low 4 bits of each byte) to exact signed int8 bytes (kvalues_mxfp4 = 2 * E2M1 in [-12..12]).
@@ -1481,18 +1475,6 @@ __global__ void act_to_f16_kernel(const float * x, int32_t ldx, int32_t K, uint1
     }
 }
 
-__global__ void rescale_rows_kernel(float * y, int32_t ldy, int32_t n, const float * a_scale) {
-    const int32_t t = static_cast<int32_t>(blockIdx.y);
-    const int32_t i = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (i >= n) {
-        return;
-    }
-    const float s = a_scale[t];
-    if (s != 1.0f) {
-        y[static_cast<int64_t>(t) * ldy + i] *= s;
-    }
-}
-
 // y[t][i] *= scale[scale_n > 1 ? i : 0] (a weight's .scale after a BLAS product)
 __global__ void scale_out_kernel(float * y, int32_t ldy, int32_t n, const float * scale, int32_t scale_n) {
     const int32_t t = static_cast<int32_t>(blockIdx.y);
@@ -1602,7 +1584,21 @@ __global__ __launch_bounds__(k_ar_threads) void all_reduce_kernel(p2p_card p2p, 
         }
     }
     __syncthreads();
-    for (int32_t i = lo + tid; i < hi; i += k_ar_threads) {
+    int32_t i = lo + tid;
+    for (; i + 3 * k_ar_threads < hi; i += 4 * k_ar_threads) {
+        const float4 * ptrs[4] = {
+            peer + i, peer + i + k_ar_threads, peer + i + 2 * k_ar_threads, peer + i + 3 * k_ar_threads
+        };
+        float4 pv[4];
+        fn::p2p::load_f4_batch<4>(ptrs, pv);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int32_t idx = i + u * k_ar_threads;
+            const float4  a   = b4[idx];
+            b4[idx]           = make_float4(a.x + pv[u].x, a.y + pv[u].y, a.z + pv[u].z, a.w + pv[u].w);
+        }
+    }
+    for (; i < hi; i += k_ar_threads) {
         const float4 a = b4[i];
         const float4 p = p2p_load_f4(peer + i);
         b4[i]          = make_float4(a.x + p.x, a.y + p.y, a.z + p.z, a.w + p.w);
@@ -2657,11 +2653,8 @@ void matmul(const gemm_scratch & s, const qmat & w, const float * x, int32_t ldx
             wf = s.w_f16;
         }
         act_to_f16_kernel<<<static_cast<uint32_t>(T), 256, 0, st>>>(x, ldx, w.cols, s.a_f16, s.a_scale);
-        (void) cublasGemmEx(static_cast<cublasHandle_t>(s.blas), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, T, w.cols, &alpha,
-                            wf, CUDA_R_16F, w.cols, s.a_f16, CUDA_R_16F, w.cols, &beta, y, CUDA_R_32F, ldy,
-                            CUBLAS_COMPUTE_32F, algo);
-        const dim3 gr(blocks_for(w.rows, 256), static_cast<uint32_t>(T));
-        rescale_rows_kernel<<<gr, 256, 0, st>>>(y, ldy, w.rows, s.a_scale);
+        fn::blas_prefill::gemm_f16_to_f32(static_cast<cublasHandle_t>(s.blas), wf, s.a_f16, w.rows, T, w.cols, y, ldy,
+                                          s.a_scale, st);
     }
     if (w.scale != nullptr) {
         const dim3 gr(blocks_for(w.rows, 256), static_cast<uint32_t>(T));
