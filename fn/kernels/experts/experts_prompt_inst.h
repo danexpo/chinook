@@ -30,6 +30,8 @@ bool ep_gate_up_attr_q8_0();
 bool ep_launch_gate_up_q8_0(const ep_gate_up_args & a, cudaStream_t st);
 bool ep_gate_up_attr_iq4_xs();
 bool ep_launch_gate_up_iq4_xs(const ep_gate_up_args & a, cudaStream_t st);
+bool ep_gate_up_attr_q6_k();
+bool ep_launch_gate_up_q6_k(const ep_gate_up_args & a, cudaStream_t st);
 
 bool ep_down_attr_q2_0();
 bool ep_launch_down_q2_0(const ep_down_args & a, cudaStream_t st);
@@ -45,5 +47,9 @@ bool ep_down_attr_q8_0();
 bool ep_launch_down_q8_0(const ep_down_args & a, cudaStream_t st);
 bool ep_down_attr_iq3_s();
 bool ep_launch_down_iq3_s(const ep_down_args & a, cudaStream_t st);
+bool ep_down_attr_q4_k();
+bool ep_launch_down_q4_k(const ep_down_args & a, cudaStream_t st);
+bool ep_down_attr_iq4_xs();
+bool ep_launch_down_iq4_xs(const ep_down_args & a, cudaStream_t st);
 
 } // namespace fn::experts::detail

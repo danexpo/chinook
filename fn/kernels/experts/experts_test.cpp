@@ -95,9 +95,9 @@ template <typename F> void parallel_for(int32_t n, const F & fn) {
 
 bool load_synth(fmt f, const std::string & dir, synth & out, bool deployed, bool down, bool gu) {
     const fn::quant::wfmt q = to_quant(f);
-    const bool alt_down = down && (f == fmt::q8_0 || f == fmt::q5_k || f == fmt::iq3_s); // dual-role down shapes, own files and seeds
-    const bool q2_gu = gu && f == fmt::q2_0;     // ME7: Q2_0's gate/up shape, likewise
-    const bool dn = (is_down(f) && !q2_gu) || alt_down;
+    const bool alt_down = down && (f == fmt::q8_0 || f == fmt::q4_k || f == fmt::q5_k || f == fmt::iq3_s || f == fmt::iq4_xs); // dual-role down shapes, own files and seeds
+    const bool alt_gu = gu && (f == fmt::q2_0 || f == fmt::q6_k); // dual-role gate/up shapes, likewise
+    const bool dn = (is_down(f) && !alt_gu) || alt_down;
     const int64_t n_per_row = dn ? NFF : D;
     const int64_t n_rows = dn ? D : 2 * NFF;
     out.f = f;
@@ -110,7 +110,7 @@ bool load_synth(fmt f, const std::string & dir, synth & out, bool deployed, bool
     const size_t total = out.expert_bytes * (n_synth + 1);
     // fn/quant's blocks (C1b), never a quantizer's
     const std::string path =
-        dir + "/" + fmt_name(f) + (alt_down ? "-down" : q2_gu ? "-gu" : "") +
+        dir + "/" + fmt_name(f) + (alt_down ? "-down" : alt_gu ? "-gu" : "") +
         (deployed ? "-fnfl-deployed.bin" : "-fnfl.bin");
     out.bytes.assign(total, 0);
     if (FILE * fp = fopen(path.c_str(), "rb")) {
@@ -126,7 +126,7 @@ bool load_synth(fmt f, const std::string & dir, synth & out, bool deployed, bool
         static_cast<int64_t>(out.expert_bytes / static_cast<size_t>(fn::quant::info(q).block_bytes));
     parallel_for(n_synth + 1, [&](int32_t s) {
         const uint64_t case_index =
-            uint64_t(static_cast<int32_t>(f) + (alt_down ? 16 : 0) + (q2_gu ? 32 : 0)) * (n_synth + 1) + uint64_t(s);
+            uint64_t(static_cast<int32_t>(f) + (alt_down ? 16 : 0) + (alt_gu ? 32 : 0)) * (n_synth + 1) + uint64_t(s);
         uint8_t * dst = out.bytes.data() + size_t(s) * out.expert_bytes;
         if (deployed) {
             fn::quant::synth_blocks_deployed(q, fn::quant::synth_seed_ep(case_index), n_blocks, dst);
@@ -816,7 +816,7 @@ bool is_kq(fmt f) {
 // and Q8_0 run SP2's kernels under it). TTTS3 item 3: map 3 also the K-quants, at every B (their family bodies); ME1's
 // gate_up_kernel under maps 0-2
 bool map_covers(int32_t map, fmt f) {
-    return map == 1 ? f != fmt::q8_0 && f != fmt::q2_0 && !is_kq(f) && f != fmt::iq4_xs :
+    return map == 1 ? f != fmt::q8_0 && f != fmt::q2_0 && !is_kq(f) && f != fmt::iq4_xs && f != fmt::q6_k :
            map == 3 ? f != fmt::q8_0 && f != fmt::q2_0 :
                       map == 2 && is_iq2(f);  // ME7: Q2_0 (the draft's) as Q8_0
 }
@@ -4540,8 +4540,12 @@ int fnfl_ex_test(int device, uint32_t rows_mask, const char * formats, const cha
             return 1;
         }
     }
+    if (q4 && !load_synth(fmt::q6_k, dir, c.routed[rkey(fmt::q6_k, false)], false, false, true)) {
+        fprintf(stderr, "ex-test: synthetic Q6_K gate/up failed\n");
+        return 1;
+    }
     if (q4 && n_ff_card % 256 == 0) {
-        for (const fmt f : {fmt::q5_k, fmt::q6_k, fmt::iq3_s}) {
+        for (const fmt f : {fmt::q4_k, fmt::q5_k, fmt::q6_k, fmt::iq3_s, fmt::iq4_xs}) {
             if (!load_synth(f, dir, c.routed[rkey(f, true)], false, true)) {
                 fprintf(stderr, "ex-test: synthetic %s down failed\n", fmt_name(f));
                 return 1;

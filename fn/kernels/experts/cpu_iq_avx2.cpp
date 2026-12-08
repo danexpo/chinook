@@ -643,6 +643,19 @@ void iq3s_dn_rows(const uint8_t * w, size_t row_bytes, int n, const block_q8_k *
     }
 }
 
+template <int NT>
+void iq4xs_dn_rows(const uint8_t * w, size_t row_bytes, int n, const block_q8_k * const * y, float * const * out,
+                   int r0, int r1) {
+    const int nb = n / qk_k;
+    float res[NT];
+    for (int r = r0; r < r1; ++r) {
+        row_dot_iq4xs<NT>(w + static_cast<size_t>(r) * row_bytes, nb, y, res);
+        for (int t = 0; t < NT; ++t) {
+            out[t][r] = res[t];
+        }
+    }
+}
+
 } // namespace
 
 void iq3s_down_rows(const uint8_t * w, size_t row_bytes, int n, const void * const * act, int nt, float * const * out,
@@ -675,6 +688,40 @@ void iq3s_down_rows(const uint8_t * w, size_t row_bytes, int n, const void * con
             break;
         default:
             iq3s_dn_rows<8>(w, row_bytes, n, y, out, r0, r1);
+            break;
+    }
+}
+
+void iq4xs_down_rows(const uint8_t * w, size_t row_bytes, int n, const void * const * act, int nt, float * const * out,
+                     int r0, int r1) {
+    const block_q8_k * y[max_nt];
+    for (int t = 0; t < nt; ++t) {
+        y[t] = static_cast<const block_q8_k *>(act[t]);
+    }
+    switch (nt) {
+        case 1:
+            iq4xs_dn_rows<1>(w, row_bytes, n, y, out, r0, r1);
+            break;
+        case 2:
+            iq4xs_dn_rows<2>(w, row_bytes, n, y, out, r0, r1);
+            break;
+        case 3:
+            iq4xs_dn_rows<3>(w, row_bytes, n, y, out, r0, r1);
+            break;
+        case 4:
+            iq4xs_dn_rows<4>(w, row_bytes, n, y, out, r0, r1);
+            break;
+        case 5:
+            iq4xs_dn_rows<5>(w, row_bytes, n, y, out, r0, r1);
+            break;
+        case 6:
+            iq4xs_dn_rows<6>(w, row_bytes, n, y, out, r0, r1);
+            break;
+        case 7:
+            iq4xs_dn_rows<7>(w, row_bytes, n, y, out, r0, r1);
+            break;
+        default:
+            iq4xs_dn_rows<8>(w, row_bytes, n, y, out, r0, r1);
             break;
     }
 }

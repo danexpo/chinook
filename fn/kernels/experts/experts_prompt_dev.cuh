@@ -85,12 +85,13 @@ constexpr int32_t kq_dmin = (n_sub / 8) * 128; // dmin's plane after d's
 __host__ __device__ constexpr int32_t ep_tile_bytes(fmt f) {
     return f == fmt::q8_0     ? nt_threads * 272
            : f == fmt::iq4_xs ? nt_threads * 138
+           : f == fmt::q6_k   ? nt_threads * 210
            : is_kq(f)         ? kq_d_off(f) + 2 * kq_dmin
                               : tile_bytes(f);
 }
 static_assert(ep_tile_bytes(fmt::q4_k) == nt_threads * 148 && ep_tile_bytes(fmt::q5_k) == nt_threads * 180 &&
-                  ep_tile_bytes(fmt::iq4_xs) == nt_threads * 138,
-              "ME1 K-quant and IQ4_XS tile bytes (experts_dev.cuh)");
+                  ep_tile_bytes(fmt::iq4_xs) == nt_threads * 138 && ep_tile_bytes(fmt::q6_k) == nt_threads * 210,
+              "ME1 K-quant, IQ4_XS, and Q6_K tile bytes (experts_dev.cuh)");
 
 // the grid buffer (experts.h grid_table): iq2xxs, iq2xs, iq2s, iq3xxs, iq3s grids, kvalues_iq4nl
 constexpr int32_t grid_off_iq2xxs = 0, grid_off_iq2xs = 2048, grid_off_iq2s = 6144, grid_off_iq3xxs = 14336,
@@ -149,7 +150,8 @@ static_assert(gu_smem(fmt::iq2_xxs) <= ep_pascal_smem_max && gu_smem(fmt::iq2_xs
                   gu_smem(fmt::iq2_s) <= ep_pascal_smem_max && gu_smem(fmt::iq3_xxs) <= ep_pascal_smem_max &&
                   gu_smem(fmt::iq3_s) <= ep_pascal_smem_max && gu_smem(fmt::q8_0) <= ep_pascal_smem_max &&
                   gu_smem(fmt::q2_0) <= ep_pascal_smem_max && gu_smem(fmt::q4_k) <= ep_pascal_smem_max &&
-                  gu_smem(fmt::q5_k) <= ep_pascal_smem_max && gu_smem(fmt::iq4_xs) <= ep_pascal_smem_max,
+                  gu_smem(fmt::q5_k) <= ep_pascal_smem_max && gu_smem(fmt::iq4_xs) <= ep_pascal_smem_max &&
+                  gu_smem(fmt::q6_k) <= ep_pascal_smem_max,
               "every format's table fits beside the tiles in Pascal's 48 KiB");
 static_assert((n_ff_card / ks) * a_tile <= ep_pascal_smem_max, "down's GLU tiles fit Pascal's 48 KiB");
 #else
@@ -300,6 +302,12 @@ template <fmt F> __device__ __forceinline__ gu_col gu_col_of(int32_t rs, int32_t
         c.o_a = m * nt_threads * 16 + rec16;
         c.o_c = 8 * nt_threads * 16 + rs * 8 + m;
         return c;
+    } else if constexpr (F == fmt::q6_k) {
+        // Q6_K: chunk 0 = [sc_lo 0..7][sc_hi 0..7], chunks 1..12 = 4 triples [qh 2p..2p+1][ql 2p][ql 2p+1], d at 13 * nt_threads * 16
+        c.o_a = (2 + 3 * (m >> 1) + (m & 1)) * nt_threads * 16 + rec16;
+        c.o_b = (1 + 3 * (m >> 1)) * nt_threads * 16 + rec16 + 8 * (m & 1);
+        c.o_c = rec16 + m;
+        return c;
     } else if constexpr (is_kq(F)) {
         // ME1: o_a row m's main chunk, o_b its qh word (Q5_K), o_c its scale and min bytes
         const int32_t cm = F == fmt::q5_k ? (m < 4 ? 1 + m : 2 + m) : m;
@@ -368,6 +376,8 @@ template <fmt F> __device__ __forceinline__ int4 gu_offsets(const gu_col & c, in
         return make_int4(to + c.o_a, to + c.o_b, to + c.o_c, 0);
     } else if constexpr (F == fmt::iq4_xs) {
         return make_int4(to + c.o_a, 0, to + 8 * nt_threads * 16 + nt_threads * 8 + c.rs * 16 + 2 * c.m, to + c.o_c);
+    } else if constexpr (F == fmt::q6_k) {
+        return make_int4(to + c.o_a, to + c.o_b, to + 13 * nt_threads * 16 + c.rs * 16 + 2 * c.m, to + c.o_c);
     } else if constexpr (is_kq(F)) {
         // ME1: x the main chunk, y the qh word, z d (dmin kq_dmin after it), w the scale and min bytes
         return make_int4(to + c.o_a, to + c.o_b, to + kq_d_off(F) + c.rs * 16 + 2 * c.m, to + c.o_c);
@@ -418,6 +428,26 @@ __device__ __forceinline__ void iq4xs_prefetch(const uint8_t * w, const int4 & o
     prefetch_l2(w + (o.x + j * 128));
     prefetch_l2(w + (o.w + j * 64));
 }
+struct q6k_raw {
+    uint4 q;
+    uint2 qh;
+    uint32_t scd; // low 16 bits: FP16 d, bits 16..23: int8 sc_lo, bits 24..31: int8 sc_hi
+};
+__device__ __forceinline__ q6k_raw q6k_load(const uint8_t * w, const int4 & o, int32_t j) {
+    q6k_raw r;
+    r.q  = __ldg(reinterpret_cast<const uint4 *>(w + (o.x + j * 128)));
+    r.qh = __ldg(reinterpret_cast<const uint2 *>(w + (o.y + j * 128)));
+    const uint32_t d   = __ldg(reinterpret_cast<const unsigned short *>(w + (o.z + (j >> 3) * 128)));
+    const uint32_t slo = __ldg(w + (o.w + j * 128));
+    const uint32_t shi = __ldg(w + (o.w + j * 128 + 8));
+    r.scd = d | (slo << 16) | (shi << 24);
+    return r;
+}
+__device__ __forceinline__ void q6k_prefetch(const uint8_t * w, const int4 & o, int32_t j) {
+    prefetch_l2(w + (o.x + j * 128));
+    prefetch_l2(w + (o.y + j * 128));
+    prefetch_l2(w + (o.w + j * 128));
+}
 __device__ __forceinline__ q8_raw q8_load(const uint8_t * w, const int4 & o, int32_t j) {
     q8_raw r;
     r.q0 = __ldg(reinterpret_cast<const uint4 *>(w + (o.x + j * 128)));
@@ -441,12 +471,16 @@ __device__ __forceinline__ uint4 q8_chunk(const q8_raw & r, int32_t l) {
 template <fmt F>
 using raw_of = std::conditional_t<
     F == fmt::q8_0, q8_raw,
-    std::conditional_t<F == fmt::iq4_xs, iq4xs_raw, std::conditional_t<is_kq(F), kq_raw, gu_raw>>>;
+    std::conditional_t<
+        F == fmt::iq4_xs, iq4xs_raw,
+        std::conditional_t<F == fmt::q6_k, q6k_raw, std::conditional_t<is_kq(F), kq_raw, gu_raw>>>>;
 template <fmt F> __device__ __forceinline__ raw_of<F> raw_load(const uint8_t * w, const int4 & o, int32_t j) {
     if constexpr (F == fmt::q8_0) {
         return q8_load(w, o, j);
     } else if constexpr (F == fmt::iq4_xs) {
         return iq4xs_load(w, o, j);
+    } else if constexpr (F == fmt::q6_k) {
+        return q6k_load(w, o, j);
     } else if constexpr (is_kq(F)) {
         return kq_load<F>(w, o, j);
     } else {
@@ -458,6 +492,8 @@ template <fmt F> __device__ __forceinline__ void raw_prefetch(const uint8_t * w,
         q8_prefetch(w, o, j);
     } else if constexpr (F == fmt::iq4_xs) {
         iq4xs_prefetch(w, o, j);
+    } else if constexpr (F == fmt::q6_k) {
+        q6k_prefetch(w, o, j);
     } else if constexpr (is_kq(F)) {
         kq_prefetch<F>(w, o, j);
     } else {
@@ -494,6 +530,29 @@ iq4xs_chunks(const iq4xs_raw & r, const uint32_t (&kv)[4], int32_t pair, uint4 &
     };
     c_lo = make_uint4(pk(lo0, 0), pk(lo0, 2), pk(lo1, 0), pk(lo1, 2));
     c_hi = make_uint4(pk(hi0, 0), pk(hi0, 2), pk(hi1, 0), pk(hi1, 2));
+}
+// Q6_K gate/up chunks: pair 0 gives chunks 0 (weights 0..7) and 2 (16..23); pair 1 gives chunks 1 (8..15) and 3 (24..31).
+__device__ __forceinline__ void
+q6k_chunks(const q6k_raw & r, int32_t pair, uint4 & c_lo, uint4 & c_hi) {
+    const float dw = half_lo(r.scd);
+    const float fl = dw * static_cast<float>(static_cast<int8_t>((r.scd >> 16) & 0xffu));
+    const float fh = dw * static_cast<float>(static_cast<int8_t>(r.scd >> 24));
+    const uint32_t w0  = pair == 0 ? r.q.x : r.q.z;
+    const uint32_t w1  = pair == 0 ? r.q.y : r.q.w;
+    const int32_t  wi0 = 2 * pair;
+    const int32_t  wi1 = 2 * pair + 1;
+    auto dec_s = [](uint32_t u) { return (u & 0x1f1f1f1fu) | ((~u & 0x20202020u) * 7u); };
+    const uint32_t lo0 = dec_s((w0 & 0x0f0f0f0fu) | (((r.qh.x >> (2 * wi0)) & 0x03030303u) << 4));
+    const uint32_t hi0 = dec_s(((w0 >> 4) & 0x0f0f0f0fu) | (((r.qh.y >> (2 * wi0)) & 0x03030303u) << 4));
+    const uint32_t lo1 = dec_s((w1 & 0x0f0f0f0fu) | (((r.qh.x >> (2 * wi1)) & 0x03030303u) << 4));
+    const uint32_t hi1 = dec_s(((w1 >> 4) & 0x0f0f0f0fu) | (((r.qh.y >> (2 * wi1)) & 0x03030303u) << 4));
+    auto pk = [](uint32_t v, int32_t s, float f) {
+        const float a = static_cast<float>(static_cast<int8_t>((v >> (8 * s)) & 0xffu)) * f;
+        const float b = static_cast<float>(static_cast<int8_t>((v >> (8 * (s + 1))) & 0xffu)) * f;
+        return h2_pack(a, b);
+    };
+    c_lo = make_uint4(pk(lo0, 0, fl), pk(lo0, 2, fl), pk(lo1, 0, fl), pk(lo1, 2, fl));
+    c_hi = make_uint4(pk(hi0, 0, fh), pk(hi0, 2, fh), pk(hi1, 0, fh), pk(hi1, 2, fh));
 }
 
 // The sign mask of half-word k (weights 2 k, 2 k + 1 of an 8-weight group with sign bits s8): s8 x K puts bit 2 k at
@@ -535,7 +594,7 @@ __device__ __forceinline__ gu_scale kq_scale(const kq_raw & r) {
 }
 __host__ __device__ constexpr int32_t task_rows_of(fmt f) {
     return f == fmt::iq3_xxs || f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s || f == fmt::iq3_s ||
-                   is_kq(f) || f == fmt::q8_0 || f == fmt::iq4_xs
+                   is_kq(f) || f == fmt::q8_0 || f == fmt::iq4_xs || f == fmt::q6_k
                ? 40
                : 0;
 }
@@ -613,7 +672,7 @@ template <fmt F> __device__ __forceinline__ uint4 kq_chunk(const kq_raw & r, con
 // EX1's packed down layout (experts.cu): Q2_0 chunks [j5][n] 16 B then d [j5][n] FP16; IQ4_NL chunks [j10][n] 16 B
 // then d [j5][n][2] FP16 (j5 = 64 inputs, j10 = 32).
 __host__ __device__ constexpr int32_t dn_bytes(fmt f) {
-    return f == fmt::q5_k || f == fmt::q6_k ? n_group * D * 28 : f == fmt::q5_1 ? n_group * D * 24 : f == fmt::q8_0 ? n_group * D * 34 : f == fmt::iq3_s ? n_group * D * 16 : f == fmt::q2_0 ? (n_group / 2) * D * 18 : n_group * D * 18;
+    return f == fmt::q5_k || f == fmt::q6_k ? n_group * D * 28 : f == fmt::q5_1 ? n_group * D * 24 : f == fmt::q8_0 ? n_group * D * 34 : f == fmt::q4_k ? n_group * D * 20 : f == fmt::iq3_s ? n_group * D * 16 : f == fmt::q2_0 ? (n_group / 2) * D * 18 : n_group * D * 18;
 }
 
 struct dn_raw {
@@ -629,6 +688,10 @@ struct dn_raw_q5 {
 struct dn_raw_q8 {
     uint4 q, q1;
     uint32_t d;
+};
+struct dn_raw_q4k {
+    uint4 q;
+    float f, m;
 };
 struct dn_raw_q5k {
     uint4 q;
@@ -650,9 +713,11 @@ using dn_raw_of = std::conditional_t<
     std::conditional_t<
         F == fmt::q8_0, dn_raw_q8,
         std::conditional_t<
-            F == fmt::q5_k, dn_raw_q5k,
-            std::conditional_t<F == fmt::q6_k, dn_raw_q6k,
-                               std::conditional_t<F == fmt::iq3_s, dn_raw_iq3s, dn_raw>>>>>;
+            F == fmt::q4_k, dn_raw_q4k,
+            std::conditional_t<
+                F == fmt::q5_k, dn_raw_q5k,
+                std::conditional_t<F == fmt::q6_k, dn_raw_q6k,
+                                   std::conditional_t<F == fmt::iq3_s, dn_raw_iq3s, dn_raw>>>>>>;
 // a staging thread's GLU values of one down step: Q2_0 a and b (16 halves), IQ4_NL a (8 halves)
 struct glu_raw {
     uint4 a, b;
@@ -671,6 +736,15 @@ __device__ __forceinline__ dn_raw_of<F> dn_load(const uint8_t * w, int32_t eo, i
         const uint32_t qh = (zw.x >> (8 * half)) & 0xffu;
         const uint32_t sc = (zw.x >> (16 + 4 * half)) & 0xfu;
         r.qhsd = (zw.y & 0xffffu) | (qh << 16) | (sc << 24);
+    } else if constexpr (F == fmt::q4_k) {
+        const int32_t j5 = j >> 1, half = j & 1, n = n16 >> 4;
+        const int32_t de = eo + n_group * D * 16 + (j5 * D + n) * 8;
+        r.q = __ldg(reinterpret_cast<const uint4 *>(w + (eo + n16 + j * (D * 16))));
+        const uint2 dw = __ldg(reinterpret_cast<const uint2 *>(w + de));
+        const float d = half_lo(dw.x), dmin = half_lo(dw.x >> 16);
+        const uint32_t sm = (dw.y >> (16 * half)) & 0xffffu;
+        r.f = d * static_cast<float>(sm & 0xffu);
+        r.m = -dmin * static_cast<float>((sm >> 8) & 0xffu);
     } else if constexpr (F == fmt::q5_k) {
         const int32_t j5 = j >> 1, half = j & 1, n = n16 >> 4;
         const int32_t de = eo + n_group * D * 16 + (j5 * D + n) * 24;
@@ -699,6 +773,13 @@ __device__ __forceinline__ dn_raw_of<F> dn_load(const uint8_t * w, int32_t eo, i
         r.q1 = __ldg(reinterpret_cast<const uint4 *>(w + (o + D * 16)));
         r.d = __ldg(reinterpret_cast<const unsigned short *>(
             w + (eo + 2 * n_group * D * 16 + (n16 >> 2) + (j >> 1) * (D * 4) + ((j & 1) << 1))));
+    } else if constexpr (F == fmt::iq4_xs) {
+        constexpr int32_t d_plane = n_group * D * 16;
+        r.q = __ldg(reinterpret_cast<const uint4 *>(w + (eo + n16 + j * (D * 16))));
+        const uint32_t de = __ldg(reinterpret_cast<const uint32_t *>(
+            w + (eo + d_plane + (n16 >> 2) + (j >> 1) * (D * 4))));
+        const uint32_t ls = (de >> (16 + 8 * (j & 1))) & 0xffu;
+        r.d = (de & 0xffffu) | (ls << 16);
     } else if constexpr (F == fmt::iq4_nl) {
         constexpr int32_t d_plane = n_group * D * 16;
         r.q = __ldg(reinterpret_cast<const uint4 *>(w + (eo + n16 + j * (D * 16))));
@@ -735,6 +816,16 @@ __device__ __forceinline__ uint4 dn_chunk(const dn_raw_of<F> & r, const uint32_t
             return h2_pack(a, b);
         };
         return make_uint4(pk(g0, s0, 0), pk(g0, s0, 2), pk(g1, s1, 0), pk(g1, s1, 2));
+    } else if constexpr (F == fmt::q4_k) {
+        const uint32_t w  = c == 0 ? r.q.x : c == 1 ? r.q.y : c == 2 ? r.q.z : r.q.w;
+        const uint32_t lo = w & 0x0f0f0f0fu;
+        const uint32_t hi = (w >> 4) & 0x0f0f0f0fu;
+        auto pk = [&](uint32_t v, int32_t s) {
+            const float a = fmaf(static_cast<float>((v >> (8 * s)) & 0xffu), r.f, r.m);
+            const float b = fmaf(static_cast<float>((v >> (8 * (s + 1))) & 0xffu), r.f, r.m);
+            return h2_pack(a, b);
+        };
+        return make_uint4(pk(lo, 0), pk(lo, 2), pk(hi, 0), pk(hi, 2));
     } else if constexpr (F == fmt::q5_k) {
         const uint32_t w  = c == 0 ? r.q.x : c == 1 ? r.q.y : c == 2 ? r.q.z : r.q.w;
         const uint32_t lo = (w & 0x0f0f0f0fu) | (spread4(r.h >> (4 * c)) << 4);
@@ -783,6 +874,16 @@ __device__ __forceinline__ uint4 dn_chunk(const dn_raw_of<F> & r, const uint32_t
             };
             return make_uint4(h(lo, 0x4140), h(lo, 0x4342), h(hi, 0x4140), h(hi, 0x4342));
         }
+    } else if constexpr (F == fmt::iq4_xs) {
+        const float dl = half_lo(r.d) * static_cast<float>(static_cast<int32_t>((r.d >> 16) & 0xffu) - 32);
+        uint32_t lo, hi;
+        table16(c == 0 ? r.q.x : c == 1 ? r.q.y : c == 2 ? r.q.z : r.q.w, kv, lo, hi);
+        auto pk = [dl](uint32_t v, int32_t s) {
+            const float a = static_cast<float>(static_cast<int8_t>((v >> (8 * s)) & 0xffu)) * dl;
+            const float b = static_cast<float>(static_cast<int8_t>((v >> (8 * (s + 1))) & 0xffu)) * dl;
+            return h2_pack(a, b);
+        };
+        return make_uint4(pk(lo, 0), pk(lo, 2), pk(hi, 0), pk(hi, 2));
     } else if constexpr (F == fmt::iq4_nl) {
         // 128 + code under 0x64 is 1152 + code exactly; minus 1152 is the code; times d rounds once
         const uint32_t d2 = (r.d & 0xffffu) | (r.d << 16);

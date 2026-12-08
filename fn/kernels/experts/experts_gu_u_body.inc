@@ -369,7 +369,7 @@
                         });
                     }
                 } else {
-                    constexpr bool SPLIT = C::f == fmt::iq2_xs || C::f == fmt::iq2_s;
+                    constexpr bool SPLIT = gu_codec<C::f>::split;
                     constexpr bool SGN = signed_words(C::f);
                     const auto row_act = [&](int32_t b, uint32_t (&o)[8], float & d) {
                         const uint4 * xb = reinterpret_cast<const uint4 *>(sv.xs + b * x_codes);

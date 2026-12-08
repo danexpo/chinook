@@ -42,7 +42,8 @@ struct row_dec {
 // FMS4: the formats whose decoders write signed grid words into row_dec::g: IQ3_S (item 1, its grid bytes are odd)
 // and the three IQ2 formats (item 2, their selector tables)
 __host__ __device__ constexpr bool signed_words(fmt f) {
-    return f == fmt::iq3_s || f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s || f == fmt::iq4_xs;
+    return f == fmt::iq3_s || f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s || f == fmt::iq4_xs ||
+           f == fmt::q6_k;
 }
 
 // A row's integer sums over its sub-block: lo over words 0..3 and hi over 4..7 (SPLIT), or lo over all 8. SGN: rd.g
@@ -226,6 +227,22 @@ dec_iq4_xs(row_dec & rd, const uint4 & v, uint32_t ls, float dh, const uint32_t 
         rd.g[4 + k]        = __byte_perm(x0, x1, 0x7531);
     }
     rd.dw0 = dh * static_cast<float>(static_cast<int32_t>(ls) - 32);
+}
+
+// Q6_K: 16 ql bytes (byte t = weight t low nibble, t + 16 high nibble), qhl/qhh packed 2-bit high parts,
+// signed int8 scales slo (weights 0..15) and shi (16..31), FP16 d
+__device__ __forceinline__ void
+dec_q6_k(row_dec & rd, const uint4 & v, uint32_t qhl, uint32_t qhh, int32_t slo, int32_t shi, float dh) {
+#pragma unroll
+    for (int32_t k = 0; k < 4; ++k) {
+        const uint32_t x    = word_of(v, k);
+        const uint32_t u_lo = (x & 0x0f0f0f0fu) | (((qhl >> (2 * k)) & 0x03030303u) << 4);
+        const uint32_t u_hi = ((x >> 4) & 0x0f0f0f0fu) | (((qhh >> (2 * k)) & 0x03030303u) << 4);
+        rd.g[k]             = (u_lo & 0x1f1f1f1fu) | ((~u_lo & 0x20202020u) * 7u);
+        rd.g[4 + k]         = (u_hi & 0x1f1f1f1fu) | ((~u_hi & 0x20202020u) * 7u);
+    }
+    rd.dw0 = dh * static_cast<float>(slo);
+    rd.dw1 = dh * static_cast<float>(shi);
 }
 
 // XB2 (c): a taken chunk's byte pair (x, y), one byte a row (row m < 4: byte m of x; else byte m - 4 of y), taken by
@@ -879,6 +896,65 @@ template <> struct gu_codec<fmt::iq4_xs> {
     }
 };
 
+// Q6_K: chunk 0 = [sc_lo of rows 0..7 (int8)][sc_hi of rows 0..7 (int8)]; chunks 1..12 = 4 triples
+// [qh of rows 2p..2p+1 (8 B each)][ql of row 2p][ql of row 2p+1]; d [sb][rs] of 16 B (210 B/256, GGUF size).
+template <> struct gu_codec<fmt::q6_k> {
+    static constexpr fmt     f           = fmt::q6_k;
+    static constexpr int32_t block_bytes = 210, chunks = 13, grid_off = 0, grid_len = 0;
+    static constexpr bool    aux8 = false, sc8 = false, kq = false;
+    static constexpr int32_t NA = 0, CC = 1 + NA + chunks;
+    static constexpr int64_t T = int64_t(gu_threads) * block_bytes, aux8_off = int64_t(chunks) * gu_threads * 16,
+                             sc8_off = aux8_off, d_off = sc8_off;
+    static constexpr bool    split = true, sgn = true, int_rows = false, code_sums = false, b4_two_copies = false;
+    static constexpr int32_t max_b  = 8;
+    static constexpr int32_t body_b = 1;
+    using row                       = row_dec;
+
+    static __device__ __forceinline__ int64_t chunk_off(int32_t q, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
+        return q == 0 ? d_off + ((j >> 3) * 8 + rs) * 16 : (int64_t(q - 1 - NA) * gu_threads + rec) * 16;
+    }
+
+    static __device__ __forceinline__ uint4
+    load(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
+        return __ldcs(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
+    }
+
+    template <typename O>
+    static __device__ __forceinline__ void take(int32_t       q,
+                                                const uint4 & v,
+                                                float (&dh8)[8],
+                                                float (&mn8)[8],
+                                                bytes8 &         ax8,
+                                                bytes8 &         sc8,
+                                                uint4 &          held,
+                                                row_dec &        rd,
+                                                const uint32_t * grid,
+                                                int32_t          j,
+                                                int32_t          rs,
+                                                O &&             out) {
+        const int32_t c = q - 1 - NA;
+        if (c == 0) {
+            ax8 = take8(v.x, v.y);  // sc_lo of rows 0..7
+            sc8 = take8(v.z, v.w);  // sc_hi of rows 0..7
+            return;
+        }
+        const int32_t k   = c - 1;
+        const int32_t grp = k / 3;
+        const int32_t rem = k - 3 * grp;
+        if (rem == 0) {
+            held = v;  // qh of rows 2*grp and 2*grp + 1
+            return;
+        }
+        const int32_t  mrow = 2 * grp + (rem - 1);
+        const uint32_t qhl  = rem == 1 ? held.x : held.z;
+        const uint32_t qhh  = rem == 1 ? held.y : held.w;
+        const int32_t  slo  = static_cast<int32_t>(static_cast<int8_t>(byte8(ax8, mrow)));
+        const int32_t  shi  = static_cast<int32_t>(static_cast<int8_t>(byte8(sc8, mrow)));
+        dec_q6_k(rd, v, qhl, qhh, slo, shi, dh8[mrow]);
+        out(rd, rs + 8 * mrow);
+    }
+};
+
 // ---- the packed gate/up layouts from the codecs (the host's packing, the tables' buffer) ---------------------------
 struct gu_layout {
     int32_t block_bytes;  // packed bytes per 256 weights (GGUF's but for the K-quants, 4 more: the scales unpacked)
@@ -913,6 +989,7 @@ __host__ __device__ constexpr gu_layout gu_layout_k(fmt f) {
            f == fmt::q5_k   ? gu_layout_c<fmt::q5_k>() :
            f == fmt::q2_0   ? gu_layout_c<fmt::q2_0>() :
            f == fmt::iq4_xs ? gu_layout_c<fmt::iq4_xs>() :
+           f == fmt::q6_k   ? gu_layout_c<fmt::q6_k>() :
                               gu_layout_of(f);
 }
 
@@ -959,7 +1036,7 @@ template <fmt F> constexpr bool gu_codec_ok() {
 static_assert(gu_codec_ok<fmt::iq2_xxs>() && gu_codec_ok<fmt::iq2_xs>() && gu_codec_ok<fmt::iq2_s>() &&
                   gu_codec_ok<fmt::iq3_xxs>() && gu_codec_ok<fmt::iq3_s>() && gu_codec_ok<fmt::q8_0>() &&
                   gu_codec_ok<fmt::q2_0>() && gu_codec_ok<fmt::q4_k>() && gu_codec_ok<fmt::q5_k>() &&
-                  gu_codec_ok<fmt::iq4_xs>(),
+                  gu_codec_ok<fmt::iq4_xs>() && gu_codec_ok<fmt::q6_k>(),
               "the codecs' offsets are the layout's");
 static_assert(d_off(fmt::iq2_xxs) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::iq2_xxs), "IQ2_XXS tile bytes");
 static_assert(d_off(fmt::iq2_xs) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::iq2_xs), "IQ2_XS tile bytes");
@@ -972,6 +1049,7 @@ static_assert(d_off(fmt::q2_0) + (n_sub / 2) * 8 * 16 == tile_bytes(fmt::q2_0) &
               "Q2_0 tile bytes: 64 rows of D weights at GGUF's 18 bytes a 64");
 static_assert(dmin_off(fmt::q5_k) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::q5_k), "Q5_K tile bytes");
 static_assert(d_off(fmt::iq4_xs) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::iq4_xs), "IQ4_XS tile bytes");
+static_assert(d_off(fmt::q6_k) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::q6_k), "Q6_K tile bytes");
 
 // routed format f's family body's smallest B (its codec's body_b; 0: no family body, so no lanes), for the host's
 // checks: one switch over the codecs
@@ -997,6 +1075,8 @@ constexpr int32_t gu_body_b(fmt f) {
             return gu_codec<fmt::q5_k>::body_b;
         case fmt::iq4_xs:
             return gu_codec<fmt::iq4_xs>::body_b;
+        case fmt::q6_k:
+            return gu_codec<fmt::q6_k>::body_b;
         default:
             return 0;
     }

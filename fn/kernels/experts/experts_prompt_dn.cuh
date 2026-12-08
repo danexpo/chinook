@@ -53,12 +53,13 @@ template <bool X, fmt F> __global__ void __launch_bounds__(dn_threads, 1) ep_dow
         return;
     }
     uint32_t kv[4] = {0, 0, 0, 0};
-    if constexpr (F == fmt::iq4_nl) {
+    if constexpr (F == fmt::iq4_nl || F == fmt::iq4_xs) {
         const uint4 t = __ldg(reinterpret_cast<const uint4 *>(a.grids + kvalues_off));
-        kv[0] = t.x ^ 0x80808080u; // kvalues + 128 as unsigned bytes
-        kv[1] = t.y ^ 0x80808080u;
-        kv[2] = t.z ^ 0x80808080u;
-        kv[3] = t.w ^ 0x80808080u;
+        const uint32_t bias = F == fmt::iq4_nl ? 0x80808080u : 0u;
+        kv[0] = t.x ^ bias;
+        kv[1] = t.y ^ bias;
+        kv[2] = t.z ^ bias;
+        kv[3] = t.w ^ bias;
     }
     const uint32_t * iq3s_g = reinterpret_cast<const uint32_t *>(a.grids + grid_off_iq3s);
     {

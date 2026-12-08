@@ -468,6 +468,9 @@ void dot_gu_rows(fmt f, const uint8_t * row, int n, const void * const * act, in
         case fmt::q5_k:
             q5k_dot(reinterpret_cast<const block_q5_k *>(row), n / qk_k, act, nt, res);
             break;
+        case fmt::q6_k:
+            q6k_dot(reinterpret_cast<const block_q6_k *>(row), n / qk_k, act, nt, res);
+            break;
         case fmt::q8_0:
             q8_0_q8_k_dot(reinterpret_cast<const block_q8_0 *>(row), n / qk_k, act, nt, res);
             break;
@@ -478,6 +481,9 @@ void dot_gu_rows(fmt f, const uint8_t * row, int n, const void * const * act, in
 
 void dot_dn_rows(fmt f, const uint8_t * row, int n, const void * const * act, int nt, float * res) {
     switch (f) {
+        case fmt::q4_k:
+            q4k_dot(reinterpret_cast<const block_q4_k *>(row), n / qk_k, act, nt, res);
+            break;
         case fmt::q5_k:
             q5k_dot(reinterpret_cast<const block_q5_k *>(row), n / qk_k, act, nt, res);
             break;
