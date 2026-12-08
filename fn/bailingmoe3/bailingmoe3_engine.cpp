@@ -28,11 +28,29 @@
 #include <thread>
 
 #include <cuda_runtime.h>
+#include "fn/kernels/common/arch_caps.h"
 
 namespace fn::bailingmoe3 {
 namespace {
 
 using clk = std::chrono::steady_clock;
+
+int32_t bailing_moe_blas_min(int device) {
+    const char * en = std::getenv("FNFL_BM3_MOE_BLAS");
+    if (en != nullptr && en[0] != '\0') {
+        if (en[0] == '0') {
+            return 0;
+        }
+    } else if (!fn::arch::has_fp16_matrix_cores(device)) {
+        return 0;
+    }
+    const char * mn = std::getenv("FNFL_BM3_MOE_BLAS_MIN");
+    if (mn != nullptr && mn[0] != '\0') {
+        const int v = std::atoi(mn);
+        return v > 0 ? v : 16;
+    }
+    return 16;
+}
 
 double ms_since(clk::time_point t0) {
     return std::chrono::duration<double, std::milli>(clk::now() - t0).count();
@@ -716,13 +734,49 @@ struct engine::impl {
                     ra.w_scale      = hp.w_scale;
                     ra.e0           = cc.exp_off;
                     ra.e_n          = cc.exp_n;
-                    kern::moe_route(cc.rlogits, T, ra, k_moe_tb, mt, cc.sel_e, cc.sel_w, cc.tiles, cc.tiles_n, st);
-                    kern::moe_gate_up(lw.exp_gu, cc.tiles, cc.tiles_n, mt, k_moe_tb, cc.q8_m, D / 32, cc.moe_hq,
-                                      cc.moe_gf, hp.clamp_exp[il], grid, st);
-                    kern::moe_down_run(lw.exp_down, cc.tiles, cc.tiles_n, mt, k_moe_tb, cc.moe_hq, cc.sel_w, cc.moe_y,
-                                       grid, st);
-                    if (lw.sh_on) {
-                        swiglu_ffn(lw.sh_gate, lw.sh_up, lw.sh_down, lw.n_ff_sh, hp.clamp_shexp[il]);
+                    const int32_t blas_min     = bailing_moe_blas_min(cc.device);
+                    const bool    use_moe_blas = blas_min > 0 && T >= 64 && cc.ev_route != nullptr;
+                    if (use_moe_blas) {
+                        kern::moe_route_grouped(cc.rlogits, T, ra, k_moe_tb, mt, blas_min, cc.sel_e, cc.sel_w,
+                                                cc.tiles, cc.tiles_n, cc.moe_exp_cnt, cc.moe_exp_off, cc.moe_grp_tok,
+                                                cc.moe_grp_slot, st);
+                        (void) cudaMemcpyAsync(cc.h_moe_cnt, cc.moe_exp_cnt,
+                                               static_cast<size_t>(cc.exp_n + 1) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, cst);
+                        (void) cudaMemcpyAsync(cc.h_moe_off, cc.moe_exp_off,
+                                               static_cast<size_t>(cc.exp_n) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                               cst);
+                        (void) cudaEventRecord(static_cast<cudaEvent_t>(cc.ev_route), cst);
+                        if (lw.sh_on) {
+                            swiglu_ffn(lw.sh_gate, lw.sh_up, lw.sh_down, lw.n_ff_sh, hp.clamp_shexp[il]);
+                        }
+                        (void) cudaEventSynchronize(static_cast<cudaEvent_t>(cc.ev_route));
+                        const int32_t cold_tiles = cc.h_moe_cnt[cc.exp_n];
+                        if (cold_tiles > 0) {
+                            kern::moe_gate_up(lw.exp_gu, cc.tiles, cc.tiles_n, cold_tiles, k_moe_tb, cc.q8_m, D / 32,
+                                              cc.moe_hq, cc.moe_gf, hp.clamp_exp[il], grid, st);
+                            kern::moe_down_run(lw.exp_down, cc.tiles, cc.tiles_n, cold_tiles, k_moe_tb, cc.moe_hq,
+                                               cc.sel_w, cc.moe_y, grid, st);
+                        }
+                        for (int32_t el = 0; el < cc.exp_n; ++el) {
+                            const int32_t cnt = cc.h_moe_cnt[el];
+                            if (cnt >= blas_min) {
+                                const int32_t off = cc.h_moe_off[el];
+                                kern::moe_prefill_expert_blas(cc.blas, lw.exp_gu, lw.exp_down, el, cnt, cc.xm,
+                                                              cc.moe_grp_tok + off, cc.moe_grp_slot + off, cc.sel_w,
+                                                              hp.clamp_exp[il], cc.moe_y, cc.w_f16, cc.a_f16,
+                                                              cc.a_scale, cc.gu, cc.xn, grid, st);
+                            }
+                        }
+                    } else {
+                        kern::moe_route(cc.rlogits, T, ra, k_moe_tb, mt, cc.sel_e, cc.sel_w, cc.tiles, cc.tiles_n, st);
+                        kern::moe_gate_up(lw.exp_gu, cc.tiles, cc.tiles_n, mt, k_moe_tb, cc.q8_m, D / 32, cc.moe_hq,
+                                          cc.moe_gf, hp.clamp_exp[il], grid, st);
+                        kern::moe_down_run(lw.exp_down, cc.tiles, cc.tiles_n, mt, k_moe_tb, cc.moe_hq, cc.sel_w,
+                                           cc.moe_y, grid, st);
+                        if (lw.sh_on) {
+                            swiglu_ffn(lw.sh_gate, lw.sh_up, lw.sh_down, lw.n_ff_sh, hp.clamp_shexp[il]);
+                        }
                     }
                 }
                 {

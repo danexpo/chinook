@@ -5,6 +5,7 @@
 #include "fn/qwen35moe/qwen35moe_kernels.cuh"
 #include "fn/kernels/common/blas_prefill.cuh"
 #include "fn/kernels/common/iq4nl.cuh"
+#include "fn/kernels/common/load_2al.cuh"
 #include "fn/kernels/common/p2p_batch.cuh"
 #include "fn/kernels/sm61_compat.cuh"
 
@@ -454,16 +455,8 @@ __device__ __forceinline__ int32_t q6_signed4(uint32_t q) {
     return static_cast<int32_t>((q & 0x1f1f1f1fu) | neg | (neg << 1) | (neg << 2));
 }
 
-// 2-byte aligned 64-bit load (single global_load_dwordx2 on RDNA2 HIP; 4x uint16_t on CUDA sm_70)
 __device__ __forceinline__ uint2 ld_u64_2aligned(const uint8_t * p) {
-#ifdef FNFL_HIP
-    return *reinterpret_cast<const uint2 *>(p);
-#else
-    const uint16_t * q = reinterpret_cast<const uint16_t *>(p);
-    const uint32_t lo = static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 16);
-    const uint32_t hi = static_cast<uint32_t>(q[2]) | (static_cast<uint32_t>(q[3]) << 16);
-    return make_uint2(lo, hi);
-#endif
+    return fn::ld2::u64(p);
 }
 
 __device__ __forceinline__ void decode_k4_scales_pair(uint32_t s_lo, uint32_t s_mid, uint32_t s_hi,
@@ -2160,6 +2153,79 @@ __global__ __launch_bounds__(512) void moe_tiles_kernel(const int32_t * __restri
     }
 }
 
+// Grouped prefill routing: experts with cnt >= blas_min populate exp_cnt/exp_off/grp_tok/grp_slot; experts with
+// 1 <= cnt < blas_min populate tiles/tiles_n. exp_cnt[n_exp] stores *tiles_n (cold tile count).
+__global__ __launch_bounds__(512) void moe_tiles_grouped_kernel(const int32_t * __restrict__ sel_e, int32_t n_pairs,
+                                                                int32_t top_k, int32_t n_exp, int32_t nb,
+                                                                int32_t max_tiles, int32_t blas_min,
+                                                                int32_t * __restrict__ tiles,
+                                                                int32_t * __restrict__ tiles_n,
+                                                                int32_t * __restrict__ exp_cnt,
+                                                                int32_t * __restrict__ exp_off,
+                                                                int32_t * __restrict__ grp_tok,
+                                                                int32_t * __restrict__ grp_slot) {
+    __shared__ int32_t s_cnt[k_max_expert];
+    __shared__ int32_t s_base[k_max_expert];
+    __shared__ int32_t s_cur[k_max_expert];
+    const int32_t tid = static_cast<int32_t>(threadIdx.x), nth = static_cast<int32_t>(blockDim.x);
+    for (int32_t e = tid; e < n_exp; e += nth) { s_cnt[e] = 0; s_cur[e] = 0; }
+    __syncthreads();
+    for (int32_t p = tid; p < n_pairs; p += nth) {
+        const int32_t e = sel_e[p];
+        if (e >= 0 && e < n_exp) atomicAdd(&s_cnt[e], 1);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int32_t t_run = 0;
+        int32_t g_run = 0;
+        for (int32_t e = 0; e < n_exp; ++e) {
+            const int32_t c = s_cnt[e];
+            exp_cnt[e]      = c;
+            if (c >= blas_min) {
+                s_base[e]  = g_run;
+                exp_off[e] = g_run;
+                g_run += c;
+            } else {
+                s_base[e]  = t_run;
+                exp_off[e] = 0;
+                t_run += (c + nb - 1) / nb;
+            }
+        }
+        const int32_t nt = min(t_run, max_tiles);
+        *tiles_n         = nt;
+        exp_cnt[n_exp]   = nt;
+    }
+    __syncthreads();
+    for (int32_t e = tid; e < n_exp; e += nth) {
+        const int32_t c = s_cnt[e];
+        if (c <= 0 || c >= blas_min) continue;
+        const int32_t nt = (c + nb - 1) / nb;
+        for (int32_t i = 0; i < nt; ++i) {
+            const int32_t tile = s_base[e] + i;
+            if (tile >= max_tiles) break;
+            tiles[static_cast<int64_t>(tile) * k_tile_ints + 0] = e;
+            tiles[static_cast<int64_t>(tile) * k_tile_ints + 1] = min(nb, c - i * nb);
+        }
+    }
+    for (int32_t p = tid; p < n_pairs; p += nth) {
+        const int32_t e = sel_e[p];
+        if (e < 0 || e >= n_exp) continue;
+        const int32_t c   = s_cnt[e];
+        const int32_t pos = atomicAdd(&s_cur[e], 1);
+        if (c >= blas_min) {
+            const int32_t idx = s_base[e] + pos;
+            grp_tok[idx]      = p / top_k;
+            grp_slot[idx]     = p;
+        } else {
+            const int32_t tile = s_base[e] + pos / nb;
+            if (tile >= max_tiles) continue;
+            int32_t * tl = tiles + static_cast<int64_t>(tile) * k_tile_ints;
+            tl[2 + pos % nb]            = p / top_k;
+            tl[2 + k_moe_nb + pos % nb] = p;
+        }
+    }
+}
+
 // One expert matrix against a tile's tokens: out[slot * out_ld + r] = W_e[r] . x (MODE 0) or
 // silu(out[...]) * (W_e[r] . x) (MODE 1). x row: the tile token (XSLOT false) or its pair slot (XSLOT true).
 template <qfmt F, int NB, int MODE, bool XSLOT>
@@ -2487,12 +2553,7 @@ __device__ __forceinline__ uint2 pack4_f16(float a, float b, float c, float d) {
 }
 
 __device__ __forceinline__ uint32_t ld_u32_2aligned(const uint8_t * p) {
-#ifdef FNFL_HIP
-    return *reinterpret_cast<const uint32_t *>(p);
-#else
-    const uint16_t * q = reinterpret_cast<const uint16_t *>(p);
-    return static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 16);
-#endif
+    return fn::ld2::u32(p);
 }
 
 template <qfmt F>
@@ -2754,6 +2815,51 @@ __global__ void swiglu_f32_kernel(const float * g, const float * u, float * out,
     const int32_t i = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= n) return;
     out[i] = silu_f(g[i]) * u[i];
+}
+
+// Grouped MoE prefill helpers: gather x -> FP16, fused SwiGLU -> FP16, unweighted scatter -> moe_y
+__global__ __launch_bounds__(256) void moe_gather_act_f16_kernel(const float * __restrict__ x, int32_t D,
+                                                                 const int32_t * __restrict__ grp_tok,
+                                                                 uint16_t * __restrict__ a) {
+    const int32_t  b   = static_cast<int32_t>(blockIdx.x);
+    const int32_t  tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t  tok = grp_tok[b];
+    const int32_t  D4  = D >> 2;
+    const float4 * src = reinterpret_cast<const float4 *>(x + static_cast<int64_t>(tok) * D);
+    uint2 *        dst = reinterpret_cast<uint2 *>(a + static_cast<int64_t>(b) * D);
+    for (int32_t i4 = tid; i4 < D4; i4 += 256) {
+        const float4 v = src[i4];
+        dst[i4]        = pack4_f16(v.x, v.y, v.z, v.w);
+    }
+}
+
+__global__ __launch_bounds__(256) void moe_swiglu_to_f16_kernel(const float * __restrict__ gu, int32_t n_ff,
+                                                                uint16_t * __restrict__ a) {
+    const int32_t  b     = static_cast<int32_t>(blockIdx.x);
+    const int32_t  tid   = static_cast<int32_t>(threadIdx.x);
+    const int32_t  n4    = n_ff >> 2;
+    const float4 * g_row = reinterpret_cast<const float4 *>(gu + static_cast<int64_t>(b) * 2 * n_ff);
+    const float4 * u_row = reinterpret_cast<const float4 *>(gu + static_cast<int64_t>(b) * 2 * n_ff + n_ff);
+    uint2 *        dst   = reinterpret_cast<uint2 *>(a + static_cast<int64_t>(b) * n_ff);
+    for (int32_t i4 = tid; i4 < n4; i4 += 256) {
+        const float4 g = g_row[i4];
+        const float4 u = u_row[i4];
+        dst[i4]        = pack4_f16(silu_f(g.x) * u.x, silu_f(g.y) * u.y, silu_f(g.z) * u.z, silu_f(g.w) * u.w);
+    }
+}
+
+__global__ __launch_bounds__(256) void moe_scatter_f32_kernel(const float * __restrict__ y_tmp, int32_t D,
+                                                              const int32_t * __restrict__ grp_slot,
+                                                              float * __restrict__ moe_y) {
+    const int32_t  b    = static_cast<int32_t>(blockIdx.x);
+    const int32_t  tid  = static_cast<int32_t>(threadIdx.x);
+    const int32_t  slot = grp_slot[b];
+    const int32_t  D4   = D >> 2;
+    const float4 * src  = reinterpret_cast<const float4 *>(y_tmp + static_cast<int64_t>(b) * D);
+    float4 *       dst  = reinterpret_cast<float4 *>(moe_y + static_cast<int64_t>(slot) * D);
+    for (int32_t i4 = tid; i4 < D4; i4 += 256) {
+        dst[i4] = src[i4];
+    }
 }
 
 // ---- Full GQA Attention (QK-Norm + Partial NeoX RoPE + FP16 KV Cache + Split-KV Decode + Prefill) ----
@@ -4299,6 +4405,56 @@ void moe_route(const float * logits, int32_t T, int32_t n_exp, int32_t top_k, bo
     moe_topk_kernel<<<T, 256, 0, st>>>(logits, n_exp, n_exp + (has_sh ? 1 : 0), top_k, norm ? 1 : 0, scale,
                                        has_sh ? 1 : 0, sel_e, sel_w, sh_w);
     moe_tiles_kernel<<<1, 512, 0, st>>>(sel_e, T * top_k, top_k, n_exp, nb, max_tiles, tiles, tiles_n);
+}
+
+void moe_route_grouped(const float * logits, int32_t T, int32_t n_exp, int32_t top_k, bool norm, float scale,
+                       bool has_sh, int32_t nb, int32_t max_tiles, int32_t blas_min, int32_t * sel_e, float * sel_w,
+                       float * sh_w, int32_t * tiles, int32_t * tiles_n, int32_t * exp_cnt, int32_t * exp_off,
+                       int32_t * grp_tok, int32_t * grp_slot, void * stream) {
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    moe_topk_kernel<<<T, 256, 0, st>>>(logits, n_exp, n_exp + (has_sh ? 1 : 0), top_k, norm ? 1 : 0, scale,
+                                       has_sh ? 1 : 0, sel_e, sel_w, sh_w);
+    moe_tiles_grouped_kernel<<<1, 512, 0, st>>>(sel_e, T * top_k, top_k, n_exp, nb, max_tiles, blas_min, tiles,
+                                                tiles_n, exp_cnt, exp_off, grp_tok, grp_slot);
+}
+
+void moe_prefill_expert_blas(void * blas, const qexp & gate, const qexp & up, const qexp & down, int32_t e,
+                             int32_t cnt, const float * x_f32, const int32_t * grp_tok, const int32_t * grp_slot,
+                             float * moe_y, uint16_t * w_f16, uint16_t * a_f16, float * gu_buf, float * y_tmp,
+                             void * stream) {
+    const cudaStream_t st   = static_cast<cudaStream_t>(stream);
+    auto *             bh   = static_cast<cublasHandle_t>(blas);
+    const int32_t      n_ff = gate.rows;
+    const int32_t      D    = gate.cols;
+
+    moe_gather_act_f16_kernel<<<static_cast<uint32_t>(cnt), 256, 0, st>>>(x_f32, D, grp_tok, a_f16);
+
+    const uint8_t * g_ptr = gate.data + static_cast<int64_t>(e) * gate.stride;
+    const uint8_t * u_ptr = up.data + static_cast<int64_t>(e) * up.stride;
+    if (gate.fmt == up.fmt && u_ptr == g_ptr + static_cast<int64_t>(n_ff) * gate.row_bytes) {
+        const qmat wgu{g_ptr, gate.fmt, 2 * n_ff, D, gate.row_bytes, gate.grid};
+        launch_dequant_f16(wgu, w_f16, st);
+    } else {
+        const qmat wg{g_ptr, gate.fmt, n_ff, D, gate.row_bytes, gate.grid};
+        const qmat wu{u_ptr, up.fmt, n_ff, D, up.row_bytes, up.grid};
+        launch_dequant_f16(wg, w_f16, st);
+        launch_dequant_f16(wu, w_f16 + static_cast<size_t>(n_ff) * D, st);
+    }
+    fn::blas_prefill::gemm_f16_to_f32(bh, w_f16, a_f16, 2 * n_ff, cnt, D, gu_buf, 2 * n_ff, nullptr, st);
+
+    moe_swiglu_to_f16_kernel<<<static_cast<uint32_t>(cnt), 256, 0, st>>>(gu_buf, n_ff, a_f16);
+
+    const uint8_t * d_ptr = down.data + static_cast<int64_t>(e) * down.stride;
+    const uint16_t * wd_f16 = w_f16;
+    if (down.fmt == qfmt::f16) {
+        wd_f16 = reinterpret_cast<const uint16_t *>(d_ptr);
+    } else {
+        const qmat wd{d_ptr, down.fmt, down.rows, down.cols, down.row_bytes, down.grid};
+        launch_dequant_f16(wd, w_f16, st);
+    }
+    fn::blas_prefill::gemm_f16_to_f32(bh, wd_f16, a_f16, down.rows, cnt, down.cols, y_tmp, down.rows, nullptr, st);
+
+    moe_scatter_f32_kernel<<<static_cast<uint32_t>(cnt), 256, 0, st>>>(y_tmp, down.rows, grp_slot, moe_y);
 }
 
 void moe_gate_up(const qexp & gate, const qexp & up, const int32_t * tiles, const int32_t * tiles_n,

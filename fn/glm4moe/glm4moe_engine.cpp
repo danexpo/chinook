@@ -21,6 +21,7 @@
 #include <thread>
 
 #include <cuda_runtime.h>
+#include "fn/kernels/common/arch_caps.h"
 
 namespace fn::glm4moe {
 namespace {
@@ -29,6 +30,23 @@ using clk = std::chrono::steady_clock;
 
 double ms_since(clk::time_point t0) {
     return std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+}
+
+int32_t glm4_moe_blas_min(int device) {
+    const char * en = std::getenv("FNFL_GLM4_MOE_BLAS");
+    if (en != nullptr && en[0] != '\0') {
+        if (en[0] == '0') {
+            return 0;
+        }
+    } else if (!fn::arch::has_fp16_matrix_cores(device)) {
+        return 0;
+    }
+    const char * mn = std::getenv("FNFL_GLM4_MOE_BLAS_MIN");
+    if (mn != nullptr && mn[0] != '\0') {
+        const int v = std::atoi(mn);
+        return v > 0 ? v : 16;
+    }
+    return 16;
 }
 
 bool env_flag(const char * name, bool def) {
@@ -556,6 +574,27 @@ struct engine::impl {
                     r.out_q8  = lw.is_moe ? cc.q8_m : nullptr; // the expert tiles read q8 rows
                     kern::fused_reduce(p2p, r, T, st);
                 }
+                const int32_t blas_min     = glm4_moe_blas_min(cc.device);
+                const bool    use_moe_blas = lw.is_moe && blas_min > 0 && T >= 64 && cc.ev_route != nullptr;
+                const int32_t mt =
+                    lw.is_moe ? std::min(cc.max_tiles, std::min(T * top_k, T * top_k / k_moe_tb + cc.exp_n + 1)) : 0;
+                if (use_moe_blas) {
+                    if (lw.gate_inp.fmt == qfmt::f32) {
+                        kern::gemm_f32(cc.blas, lw.gate_inp, cc.xn_m, D, cc.rlogits, T, st);
+                    } else {
+                        kern::gemm_prefill(cc.blas, lw.gate_inp, cc.xn_m, D, cc.rlogits, hp.n_expert, T, cc.w_f16,
+                                           cc.a_f16, cc.a_scale, grid, st);
+                    }
+                    kern::moe_route_grouped(cc.rlogits, T, route_of(cc, lw), k_moe_tb, mt, blas_min, cc.sel_e,
+                                            cc.sel_w, cc.tiles, cc.tiles_n, cc.moe_exp_cnt, cc.moe_exp_off,
+                                            cc.moe_grp_tok, cc.moe_grp_slot, st);
+                    (void) cudaMemcpyAsync(cc.h_moe_cnt, cc.moe_exp_cnt,
+                                           static_cast<size_t>(cc.exp_n + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                           cst);
+                    (void) cudaMemcpyAsync(cc.h_moe_off, cc.moe_exp_off, static_cast<size_t>(cc.exp_n) * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, cst);
+                    (void) cudaEventRecord(static_cast<cudaEvent_t>(cc.ev_route), cst);
+                }
                 const int32_t n = lw.n_ff;
                 if (n > 0) {
                     kern::gemm_prefill(cc.blas, lw.ffn_gate, cc.xn_m, D, cc.gu, 2 * n, T, cc.w_f16, cc.a_f16, cc.a_scale,
@@ -567,18 +606,39 @@ struct engine::impl {
                                        grid, st);
                 }
                 if (lw.is_moe) {
-                    if (lw.gate_inp.fmt == qfmt::f32) {
-                        kern::gemm_f32(cc.blas, lw.gate_inp, cc.xn_m, D, cc.rlogits, T, st);
+                    if (use_moe_blas) {
+                        (void) cudaEventSynchronize(static_cast<cudaEvent_t>(cc.ev_route));
+                        const int32_t cold_tiles = cc.h_moe_cnt[cc.exp_n];
+                        if (cold_tiles > 0) {
+                            kern::moe_gate_up(lw.exp_gu, cc.tiles, cc.tiles_n, cold_tiles, k_moe_tb, cc.q8_m, D / 32,
+                                              cc.moe_hq, grid, st);
+                            kern::moe_down_run(lw.exp_down, cc.tiles, cc.tiles_n, cold_tiles, k_moe_tb, cc.moe_hq,
+                                               cc.sel_w, cc.moe_y, grid, st);
+                        }
+                        for (int32_t el = 0; el < cc.exp_n; ++el) {
+                            const int32_t cnt = cc.h_moe_cnt[el];
+                            if (cnt >= blas_min) {
+                                const int32_t off = cc.h_moe_off[el];
+                                kern::moe_prefill_expert_blas(cc.blas, lw.exp_gu, lw.exp_down, el, cnt, cc.xn_m,
+                                                              cc.moe_grp_tok + off, cc.moe_grp_slot + off, cc.sel_w,
+                                                              cc.moe_y, cc.w_f16, cc.a_f16, cc.a_scale, cc.gu, cc.qkv,
+                                                              grid, st);
+                            }
+                        }
                     } else {
-                        kern::gemm_prefill(cc.blas, lw.gate_inp, cc.xn_m, D, cc.rlogits, hp.n_expert, T, cc.w_f16,
-                                           cc.a_f16, cc.a_scale, grid, st);
+                        if (lw.gate_inp.fmt == qfmt::f32) {
+                            kern::gemm_f32(cc.blas, lw.gate_inp, cc.xn_m, D, cc.rlogits, T, st);
+                        } else {
+                            kern::gemm_prefill(cc.blas, lw.gate_inp, cc.xn_m, D, cc.rlogits, hp.n_expert, T, cc.w_f16,
+                                               cc.a_f16, cc.a_scale, grid, st);
+                        }
+                        kern::moe_route(cc.rlogits, T, route_of(cc, lw), k_moe_tb, mt, cc.sel_e, cc.sel_w, cc.tiles,
+                                        cc.tiles_n, st);
+                        kern::moe_gate_up(lw.exp_gu, cc.tiles, cc.tiles_n, mt, k_moe_tb, cc.q8_m, D / 32, cc.moe_hq,
+                                          grid, st);
+                        kern::moe_down_run(lw.exp_down, cc.tiles, cc.tiles_n, mt, k_moe_tb, cc.moe_hq, cc.sel_w,
+                                           cc.moe_y, grid, st);
                     }
-                    const int32_t mt = std::min(cc.max_tiles, std::min(T * top_k, T * top_k / k_moe_tb + cc.exp_n + 1));
-                    kern::moe_route(cc.rlogits, T, route_of(cc, lw), k_moe_tb, mt, cc.sel_e, cc.sel_w, cc.tiles,
-                                    cc.tiles_n, st);
-                    kern::moe_gate_up(lw.exp_gu, cc.tiles, cc.tiles_n, mt, k_moe_tb, cc.q8_m, D / 32, cc.moe_hq, grid, st);
-                    kern::moe_down_run(lw.exp_down, cc.tiles, cc.tiles_n, mt, k_moe_tb, cc.moe_hq, cc.sel_w, cc.moe_y,
-                                       grid, st);
                 }
                 kern::fused_reduce(p2p, ffn_reduce(cc, il, false), T, st);
             }

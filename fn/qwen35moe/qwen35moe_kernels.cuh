@@ -113,6 +113,20 @@ void moe_route(const float * logits, int32_t T, int32_t n_exp, int32_t top_k, bo
                int32_t nb, int32_t max_tiles, int32_t * sel_e, float * sel_w, float * sh_w,
                int32_t * tiles, int32_t * tiles_n, void * stream);
 
+// Grouped prefill routing: experts with cnt >= blas_min populate exp_cnt/exp_off/grp_tok/grp_slot; experts with
+// 1 <= cnt < blas_min populate tiles/tiles_n. exp_cnt[n_exp] stores *tiles_n (cold tile count).
+void moe_route_grouped(const float * logits, int32_t T, int32_t n_exp, int32_t top_k, bool norm, float scale,
+                       bool has_sh, int32_t nb, int32_t max_tiles, int32_t blas_min, int32_t * sel_e, float * sel_w,
+                       float * sh_w, int32_t * tiles, int32_t * tiles_n, int32_t * exp_cnt, int32_t * exp_off,
+                       int32_t * grp_tok, int32_t * grp_slot, void * stream);
+
+// Grouped BLAS prefill for one hot expert e with cnt tokens: gather x -> dequant gate+up -> BLAS ->
+// SwiGLU -> dequant down -> BLAS -> unweighted scatter into moe_y
+void moe_prefill_expert_blas(void * blas, const qexp & gate, const qexp & up, const qexp & down, int32_t e,
+                             int32_t cnt, const float * x_f32, const int32_t * grp_tok, const int32_t * grp_slot,
+                             float * moe_y, uint16_t * w_f16, uint16_t * a_f16, float * gu_buf, float * y_tmp,
+                             void * stream);
+
 // h[slot * n_ff + r] = silu(gate_e[r] . x[tok]) * (up_e[r] . x[tok]) for every tile token (x_q8: [T][D] Q8_1 rows)
 void moe_gate_up(const qexp & gate, const qexp & up, const int32_t * tiles, const int32_t * tiles_n,
                  int32_t max_tiles, int32_t nb, const uint8_t * x_q8, float * h, void * stream);

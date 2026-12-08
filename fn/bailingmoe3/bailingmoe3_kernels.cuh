@@ -150,6 +150,13 @@ struct route_args {
 // k_moe_tb a tile, token order). tiles: [max_tiles][2 + 2 * k_moe_tb]; *tiles_n their count
 void moe_route(const float * logits, int32_t T, const route_args & r, int32_t tb, int32_t max_tiles, int32_t * sel_e,
                float * sel_w, int32_t * tiles, int32_t * tiles_n, void * stream);
+void moe_route_grouped(const float * logits, int32_t T, const route_args & r, int32_t tb, int32_t max_tiles,
+                       int32_t blas_min, int32_t * sel_e, float * sel_w, int32_t * tiles, int32_t * tiles_n,
+                       int32_t * exp_cnt, int32_t * exp_off, int32_t * grp_tok, int32_t * grp_slot, void * stream);
+void moe_prefill_expert_blas(void * blas, const moe_gu & g, const moe_down & dn, int32_t el, int32_t cnt,
+                             const float * x, const int32_t * grp_tok, const int32_t * grp_slot, const float * sel_w,
+                             float limit, float * moe_y, uint16_t * w_f16, uint16_t * a_f16, float * a_scale,
+                             float * gu_buf, float * y_tmp, const uint32_t * grid, void * stream);
 // h = swiglu_clamp(gate . x, up . x) for each tile's tokens, q8a rows [tile][k_moe_tb][n_ff / 32]; nb 1, 2, 4 or 8
 // (>= tb). gf: f32 scratch [max_tiles][k_moe_tb][n_ff] used when the gate and up formats differ
 void moe_gate_up(const moe_gu & g, const int32_t * tiles, const int32_t * tiles_n, int32_t max_tiles, int32_t nb,

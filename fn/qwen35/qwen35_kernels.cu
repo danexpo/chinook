@@ -3,6 +3,7 @@
 #include "fn/qwen35/qwen35_kernels.cuh"
 #include "fn/kernels/common/blas_prefill.cuh"
 #include "fn/kernels/common/iq4nl.cuh"
+#include "fn/kernels/common/load_2al.cuh"
 #include "fn/kernels/common/p2p_batch.cuh"
 
 #include "fn/kv/fwht.cuh"
@@ -802,16 +803,8 @@ __device__ __forceinline__ int32_t q6_signed4(uint32_t q) {
     return static_cast<int32_t>((q & 0x1f1f1f1fu) | neg | (neg << 1) | (neg << 2));
 }
 
-// 2-byte aligned 64-bit load (single global_load_dwordx2 on RDNA2 HIP; 4x uint16_t on CUDA sm_70)
 __device__ __forceinline__ uint2 ld_u64_2aligned(const uint8_t * p) {
-#ifdef FNFL_HIP
-    return *reinterpret_cast<const uint2 *>(p);
-#else
-    const uint16_t * q = reinterpret_cast<const uint16_t *>(p);
-    const uint32_t lo = static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 16);
-    const uint32_t hi = static_cast<uint32_t>(q[2]) | (static_cast<uint32_t>(q[3]) << 16);
-    return make_uint2(lo, hi);
-#endif
+    return fn::ld2::u64(p);
 }
 
 __device__ __forceinline__ void decode_k4_scales_pair(uint32_t s_lo, uint32_t s_mid, uint32_t s_hi,
@@ -1840,12 +1833,7 @@ __device__ __forceinline__ uint2 pack4_f16(float a, float b, float c, float d) {
 }
 
 __device__ __forceinline__ uint32_t ld_u32_2aligned(const uint8_t * p) {
-#ifdef FNFL_HIP
-    return *reinterpret_cast<const uint32_t *>(p);
-#else
-    const uint16_t * q = reinterpret_cast<const uint16_t *>(p);
-    return static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 16);
-#endif
+    return fn::ld2::u32(p);
 }
 
 template <qfmt F>

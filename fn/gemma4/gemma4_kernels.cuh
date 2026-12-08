@@ -104,6 +104,18 @@ void argmax_exchange(const p2p_card * p2p, const int32_t * d_id, const float * d
 void moe_route(const float * logits, int32_t T, int32_t n_exp, int32_t top_k, const float * down_s,
                int32_t e0, int32_t e_n, int32_t tb, int32_t max_tiles, int32_t * sel_e, float * sel_w,
                int32_t * tiles, int32_t * tiles_n, void * stream);
+// grouped prefill routing: experts with cnt >= blas_min populate exp_cnt/exp_off/grp_tok/grp_slot; experts with
+// 1 <= cnt < blas_min populate tiles/tiles_n. exp_cnt[e_n] stores *tiles_n (cold tile count).
+void moe_route_grouped(const float * logits, int32_t T, int32_t n_exp, int32_t top_k, const float * down_s,
+                       int32_t e0, int32_t e_n, int32_t tb, int32_t max_tiles, int32_t blas_min, int32_t * sel_e,
+                       float * sel_w, int32_t * tiles, int32_t * tiles_n, int32_t * exp_cnt, int32_t * exp_off,
+                       int32_t * grp_tok, int32_t * grp_slot, void * stream);
+// grouped BLAS prefill for one hot local expert el with cnt tokens: gather x -> dequant gate+up -> BLAS ->
+// GeGLU -> dequant down -> BLAS -> weighted scatter into moe_y
+void moe_prefill_expert_blas(void * blas, const moe_gu & g, const moe_down & dn, int32_t el, int32_t cnt,
+                             const float * x, const int32_t * grp_tok, const int32_t * grp_slot, const float * sel_w,
+                             float * moe_y, uint16_t * w_f16, uint16_t * a_f16, float * a_scale, float * gu_buf,
+                             float * y_tmp, const uint32_t * grid, void * stream);
 // h = gelu(gate . x) * (up . x) for each tile's tokens, as q8a rows [tile][k_moe_tb][n_ff / 32]; nb: 1, 2, 4 or 8 (>= tb)
 void moe_gate_up(const moe_gu & g, const int32_t * tiles, const int32_t * tiles_n, int32_t max_tiles, int32_t nb,
                  const uint8_t * xq, int32_t q8_ld, uint8_t * hq, const uint32_t * grid, void * stream);
