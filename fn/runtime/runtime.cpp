@@ -490,7 +490,8 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     }
     if (!c_.dflash2_path.empty()) {
         df2_ = std::make_unique<fn::dflash2::engine>();
-        if (!df2_->init(c_.dflash2_path, n, m_->device[0], c_.dflash2_tap_pre, err, m_->device[1], c_.dflash2_retrieve)) {
+        if (!df2_->init(c_.dflash2_path, n, m_->device[0], c_.dflash2_tap_pre, err, m_->device[1],
+                        c_.dflash2_retrieve, 2, c_.dflash2_far_cap)) {
             return false;
         }
         o.dflash2 = df2_.get();

@@ -958,14 +958,10 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             return nullptr;
         }
     }
-    // Bundled MTP (e.g., Qwen4 UD-Q4_K_XL) carries blk.40.* in the main shards; if absent, open_model refuses missing draft tensors.
-    // KV8: the 8-bit KV on resident TP (Config A, and KV8-1: one card with the experts resident), and its default
-    // there (Amendment 1); the expert-cached configurations and the host KV keep BF16
-    fnfl_kv_choice kvc;
-    if (!fnfl_kv_format(params.config, kvc, err)) {
+    if (params.config.dflash2_far_cap > 0 && params.config.dflash2_retrieve == 0) {
+        err = "FNFL: --fnfl-dflash2-far-cap requires --fnfl-dflash2-retrieve > 0";
         return nullptr;
     }
-    const bool kv_q8 = kvc.q8;
     fnfl_gguf_meta g;
     if (!fnfl_gguf_read_meta(params.model_path, g, err)) {
         return nullptr;
@@ -985,6 +981,20 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         }
         return eng;
     }
+    if ((!params.config.rope_scale.empty() && params.config.rope_scale != "none") ||
+        params.config.rope_factor > 0.0f || params.config.rope_orig_ctx > 0 ||
+        params.config.rope_dca_chunk > 0 || params.config.rope_dca_local >= 0) {
+        err = "FNFL: --fnfl-rope-* flags are only supported on qwen35 models (this model arch is " + g.arch + ")";
+        return nullptr;
+    }
+    // Bundled MTP (e.g., Qwen4 UD-Q4_K_XL) carries blk.40.* in the main shards; if absent, open_model refuses missing draft tensors.
+    // KV8: the 8-bit KV on resident TP (Config A, and KV8-1: one card with the experts resident), and its default
+    // there (Amendment 1); the expert-cached configurations and the host KV keep BF16
+    fnfl_kv_choice kvc;
+    if (!fnfl_kv_format(params.config, kvc, err)) {
+        return nullptr;
+    }
+    const bool kv_q8 = kvc.q8;
     if (g.arch == "qwen35moe") {
         if (params.n_parallel != 1) {
             err = "qwen35moe: the Qwen3.5/3.6 MoE engine serves one slot (-np 1); the slot count is " +
@@ -1226,6 +1236,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     c.dflash2_tau       = params.config.dflash2_tau;
     c.mtp_tau           = params.config.mtp_tau;
     c.dflash2_retrieve  = params.config.dflash2_retrieve;
+    c.dflash2_far_cap   = params.config.dflash2_far_cap;
     c.hybrid            = params.config.hybrid;
     c.small_read_rows = params.config.small_read_rows;  // MUP1
     c.draft.subset = params.config.draft_subset.empty()

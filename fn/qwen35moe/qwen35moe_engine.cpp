@@ -1315,7 +1315,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         const int32_t dev1 = n_cards > 1 ? P.cards[1].device : dev0;
         std::string derr;
         if (!P.df2->init(params.config.dflash2_path, 1, dev0, params.config.dflash2_tap_pre, derr, dev1,
-                         params.config.dflash2_retrieve, 1)) {
+                         params.config.dflash2_retrieve, 1, params.config.dflash2_far_cap)) {
             err = "qwen35moe: dflash2 init (" + params.config.dflash2_path + "): " + derr;
             return false;
         }

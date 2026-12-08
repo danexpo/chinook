@@ -48,6 +48,7 @@ struct fnfl_config {
     float       dflash2_tau     = 0.0f; // >0: stop at prob < tau; <0: EV-optimal with scale=-tau; 0: off
     float       mtp_tau         = 0.0f; // >0: MTP prob cutoff; <0: EV-optimal with scale=-tau; 0: off
     int32_t     dflash2_retrieve = 0;   // 0: off; 1..32: top-K 16-token far chunks retrieved into DFlash2 attention
+    int32_t     dflash2_far_cap  = 0;   // 0: default/env; >32768 (up to 1048576): 2-level host-backed hierarchical archive
     bool        hybrid           = false; // keep MTP active alongside DFlash2 with per-request bandit routing
     // MUP1 (--fnfl-small-read-rows N, 0 .. 8192; 0 off): beside writers a read of at most N rows runs in one step
     int32_t     small_read_rows = 512;
@@ -133,6 +134,12 @@ struct fnfl_config {
     bool deterministic       = false; // --fnfl-deterministic: GPU-only expert misses & lone joint router for exact temp=0 repeatability
     bool host_embd           = false; // --fnfl-host-embd: keep untied token_embd in pinned host RAM (qwen35)
     bool no_autoconfig       = false; // --fnfl-no-autoconfig (or CHINOOK_AUTOCONFIG=0): disable auto defaults/discovery
+    // Context extension CLI overrides (qwen35; empty / <=0 falls back to CHINOOK_ROPE_* env vars then defaults)
+    std::string rope_scale;       // none|yarn|ntk|dca
+    float       rope_factor    = 0.0f;
+    int32_t     rope_orig_ctx  = 0;
+    int32_t     rope_dca_chunk = 0;
+    int32_t     rope_dca_local = -1;
 };
 
 // KV8 Amendment 1 (operator, 2026-10-22: q8 the serving default): the target KV's format from c alone (its kv_format

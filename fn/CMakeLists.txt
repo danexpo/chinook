@@ -1115,3 +1115,73 @@ add_executable(fnfl-dflash2-test
 fnfl_target_flags(fnfl-dflash2-test)
 target_link_libraries(fnfl-dflash2-test PRIVATE fnfl-dflash2 fnfl-gpu-rt)
 add_dependencies(fnfl-dflash2-test fnfl-check-includes)
+
+# fn/kv/ (FWHT-rotated 4-bit / 3-bit KV + YaRN / Dynamic NTK / DCA RoPE): the substrate's gate and decode
+# microbenchmark, also driving fn/qwen35/'s opt-in attention launchers (CHINOOK_QWEN35_KV_FMT, CHINOOK_ROPE_*)
+add_executable(fnfl-kv-fwht-test EXCLUDE_FROM_ALL
+    kv/fwht.cuh
+    kv/kv_fwht_q4.cuh
+    kv/kv_fwht_ref.cpp
+    kv/kv_fwht_ref.h
+    kv/kv_fwht_test.cu
+    kv/rope_scaling.cuh)
+fnfl_target_flags(fnfl-kv-fwht-test)
+target_compile_options(fnfl-kv-fwht-test PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-kv-fwht-test PRIVATE fnfl-qwen35 fnfl-gpu-rt)
+add_dependencies(fnfl-kv-fwht-test fnfl-check-includes)
+
+# PoC Stream B: the host-backed KV tier's 1M-cell remap and block-4 clock-LRU cache (fn/kernels/qsa/kv_tier.h)
+# against a CPU model and the host history, bitwise, and its decode-trace benchmark (outside the default build)
+add_executable(fnfl-kv-tier-lru-test EXCLUDE_FROM_ALL
+    kernels/qsa/kv_tier_lru_test.cu)
+fnfl_target_flags(fnfl-kv-tier-lru-test)
+target_compile_options(fnfl-kv-tier-lru-test PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-kv-tier-lru-test PRIVATE fnfl-kernels-qsa-attn fnfl-gpu-rt)
+add_dependencies(fnfl-kv-tier-lru-test fnfl-check-includes)
+
+# Stream C PoC: copy-on-write forkable KV pool test (fn/model/kv_pool.h kv_pages refcounts on the CPU, plus a live VMM
+# handle-aliasing probe and fork / CoW-break timings on the cards). kv_pool.cpp is compiled standalone (no fn::model::model,
+# no state sizes: FNFL_KV_POOL_STANDALONE) so the test links the GPU runtime alone.
+add_executable(fnfl-cow-pool-test EXCLUDE_FROM_ALL
+    model/cow_pool_test.cpp
+    model/kv_pool.cpp
+    model/kv_pool.h)
+fnfl_target_flags(fnfl-cow-pool-test)
+target_compile_definitions(fnfl-cow-pool-test PRIVATE FNFL_KV_POOL_STANDALONE=1)
+target_link_libraries(fnfl-cow-pool-test PRIVATE fnfl-gpu-rt)
+
+# Stream C PoC: the zero-VRAM host suffix automaton drafter (fn/runtime/suffix_draft.h) and its 1M-token benchmark
+add_executable(fnfl-suffix-draft-test EXCLUDE_FROM_ALL
+    runtime/suffix_draft_test.cpp
+    runtime/suffix_draft.cpp
+    runtime/suffix_draft.h)
+target_compile_features(fnfl-suffix-draft-test PRIVATE cxx_std_17)
+target_include_directories(fnfl-suffix-draft-test PRIVATE "${PROJECT_SOURCE_DIR}")
+target_compile_options(fnfl-suffix-draft-test PRIVATE ${FNFL_WARNINGS})
+
+# PoC Stream E: non-destructive context surgery (fn/runtime/ctx_surgery.h: the span registry, the tombstone mask and
+# VMM page reclaim plan, the per-head locality classifier) and fn::qsa::select's opt-in tombstone mask on the cards
+add_executable(fnfl-ctx-surgery-test EXCLUDE_FROM_ALL
+    runtime/ctx_surgery.cpp
+    runtime/ctx_surgery.h
+    runtime/ctx_surgery_test.cpp)
+fnfl_target_flags(fnfl-ctx-surgery-test)
+target_link_libraries(fnfl-ctx-surgery-test PRIVATE fnfl-kernels-qsa fnfl-gpu-rt)
+add_dependencies(fnfl-ctx-surgery-test fnfl-check-includes)
+
+# PoC Stream F: the persistent NVMe FSB1 cartridge store (fn/runtime/cartridge_store.h) and the pre-RoPE KV chunk
+# stitcher + CacheBlend divergence scorer (fn/runtime/kv_stitch.h): store, stitch and scorer tests and their benchmarks
+# (outside the default build)
+add_executable(fnfl-cartridge-test EXCLUDE_FROM_ALL
+    runtime/cartridge_test.cpp
+    runtime/cartridge_store.cpp
+    runtime/cartridge_store.h
+    runtime/kv_stitch.cu
+    runtime/kv_stitch.h
+    runtime/state_blob.cpp
+    runtime/state_blob.h
+    kv/rope_scaling.cuh)
+fnfl_target_flags(fnfl-cartridge-test)
+target_compile_options(fnfl-cartridge-test PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-cartridge-test PRIVATE fnfl-gpu-rt)
+add_dependencies(fnfl-cartridge-test fnfl-check-includes)

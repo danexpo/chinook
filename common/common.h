@@ -510,6 +510,12 @@ struct common_params_fnfl {
     float                dflash2_tau       = 0.0f;  // DFlash2 per-step confidence gate (>0: prob cutoff; <0: EV scale=-tau; 0: off)
     float                mtp_tau           = 0.0f;  // MTP per-step confidence gate (>0: prob cutoff; <0: EV scale=-tau; 0: off)
     int32_t              dflash2_retrieve  = 0;     // DFlash2 long-context retrieval top-K 16-token chunks (0=off, 1..32)
+    int32_t              dflash2_far_cap   = 0;     // DFlash2 far-KV capacity (0=default, >32768..1048576=hierarchical host)
+    std::string          rope_scale;                // qwen35 RoPE scaling: none|yarn|ntk|dca (empty: env/default)
+    float                rope_factor       = 0.0f;  // qwen35 RoPE extension factor (0: env/default)
+    int32_t              rope_orig_ctx     = 0;     // qwen35 RoPE pretrained context length (0: env/model)
+    int32_t              rope_dca_chunk    = 0;     // qwen35 DCA chunk size (0: env/orig_ctx)
+    int32_t              rope_dca_local    = -1;    // qwen35 DCA local window (-1: env/chunk/8)
     bool                 hybrid            = false; // keep MTP alongside DFlash2 with per-request bandit routing
     // TTTS1: the split across two boxes at layer K (0: one box), its follower's address and port, X-HELLO's commit
     // and device-code digest

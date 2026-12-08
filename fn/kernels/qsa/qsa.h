@@ -193,7 +193,23 @@ struct select_args {
     // MUP1 piece 5: optional device word (the round descriptor's pos_off): row t's query is roped at depth + t +
     // q_ahead + *rope_off (null: 0); the visible blocks and tail stay on cells
     const int32_t * rope_off = nullptr;
+    // PoC Stream E (non-destructive context surgery, fn/runtime/ctx_surgery.h): optional device bitmask over blocks,
+    // at least tomb_words(max_cells) U32 words; bit b ((w[b >> 5] >> (b & 31)) & 1) marks block b evicted. Null (the
+    // default): the kernels from before the mask run, unchanged (the masked forms are kernels of their own with the
+    // mask a separate argument), so no extra reads and the body bitwise as before. Set: launch 1 gives an evicted block
+    // key 0 (not selectable, strictly below every live block, whose keys are >= 0x80000000) and launch 2 takes each
+    // row's top min(n_live, 512) live blocks, n_live its visible blocks less the evicted ones, so no evicted block is
+    // ever in a body; a live block's key, and so its rank among the live, is bitwise what it is with no mask. The
+    // row's header K is then min(n_live, 512) and the rows are packed by it, so the offsets follow the mask (body
+    // consumers read K from the header and the rows from the offsets). The tail cells (the row's incomplete block)
+    // are always taken: bits at or past a row's n_vis are ignored. Cells and rotary positions never move, so evicting
+    // blocks needs no rope or KV recompute. select_lanes takes each lane's own (a lane may have none).
+    const uint32_t * tombstone_bits = nullptr;
 };
+// the tombstone mask's words for a slot of max_cells cells (whole blocks, 32 a word)
+constexpr int32_t tomb_words(int32_t n_cells) {
+    return (n_cells / ratio + 31) / 32;
+}
 // Both launches are always enqueued, so one captured pair serves every depth: launch 1 (score) returns at once when no
 // row sees more than 512 whole blocks, and its grid is sized for max_cells (a CTA past the depth's tiles exits). A
 // depth outside 0 .. max_cells - B writes nothing, and select's error word is set.

@@ -160,6 +160,7 @@ struct engine_config {
     float       dflash2_tau     = 0.0f;
     float       mtp_tau         = 0.0f;
     int32_t     dflash2_retrieve = 0;
+    int32_t     dflash2_far_cap  = 0;
     bool        hybrid           = false;
     // ME3 (--ex-executor, --fnfl-expert-executor): false, the graph executor (the default, cached or not, one device
     // or two); true, the eager paired enqueue (the explicit diagnostic and ME3's base arm). experts, when set, makes

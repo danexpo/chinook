@@ -99,6 +99,14 @@ int64_t kv_tier::arena_cells(int32_t window, int64_t n_cells) {
     return std::max(int64_t(n_attn) * window + tier::gather_cells, n_cells);
 }
 
+int64_t kv_tier::arena_cells(int32_t window, int64_t n_cells, int32_t lru_slots) {
+    if (lru_slots <= 0) {
+        return arena_cells(window, n_cells);
+    }
+    const int64_t caches = int64_t(n_attn) * fn::qsa::ratio * lru_slots;
+    return std::max(int64_t(n_attn) * window + std::max(int64_t(tier::gather_cells), caches), n_cells);
+}
+
 int64_t kv_tier::table_bytes() {
     return tables_end;
 }
@@ -176,10 +184,12 @@ bool kv_tier::init(const model & m, int32_t window, std::string & err, void * co
             if (k.k_arena == nullptr || bytes < arena_cells(w_, n_cells_) * cell_bytes) {
                 return k.k_arena == nullptr ? false : fail(err, "the K arena is smaller than its cells");
             }
+            k.arena_cells = bytes / cell_bytes;
             k.v_arena = reinterpret_cast<uint16_t *>(class_ptr(m, "KV tier (ME1)", "V arena", c, bytes, err));
             if (k.v_arena == nullptr || bytes < arena_cells(w_, n_cells_) * cell_bytes) {
                 return k.v_arena == nullptr ? false : fail(err, "the V arena is smaller than its cells");
             }
+            k.arena_cells = std::min(k.arena_cells, bytes / cell_bytes);
             uint8_t * t = class_ptr(m, "KV tier (ME1)", "tables", c, bytes, err);
             if (t == nullptr || bytes < tables_end) {
                 return t == nullptr ? false : fail(err, "the tables part is smaller than its layout");
@@ -276,6 +286,10 @@ bool kv_tier::decode(int64_t first, int64_t end, int64_t valid, void * stream, s
         return false;
     }
     const int64_t lo = std::min(std::max(int64_t(0), end - w_ / 2), first) / 4 * 4;
+    // LRU: the cached blocks from the new window on (or all of them after a prompt or a reset) are dropped
+    if (lru_slots_ > 0 && !lru_drop(decode_ ? lo / fn::qsa::ratio : 0, !decode_, stream, err)) {
+        return false;
+    }
     lo_ = lo;
     // ME3: the window's first cell for the graphs' launches (both executors write it; eager launches ignore it)
     for (int32_t c = 0; c < 2; ++c) {
@@ -313,6 +327,44 @@ bool kv_tier::select(int32_t c, int32_t a, int32_t rows, const uint32_t * body, 
             out = body;
             if (a == draft_attn) {
                 draft_out_[c] = body;
+            }
+            return true;
+        }
+        if (lru_slots_ > 0) { // LRU: the misses only, into the layer's cache
+            tier::lru_tables t;
+            if (!lru_view(c, a, t)) {
+                return fail(err, "LRU tables");
+            }
+            const int64_t cache0 = int64_t(n_attn) * w_ + int64_t(a) * fn::qsa::ratio * lru_slots_;
+            tier::remap_lru_args r;
+            r.body = body;
+            r.offsets = offsets;
+            r.rows = rows;
+            r.lo = graph_ ? 0 : static_cast<int32_t>(lo_);
+            r.base = static_cast<int32_t>(((graph_ ? 0 : lo_) + cache0 - int64_t(a) * w_) / fn::qsa::ratio);
+            r.out_body = k.body[a == draft_attn ? 1 : 0];
+            r.t = t;
+            r.gather_block = k.list;
+            r.gather_slot = k.lru_slot;
+            r.count = k.count;
+            r.total = k.total;
+            r.err = err_word;
+            r.err_bit = fn::xchg::err_kv_tier;
+            r.lo_d = graph_ ? k.lo_word : nullptr;
+            tier::gather_lru_args g;
+            g.gather_block = k.list;
+            g.gather_slot = k.lru_slot;
+            g.count = k.count;
+            g.host_k = k.host_k[a];
+            g.host_v = k.host_v[a];
+            g.cache_k = cells_at(k.k_arena, cache0);
+            g.cache_v = cells_at(k.v_arena, cache0);
+            if (!tier::remap_lru(r, stream) || !tier::gather_lru(g, stream)) {
+                return fail(err, "LRU remap or gather launch");
+            }
+            out = r.out_body;
+            if (a == draft_attn) {
+                draft_out_[c] = out;
             }
             return true;
         }
@@ -453,6 +505,132 @@ bool kv_tier::write_back_keys(int32_t c, int32_t a, int64_t first, int64_t n, vo
     });
 }
 
+kv_tier::~kv_tier() {
+    free_lru();
+}
+
+namespace {
+
+int64_t lru_layer_bytes(int32_t slots, int64_t n_cells) {
+    return tier::lru_table_bytes(slots, int32_t((n_cells + fn::qsa::ratio - 1) / fn::qsa::ratio));
+}
+
+} // namespace
+
+bool kv_tier::lru_view(int32_t c, int32_t a, tier::lru_tables & out) const {
+    const card & k = cards_[c];
+    if (lru_slots_ <= 0 || k.lru_mem == nullptr || a < 0 || a >= n_attn) {
+        return false;
+    }
+    const int32_t nb = int32_t((n_cells_ + fn::qsa::ratio - 1) / fn::qsa::ratio);
+    return tier::lru_bind(static_cast<uint8_t *>(k.lru_mem) + int64_t(a) * lru_layer_bytes(lru_slots_, n_cells_),
+                          lru_slots_, nb, out);
+}
+
+bool kv_tier::enable_lru(int32_t slots, std::string & err) {
+    if (graph_) {
+        return fail(err, "LRU: cannot enable or resize while graph mode is active (disable graph mode and re-capture)");
+    }
+    free_lru();
+    if (slots < std::max(tier::min_cache_slots, tier::max_gather) || slots > tier::max_cache_slots || slots % 32 != 0) {
+        return fail(err, "LRU: " + std::to_string(slots) + " slots (a multiple of 32 in " +
+                             std::to_string(std::max(tier::min_cache_slots, tier::max_gather)) + " .. " +
+                             std::to_string(tier::max_cache_slots) + ")");
+    }
+    if (n_cells_ <= 0 || n_cells_ > tier::max_tier_cells) {
+        return fail(err, "LRU: a slot of " + std::to_string(n_cells_) + " cells");
+    }
+    const int64_t need = int64_t(n_attn) * w_ + int64_t(n_attn) * fn::qsa::ratio * slots;
+    for (const card & k : cards_) {
+        if (k.arena_cells < need) {
+            return fail(err, "LRU: the arenas hold " + std::to_string(k.arena_cells) + " cells, the windows and " +
+                                 std::to_string(slots) + "-slot caches need " + std::to_string(need) +
+                                 " (arena_cells(W, cells, slots))");
+        }
+    }
+    const int64_t layer = lru_layer_bytes(slots, n_cells_);
+    const int64_t bytes = int64_t(n_attn) * layer + al(int64_t(tier::max_gather) * 4);
+    lru_slots_ = slots;
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!on_device(device_[c], err, [&] {
+            card & k = cards_[c];
+            if (!cuda_ok(cudaMalloc(&k.lru_mem, size_t(bytes)), "LRU tables", err)) {
+                k.lru_mem = nullptr;
+                return false;
+            }
+            k.lru_slot = reinterpret_cast<int32_t *>(static_cast<uint8_t *>(k.lru_mem) + int64_t(n_attn) * layer);
+            if (!cuda_ok(cudaMemset(k.lru_mem, 0, size_t(bytes)), "LRU tables", err)) {
+                return false;
+            }
+            for (int32_t a = 0; a < n_attn; ++a) {
+                tier::lru_tables t;
+                if (!lru_view(c, a, t)) {
+                    return fail(err, "LRU tables");
+                }
+                if (!cuda_ok(cudaMemset(t.block_to_slot, 0xff, size_t(t.n_blocks) * 4), "LRU tables", err) ||
+                    !cuda_ok(cudaMemset(t.slot_to_block, 0xff, size_t(t.slots) * 4), "LRU tables", err)) {
+                    return false;
+                }
+            }
+            return cuda_ok(cudaDeviceSynchronize(), "LRU tables", err);
+        })) {
+            disable_lru();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool kv_tier::invalidate_lru(int64_t first_cell, void * stream, std::string & err) {
+    if (first_cell < 0) {
+        return fail(err, "LRU: an invalidation from cell " + std::to_string(first_cell));
+    }
+    return lru_slots_ <= 0 || first_cell >= n_cells_ || lru_drop(first_cell / fn::qsa::ratio, false, stream, err);
+}
+
+void kv_tier::disable_lru() {
+    if (graph_) {
+        return; // captured graphs hold raw pointers to lru_mem; caller must leave graph mode first
+    }
+    free_lru();
+}
+
+void kv_tier::free_lru() {
+    for (int32_t c = 0; c < 2; ++c) {
+        card & k = cards_[c];
+        if (k.lru_mem != nullptr) {
+            int previous = -1;
+            if (cudaGetDevice(&previous) == cudaSuccess && cudaSetDevice(device_[c]) == cudaSuccess) {
+                (void)cudaFree(k.lru_mem);
+                (void)cudaSetDevice(previous);
+            }
+        }
+        k.lru_mem = nullptr;
+        k.lru_slot = nullptr;
+    }
+    lru_slots_ = 0;
+}
+
+bool kv_tier::lru_drop(int64_t b0, bool reset, void * stream, std::string & err) {
+    for (int32_t c = 0; c < 2; ++c) {
+        if (!on_device(device_[c], err, [&] {
+            void * s = streams_[c] != nullptr ? streams_[c] : stream;
+            for (int32_t a = 0; a < n_attn; ++a) {
+                tier::lru_tables t;
+                if (!lru_view(c, a, t) || !(reset ? tier::lru_reset(t, s)
+                                                  : tier::lru_invalidate_from(t, static_cast<int32_t>(b0), s))) {
+                    return fail(err, reset ? "LRU reset" : "LRU invalidation");
+                }
+            }
+            return true;
+        })) {
+            return false;
+        }
+    }
+    ++(reset ? n_.lru_resets : n_.lru_invalidations);
+    return true;
+}
+
 void kv_tier::zeroed() {
     decode_ = false;
     lo_ = 0;
@@ -480,6 +658,14 @@ bool kv_tier::reset_counters(std::string & err) {
             if (!cuda_ok(cudaMemset(cards_[c].total, 0, sizeof(unsigned long long)), "counters", err)) {
                 return false;
             }
+            for (int32_t a = 0; a < n_attn && lru_slots_ > 0; ++a) {
+                tier::lru_tables t;
+                if (!lru_view(c, a, t) ||
+                    !cuda_ok(cudaMemset(t.stats, 0, sizeof(unsigned long long) * tier::lru_n_stats), "LRU counters",
+                             err)) {
+                    return false;
+                }
+            }
 
             return true;
         })) {
@@ -493,7 +679,7 @@ bool kv_tier::reset_counters(std::string & err) {
 std::string kv_tier::counters_text() const {
     const double mib = 1048576.0;
     const int64_t block = int64_t(fn::qsa::ratio) * cell_bytes * 2; // a gathered block's K and V
-    char b[768];
+    char b[1024];
     std::snprintf(b, sizeof(b),
                   "KV tier: window %d cells at %lld; gathered blocks %lld + %lld (cards 0, 1: %.1f MiB K and V from "
                   "host memory); window rebuilds %lld (to host %.1f MiB, from host %.1f MiB); prompt flushes %lld, "
@@ -505,7 +691,18 @@ std::string kv_tier::counters_text() const {
                   double(n_.stage_bytes) / mib, double(n_.write_back_bytes) / mib, double(n_.key_flush_bytes) / mib,
                   double(n_.key_load_bytes) / mib, double(n_.key_stage_bytes) / mib,
                   double(n_.key_write_back_bytes) / mib);
-    return b;
+    std::string out = b;
+    if (lru_slots_ > 0) {
+        const int64_t h = n_.lru_hits[0] + n_.lru_hits[1], m = n_.lru_misses[0] + n_.lru_misses[1];
+        std::snprintf(b, sizeof(b),
+                      "; LRU %d slots a layer: hits %lld, misses %lld (%.1f%% hit), evictions %lld, window "
+                      "invalidations %lld, resets %lld",
+                      lru_slots_, (long long)h, (long long)m, h + m > 0 ? 100.0 * double(h) / double(h + m) : 0.0,
+                      (long long)(n_.lru_evictions[0] + n_.lru_evictions[1]), (long long)n_.lru_invalidations,
+                      (long long)n_.lru_resets);
+        out += b;
+    }
+    return out;
 }
 
 bool kv_tier::read_counters(std::string & err) {
@@ -516,6 +713,18 @@ bool kv_tier::read_counters(std::string & err) {
                 return false;
             }
             n_.gathered_blocks[c] = int64_t(t);
+            n_.lru_hits[c] = n_.lru_misses[c] = n_.lru_evictions[c] = 0;
+            for (int32_t a = 0; a < n_attn && lru_slots_ > 0; ++a) {
+                tier::lru_tables lt;
+                unsigned long long st[tier::lru_n_stats] = {};
+                if (!lru_view(c, a, lt) ||
+                    !cuda_ok(cudaMemcpy(st, lt.stats, sizeof(st), cudaMemcpyDeviceToHost), "LRU counters", err)) {
+                    return false;
+                }
+                n_.lru_hits[c] += int64_t(st[tier::lru_hits]);
+                n_.lru_misses[c] += int64_t(st[tier::lru_misses]);
+                n_.lru_evictions[c] += int64_t(st[tier::lru_evictions]);
+            }
 
             return true;
         })) {

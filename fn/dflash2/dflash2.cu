@@ -71,6 +71,14 @@ bool env_flag_default_off(const char * name) {
     return (v == "1" || v == "on" || v == "true" || v == "yes");
 }
 
+int64_t env_int64(const char * name, int64_t def) {
+    const char * e = std::getenv(name);
+    if (e == nullptr || *e == '\0') return def;
+    char * end = nullptr;
+    const long long v = std::strtoll(e, &end, 10);
+    return (end != e) ? static_cast<int64_t>(v) : def;
+}
+
 // ---- Minimal JSON parser for config.json and safetensors header ----
 struct jreader {
     const std::string & s;
@@ -1269,6 +1277,480 @@ __global__ void k_far_gather_rerope(const int8_t * __restrict__ far_k_q, const _
     *reinterpret_cast<uint2 *>(dk + d0 + 64) = *reinterpret_cast<const uint2 *>(hk1);
     *reinterpret_cast<uint2 *>(dv + d0)      = *reinterpret_cast<const uint2 *>(hv0);
     *reinterpret_cast<uint2 *>(dv + d0 + 64) = *reinterpret_cast<const uint2 *>(hv1);
+}
+
+// ---- 2-level hierarchical far-KV index (far_capacity > k_far_capacity, up to k_far_hier_capacity tokens) ----
+// Level 2 (VRAM): per super-chunk slot s (child chunk slots 16 s .. 16 s + 15) and KV head:
+//   sup_mean = mean of the valid child mean keys, sup_out = the valid child mean key furthest from sup_mean (the
+//   "outlier" child: a needle chunk shows up here exactly instead of being diluted 16x by the mean),
+//   sup_max / sup_min = per-dim envelope of the valid child mean keys; sup_cpos / sup_cmin = max / min child position.
+// Level 1 (mapped pinned host RAM, or VRAM): the existing far_k_q / far_v_q / scales / far_pos / far_ksum arrays.
+// Super score: max(q.mean + gamma * sum_d max(q_d (max_d - mean_d), q_d (min_d - mean_d)), q.out). With gamma = 0 it
+// never exceeds the best child score and equals it for an outlier child; gamma = 1 makes it the exact box upper bound.
+
+// Recompute summaries for super slots s0 .. s0 + n_touch - 1 (mod n_super); 1 block per (kvh, super), 128 threads.
+// guard >= 0: only supers whose sup_cpos >= guard (after truncate_slot). Reads far_cpos (layer 0 writes it first).
+__global__ void k_far_update_super(const __half * __restrict__ far_ksum, const int64_t * __restrict__ far_cpos,
+                                   __half * __restrict__ sup_mean, __half * __restrict__ sup_out,
+                                   __half * __restrict__ sup_max, __half * __restrict__ sup_min,
+                                   const int64_t * __restrict__ sup_cpos,
+                                   int64_t s0, int32_t n_touch, int32_t n_super, int32_t n_kv, int64_t guard) {
+    const int32_t kvh = blockIdx.x;
+    const int32_t si  = blockIdx.y;
+    const int32_t d   = threadIdx.x; // 0..127
+    if (kvh >= n_kv || si >= n_touch) return;
+    const int32_t sslot = static_cast<int32_t>((s0 + si) % n_super);
+    if (guard >= 0 && sup_cpos[sslot] < guard) return;
+
+    __shared__ int8_t s_ok[k_far_super_children];
+    __shared__ float  s_dev[4][k_far_super_children];
+    if (d < k_far_super_children) {
+        s_ok[d] = far_cpos[static_cast<size_t>(sslot) * k_far_super_children + d] >= 0 ? 1 : 0;
+    }
+    __syncthreads();
+
+    float v[k_far_super_children];
+    float acc = 0.0f, mx = -FLT_MAX, mn = FLT_MAX;
+    int32_t cnt = 0;
+#pragma unroll
+    for (int32_t j = 0; j < k_far_super_children; ++j) {
+        v[j] = 0.0f;
+        if (s_ok[j]) {
+            const size_t c = static_cast<size_t>(sslot) * k_far_super_children + j;
+            v[j] = __half2float(far_ksum[(c * n_kv + kvh) * 128 + d]);
+            acc += v[j];
+            mx = fmaxf(mx, v[j]);
+            mn = fminf(mn, v[j]);
+            ++cnt;
+        }
+    }
+    const float mean = cnt > 0 ? acc / static_cast<float>(cnt) : 0.0f;
+    const int32_t warp = d >> 5;
+    const int32_t lane = d & 31;
+#pragma unroll
+    for (int32_t j = 0; j < k_far_super_children; ++j) {
+        float e = s_ok[j] ? (v[j] - mean) * (v[j] - mean) : 0.0f;
+        for (int32_t off = 16; off > 0; off >>= 1) {
+            e += __shfl_xor_sync(0xffffffffu, e, off);
+        }
+        if (lane == 0) s_dev[warp][j] = e;
+    }
+    __syncthreads();
+    int32_t best = -1;
+    float   best_e = -1.0f;
+    for (int32_t j = 0; j < k_far_super_children; ++j) {
+        const float e = s_dev[0][j] + s_dev[1][j] + s_dev[2][j] + s_dev[3][j];
+        if (s_ok[j] && e > best_e) {
+            best_e = e;
+            best = j;
+        }
+    }
+    float out = 0.0f;
+#pragma unroll
+    for (int32_t j = 0; j < k_far_super_children; ++j) {
+        if (j == best) out = v[j];
+    }
+    const size_t o = (static_cast<size_t>(sslot) * n_kv + kvh) * 128 + d;
+    sup_mean[o] = __float2half(mean);
+    sup_out[o]  = __float2half(cnt > 0 ? out : 0.0f);
+    sup_max[o]  = __float2half(cnt > 0 ? mx : 0.0f);
+    sup_min[o]  = __float2half(cnt > 0 ? mn : 0.0f);
+}
+
+// Super positions from the child chunk positions (1 thread per super; shared by every layer, written once).
+__global__ void k_far_super_pos(const int64_t * __restrict__ far_cpos, int64_t * __restrict__ sup_cpos,
+                                int64_t * __restrict__ sup_cmin, int64_t s0, int32_t n_touch, int32_t n_super,
+                                int64_t guard) {
+    const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_touch) return;
+    const int32_t sslot = static_cast<int32_t>((s0 + i) % n_super);
+    if (guard >= 0 && sup_cpos[sslot] < guard) return;
+    int64_t mx = -1, mn = INT64_MAX;
+    for (int32_t j = 0; j < k_far_super_children; ++j) {
+        const int64_t p = far_cpos[static_cast<size_t>(sslot) * k_far_super_children + j];
+        if (p >= 0) {
+            mx = p > mx ? p : mx;
+            mn = p < mn ? p : mn;
+        }
+    }
+    sup_cpos[sslot] = mx;
+    sup_cmin[sslot] = mx >= 0 ? mn : -1;
+}
+
+// GQA-group mean query of KV head kvh into s_qm[128] (threads 0..127; caller syncs).
+__device__ __forceinline__ void far_query_mean(const float * __restrict__ Q, int32_t n_q, int32_t n_kv, int32_t kvh,
+                                               float * s_qm) {
+    const int32_t tid = threadIdx.x;
+    if (tid < 128) {
+        const int32_t gqa = n_q / n_kv;
+        float sum = 0.0f;
+        for (int32_t g = 0; g < gqa; ++g) {
+            sum += Q[static_cast<size_t>(kvh * gqa + g) * 128 + tid];
+        }
+        s_qm[tid] = sum / static_cast<float>(gqa);
+    }
+}
+
+__device__ __forceinline__ float far_dot4(const float4 & q, const __half * p) {
+    const uint2 kh = *reinterpret_cast<const uint2 *>(p);
+    const __half2 * kh2 = reinterpret_cast<const __half2 *>(&kh);
+    const float2 k0 = __half22float2(kh2[0]);
+    const float2 k1 = __half22float2(kh2[1]);
+    return q.x * k0.x + q.y * k0.y + q.z * k1.x + q.w * k1.y;
+}
+
+__device__ __forceinline__ float far_warp_sum(float v) {
+    for (int32_t off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+// far_cut as in k_far_score_chunks: chunks fully older than the part of the window the far chunks displace.
+__device__ __forceinline__ bool far_active(int32_t top_k, int32_t win, int64_t pos0, const int64_t * pos0_dev,
+                                           int64_t & far_cut) {
+    const int64_t p0_eff = pos0_dev ? *pos0_dev : pos0;
+    const int32_t k_lim = min(top_k, k_far_max_select);
+    if (p0_eff <= win || k_lim <= 0) return false;
+    far_cut = p0_eff - max(0, win - k_lim * k_far_chunk);
+    return true;
+}
+
+// Stage 1: score every super-chunk (1 warp per super, dim3(n_kv, blocks) x 256 threads). Ineligible = -FLT_MAX.
+__global__ void k_far_score_super(const float * __restrict__ Q,
+                                  const __half * __restrict__ sup_mean, const __half * __restrict__ sup_out,
+                                  const __half * __restrict__ sup_max, const __half * __restrict__ sup_min,
+                                  const int64_t * __restrict__ sup_cmin,
+                                  float * __restrict__ out_scores, // [n_kv][n_super]
+                                  int32_t n_q, int32_t n_kv, int32_t n_super, float gamma,
+                                  int32_t top_k, int32_t win, int64_t pos0, const int64_t * pos0_dev) {
+    const int32_t kvh = blockIdx.x;
+    if (kvh >= n_kv) return;
+    int64_t far_cut = 0;
+    if (!far_active(top_k, win, pos0, pos0_dev, far_cut)) return;
+    __shared__ float s_qm[128];
+    far_query_mean(Q, n_q, n_kv, kvh, s_qm);
+    __syncthreads();
+    const int32_t warp = threadIdx.x >> 5;
+    const int32_t lane = threadIdx.x & 31;
+    const float4 qv = *reinterpret_cast<const float4 *>(s_qm + lane * 4);
+    for (int32_t s = blockIdx.y * 8 + warp; s < n_super; s += gridDim.y * 8) {
+        const int64_t cmin = sup_cmin[s];
+        float sc = -FLT_MAX;
+        if (cmin >= 0 && cmin < far_cut) {
+            const size_t o = (static_cast<size_t>(s) * n_kv + kvh) * 128 + lane * 4;
+            float dm = far_dot4(qv, sup_mean + o);
+            if (gamma > 0.0f) {
+                const uint2 mh = *reinterpret_cast<const uint2 *>(sup_mean + o);
+                const uint2 xh = *reinterpret_cast<const uint2 *>(sup_max + o);
+                const uint2 nh = *reinterpret_cast<const uint2 *>(sup_min + o);
+                const __half * m = reinterpret_cast<const __half *>(&mh);
+                const __half * x = reinterpret_cast<const __half *>(&xh);
+                const __half * n = reinterpret_cast<const __half *>(&nh);
+                const float qq[4] = {qv.x, qv.y, qv.z, qv.w};
+                float b = 0.0f;
+#pragma unroll
+                for (int32_t u = 0; u < 4; ++u) {
+                    const float mu = __half2float(m[u]);
+                    b += fmaxf(qq[u] * (__half2float(x[u]) - mu), qq[u] * (__half2float(n[u]) - mu));
+                }
+                dm += gamma * b;
+            }
+            const float dm_s = far_warp_sum(dm);
+            const float do_s = far_warp_sum(far_dot4(qv, sup_out + o));
+            sc = fmaxf(dm_s, do_s);
+        }
+        if (lane == 0) {
+            out_scores[static_cast<size_t>(kvh) * n_super + s] = sc;
+        }
+    }
+}
+
+// Stage 2: score the 16 children of each selected super (1 warp per candidate). Candidate j of KV head kvh is child
+// chunk slot sup_sel[kvh][j / 16] * 16 + j % 16; out_cand holds that slot (-1 past the selection).
+__global__ void k_far_score_children(const float * __restrict__ Q,
+                                     const __half * __restrict__ far_ksum, const int64_t * __restrict__ far_cpos,
+                                     const int32_t * __restrict__ sup_sel, const int32_t * __restrict__ sup_nsel,
+                                     float * __restrict__ out_scores, int32_t * __restrict__ out_cand,
+                                     int32_t cand_stride, int32_t n_cand_max,
+                                     int32_t n_q, int32_t n_kv,
+                                     int32_t top_k, int32_t win, int64_t pos0, const int64_t * pos0_dev) {
+    const int32_t kvh = blockIdx.x;
+    if (kvh >= n_kv) return;
+    int64_t far_cut = 0;
+    if (!far_active(top_k, win, pos0, pos0_dev, far_cut)) return;
+    __shared__ float s_qm[128];
+    far_query_mean(Q, n_q, n_kv, kvh, s_qm);
+    __syncthreads();
+    const int32_t warp = threadIdx.x >> 5;
+    const int32_t lane = threadIdx.x & 31;
+    const float4 qv = *reinterpret_cast<const float4 *>(s_qm + lane * 4);
+    const int32_t n_cand = sup_nsel[kvh] * k_far_super_children;
+    for (int32_t j = blockIdx.y * 8 + warp; j < n_cand_max; j += gridDim.y * 8) {
+        float   sc = -FLT_MAX;
+        int32_t c  = -1;
+        if (j < n_cand) {
+            c = sup_sel[kvh * k_far_hier_max_select + j / k_far_super_children] * k_far_super_children +
+                j % k_far_super_children;
+            const int64_t cp = far_cpos[c];
+            if (cp >= 0 && cp < far_cut) {
+                sc = far_warp_sum(far_dot4(qv, far_ksum + (static_cast<size_t>(c) * n_kv + kvh) * 128 + lane * 4));
+            }
+        }
+        if (lane == 0) {
+            out_scores[static_cast<size_t>(kvh) * cand_stride + j] = sc;
+            out_cand[static_cast<size_t>(kvh) * cand_stride + j]   = c;
+        }
+    }
+}
+
+// Single-level exact scan over every chunk mean key at any capacity (the brute-force baseline).
+__global__ void k_far_score_flat(const float * __restrict__ Q,
+                                 const __half * __restrict__ far_ksum, const int64_t * __restrict__ far_cpos,
+                                 float * __restrict__ out_scores, // [n_kv][n_chunks]
+                                 int32_t n_q, int32_t n_kv, int32_t n_chunks,
+                                 int32_t top_k, int32_t win, int64_t pos0, const int64_t * pos0_dev) {
+    const int32_t kvh = blockIdx.x;
+    if (kvh >= n_kv) return;
+    int64_t far_cut = 0;
+    if (!far_active(top_k, win, pos0, pos0_dev, far_cut)) return;
+    __shared__ float s_qm[128];
+    far_query_mean(Q, n_q, n_kv, kvh, s_qm);
+    __syncthreads();
+    const int32_t warp = threadIdx.x >> 5;
+    const int32_t lane = threadIdx.x & 31;
+    const float4 qv = *reinterpret_cast<const float4 *>(s_qm + lane * 4);
+    for (int32_t c = blockIdx.y * 8 + warp; c < n_chunks; c += gridDim.y * 8) {
+        const int64_t cp = far_cpos[c];
+        float sc = -FLT_MAX;
+        if (cp >= 0 && cp < far_cut) {
+            sc = far_warp_sum(far_dot4(qv, far_ksum + (static_cast<size_t>(c) * n_kv + kvh) * 128 + lane * 4));
+        }
+        if (lane == 0) {
+            out_scores[static_cast<size_t>(kvh) * n_chunks + c] = sc;
+        }
+    }
+}
+
+// Order-preserving uint32 key of a score; 0 = ineligible (-FLT_MAX / NaN).
+__device__ __forceinline__ uint32_t far_score_key(float v) {
+    if (!(v > -1e37f)) return 0u;
+    const uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Block-wide inclusive scan over 256 threads (8 warps of 32).
+__device__ __forceinline__ int32_t far_block_scan256(int32_t v, int32_t * s_w) {
+    const int32_t lane = threadIdx.x & 31;
+    const int32_t warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int32_t off = 1; off < 32; off <<= 1) {
+        const int32_t n = __shfl_up_sync(0xffffffffu, v, off);
+        if (lane >= off) v += n;
+    }
+    if (lane == 31) s_w[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        int32_t w = lane < 8 ? s_w[lane] : 0;
+#pragma unroll
+        for (int32_t off = 1; off < 8; off <<= 1) {
+            const int32_t n = __shfl_up_sync(0xffffffffu, w, off);
+            if (lane >= off) w += n;
+        }
+        if (lane < 8) s_w[lane] = w;
+    }
+    __syncthreads();
+    v += warp > 0 ? s_w[warp - 1] : 0;
+    __syncthreads();
+    return v;
+}
+
+constexpr int32_t kFarTopkThreads = 256;
+constexpr int32_t kFarTopkSmem    = 4096;
+
+// Exact top-k_sel (<= k_far_hier_max_select) of scores[row][0 .. n) by 4-pass MSB radix select (1 block per row).
+// Ties at the threshold go to the lowest index. Output ids: idx_map[row][i] when given, else i; ascending by
+// sort_pos[id] when given (the order k_far_gather_rerope lays far chunks out in), else selection order.
+__global__ void __launch_bounds__(kFarTopkThreads)
+k_far_topk_radix(const float * __restrict__ scores, int32_t n, int32_t stride,
+                 const int32_t * __restrict__ idx_map, const int64_t * __restrict__ sort_pos,
+                 int32_t * __restrict__ out_sel, int32_t out_stride, int32_t * __restrict__ out_nsel,
+                 int32_t k_sel, int32_t win, int64_t pos0, const int64_t * pos0_dev) {
+    const int32_t row = blockIdx.x;
+    const int32_t tid = threadIdx.x;
+    const int64_t p0_eff = pos0_dev ? *pos0_dev : pos0;
+    k_sel = min(k_sel, k_far_hier_max_select);
+    if (p0_eff <= win || k_sel <= 0 || n <= 0) {
+        if (tid == 0) out_nsel[row] = 0;
+        return;
+    }
+    const float * sc = scores + static_cast<size_t>(row) * stride;
+    __shared__ uint32_t s_keys[kFarTopkSmem];
+    __shared__ int32_t  s_hist[256];
+    __shared__ int32_t  s_w[8];
+    __shared__ int32_t  s_out[k_far_hier_max_select];
+    __shared__ uint32_t s_bin;
+    __shared__ int32_t  s_rem;
+    __shared__ int32_t  s_tot;
+    const bool use_s = n <= kFarTopkSmem;
+    if (use_s) {
+        for (int32_t i = tid; i < n; i += kFarTopkThreads) s_keys[i] = far_score_key(sc[i]);
+        __syncthreads();
+    }
+    auto key_at = [&](int32_t i) -> uint32_t { return use_s ? s_keys[i] : far_score_key(sc[i]); };
+
+    uint32_t prefix = 0, mask = 0;
+    int32_t  k = k_sel, rem = k_sel;
+    for (int32_t shift = 24; shift >= 0; shift -= 8) {
+        s_hist[tid] = 0;
+        __syncthreads();
+        for (int32_t i = tid; i < n; i += kFarTopkThreads) {
+            const uint32_t key = key_at(i);
+            if (key != 0u && (key & mask) == prefix) atomicAdd(&s_hist[(key >> shift) & 255u], 1);
+        }
+        __syncthreads();
+        const int32_t c    = s_hist[255 - tid]; // bins from the top
+        const int32_t incl = far_block_scan256(c, s_w);
+        if (shift == 24) {
+            if (tid == kFarTopkThreads - 1) s_tot = incl; // every eligible key
+            __syncthreads();
+            k   = min(k_sel, s_tot);
+            rem = k;
+            if (k == 0) {
+                if (tid == 0) out_nsel[row] = 0;
+                return;
+            }
+        }
+        const int32_t excl = incl - c;
+        if (excl < rem && rem <= incl) {
+            s_bin = static_cast<uint32_t>(255 - tid);
+            s_rem = rem - excl;
+        }
+        __syncthreads();
+        prefix |= s_bin << shift;
+        mask   |= 255u << shift;
+        rem     = s_rem;
+        __syncthreads();
+    }
+
+    // prefix = the k-th largest key; take every key above it and the first `rem` equal keys by index.
+    const int32_t per = (n + kFarTopkThreads - 1) / kFarTopkThreads;
+    const int32_t i0  = min(n, tid * per);
+    const int32_t i1  = min(n, i0 + per);
+    int32_t n_gt = 0, n_eq = 0;
+    for (int32_t i = i0; i < i1; ++i) {
+        const uint32_t key = key_at(i);
+        n_gt += key > prefix ? 1 : 0;
+        n_eq += key == prefix ? 1 : 0;
+    }
+    int32_t o_gt = far_block_scan256(n_gt, s_w) - n_gt;
+    int32_t o_eq = far_block_scan256(n_eq, s_w) - n_eq;
+    const int32_t gt_total = k - rem;
+    for (int32_t i = i0; i < i1; ++i) {
+        const uint32_t key = key_at(i);
+        if (key > prefix) {
+            s_out[o_gt++] = i;
+        } else if (key == prefix) {
+            if (o_eq < rem) s_out[gt_total + o_eq] = i;
+            ++o_eq;
+        }
+    }
+    __syncthreads();
+    // map + order in parallel: thread i < k places its id at its rank by (sort_pos, id)
+    __shared__ int32_t s_ids[k_far_hier_max_select];
+    __shared__ int64_t s_ps[k_far_hier_max_select];
+    if (tid < k) {
+        const int32_t id = idx_map ? idx_map[static_cast<size_t>(row) * stride + s_out[tid]] : s_out[tid];
+        s_ids[tid] = id;
+        s_ps[tid]  = sort_pos ? sort_pos[id] : 0;
+    }
+    __syncthreads();
+    if (tid < k) {
+        int32_t rank = tid;
+        if (sort_pos) {
+            const int64_t p = s_ps[tid];
+            const int32_t id = s_ids[tid];
+            rank = 0;
+            for (int32_t j = 0; j < k; ++j) {
+                rank += (s_ps[j] < p || (s_ps[j] == p && s_ids[j] < id)) ? 1 : 0;
+            }
+        }
+        out_sel[static_cast<size_t>(row) * out_stride + rank] = s_ids[tid];
+    }
+    if (tid == 0) out_nsel[row] = k;
+}
+
+// Device pointers of one layer's far archive (+ the 2-level summaries when allocated).
+struct far_view {
+    int8_t  * k_q = nullptr; // [cap][n_kv][128]
+    int8_t  * v_q = nullptr;
+    __half  * k_s = nullptr; // [cap][n_kv]
+    __half  * v_s = nullptr;
+    int64_t * pos = nullptr; // [cap] (shared by the layers)
+    __half  * ksum = nullptr; // [n_chunks][n_kv][128]
+    int64_t * cpos = nullptr; // [n_chunks] (shared)
+    __half  * sup_mean = nullptr; // [n_super][n_kv][128]
+    __half  * sup_out  = nullptr;
+    __half  * sup_max  = nullptr;
+    __half  * sup_min  = nullptr;
+    int64_t * sup_cpos = nullptr; // [n_super] (shared)
+    int64_t * sup_cmin = nullptr;
+    int32_t   cap = 0, n_chunks = 0, n_super = 0, n_kv = 0;
+};
+
+// Retrieval scratch (VRAM).
+struct far_hier_ws {
+    float   * sup_scores  = nullptr; // [n_kv][n_super]
+    int32_t * sup_sel     = nullptr; // [n_kv][k_far_hier_max_select]
+    int32_t * sup_nsel    = nullptr; // [n_kv]
+    float   * cand_scores = nullptr; // [n_kv][k_far_super_children * k_far_hier_max_select]
+    int32_t * cand        = nullptr; // [n_kv][k_far_super_children * k_far_hier_max_select]
+};
+constexpr int32_t kFarCandStride = k_far_super_children * k_far_hier_max_select; // 1024
+
+// Super-chunk summaries + positions for the supers covering chunks [c0, c0 + n_chunks_touch).
+void far_launch_super_update(const far_view & v, bool layer0, int64_t c0, int32_t n_chunks_touch, cudaStream_t s) {
+    const int64_t s0 = c0 / k_far_super_children;
+    const int64_t s1 = (c0 + n_chunks_touch - 1) / k_far_super_children;
+    const int32_t ns = static_cast<int32_t>(std::min<int64_t>(s1 - s0 + 1, v.n_super));
+    if (layer0) {
+        k_far_super_pos<<<(ns + 127) / 128, 128, 0, s>>>(v.cpos, v.sup_cpos, v.sup_cmin, s0, ns, v.n_super, -1);
+    }
+    k_far_update_super<<<dim3(v.n_kv, ns), 128, 0, s>>>(v.ksum, v.cpos, v.sup_mean, v.sup_out, v.sup_max, v.sup_min,
+                                                        v.sup_cpos, s0, ns, v.n_super, v.n_kv, -1);
+}
+
+// After a truncate to n_keep (far_cpos already truncated): recompute every super that held a position >= n_keep.
+// Called once per layer; the super positions (shared by the layers and the guard) are rewritten after the last one.
+void far_launch_super_truncate(const far_view & v, bool last_layer, int64_t n_keep, cudaStream_t s) {
+    k_far_update_super<<<dim3(v.n_kv, v.n_super), 128, 0, s>>>(v.ksum, v.cpos, v.sup_mean, v.sup_out, v.sup_max,
+                                                               v.sup_min, v.sup_cpos, 0, v.n_super, v.n_super, v.n_kv,
+                                                               n_keep);
+    if (last_layer) {
+        k_far_super_pos<<<(v.n_super + 127) / 128, 128, 0, s>>>(v.cpos, v.sup_cpos, v.sup_cmin, 0, v.n_super,
+                                                                v.n_super, n_keep);
+    }
+}
+
+// Stage 1 + stage 2 into out_sel [n_kv][k_far_max_select] / out_nsel [n_kv] (the layout k_far_gather_rerope reads).
+void far_launch_hier_select(const far_view & v, const far_hier_ws & w, const float * Q, int32_t n_q, int32_t top_k,
+                            int32_t n_super_sel, float gamma, int32_t win, int64_t pos, const int64_t * pos_dev,
+                            int32_t * out_sel, int32_t * out_nsel, cudaStream_t s) {
+    const int32_t S  = std::max(1, std::min(n_super_sel, k_far_hier_max_select));
+    const int32_t g1 = std::max(1, std::min(128, (v.n_super + 31) / 32));
+    k_far_score_super<<<dim3(v.n_kv, g1), 256, 0, s>>>(Q, v.sup_mean, v.sup_out, v.sup_max, v.sup_min, v.sup_cmin,
+                                                       w.sup_scores, n_q, v.n_kv, v.n_super, gamma,
+                                                       top_k, win, pos, pos_dev);
+    k_far_topk_radix<<<v.n_kv, kFarTopkThreads, 0, s>>>(w.sup_scores, v.n_super, v.n_super, nullptr, nullptr,
+                                                        w.sup_sel, k_far_hier_max_select, w.sup_nsel,
+                                                        S, win, pos, pos_dev);
+    const int32_t n_cand = S * k_far_super_children;
+    k_far_score_children<<<dim3(v.n_kv, (n_cand + 7) / 8), 256, 0, s>>>(Q, v.ksum, v.cpos, w.sup_sel, w.sup_nsel,
+                                                                        w.cand_scores, w.cand, kFarCandStride, n_cand,
+                                                                        n_q, v.n_kv, top_k, win, pos, pos_dev);
+    k_far_topk_radix<<<v.n_kv, kFarTopkThreads, 0, s>>>(w.cand_scores, n_cand, kFarCandStride, w.cand, v.cpos,
+                                                        out_sel, k_far_max_select, out_nsel,
+                                                        std::min(top_k, k_far_max_select), win, pos, pos_dev);
 }
 
 __global__ void k_block_gqa_attn_split(const float * __restrict__ Q,
@@ -2485,6 +2967,14 @@ struct engine::impl {
         int64_t * far_pos  = nullptr; // [far_cap] int64
         __half  * far_ksum = nullptr; // [n_layers][n_far_chunks][n_kv][128] FP16
         int64_t * far_cpos = nullptr; // [n_far_chunks] int64
+        // Hierarchical path only (cfg.far_hier): far_k_q / far_v_q / far_k_s / far_v_s / far_pos / far_ksum above are
+        // device pointers into mapped pinned host RAM; far_cpos and the super-chunk summaries below are in VRAM.
+        __half  * far_sup_mean = nullptr; // [n_layers][n_super][n_kv][128] FP16
+        __half  * far_sup_out  = nullptr; // [n_layers][n_super][n_kv][128] FP16
+        __half  * far_sup_max  = nullptr; // [n_layers][n_super][n_kv][128] FP16
+        __half  * far_sup_min  = nullptr; // [n_layers][n_super][n_kv][128] FP16
+        int64_t * far_sup_cpos = nullptr; // [n_super] int64
+        int64_t * far_sup_cmin = nullptr; // [n_super] int64
         float   * rec_x[2][max_taps]   = {}; // [max_rec_rows][4][F] F32 on card c
         float   * rec_inj[2][max_taps] = {}; // [max_rec_rows][4] F32 on card c
         float   * rec_out[2][max_taps] = {}; // [max_rec_rows][F] F32 on card c
@@ -2559,6 +3049,54 @@ struct engine::impl {
     __half  * ws_far_k16   = nullptr; // [n_kv][k_far_max_select * k_far_chunk][128] FP16 (256 KiB)
     __half  * ws_far_v16   = nullptr; // [n_kv][k_far_max_select * k_far_chunk][128] FP16 (256 KiB)
     int8_t  * ws_far_valid = nullptr; // [n_kv][k_far_max_select * k_far_chunk]
+    far_hier_ws ws_far_hier;           // stage 1 / stage 2 scratch (cfg.far_hier only)
+    std::vector<void *> hallocs;       // mapped pinned host allocations (hierarchical far archives)
+    size_t   bytes_host_far = 0;
+
+    template <typename T>
+    bool halloc_mapped(T ** dev_ptr, size_t count, const char * what, std::string & err) {
+        void * h = nullptr;
+        void * d = nullptr;
+        if (!cu_ok(cudaHostAlloc(&h, count * sizeof(T), cudaHostAllocMapped), what, err)) {
+            return false;
+        }
+        hallocs.push_back(h);
+        if (!cu_ok(cudaHostGetDevicePointer(&d, h, 0), what, err)) {
+            return false;
+        }
+        bytes_host_far += count * sizeof(T);
+        *dev_ptr = static_cast<T *>(d);
+        return true;
+    }
+
+    far_view far_layer_view(const slot_kv & sk, int32_t l) const {
+        far_view v;
+        const int32_t NKV = cfg.n_kv_heads;
+        v.cap      = cfg.far_capacity;
+        v.n_chunks = v.cap / k_far_chunk;
+        v.n_super  = v.cap / k_far_super_chunk;
+        v.n_kv     = NKV;
+        const size_t fl_q = static_cast<size_t>(v.cap) * NKV * 128;
+        const size_t fl_s = static_cast<size_t>(v.cap) * NKV;
+        const size_t fl_c = static_cast<size_t>(v.n_chunks) * NKV * 128;
+        const size_t fl_p = static_cast<size_t>(v.n_super) * NKV * 128;
+        v.k_q  = sk.far_k_q + l * fl_q;
+        v.v_q  = sk.far_v_q + l * fl_q;
+        v.k_s  = sk.far_k_s + l * fl_s;
+        v.v_s  = sk.far_v_s + l * fl_s;
+        v.pos  = sk.far_pos;
+        v.ksum = sk.far_ksum + l * fl_c;
+        v.cpos = sk.far_cpos;
+        if (sk.far_sup_mean != nullptr) {
+            v.sup_mean = sk.far_sup_mean + l * fl_p;
+            v.sup_out  = sk.far_sup_out + l * fl_p;
+            v.sup_max  = sk.far_sup_max + l * fl_p;
+            v.sup_min  = sk.far_sup_min + l * fl_p;
+            v.sup_cpos = sk.far_sup_cpos;
+            v.sup_cmin = sk.far_sup_cmin;
+        }
+        return v;
+    }
     uint16_t * host_prompt_taps[2][max_taps] = {}; // pinned [k_prompt_tap_rows][D] FP16 when retrieval enabled
     bool       lane_use_host[2] = {false, false};
     float   * h_hp_pinned = nullptr;
@@ -2813,6 +3351,9 @@ struct engine::impl {
                 sk.far_pos,
                 sk.far_ksum + static_cast<size_t>(l) * fl_c,
                 sk.far_cpos, l == 0, c0, nt_c, n_fc, NKV);
+            if (I.cfg.far_hier) {
+                far_launch_super_update(I.far_layer_view(sk, l), l == 0, c0, nt_c, s);
+            }
         }
     }
     return cu_ok(cudaGetLastError(), "inject_common", err);
@@ -2917,16 +3458,22 @@ bool engine::impl::run_block_any(int32_t slot, int64_t pos, const float * anchor
                 const size_t fl_q = static_cast<size_t>(fc) * NKV * 128;
                 const size_t fl_s = static_cast<size_t>(fc) * NKV;
                 const size_t fl_c = static_cast<size_t>(n_fc) * NKV * 128;
-                k_far_score_chunks<<<dim3(NKV, 32), 256, 0, s>>>(
-                    I.ws_q_r,
-                    sk.far_ksum + static_cast<size_t>(l) * fl_c,
-                    sk.far_cpos,
-                    I.ws_far_scores,
-                    NQ, NKV, n_fc, I.cfg.retrieve_chunks, W, pos, pos_dev_ptr);
-                k_far_topk_chunks<<<NKV, 256, 0, s>>>(
-                    I.ws_far_scores, sk.far_cpos,
-                    I.ws_far_sel, I.ws_far_nsel,
-                    NKV, n_fc, I.cfg.retrieve_chunks, W, pos, pos_dev_ptr);
+                if (I.cfg.far_hier) {
+                    far_launch_hier_select(I.far_layer_view(sk, l), I.ws_far_hier, I.ws_q_r, NQ,
+                                           I.cfg.retrieve_chunks, I.cfg.far_super_select, I.cfg.far_super_gamma,
+                                           W, pos, pos_dev_ptr, I.ws_far_sel, I.ws_far_nsel, s);
+                } else {
+                    k_far_score_chunks<<<dim3(NKV, 32), 256, 0, s>>>(
+                        I.ws_q_r,
+                        sk.far_ksum + static_cast<size_t>(l) * fl_c,
+                        sk.far_cpos,
+                        I.ws_far_scores,
+                        NQ, NKV, n_fc, I.cfg.retrieve_chunks, W, pos, pos_dev_ptr);
+                    k_far_topk_chunks<<<NKV, 256, 0, s>>>(
+                        I.ws_far_scores, sk.far_cpos,
+                        I.ws_far_sel, I.ws_far_nsel,
+                        NKV, n_fc, I.cfg.retrieve_chunks, W, pos, pos_dev_ptr);
+                }
                 k_far_gather_rerope<<<dim3(NKV, I.cfg.retrieve_chunks), 256, 0, s>>>(
                     sk.far_k_q + static_cast<size_t>(l) * fl_q,
                     sk.far_k_s + static_cast<size_t>(l) * fl_s,
@@ -3040,6 +3587,8 @@ int32_t engine::tap_layer(int32_t idx) const { return p_->cfg.tap_layers[static_
 int32_t engine::tap_record_layer(int32_t idx) const { return p_->cfg.record_layers[static_cast<size_t>(idx)]; }
 int32_t engine::retrieve_chunks() const { return p_ ? p_->cfg.retrieve_chunks : 0; }
 int32_t engine::far_capacity() const { return p_ ? p_->cfg.far_capacity : 0; }
+bool engine::far_hierarchical() const { return p_ ? p_->cfg.far_hier : false; }
+size_t engine::far_host_bytes() const { return p_ ? p_->bytes_host_far : 0; }
 bool    engine::q8_weights() const { return p_ && p_->cfg.q8_weights; }
 size_t  engine::weight_bytes() const { return p_ ? p_->bytes_w : 0; }
 size_t  engine::workspace_bytes() const { return p_ ? (p_->bytes_dev0 - p_->bytes_w) : 0; }
@@ -3105,6 +3654,11 @@ void engine::destroy() {
             }
         }
     }
+    for (void * h : p_->hallocs) {
+        (void) cudaFreeHost(h);
+    }
+    p_->hallocs.clear();
+    p_->bytes_host_far = 0;
     if (p_->ev_c0) { (void) cudaEventDestroy(p_->ev_c0); p_->ev_c0 = nullptr; }
     if (p_->cublas) {
         cublasDestroy(p_->cublas);
@@ -3126,7 +3680,7 @@ void engine::destroy() {
 }
 
 bool engine::init(const std::string & model_path, int32_t n_slots, int32_t device, bool tap_pre, std::string & err,
-                  int32_t dev1, int32_t retrieve_chunks, int32_t prompt_lanes) {
+                  int32_t dev1, int32_t retrieve_chunks, int32_t prompt_lanes, int32_t far_capacity) {
     destroy();
     p_ = std::make_unique<impl>();
     impl & I = *p_;
@@ -3153,6 +3707,17 @@ bool engine::init(const std::string & model_path, int32_t n_slots, int32_t devic
     I.cfg.tap_pre = tap_pre;
     I.cfg.retrieve_chunks = std::max(0, std::min(retrieve_chunks, k_far_max_select));
     I.cfg.far_capacity = k_far_capacity;
+    I.cfg.far_hier = false;
+    {
+        const int64_t want = far_capacity > 0 ? far_capacity : env_int64("CHINOOK_DFLASH2_FAR_CAP", 0);
+        if (I.cfg.retrieve_chunks > 0 && want > k_far_capacity) {
+            const int64_t cap = (want + k_far_super_chunk - 1) / k_far_super_chunk * k_far_super_chunk;
+            I.cfg.far_capacity = static_cast<int32_t>(std::min<int64_t>(cap, k_far_hier_capacity));
+            I.cfg.far_hier     = true;
+        }
+        const int64_t sel = env_int64("CHINOOK_DFLASH2_FAR_SUPER", k_far_hier_def_select);
+        I.cfg.far_super_select = static_cast<int32_t>(std::max<int64_t>(1, std::min<int64_t>(sel, k_far_hier_max_select)));
+    }
     I.cfg.tap_layers.clear();
     I.cfg.record_layers.clear();
     for (int32_t id : I.cfg.target_layer_ids) {
@@ -3436,7 +4001,34 @@ bool engine::init(const std::string & model_path, int32_t n_slots, int32_t devic
             return false;
         }
         k_pos_ring_reset<<<(W + 255) / 256, 256>>>(sk.pos_ring, W);
-        if (I.cfg.retrieve_chunks > 0) {
+        if (I.cfg.retrieve_chunks > 0 && I.cfg.far_hier) {
+            const bool    ksum_vram = env_flag_default_off("CHINOOK_DFLASH2_FAR_KSUM_VRAM");
+            const int32_t fc   = I.cfg.far_capacity;
+            const int32_t n_fc = fc / k_far_chunk;
+            const int32_t n_sp = fc / k_far_super_chunk;
+            const size_t  sp_el = static_cast<size_t>(L) * n_sp * NKV * 128;
+            if (!I.halloc_mapped(&sk.far_k_q,  static_cast<size_t>(L) * fc * NKV * 128, "far_k_q (host)", err) ||
+                !I.halloc_mapped(&sk.far_v_q,  static_cast<size_t>(L) * fc * NKV * 128, "far_v_q (host)", err) ||
+                !I.halloc_mapped(&sk.far_k_s,  static_cast<size_t>(L) * fc * NKV,       "far_k_s (host)", err) ||
+                !I.halloc_mapped(&sk.far_v_s,  static_cast<size_t>(L) * fc * NKV,       "far_v_s (host)", err) ||
+                !I.halloc_mapped(&sk.far_pos,  static_cast<size_t>(fc),                 "far_pos (host)", err) ||
+                !(ksum_vram ? I.dalloc(&sk.far_ksum, static_cast<size_t>(L) * n_fc * NKV * 128, "far_ksum", err)
+                            : I.halloc_mapped(&sk.far_ksum, static_cast<size_t>(L) * n_fc * NKV * 128, "far_ksum (host)",
+                                              err)) ||
+                !I.dalloc(&sk.far_cpos,     static_cast<size_t>(n_fc), "far_cpos", err) ||
+                !I.dalloc(&sk.far_sup_mean, sp_el, "far_sup_mean", err) ||
+                !I.dalloc(&sk.far_sup_out,  sp_el, "far_sup_out", err) ||
+                !I.dalloc(&sk.far_sup_max,  sp_el, "far_sup_max", err) ||
+                !I.dalloc(&sk.far_sup_min,  sp_el, "far_sup_min", err) ||
+                !I.dalloc(&sk.far_sup_cpos, static_cast<size_t>(n_sp), "far_sup_cpos", err) ||
+                !I.dalloc(&sk.far_sup_cmin, static_cast<size_t>(n_sp), "far_sup_cmin", err)) {
+                return false;
+            }
+            k_pos_ring_reset<<<(fc + 255) / 256, 256>>>(sk.far_pos, fc);
+            k_pos_ring_reset<<<(n_fc + 255) / 256, 256>>>(sk.far_cpos, n_fc);
+            k_pos_ring_reset<<<(n_sp + 255) / 256, 256>>>(sk.far_sup_cpos, n_sp);
+            k_pos_ring_reset<<<(n_sp + 255) / 256, 256>>>(sk.far_sup_cmin, n_sp);
+        } else if (I.cfg.retrieve_chunks > 0) {
             const int32_t fc = I.cfg.far_capacity;
             const int32_t n_fc = fc / k_far_chunk;
             if (!I.dalloc(&sk.far_k_q,  static_cast<size_t>(L) * fc * NKV * 128, "far_k_q", err) ||
@@ -3493,6 +4085,17 @@ bool engine::init(const std::string & model_path, int32_t n_slots, int32_t devic
             !I.dalloc(&I.ws_far_v16,   frows * 128, "ws_far_v16", err) ||
             !I.dalloc(&I.ws_far_valid, frows, "ws_far_valid", err)) {
             return false;
+        }
+        if (I.cfg.far_hier) {
+            const int32_t n_sp = I.cfg.far_capacity / k_far_super_chunk;
+            far_hier_ws & w = I.ws_far_hier;
+            if (!I.dalloc(&w.sup_scores,  static_cast<size_t>(NKV) * n_sp, "ws_far_sup_scores", err) ||
+                !I.dalloc(&w.sup_sel,     static_cast<size_t>(NKV) * k_far_hier_max_select, "ws_far_sup_sel", err) ||
+                !I.dalloc(&w.sup_nsel,    static_cast<size_t>(NKV), "ws_far_sup_nsel", err) ||
+                !I.dalloc(&w.cand_scores, static_cast<size_t>(NKV) * kFarCandStride, "ws_far_cand_scores", err) ||
+                !I.dalloc(&w.cand,        static_cast<size_t>(NKV) * kFarCandStride, "ws_far_cand", err)) {
+                return false;
+            }
         }
     }
 
@@ -3589,6 +4192,11 @@ bool engine::reset_slot(int32_t slot, void * stream, std::string & err) {
         const int32_t n_fc = fc / k_far_chunk;
         k_pos_ring_reset<<<(fc + 255) / 256, 256, 0, s>>>(sk.far_pos, fc);
         k_pos_ring_reset<<<(n_fc + 255) / 256, 256, 0, s>>>(sk.far_cpos, n_fc);
+        if (sk.far_sup_cpos != nullptr) {
+            const int32_t n_sp = fc / k_far_super_chunk;
+            k_pos_ring_reset<<<(n_sp + 255) / 256, 256, 0, s>>>(sk.far_sup_cpos, n_sp);
+            k_pos_ring_reset<<<(n_sp + 255) / 256, 256, 0, s>>>(sk.far_sup_cmin, n_sp);
+        }
     }
     return cu_ok(cudaGetLastError(), "reset_slot", err);
 }
@@ -3607,6 +4215,11 @@ bool engine::truncate_slot(int32_t slot, int64_t n_keep, void * stream, std::str
         const int32_t n_fc = fc / k_far_chunk;
         k_pos_ring_truncate<<<(fc + 255) / 256, 256, 0, s>>>(sk.far_pos, fc, n_keep);
         k_pos_ring_truncate<<<(n_fc + 255) / 256, 256, 0, s>>>(sk.far_cpos, n_fc, n_keep);
+        if (sk.far_sup_cpos != nullptr) {
+            for (int32_t l = 0; l < p_->cfg.n_layers; ++l) {
+                far_launch_super_truncate(p_->far_layer_view(sk, l), l == p_->cfg.n_layers - 1, n_keep, s);
+            }
+        }
     }
     return cu_ok(cudaGetLastError(), "truncate_slot", err);
 }
@@ -4388,6 +5001,313 @@ bool engine::merge_and_select_greedy_gpu(int32_t anchor_tok, int32_t d_want, boo
         return false;
     }
     return select_tokens_greedy_gpu(anchor_tok, d_want, I.d_lm_t16_mv, I.d_lm_t16_mi, stream0, prop_out, probs_out, err);
+}
+
+// ---- Standalone far-KV index (fnfl-dflash2-test: 32K..1M retrieval checks and benchmarks) ----
+
+struct far_index::impl {
+    int32_t dev = 0, n_layers = 0, n_kv = 0, cap = 0, n_chunks = 0, n_super = 0;
+    bool    host_l1 = false, host_ksum = false;
+    int32_t S = k_far_hier_def_select;
+    float   gamma = k_far_hier_def_gamma;
+    int8_t  * k_q = nullptr, * v_q = nullptr;
+    __half  * k_s = nullptr, * v_s = nullptr, * ksum = nullptr;
+    int64_t * pos = nullptr, * cpos = nullptr;
+    __half  * sup_mean = nullptr, * sup_out = nullptr, * sup_max = nullptr, * sup_min = nullptr;
+    int64_t * sup_cpos = nullptr, * sup_cmin = nullptr;
+    far_hier_ws w;
+    float   * flat_scores = nullptr; // [n_kv][max(n_chunks, k_far_max_chunks)]
+    int32_t * sel = nullptr, * nsel = nullptr;
+    float   * inv_freq = nullptr;
+    __half  * g_k16 = nullptr, * g_v16 = nullptr;
+    int8_t  * g_valid = nullptr;
+    std::vector<void *> dallocs, hallocs;
+    size_t vram = 0, host = 0;
+
+    template <typename T>
+    bool dalloc(T ** ptr, size_t count, const char * what, std::string & err) {
+        void * p = nullptr;
+        if (!cu_ok(cudaMalloc(&p, count * sizeof(T)), what, err)) return false;
+        dallocs.push_back(p);
+        vram += count * sizeof(T);
+        *ptr = static_cast<T *>(p);
+        return true;
+    }
+    template <typename T>
+    bool alloc_l1(bool on_host, T ** ptr, size_t count, const char * what, std::string & err) {
+        if (!on_host) return dalloc(ptr, count, what, err);
+        void * h = nullptr;
+        void * d = nullptr;
+        if (!cu_ok(cudaHostAlloc(&h, count * sizeof(T), cudaHostAllocMapped), what, err)) return false;
+        hallocs.push_back(h);
+        if (!cu_ok(cudaHostGetDevicePointer(&d, h, 0), what, err)) return false;
+        host += count * sizeof(T);
+        *ptr = static_cast<T *>(d);
+        return true;
+    }
+    far_view view(int32_t l) const {
+        far_view v;
+        v.cap = cap; v.n_chunks = n_chunks; v.n_super = n_super; v.n_kv = n_kv;
+        const size_t fl_q = static_cast<size_t>(cap) * n_kv * 128;
+        const size_t fl_s = static_cast<size_t>(cap) * n_kv;
+        const size_t fl_c = static_cast<size_t>(n_chunks) * n_kv * 128;
+        const size_t fl_p = static_cast<size_t>(n_super) * n_kv * 128;
+        v.k_q = k_q + l * fl_q; v.v_q = v_q + l * fl_q;
+        v.k_s = k_s + l * fl_s; v.v_s = v_s + l * fl_s;
+        v.pos = pos; v.ksum = ksum + l * fl_c; v.cpos = cpos;
+        v.sup_mean = sup_mean + l * fl_p; v.sup_out = sup_out + l * fl_p;
+        v.sup_max = sup_max + l * fl_p; v.sup_min = sup_min + l * fl_p;
+        v.sup_cpos = sup_cpos; v.sup_cmin = sup_cmin;
+        return v;
+    }
+    void release() {
+        (void) cudaSetDevice(dev);
+        for (void * p : dallocs) (void) cudaFree(p);
+        for (void * h : hallocs) (void) cudaFreeHost(h);
+        dallocs.clear();
+        hallocs.clear();
+        vram = host = 0;
+    }
+};
+
+far_index::far_index() = default;
+far_index::~far_index() { destroy(); }
+
+void far_index::destroy() {
+    if (p_) p_->release();
+    p_.reset();
+}
+
+bool far_index::init(int32_t n_layers, int32_t n_kv, int32_t capacity, int32_t device, far_placement placement,
+                     bool ksum_vram, std::string & err) {
+    destroy();
+    if (n_layers < 1 || n_kv < 1) return fail(err, "far_index: n_layers and n_kv must be >= 1");
+    p_ = std::make_unique<impl>();
+    impl & I = *p_;
+    I.dev = device;
+    const int64_t cap = (std::max<int64_t>(capacity, k_far_chunk) + k_far_super_chunk - 1) / k_far_super_chunk *
+                        k_far_super_chunk;
+    I.cap       = static_cast<int32_t>(std::min<int64_t>(cap, k_far_hier_capacity));
+    I.n_chunks  = I.cap / k_far_chunk;
+    I.n_super   = I.cap / k_far_super_chunk;
+    I.n_layers  = n_layers;
+    I.n_kv      = n_kv;
+    I.host_l1   = placement == far_placement::host ||
+                  (placement == far_placement::automatic && I.cap > k_far_capacity);
+    I.host_ksum = I.host_l1 && !ksum_vram;
+    if (!cu_ok(cudaSetDevice(device), "far_index setDevice", err)) return false;
+    const size_t L = static_cast<size_t>(n_layers), NKV = static_cast<size_t>(n_kv);
+    const size_t sp_el = L * I.n_super * NKV * 128;
+    const size_t frows = NKV * k_far_max_select * k_far_chunk;
+    if (!I.alloc_l1(I.host_l1, &I.k_q, L * I.cap * NKV * 128, "far_index k_q", err) ||
+        !I.alloc_l1(I.host_l1, &I.v_q, L * I.cap * NKV * 128, "far_index v_q", err) ||
+        !I.alloc_l1(I.host_l1, &I.k_s, L * I.cap * NKV, "far_index k_s", err) ||
+        !I.alloc_l1(I.host_l1, &I.v_s, L * I.cap * NKV, "far_index v_s", err) ||
+        !I.alloc_l1(I.host_l1, &I.pos, static_cast<size_t>(I.cap), "far_index pos", err) ||
+        !I.alloc_l1(I.host_ksum, &I.ksum, L * I.n_chunks * NKV * 128, "far_index ksum", err) ||
+        !I.dalloc(&I.cpos, static_cast<size_t>(I.n_chunks), "far_index cpos", err) ||
+        !I.dalloc(&I.sup_mean, sp_el, "far_index sup_mean", err) ||
+        !I.dalloc(&I.sup_out, sp_el, "far_index sup_out", err) ||
+        !I.dalloc(&I.sup_max, sp_el, "far_index sup_max", err) ||
+        !I.dalloc(&I.sup_min, sp_el, "far_index sup_min", err) ||
+        !I.dalloc(&I.sup_cpos, static_cast<size_t>(I.n_super), "far_index sup_cpos", err) ||
+        !I.dalloc(&I.sup_cmin, static_cast<size_t>(I.n_super), "far_index sup_cmin", err) ||
+        !I.dalloc(&I.w.sup_scores, NKV * I.n_super, "far_index sup_scores", err) ||
+        !I.dalloc(&I.w.sup_sel, NKV * k_far_hier_max_select, "far_index sup_sel", err) ||
+        !I.dalloc(&I.w.sup_nsel, NKV, "far_index sup_nsel", err) ||
+        !I.dalloc(&I.w.cand_scores, NKV * kFarCandStride, "far_index cand_scores", err) ||
+        !I.dalloc(&I.w.cand, NKV * kFarCandStride, "far_index cand", err) ||
+        !I.dalloc(&I.flat_scores, NKV * std::max(I.n_chunks, k_far_max_chunks), "far_index flat_scores", err) ||
+        !I.dalloc(&I.sel, NKV * k_far_max_select, "far_index sel", err) ||
+        !I.dalloc(&I.nsel, NKV, "far_index nsel", err) ||
+        !I.dalloc(&I.inv_freq, 64, "far_index inv_freq", err) ||
+        !I.dalloc(&I.g_k16, frows * 128, "far_index g_k16", err) ||
+        !I.dalloc(&I.g_v16, frows * 128, "far_index g_v16", err) ||
+        !I.dalloc(&I.g_valid, frows, "far_index g_valid", err)) {
+        destroy();
+        return false;
+    }
+    float inv_freq[64];
+    for (int32_t j = 0; j < 64; ++j) {
+        inv_freq[j] = static_cast<float>(1.0 / std::pow(1e7, static_cast<double>(2 * j) / 128.0));
+    }
+    if (!cu_ok(cudaMemcpy(I.inv_freq, inv_freq, sizeof(inv_freq), cudaMemcpyHostToDevice), "far_index inv_freq", err) ||
+        !reset(nullptr, err) || !cu_ok(cudaDeviceSynchronize(), "far_index init sync", err)) {
+        destroy();
+        return false;
+    }
+    return true;
+}
+
+bool far_index::reset(void * stream, std::string & err) {
+    if (!p_) return fail(err, "far_index: not initialized");
+    impl & I = *p_;
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (!cu_ok(cudaSetDevice(I.dev), "far_index setDevice", err)) return false;
+    k_pos_ring_reset<<<(I.cap + 255) / 256, 256, 0, s>>>(I.pos, I.cap);
+    k_pos_ring_reset<<<(I.n_chunks + 255) / 256, 256, 0, s>>>(I.cpos, I.n_chunks);
+    k_pos_ring_reset<<<(I.n_super + 255) / 256, 256, 0, s>>>(I.sup_cpos, I.n_super);
+    k_pos_ring_reset<<<(I.n_super + 255) / 256, 256, 0, s>>>(I.sup_cmin, I.n_super);
+    return cu_ok(cudaGetLastError(), "far_index reset", err);
+}
+
+bool far_index::truncate(int64_t n_keep, void * stream, std::string & err) {
+    if (!p_) return fail(err, "far_index: not initialized");
+    impl & I = *p_;
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (!cu_ok(cudaSetDevice(I.dev), "far_index setDevice", err)) return false;
+    k_pos_ring_truncate<<<(I.cap + 255) / 256, 256, 0, s>>>(I.pos, I.cap, n_keep);
+    k_pos_ring_truncate<<<(I.n_chunks + 255) / 256, 256, 0, s>>>(I.cpos, I.n_chunks, n_keep);
+    for (int32_t l = 0; l < I.n_layers; ++l) {
+        far_launch_super_truncate(I.view(l), l == I.n_layers - 1, n_keep, s);
+    }
+    return cu_ok(cudaGetLastError(), "far_index truncate", err);
+}
+
+bool far_index::write(int32_t layer, int64_t pos0, int32_t n_rows, const uint16_t * k16_dev, const float * v_dev,
+                      void * stream, std::string & err) {
+    if (!p_) return fail(err, "far_index: not initialized");
+    impl & I = *p_;
+    if (layer < 0 || layer >= I.n_layers || n_rows <= 0 || n_rows > 65535 || pos0 < 0) {
+        return fail(err, "far_index: write bad layer / row range");
+    }
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (!cu_ok(cudaSetDevice(I.dev), "far_index setDevice", err)) return false;
+    const far_view v = I.view(layer);
+    k_far_store_int8<<<dim3(I.n_kv, n_rows), 128, 0, s>>>(reinterpret_cast<const __half *>(k16_dev), v_dev,
+                                                          v.k_q, v.k_s, v.v_q, v.v_s, v.pos, layer == 0,
+                                                          n_rows, I.n_kv, I.cap, pos0);
+    const int64_t c0 = pos0 / k_far_chunk;
+    const int64_t c1 = (pos0 + n_rows - 1) / k_far_chunk;
+    const int32_t nt_c = static_cast<int32_t>(std::min<int64_t>(c1 - c0 + 1, I.n_chunks));
+    k_far_update_ksum<<<dim3(I.n_kv, nt_c), 128, 0, s>>>(v.k_q, v.k_s, v.pos, v.ksum, v.cpos, layer == 0, c0, nt_c,
+                                                         I.n_chunks, I.n_kv);
+    far_launch_super_update(v, layer == 0, c0, nt_c, s);
+    return cu_ok(cudaGetLastError(), "far_index write", err);
+}
+
+bool far_index::retrieve(int32_t layer, far_mode mode, const float * q_dev, int32_t n_q, int32_t top_k, int32_t win,
+                         int64_t pos, bool gather, void * stream, std::string & err) {
+    if (!p_) return fail(err, "far_index: not initialized");
+    impl & I = *p_;
+    if (layer < 0 || layer >= I.n_layers || n_q < I.n_kv || n_q % I.n_kv != 0) {
+        return fail(err, "far_index: retrieve bad layer / n_q");
+    }
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (!cu_ok(cudaSetDevice(I.dev), "far_index setDevice", err)) return false;
+    const far_view v = I.view(layer);
+    const int32_t k = std::max(0, std::min(top_k, k_far_max_select));
+    switch (mode) {
+        case far_mode::resident:
+            if (I.n_chunks > k_far_max_chunks) return fail(err, "far_index: resident mode needs capacity <= 32768");
+            k_far_score_chunks<<<dim3(I.n_kv, 32), 256, 0, s>>>(q_dev, v.ksum, v.cpos, I.flat_scores, n_q, I.n_kv,
+                                                                I.n_chunks, k, win, pos, nullptr);
+            k_far_topk_chunks<<<I.n_kv, 256, 0, s>>>(I.flat_scores, v.cpos, I.sel, I.nsel, I.n_kv, I.n_chunks, k, win,
+                                                     pos, nullptr);
+            break;
+        case far_mode::flat: {
+            const int32_t g = std::max(1, std::min(256, (I.n_chunks + 31) / 32));
+            k_far_score_flat<<<dim3(I.n_kv, g), 256, 0, s>>>(q_dev, v.ksum, v.cpos, I.flat_scores, n_q, I.n_kv,
+                                                             I.n_chunks, k, win, pos, nullptr);
+            k_far_topk_radix<<<I.n_kv, kFarTopkThreads, 0, s>>>(I.flat_scores, I.n_chunks, I.n_chunks, nullptr, v.cpos,
+                                                                I.sel, k_far_max_select, I.nsel, k, win, pos, nullptr);
+            break;
+        }
+        case far_mode::hier:
+            far_launch_hier_select(v, I.w, q_dev, n_q, k, I.S, I.gamma, win, pos, nullptr, I.sel, I.nsel, s);
+            break;
+    }
+    if (gather && k > 0) {
+        k_far_gather_rerope<<<dim3(I.n_kv, k), 256, 0, s>>>(v.k_q, v.k_s, v.v_q, v.v_s, v.pos, I.sel, I.nsel,
+                                                            I.inv_freq, I.g_k16, I.g_v16, I.g_valid, I.n_kv, win,
+                                                            pos, nullptr);
+    }
+    return cu_ok(cudaGetLastError(), "far_index retrieve", err);
+}
+
+bool far_index::read_selection(std::vector<int32_t> & sel, std::vector<int32_t> & nsel, void * stream,
+                               std::string & err) {
+    if (!p_) return fail(err, "far_index: not initialized");
+    impl & I = *p_;
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    sel.assign(static_cast<size_t>(I.n_kv) * k_far_max_select, -1);
+    nsel.assign(static_cast<size_t>(I.n_kv), 0);
+    return cu_ok(cudaMemcpyAsync(sel.data(), I.sel, sel.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, s),
+                 "far_index read sel", err) &&
+           cu_ok(cudaMemcpyAsync(nsel.data(), I.nsel, nsel.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, s),
+                 "far_index read nsel", err) &&
+           cu_ok(cudaStreamSynchronize(s), "far_index read sync", err);
+}
+
+bool far_index::read_gather(std::vector<uint16_t> & k16, std::vector<uint16_t> & v16, std::vector<int8_t> & valid,
+                            void * stream, std::string & err) {
+    if (!p_) return fail(err, "far_index: not initialized");
+    impl & I = *p_;
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const size_t rows = static_cast<size_t>(I.n_kv) * k_far_max_select * k_far_chunk;
+    k16.resize(rows * 128);
+    v16.resize(rows * 128);
+    valid.resize(rows);
+    return cu_ok(cudaMemcpyAsync(k16.data(), I.g_k16, k16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, s),
+                 "far_index read k16", err) &&
+           cu_ok(cudaMemcpyAsync(v16.data(), I.g_v16, v16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, s),
+                 "far_index read v16", err) &&
+           cu_ok(cudaMemcpyAsync(valid.data(), I.g_valid, valid.size(), cudaMemcpyDeviceToHost, s),
+                 "far_index read valid", err) &&
+           cu_ok(cudaStreamSynchronize(s), "far_index read sync", err);
+}
+
+bool far_index::read_chunk_means(int32_t layer, std::vector<uint16_t> & ksum, std::vector<int64_t> & cpos,
+                                 void * stream, std::string & err) {
+    if (!p_) return fail(err, "far_index: not initialized");
+    impl & I = *p_;
+    if (layer < 0 || layer >= I.n_layers) return fail(err, "far_index: read_chunk_means bad layer");
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const far_view v = I.view(layer);
+    ksum.resize(static_cast<size_t>(I.n_chunks) * I.n_kv * 128);
+    cpos.resize(static_cast<size_t>(I.n_chunks));
+    return cu_ok(cudaMemcpyAsync(ksum.data(), v.ksum, ksum.size() * sizeof(uint16_t), cudaMemcpyDefault, s),
+                 "far_index read ksum", err) &&
+           cu_ok(cudaMemcpyAsync(cpos.data(), v.cpos, cpos.size() * sizeof(int64_t), cudaMemcpyDeviceToHost, s),
+                 "far_index read cpos", err) &&
+           cu_ok(cudaStreamSynchronize(s), "far_index read sync", err);
+}
+
+void far_index::set_super_select(int32_t s) {
+    if (p_) p_->S = std::max(1, std::min(s, k_far_hier_max_select));
+}
+void far_index::set_gamma(float g) {
+    if (p_) p_->gamma = std::max(0.0f, std::min(g, 1.0f));
+}
+int32_t far_index::super_select() const { return p_ ? p_->S : 0; }
+float   far_index::gamma() const { return p_ ? p_->gamma : 0.0f; }
+int32_t far_index::capacity() const { return p_ ? p_->cap : 0; }
+int32_t far_index::n_chunks() const { return p_ ? p_->n_chunks : 0; }
+int32_t far_index::n_super() const { return p_ ? p_->n_super : 0; }
+bool    far_index::level1_on_host() const { return p_ && p_->host_l1; }
+bool    far_index::ksum_on_host() const { return p_ && p_->host_ksum; }
+size_t  far_index::vram_bytes() const { return p_ ? p_->vram : 0; }
+size_t  far_index::host_bytes() const { return p_ ? p_->host : 0; }
+
+size_t far_index::bytes_per_retrieve(far_mode mode, int32_t top_k, bool gather) const {
+    if (!p_) return 0;
+    const impl & I = *p_;
+    const size_t key = 128 * sizeof(uint16_t);
+    const size_t nkv = static_cast<size_t>(I.n_kv);
+    size_t b = 0;
+    if (mode == far_mode::hier) {
+        const size_t sup_arrays = I.gamma > 0.0f ? 4 : 2; // mean + outlier (+ max / min)
+        b += static_cast<size_t>(I.n_super) * (nkv * key * sup_arrays + sizeof(int64_t));
+        b += nkv * static_cast<size_t>(I.S) * k_far_super_children * (key + sizeof(int64_t));
+    } else {
+        b += static_cast<size_t>(I.n_chunks) * (nkv * key + sizeof(int64_t));
+    }
+    if (gather) {
+        const size_t k = static_cast<size_t>(std::max(0, std::min(top_k, k_far_max_select)));
+        // per row: int8 K + V (128 + 128), 2 FP16 scales, 1 int64 position
+        b += nkv * k * k_far_chunk * (2 * 128 + 2 * sizeof(uint16_t) + sizeof(int64_t));
+    }
+    return b;
 }
 
 } // namespace fn::dflash2

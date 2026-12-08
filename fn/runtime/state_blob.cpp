@@ -2,6 +2,7 @@
 #include "fn/runtime/state_blob.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 
 namespace fn::runtime {
@@ -159,8 +160,14 @@ void ctx_blob_write(uint8_t * dst, const ctx_blob_head & head, const std::vector
 
 bool ctx_blob_read(const uint8_t * blob, int64_t total, ctx_blob_head & head, std::vector<ctx_blob_sec> & secs,
                    std::string & err) {
-    std::memcpy(&head, blob, sizeof head);
     secs.clear();
+    if (blob == nullptr || total < int64_t(sizeof head)) {
+        head = ctx_blob_head{};
+        head.magic = 0; // not a blob: callers that inspect head after a refusal see no magic
+        err = "state blob: total under the header";
+        return false;
+    }
+    std::memcpy(&head, blob, sizeof head);
     if (head.magic != ctx_blob_magic || head.version != ctx_blob_version) {
         err = "state blob: not a state blob (magic/version)";
         return false;
@@ -175,7 +182,8 @@ bool ctx_blob_read(const uint8_t * blob, int64_t total, ctx_blob_head & head, st
     }
     int64_t prev = ctx_blob_table_bytes(head.n_secs);
     for (const auto & s : secs) {
-        if (s.bytes < 0 || s.offset < prev || (s.offset & (ctx_sec_align - 1)) != 0 || s.offset + s.bytes > total) {
+        if (s.bytes < 0 || s.offset < prev || (s.offset & (ctx_sec_align - 1)) != 0 ||
+            s.offset > total || s.bytes > total - s.offset) {
             err = "state blob: section table is not monotone and inside the total";
             return false;
         }
@@ -194,6 +202,17 @@ bool ctx_blob_read(const uint8_t * blob, int64_t total, ctx_blob_head & head, st
         return false;
     }
     return true;
+}
+
+int64_t ctx_blob_extent(const ctx_blob_head & head, const std::vector<ctx_blob_sec> & secs) {
+    int64_t end = int64_t(ctx_blob_align(ctx_blob_table_bytes(head.n_secs)));
+    for (const auto & s : secs) {
+        if (s.offset < 0 || s.bytes < 0 || s.offset > INT64_MAX - s.bytes) {
+            return INT64_MAX;
+        }
+        end = std::max(end, s.offset + s.bytes);
+    }
+    return end;
 }
 
 bool ctx_blob_adopt_check(const ctx_blob_head & head, const std::vector<ctx_blob_sec> & secs,
@@ -429,6 +448,54 @@ bool ctx_blob_self_test(std::string & report) {
         b[0] ^= 0xff;
         const bool bad_magic = !ctx_blob_read(b.data(), 1024, h2, s2, err);
         line("table and magic guards bite", bad_order && bad_magic);
+
+        // a total under the header refuses before reading (a truncated cartridge file); null refuses
+        ctx_blob_head h3;
+        h3.magic = 7;
+        const bool short_no = !ctx_blob_read(b.data(), int64_t(sizeof(ctx_blob_head)) - 1, h3, s2, err) &&
+                              h3.magic == 0 && !ctx_blob_read(nullptr, 4096, h3, s2, err) &&
+                              !ctx_blob_read(b.data(), 0, h3, s2, err);
+        line("a total under the header or a null blob refuses before reading", short_no);
+
+        // signed int64 overflow in section offset + bytes must be refused without UB
+        std::vector<uint8_t> ob(1024, 0);
+        ctx_blob_head oh;
+        oh.cells = 4;
+        oh.n = 2;
+        oh.state_bytes = 8;
+        const ctx_blob_sec osec{ctx_cls_state, 0, 0, 256, 256, INT64_MAX - 63};
+        ctx_blob_write(ob.data(), oh, {osec});
+        oh.n_secs = 1;
+        const bool ov_read = !ctx_blob_read(ob.data(), 1024, h2, s2, err);
+        const bool ov_ext  = ctx_blob_extent(oh, {osec}) == INT64_MAX;
+        line("section offset + bytes int64 overflow refused", ov_read && ov_ext);
+    }
+
+    // extent: a planned blob's extent is its total; an empty table is the aligned table alone
+    {
+        err.clear();
+        model::buffer_class kv{"target KV (K0)", "", {}};
+        kv.parts.push_back(model::part{"L0 K", {4 * 96, 4 * 96}});
+        kv.parts.push_back(model::part{"L0 V", {4 * 96, 0}});
+        std::vector<const model::buffer_class *> ecls(8, nullptr);
+        ecls[0] = &kv;
+        std::vector<ctx_blob_sec> es;
+        int64_t etot = 0;
+        bool ok = ctx_blob_plan(es, etot, ecls, 4, ctx_rows{3, 0, 0}, 40, err);
+        std::vector<uint8_t> eb(size_t(std::max<int64_t>(etot, 1)), 0);
+        ctx_blob_head eh;
+        eh.cells = 4;
+        eh.n = 3;
+        eh.state_bytes = 40;
+        if (ok) {
+            ctx_blob_write(eb.data(), eh, es);
+        }
+        ctx_blob_head rh;
+        std::vector<ctx_blob_sec> rs;
+        ok = ok && ctx_blob_read(eb.data(), etot, rh, rs, err) && ctx_blob_extent(rh, rs) == etot &&
+             ctx_blob_extent(ctx_blob_head{}, {}) == int64_t(ctx_blob_align(ctx_blob_table_bytes(0)));
+        line("extent equals the planned total", ok, err);
+        err.clear();
     }
 
     // tiled summaries prefix (pooled -np > 1 QSA summaries: 16,384 bytes per 128-cell tile)

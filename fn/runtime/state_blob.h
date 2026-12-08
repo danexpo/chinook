@@ -86,7 +86,8 @@ bool ctx_blob_plan(std::vector<ctx_blob_sec> & secs, int64_t & total,
 
 // header + table at dst (dst's own bytes; payload regions untouched), then the read-back helpers.
 // read_head validates magic/version and the table's shape: offsets increasing, aligned, sections
-// inside total, one per (cls, part, card) at most.
+// inside total, one per (cls, part, card) at most. A total under the header (or a null blob) refuses
+// before any byte is read, so a truncated file never reads past its mapping.
 void ctx_blob_write(uint8_t * dst, const ctx_blob_head & head, const std::vector<ctx_blob_sec> & secs);
 bool ctx_blob_read(const uint8_t * blob, int64_t total, ctx_blob_head & head,
                    std::vector<ctx_blob_sec> & secs, std::string & err);
@@ -94,6 +95,12 @@ inline int64_t ctx_blob_table_bytes(int32_t n_secs) {
     return 256 + int64_t(n_secs) * sizeof(ctx_blob_sec); // header padded to 256, then the table
 }
 inline uint64_t ctx_blob_align(int64_t v) { return (uint64_t(v) + (ctx_sec_align - 1)) & ~uint64_t(ctx_sec_align - 1); }
+
+// the bytes a read-back blob actually spans: the header table (aligned) or the last section's end,
+// whichever is larger; equals ctx_blob_plan's total for a planned blob. A container that stores blobs
+// (fn/runtime/cartridge_store.h) checks it against its own payload length: a blob must not claim
+// bytes past the container, and a container carries no slack past its blob.
+int64_t ctx_blob_extent(const ctx_blob_head & head, const std::vector<ctx_blob_sec> & secs);
 
 // adopt-side refusal without touching the slot: the blob's cells/fmt/state_bytes equal this engine's,
 // every section's (cls, part, card) exists in this engine's plans with cap equal to the blob's, and

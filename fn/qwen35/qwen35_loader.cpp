@@ -1,6 +1,7 @@
 // Dynamic multi-shard GGUF loader for Qwen3.5 / Qwen3.8 dense-hybrid models (TP=1 and TP=2).
 
 #include "fn/qwen35/qwen35_types.h"
+#include "fn/qwen35/qwen35_kernels.cuh"
 #include "fn/borrowed/gguf_tensors.h"
 #include "fn/kernels/experts/grids.h"
 
@@ -8,6 +9,7 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -302,7 +304,8 @@ bool load_weights(const std::string & model_path,
                   std::vector<card_ctx> & cards,
                   uint64_t & total_params,
                   uint64_t & total_file_bytes,
-                  std::string & err) {
+                  std::string & err,
+                  const kern::attn_cli_overrides * attn_cli) {
     if (n_cards != 1 && n_cards != 2) {
         err = "qwen35: only 1 or 2 cards supported";
         return false;
@@ -595,6 +598,10 @@ bool load_weights(const std::string & model_path,
     const int32_t n_full      = hp.n_full_layers();
     const int32_t n_gdn       = hp.n_gdn_layers();
     const int32_t n_kv_layers = n_full + (has_mtp ? 1 : 0);
+
+    // Opt-in KV format / RoPE scaling (CLI overrides or CHINOOK_QWEN35_KV_FMT / CHINOOK_ROPE_*): sizes the KV cache below
+    kern::attn_cfg acfg;
+    if (!kern::attn_cfg_from_env(hp, acfg, err, attn_cli)) return false;
 
     // TP column splits of token_embd (D) must fall on its quant blocks
     if (!host_embd.active() && !embd_alias && !cols_ok(tl_embd, {{0, D_card}})) return false;
@@ -902,7 +909,8 @@ bool load_weights(const std::string & model_path,
             return cuda_ok(cudaMalloc(&p, count * sizeof(*p)), name, err);
         };
 
-        const size_t kv_elems = static_cast<size_t>(n_kv_layers) * n_ctx * n_kv_card * hp.head_dim;
+        // uint16_t elements; packed formats keep the uint16_t * cache and use kv_row_bytes(fmt) / 2 a head row
+        const size_t kv_elems = static_cast<size_t>(n_kv_layers) * kern::kv_layer_u16(acfg.fmt, n_ctx, n_kv_card, hp.head_dim);
         if (!alloc(cc.k_cache, kv_elems, "k_cache") || !alloc(cc.v_cache, kv_elems, "v_cache")) return false;
 
         const size_t gdn_s_elems = static_cast<size_t>(n_gdn) * v_head_card * hp.ssm_d_state * hp.ssm_d_state;
@@ -1013,5 +1021,152 @@ bool load_weights(const std::string & model_path,
 
     return true;
 }
+
+namespace kern {
+
+namespace {
+
+bool env_str(const char * name, std::string & out) {
+    const char * v = std::getenv(name);
+    if (v == nullptr || *v == '\0') return false;
+    out = v;
+    return true;
+}
+
+bool env_num(const char * name, double & out, std::string & err) {
+    std::string v;
+    if (!env_str(name, v)) return true;
+    char *       end = nullptr;
+    const double r   = std::strtod(v.c_str(), &end);
+    if (end == v.c_str() || *end != '\0' || !std::isfinite(r)) {
+        err = std::string("qwen35: ") + name + "=" + v + " is not a finite number";
+        return false;
+    }
+    out = r;
+    return true;
+}
+
+} // namespace
+
+bool attn_cfg_from_env(const hparams & hp, attn_cfg & cfg, std::string & err, const attn_cli_overrides * cli) {
+    cfg = attn_cfg{};
+    std::string v;
+    const bool has_cli_kv = cli != nullptr && !cli->kv_format.empty();
+    if (has_cli_kv) {
+        v = cli->kv_format;
+    }
+    if (has_cli_kv || env_str("CHINOOK_QWEN35_KV_FMT", v)) {
+        if (v == "fp16" || v == "f16") {
+            cfg.fmt = kv_fmt::f16;
+        } else if (v == "fwht_q4") {
+            cfg.fmt = kv_fmt::fwht_q4;
+        } else if (v == "fwht_q3") {
+            cfg.fmt = kv_fmt::fwht_q3;
+        } else if (has_cli_kv && (v == "bf16" || v == "q8")) {
+            std::fprintf(stderr, "qwen35: warning: --fnfl-kv-format %s is not used by qwen35; keeping fp16\n",
+                         v.c_str());
+            cfg.fmt = kv_fmt::f16;
+        } else {
+            err = std::string("qwen35: ") + (has_cli_kv ? "--fnfl-kv-format " : "CHINOOK_QWEN35_KV_FMT=") + v +
+                  " is not fp16, fwht_q4 or fwht_q3";
+            return false;
+        }
+    }
+    fn::kv::rope_cfg & r = cfg.rope;
+    const bool has_cli_rope = cli != nullptr && !cli->rope_scale.empty();
+    if (has_cli_rope) {
+        v = cli->rope_scale;
+    }
+    if (has_cli_rope || env_str("CHINOOK_ROPE_SCALE", v)) {
+        if (v == "none") {
+            r.mode = fn::kv::rope_none;
+        } else if (v == "yarn") {
+            r.mode = fn::kv::rope_yarn;
+        } else if (v == "ntk") {
+            r.mode = fn::kv::rope_ntk;
+        } else if (v == "dca") {
+            r.mode = fn::kv::rope_dca;
+        } else {
+            err = std::string("qwen35: ") + (has_cli_rope ? "--fnfl-rope-scale " : "CHINOOK_ROPE_SCALE=") + v +
+                  " is not none, yarn, ntk or dca";
+            return false;
+        }
+    }
+    double factor = 1.0, orig = hp.n_ctx_train, bf = 32.0, bs = 1.0, chunk = -1.0, local = -1.0;
+    if (!env_num("CHINOOK_ROPE_FACTOR", factor, err) || !env_num("CHINOOK_ROPE_ORIG_CTX", orig, err) ||
+        !env_num("CHINOOK_ROPE_BETA_FAST", bf, err) || !env_num("CHINOOK_ROPE_BETA_SLOW", bs, err) ||
+        !env_num("CHINOOK_ROPE_DCA_CHUNK", chunk, err) || !env_num("CHINOOK_ROPE_DCA_LOCAL", local, err)) {
+        return false;
+    }
+    if (cli != nullptr) {
+        if (cli->rope_factor > 0.0f) factor = static_cast<double>(cli->rope_factor);
+        if (cli->rope_orig_ctx > 0) orig = static_cast<double>(cli->rope_orig_ctx);
+        if (cli->rope_dca_chunk > 0) chunk = static_cast<double>(cli->rope_dca_chunk);
+        if (cli->rope_dca_local >= 0) local = static_cast<double>(cli->rope_dca_local);
+    }
+    if (!std::isfinite(factor) || !std::isfinite(orig) || !std::isfinite(bf) || !std::isfinite(bs) ||
+        factor < 1.0 || orig < 1.0 || bf <= bs) {
+        err = "qwen35: rope factor must be finite >= 1, orig_ctx >= 1, beta_fast > beta_slow";
+        return false;
+    }
+    if (r.mode == fn::kv::rope_none) {
+        std::string tmp;
+        const bool has_orig_override =
+            (cli != nullptr && cli->rope_orig_ctx > 0) || env_str("CHINOOK_ROPE_ORIG_CTX", tmp);
+        if (factor > 1.0 || has_orig_override || chunk > 0.0 || local >= 0.0) {
+            std::fprintf(stderr,
+                         "qwen35: warning: RoPE numeric overrides were set while rope_scale is none; ignoring them\n");
+        }
+    }
+    r.factor    = static_cast<float>(factor);
+    r.orig_ctx  = static_cast<int32_t>(orig);
+    r.beta_fast = static_cast<float>(bf);
+    r.beta_slow = static_cast<float>(bs);
+    if (r.mode == fn::kv::rope_dca) {
+        r.dca_chunk = chunk > 0.0 ? static_cast<int32_t>(chunk) : r.orig_ctx;
+        r.dca_local = local >= 0.0 ? static_cast<int32_t>(local) : r.dca_chunk / 8;
+        if (r.dca_chunk < 2 || r.dca_local < 0 || r.dca_local >= r.dca_chunk) {
+            err = "qwen35: DCA needs CHINOOK_ROPE_DCA_CHUNK >= 2 and 0 <= CHINOOK_ROPE_DCA_LOCAL < chunk";
+            return false;
+        }
+    }
+    fn::kv::rope_cfg_finalize(r, hp.rope_freq_base, hp.n_rot);
+    if ((cfg.fmt != kv_fmt::f16 || r.mode == fn::kv::rope_dca) && hp.head_dim != 128 && hp.head_dim != 256) {
+        err = "qwen35: CHINOOK_QWEN35_KV_FMT / DCA need head_dim 128 or 256, the model has " +
+              std::to_string(hp.head_dim);
+        return false;
+    }
+    return true;
+}
+
+std::string attn_cfg_describe(const attn_cfg & cfg) {
+    const char * f = cfg.fmt == kv_fmt::fwht_q4 ? "fwht_q4" : (cfg.fmt == kv_fmt::fwht_q3 ? "fwht_q3" : "fp16");
+    const fn::kv::rope_cfg & r = cfg.rope;
+    std::string s = std::string("KV ") + f;
+    char buf[160];
+    switch (r.mode) {
+        case fn::kv::rope_yarn:
+            std::snprintf(buf, sizeof(buf), ", RoPE yarn x%.3g (orig %d, beta %.3g/%.3g, mscale %.4f)",
+                          static_cast<double>(r.factor), r.orig_ctx, static_cast<double>(r.beta_fast),
+                          static_cast<double>(r.beta_slow), static_cast<double>(r.mscale));
+            s += buf;
+            break;
+        case fn::kv::rope_ntk:
+            std::snprintf(buf, sizeof(buf), ", RoPE dynamic NTK x%.3g (orig %d)", static_cast<double>(r.factor),
+                          r.orig_ctx);
+            s += buf;
+            break;
+        case fn::kv::rope_dca:
+            std::snprintf(buf, sizeof(buf), ", RoPE dual-chunk (chunk %d, local %d)", r.dca_chunk, r.dca_local);
+            s += buf;
+            break;
+        default:
+            s += ", RoPE standard";
+            break;
+    }
+    return s;
+}
+
+} // namespace kern
 
 } // namespace fn::qwen35

@@ -208,7 +208,8 @@ int32_t sample_from_logits(const float * logits, int32_t V, const fnfl_sampling 
 
 // ---- Host-RAM state blob (fnfl_state_bytes / dump / adopt) ----
 // Layout: blob_header, then one equal-sized section per card c = 0..n_cards-1:
-//   for each FullAttn layer i (attn_idx order): K rows [0, pos), V rows [0, pos)   (FP16 [n_kv_card][head_dim] a row)
+//   for each FullAttn layer i (attn_idx order): K rows [0, pos), V rows [0, pos)   (FP16 [n_kv_card][head_dim] a row;
+//   kern::kv_row_bytes(fmt) per KV head with CHINOOK_QWEN35_KV_FMT, which header.kv_layout records)
 //   MTP (has_mtp only): K rows [0, mtp_pos), V rows [0, mtp_pos), then h_nextn row 0 (F32 [n_embd])
 //   gdn_state (F32 [n_gdn][v_head_card][d_state][d_state]), gdn_conv (F32 [n_gdn][d_conv - 1][conv_ch])
 constexpr uint32_t k_blob_magic   = static_cast<uint32_t>('Q') | (static_cast<uint32_t>('3') << 8) |
@@ -237,7 +238,8 @@ struct blob_header {
     int32_t  mtp_pos     = 0;
     int32_t  pending     = -1; // informational: adopt always resumes with pending = -1 (the next prefill samples)
     int32_t  n_tokens    = 0;  // == pos
-    int32_t  reserved    = 0;  // keeps the header free of padding (deterministic blob bytes)
+    int32_t  kv_layout   = 0;  // 0: FP16 KV + standard RoPE; else a hash of the opt-in KV format / RoPE scaling
+                               // (also keeps the header free of padding: deterministic blob bytes)
     uint64_t tok_hash    = 0;  // FNV-1a 64 of tokens [0, pos)
     int64_t  bytes       = 0;  // the whole blob, header included
 };
@@ -268,6 +270,7 @@ struct engine::impl {
     int32_t               burst_min = 0;     // a copy longer than spec_d is verified whole only from this many drafts on
     bool                  use_graph = true;
     bool                  use_mtp   = false;
+    kern::attn_cfg        acfg;              // opt-in KV format / RoPE scaling (CHINOOK_QWEN35_KV_FMT, CHINOOK_ROPE_*)
 
     // DFlash2 drafter (--fnfl-dflash2 <dir>): 5-layer block drafter on card 0 fed by target hidden-state taps.
     // Taps: cc.x_buf on card 0 (full D after every layer's FFN all-reduce) after target layer df2_rec_layer[i]
@@ -381,7 +384,7 @@ struct engine::impl {
         if (df2_taps) df2_tap(-1);
 
         // 2. 64 Transformer layers
-        const size_t kv_layer_stride  = static_cast<size_t>(n_ctx) * n_kv_card * hp.head_dim;
+        const size_t kv_layer_stride  = kern::kv_layer_u16(acfg.fmt, n_ctx, n_kv_card, hp.head_dim);
         const size_t gdn_s_stride     = static_cast<size_t>(v_head_card) * hp.ssm_d_state * hp.ssm_d_state;
         const size_t gdn_c_stride     = static_cast<size_t>(hp.ssm_d_conv - 1) * conv_ch;
         const size_t rec_k_stride     = static_cast<size_t>(k_max_verify) * g_card * hp.ssm_d_state;
@@ -407,10 +410,11 @@ struct engine::impl {
                 kern::attn_qkv_prep(cc.q_full, cc.k_tmp, cc.v_tmp, lw.attn_q_norm, lw.attn_k_norm,
                                     cc.q_buf, cc.gate_buf, kc, vc, cc.d_pos, 0, true,
                                     B, n_head_card, n_kv_card, hp.head_dim, hp.n_rot,
-                                    hp.rope_freq_base, hp.rms_eps, st);
+                                    hp.rope_freq_base, hp.rms_eps, st, acfg);
 
                 kern::attn_decode(cc.q_buf, cc.gate_buf, kc, vc, cc.attn_part, cc.attn_out,
-                                  cc.d_pos, B, n_head_card, n_kv_card, hp.head_dim, st);
+                                  cc.d_pos, B, n_head_card, n_kv_card, hp.head_dim, st,
+                                  acfg, hp.n_rot, hp.rope_freq_base);
 
                 kern::quantize_q8(cc.attn_out, cc.x_q8, B, n_head_card * hp.head_dim, st);
                 kern::qgemv_decode(lw.attn_out, cc.attn_out, cc.x_q8, cc.partial, B, st);
@@ -478,7 +482,7 @@ struct engine::impl {
         const int32_t D_card      = D / n_cards;
         const int32_t n_head_card = hp.n_head / n_cards;
         const int32_t n_kv_card   = hp.n_head_kv / n_cards;
-        const size_t  kv_layer_stride = static_cast<size_t>(n_ctx) * n_kv_card * hp.head_dim;
+        const size_t  kv_layer_stride = kern::kv_layer_u16(acfg.fmt, n_ctx, n_kv_card, hp.head_dim);
 
         // 1. Embed tokens -> cc.x_norm [B, D] (host_embd: run_mtp_rows already copied them in on this stream)
         if (use_host_embd) {
@@ -507,11 +511,12 @@ struct engine::impl {
         kern::attn_qkv_prep(cc.q_full, cc.k_tmp, cc.v_tmp, lw.attn_q_norm, lw.attn_k_norm,
                             cc.q_buf, cc.gate_buf, kc, vc, cc.d_mtp_pos, 0, true,
                             B, n_head_card, n_kv_card, hp.head_dim, hp.n_rot,
-                            hp.rope_freq_base, hp.rms_eps, st);
+                            hp.rope_freq_base, hp.rms_eps, st, acfg);
         if (!run_head) return; // KV fill done; the rest of the block only feeds the draft head
 
         kern::attn_decode(cc.q_buf, cc.gate_buf, kc, vc, cc.attn_part, cc.attn_out,
-                          cc.d_mtp_pos, 1, n_head_card, n_kv_card, hp.head_dim, st);
+                          cc.d_mtp_pos, 1, n_head_card, n_kv_card, hp.head_dim, st,
+                          acfg, hp.n_rot, hp.rope_freq_base);
         kern::quantize_q8(cc.attn_out, cc.x_q8, 1, n_head_card * hp.head_dim, st);
         kern::qgemv_decode(lw.attn_out, cc.attn_out, cc.x_q8, cc.partial, 1, st);
 
@@ -899,7 +904,7 @@ struct engine::impl {
         const int32_t v_head_card = hp.ssm_dt_rank / n_cards;
         const int32_t g_card      = hp.ssm_n_group / n_cards;
         const int32_t conv_ch     = (2 * g_card + v_head_card) * hp.ssm_d_state;
-        const size_t  kv_layer_stride = static_cast<size_t>(n_ctx) * n_kv_card * hp.head_dim;
+        const size_t  kv_layer_stride = kern::kv_layer_u16(acfg.fmt, n_ctx, n_kv_card, hp.head_dim);
         const size_t  gdn_s_stride    = static_cast<size_t>(v_head_card) * hp.ssm_d_state * hp.ssm_d_state;
         const size_t  gdn_c_stride    = static_cast<size_t>(hp.ssm_d_conv - 1) * conv_ch;
 
@@ -958,9 +963,10 @@ struct engine::impl {
                     kern::attn_qkv_prep(cc.q_full, cc.k_tmp, cc.v_tmp, lw.attn_q_norm, lw.attn_k_norm,
                                         cc.q_buf, cc.gate_buf, kc, vc, nullptr, start_pos, false,
                                         T, n_head_card, n_kv_card, hp.head_dim, hp.n_rot,
-                                        hp.rope_freq_base, hp.rms_eps, st);
+                                        hp.rope_freq_base, hp.rms_eps, st, acfg);
                     kern::attn_prefill(cc.q_buf, cc.gate_buf, kc, vc, cc.attn_out, start_pos, T,
-                                       n_head_card, n_kv_card, hp.head_dim, st);
+                                       n_head_card, n_kv_card, hp.head_dim, st, acfg, cc.attn_part, hp.n_rot,
+                                       hp.rope_freq_base);
                     kern::qgemm_prefill(cc.blas, lw.attn_out, cc.attn_out, cc.partial, cc.w_f16, cc.a_f16, T, st);
                 } else {
                     kern::qgemm_prefill(cc.blas, lw.attn_qkv,  cc.x_norm, cc.qkv_buf, cc.w_f16, cc.a_f16, T, st);
@@ -1054,7 +1060,7 @@ struct engine::impl {
                 kern::attn_qkv_prep(cc.q_full, cc.k_tmp, cc.v_tmp, mlw.attn_q_norm, mlw.attn_k_norm,
                                     cc.q_buf, cc.gate_buf, mkc, mvc, nullptr, start_pos, false,
                                     n_mtp, n_head_card, n_kv_card, hp.head_dim, hp.n_rot,
-                                    hp.rope_freq_base, hp.rms_eps, st);
+                                    hp.rope_freq_base, hp.rms_eps, st, acfg);
             } else if (compute_last_logits) {
                 kern::copy_f32(cc.h_nextn, cc.x_norm + static_cast<size_t>(T - 1) * D, D, st);
             }
@@ -1153,6 +1159,7 @@ struct engine::impl {
         h.d_state     = hp.ssm_d_state;
         h.conv_ch     = (2 * (hp.ssm_n_group / n_cards) + h.v_head_card) * hp.ssm_d_state;
         h.d_conv      = hp.ssm_d_conv;
+        h.kv_layout   = kv_layout_id();
         return h;
     }
 
@@ -1160,11 +1167,41 @@ struct engine::impl {
         return a.n_layer == b.n_layer && a.n_embd == b.n_embd && a.n_cards == b.n_cards && a.n_full == b.n_full &&
                a.n_gdn == b.n_gdn && a.has_mtp == b.has_mtp && a.has_dflash2 == b.has_dflash2 &&
                a.n_kv_card == b.n_kv_card && a.head_dim == b.head_dim && a.v_head_card == b.v_head_card &&
-               a.d_state == b.d_state && a.conv_ch == b.conv_ch && a.d_conv == b.d_conv;
+               a.d_state == b.d_state && a.conv_ch == b.conv_ch && a.d_conv == b.d_conv &&
+               a.kv_layout == b.kv_layout;
+    }
+
+    // 0 for the default (so FP16 blobs written before the opt-in switches still match), else an FNV-1a hash of every
+    // field that changes the KV rows' bytes (ignoring unused RoPE fields for the active mode)
+    int32_t kv_layout_id() const {
+        if (acfg.is_default()) return 0;
+        const fn::kv::rope_cfg & r = acfg.rope;
+        uint32_t f[8] = {static_cast<uint32_t>(acfg.fmt), static_cast<uint32_t>(r.mode), 0u, 0u, 0u, 0u, 0u, 0u};
+        if (r.mode == fn::kv::rope_yarn) {
+            std::memcpy(&f[2], &r.factor, 4);
+            f[3] = static_cast<uint32_t>(r.orig_ctx);
+            std::memcpy(&f[4], &r.beta_fast, 4);
+            std::memcpy(&f[5], &r.beta_slow, 4);
+        } else if (r.mode == fn::kv::rope_ntk) {
+            std::memcpy(&f[2], &r.factor, 4);
+            f[3] = static_cast<uint32_t>(r.orig_ctx);
+        } else if (r.mode == fn::kv::rope_dca) {
+            f[6] = static_cast<uint32_t>(r.dca_chunk);
+            f[7] = static_cast<uint32_t>(r.dca_local);
+        }
+        uint32_t h = 2166136261u;
+        for (uint32_t v : f) {
+            for (int b = 0; b < 4; ++b) {
+                h ^= (v >> (8 * b)) & 0xffu;
+                h *= 16777619u;
+            }
+        }
+        return static_cast<int32_t>(h & 0x7fffffffu) | 1;
     }
 
     size_t blob_kv_row_bytes() const {
-        return static_cast<size_t>(hp.n_head_kv / n_cards) * hp.head_dim * sizeof(uint16_t);
+        return static_cast<size_t>(hp.n_head_kv / n_cards) *
+               static_cast<size_t>(kern::kv_row_bytes(acfg.fmt, hp.head_dim));
     }
     size_t blob_gdn_s_bytes() const {
         return static_cast<size_t>(hp.n_gdn_layers()) * (hp.ssm_dt_rank / n_cards) * hp.ssm_d_state *
@@ -1318,13 +1355,26 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         }
     }
 
+    kern::attn_cli_overrides attn_cli;
+    attn_cli.kv_format      = params.config.kv_format;
+    attn_cli.rope_scale     = params.config.rope_scale;
+    attn_cli.rope_factor    = params.config.rope_factor;
+    attn_cli.rope_orig_ctx  = params.config.rope_orig_ctx;
+    attn_cli.rope_dca_chunk = params.config.rope_dca_chunk;
+    attn_cli.rope_dca_local = params.config.rope_dca_local;
+
     uint64_t total_params = 0, total_bytes = 0;
     if (!load_weights(params.model_path, params.config.draft_subset, n_cards, devices, n_ctx, want_host_embd,
-                      p_->hp, p_->host_embd, p_->cards, total_params, total_bytes, err)) {
+                      p_->hp, p_->host_embd, p_->cards, total_params, total_bytes, err, &attn_cli)) {
         return false;
     }
     p_->use_host_embd = p_->host_embd.active();
     p_->use_mtp = (p_->hp.n_nextn > 0) && p_->cards[0].mtp.present;
+    // the same switches the loader sized the KV cache with
+    if (!kern::attn_cfg_from_env(p_->hp, p_->acfg, err, &attn_cli)) return false;
+    if (!p_->acfg.is_default()) {
+        std::fprintf(stderr, "FNFL qwen35: opt-in attention: %s\n", kern::attn_cfg_describe(p_->acfg).c_str());
+    }
     p_->pool.init(n_cards, devices);
 
     // DFlash2 drafter (before graph capture: the target decode graphs record its tap copies)
@@ -1335,7 +1385,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         const int32_t dev1 = n_cards > 1 ? P.cards[1].device : dev0;
         std::string derr;
         if (!P.df2->init(params.config.dflash2_path, 1, dev0, params.config.dflash2_tap_pre, derr, dev1,
-                         params.config.dflash2_retrieve, 1)) {
+                         params.config.dflash2_retrieve, 1, params.config.dflash2_far_cap)) {
             err = "qwen35: dflash2 init (" + params.config.dflash2_path + "): " + derr;
             return false;
         }
