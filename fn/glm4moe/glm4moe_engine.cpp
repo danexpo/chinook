@@ -38,7 +38,7 @@ int32_t glm4_moe_blas_min(int device) {
         if (en[0] == '0') {
             return 0;
         }
-    } else if (!fn::arch::has_fp16_matrix_cores(device)) {
+    } else if (!fn::arch_caps::has_fp16_matrix_cores(device)) {
         return 0;
     }
     const char * mn = std::getenv("FNFL_GLM4_MOE_BLAS_MIN");

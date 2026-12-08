@@ -44,6 +44,8 @@
 #include <string>
 #include <vector>
 
+#include "fn/kernels/common/arch_caps.h"
+
 static_assert(sizeof(fnfl_step_result::tokens) / sizeof(int32_t) == fn::runtime::max_step_tokens,
               "fnfl.h's step result must hold a step");
 static_assert(sizeof(fnfl_step_result::think_add) == sizeof(fnfl_step_result::tokens),
@@ -635,16 +637,18 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     // the cards' names and total memory (properties only: no context is made on a card the launch does not use)
     std::string gpus;
     std::vector<uint64_t> total(size_t(std::max(n_dev, 0)), 0);
+    std::vector<bool>     is_uma(size_t(std::max(n_dev, 0)), false);
     for (int d = 0; d < n_dev; d++) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) {
             (void) cudaGetLastError();
             continue;
         }
-        total[size_t(d)] = uint64_t(prop.totalGlobalMem);
+        total[size_t(d)]  = uint64_t(prop.totalGlobalMem);
+        is_uma[size_t(d)] = fn::arch_caps::is_unified_memory_apu(d);
         char buf[320];
-        std::snprintf(buf, sizeof(buf), "%s%d:%s %.1fGiB", gpus.empty() ? "" : ",", d, prop.name,
-                      double(prop.totalGlobalMem) / 1073741824.0);
+        std::snprintf(buf, sizeof(buf), "%s%d:%s %.1fGiB%s", gpus.empty() ? "" : ",", d, prop.name,
+                      double(prop.totalGlobalMem) / 1073741824.0, is_uma[size_t(d)] ? " [UMA]" : "");
         gpus += buf;
     }
 
@@ -770,15 +774,19 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         const int32_t n_cards = c.single_card >= 0 ? 1 : std::max(1, std::min(2, n_dev));
         const uint64_t per_card = g.size / uint64_t(n_cards);
         uint64_t min_total = 0; // the smallest card the engine uses (0: unknown)
+        bool     any_uma   = false;
         for (int32_t k = 0; k < n_cards; k++) {
             const int32_t d = c.single_card >= 0 ? c.single_card : k;
             const uint64_t t = d < n_dev ? total[size_t(d)] : 0;
             min_total = t == 0 ? min_total : min_total == 0 ? t : std::min(min_total, t);
+            if (d >= 0 && d < n_dev && is_uma[size_t(d)]) {
+                any_uma = true;
+            }
         }
         if (env_is("CHINOOK_HOST_EMBD", "1")) {
             c.host_embd = embd_auto = embd_env = true;
             why += " host_embd (CHINOOK_HOST_EMBD=1);";
-        } else if (min_total > 0 && min_total <= (16ull << 30) && double(per_card) > 0.65 * double(min_total)) {
+        } else if (!any_uma && min_total > 0 && min_total <= (16ull << 30) && double(per_card) > 0.65 * double(min_total)) {
             c.host_embd = embd_auto = true;
             char buf[160];
             std::snprintf(buf, sizeof(buf), " host_embd (%.1f GiB weights/card > 65%% of %.1f GiB: KV headroom);",

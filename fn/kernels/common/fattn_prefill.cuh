@@ -21,11 +21,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#ifndef FNFL_HIP
-#include <mma.h>
-#endif
 
 #include "fn/kernels/common/arch_caps.h"
+#include "fn/kernels/common/warp_mma.cuh"
 
 namespace fn::fattn {
 
@@ -518,24 +516,31 @@ __global__ __launch_bounds__(dot2_cfg<HD>::NW * 32, 2) void fattn_dot2_kernel(pa
     if (valid1) store_out(t1, h1, l1, o1_r);
 }
 
-#ifndef FNFL_HIP
-// Tensor-Core WMMA FlashAttention-2 prefill for NVIDIA CUDA sm_70+ (HD = 128 or 256).
+inline bool wmma_enabled() {
+    static const bool en = [] {
+        const char * e = std::getenv("FNFL_FATTN_WMMA");
+        return e == nullptr || e[0] == '\0' || e[0] != '0';
+    }();
+    return en;
+}
+
+// Unified Tensor-Core / RDNA3-4 WMMA FlashAttention-2 prefill (HD = 128 or 256).
+// Uses fn::wmma16 (RDNA4 gfx12, RDNA3 gfx11, CUDA sm_80+ PTX mma.sync + cp.async, CUDA sm_70/75 wmma).
 // NW = 4 (BQ = 64) for HD = 128; NW = 2 (BQ = 32) for HD = 256; BC = 16.
-// Shared memory: 26 KiB (HD = 128) or 27 KiB (HD = 256), fits in 48 KiB default SMEM on sm_70+.
+// Shared memory: 26 KiB (HD = 128) or 27 KiB (HD = 256).
 template <int HD, bool HEAD_MAJOR_KV, bool HAS_GATE>
 __global__ __launch_bounds__((HD == 128 ? 4 : 2) * 32) void fattn_wmma_kernel(params p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    using namespace nvcuda;
+#if FNFL_WMMA_ACTIVE
     static_assert(HD == 128 || HD == 256, "fattn_wmma_kernel supports HD 128 or 256");
     constexpr int NW    = (HD == 128) ? 4 : 2;
     constexpr int BQ    = NW * 16;
     constexpr int BC    = 16;
     constexpr int NFRAG = HD / 16;
 
-    __shared__ __half s_q[BQ * HD];
-    __shared__ __half s_kv[BC * HD];
-    __shared__ float  s_sc[NW * 16 * 16];
-    __shared__ __half s_p[NW * 16 * 16];
+    __shared__ uint16_t s_q[BQ * HD];
+    __shared__ uint16_t s_kv[BC * HD];
+    __shared__ float    s_sc[NW * 16 * 16];
+    __shared__ uint16_t s_p[NW * 16 * 16];
 
     const int32_t g_ratio = p.n_q / p.n_kv;
     const int32_t kh      = static_cast<int32_t>(blockIdx.y);
@@ -551,16 +556,14 @@ __global__ __launch_bounds__((HD == 128 ? 4 : 2) * 32) void fattn_wmma_kernel(pa
         const int32_t r  = idx / (HD >> 2);
         const int32_t c4 = idx - r * (HD >> 2);
         const int32_t qi = cta_q0 + r;
-        __half *      dq = s_q + r * HD + c4 * 4;
+        uint16_t *    dq = s_q + r * HD + c4 * 4;
         if (qi < n_q_tot) {
-            const int32_t  t  = qi / g_ratio;
-            const int32_t  h  = kh * g_ratio + (qi - t * g_ratio);
-            const float4   v  = reinterpret_cast<const float4 *>(p.q + static_cast<int64_t>(t) * p.ldq +
-                                                                 static_cast<int64_t>(h) * HD)[c4];
-            const __half2  a  = __floats2half2_rn(v.x * p.scale, v.y * p.scale);
-            const __half2  b  = __floats2half2_rn(v.z * p.scale, v.w * p.scale);
-            *reinterpret_cast<__half2 *>(dq)     = a;
-            *reinterpret_cast<__half2 *>(dq + 2) = b;
+            const int32_t t = qi / g_ratio;
+            const int32_t h = kh * g_ratio + (qi - t * g_ratio);
+            const float4  v = reinterpret_cast<const float4 *>(p.q + static_cast<int64_t>(t) * p.ldq +
+                                                               static_cast<int64_t>(h) * HD)[c4];
+            *reinterpret_cast<uint2 *>(dq) =
+                make_uint2(pack_f16x2(v.x * p.scale, v.y * p.scale), pack_f16x2(v.z * p.scale, v.w * p.scale));
         } else {
             *reinterpret_cast<uint2 *>(dq) = make_uint2(0u, 0u);
         }
@@ -571,7 +574,6 @@ __global__ __launch_bounds__((HD == 128 ? 4 : 2) * 32) void fattn_wmma_kernel(pa
     const int32_t k_start = (p.n_swa > 0) ? max(0, p.host_pos + t_first - p.n_swa + 1) : 0;
     const int32_t k_end   = p.host_pos + t_last - p.excl;
 
-    // Per-warp row bounds (lanes 0..15 own rows 0..15 of this warp's 16-query block)
     const int32_t wq0   = cta_q0 + warp * 16;
     const int32_t r_qi  = wq0 + (lane & 15);
     const bool    r_vld = (r_qi < n_q_tot);
@@ -580,19 +582,19 @@ __global__ __launch_bounds__((HD == 128 ? 4 : 2) * 32) void fattn_wmma_kernel(pa
     const int32_t r_hi  = r_vld ? (r_qp - p.excl) : -1;
     const int32_t r_lo  = (r_vld && p.n_swa > 0) ? max(0, r_qp - p.n_swa + 1) : 0;
 
-    float m_row = -INFINITY;
+    float m_row = -1e30f;
     float l_row = 0.0f;
 
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> o_frag[NFRAG];
+    fn::wmma16::frag_c o_frag[NFRAG];
 #pragma unroll
     for (int f = 0; f < NFRAG; ++f) {
-        wmma::fill_fragment(o_frag[f], 0.0f);
+        fn::wmma16::zero_c(o_frag[f]);
     }
 
     __shared__ float s_corr[NW * 16];
     __shared__ float s_inv[NW * 16];
     float *          w_sc   = s_sc + warp * 256;
-    __half *         w_p    = s_p + warp * 256;
+    uint16_t *       w_p    = s_p + warp * 256;
     float *          w_corr = s_corr + warp * 16;
     float *          w_inv  = s_inv + warp * 16;
 
@@ -601,32 +603,37 @@ __global__ __launch_bounds__((HD == 128 ? 4 : 2) * 32) void fattn_wmma_kernel(pa
     for (int32_t k_base = k_start; k_base <= k_end; k_base += BC) {
         const int32_t tile_len = min(BC, k_end - k_base + 1);
 
-        // Load K tile into s_kv [BC, HD]
+        // Load K tile into s_kv [BC, HD] (uses cp.async on sm_80+)
         for (int32_t idx = tid; idx < BC * (HD >> 3); idx += nthr) {
             const int32_t c  = idx / (HD >> 3);
             const int32_t g8 = idx - c * (HD >> 3);
             uint4 *       dk = reinterpret_cast<uint4 *>(s_kv + c * HD) + g8;
             if (c < tile_len) {
                 const int64_t off = kv_row_offset<HD, HEAD_MAJOR_KV>(p, kh, k_base + c);
-                *dk = reinterpret_cast<const uint4 *>(p.k_cache + off)[g8];
+                fn::wmma16::cp_async_16b(dk, reinterpret_cast<const uint4 *>(p.k_cache + off) + g8);
             } else {
                 *dk = make_uint4(0u, 0u, 0u, 0u);
             }
         }
+        fn::wmma16::cp_async_commit_and_wait();
         __syncthreads();
 
         // S[16, 16] = Q_warp[16, HD] @ K_tile[16, HD]^T
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_frag;
-        wmma::fill_fragment(s_frag, 0.0f);
+        fn::wmma16::frag_c s_frag;
+        fn::wmma16::zero_c(s_frag);
 #pragma unroll
         for (int f = 0; f < NFRAG; ++f) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qa;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kb;
-            wmma::load_matrix_sync(qa, s_q + warp * 16 * HD + f * 16, HD);
-            wmma::load_matrix_sync(kb, s_kv + f * 16, HD);
-            wmma::mma_sync(s_frag, qa, kb, s_frag);
+            fn::wmma16::frag_a qa;
+#if defined(FNFL_WMMA_CUDA_SM70)
+            fn::wmma16::frag_b_col kb;
+#else
+            fn::wmma16::frag_b kb;
+#endif
+            fn::wmma16::load_a_row(qa, s_q + warp * 16 * HD + f * 16, HD);
+            fn::wmma16::load_b_col(kb, s_kv + f * 16, HD);
+            fn::wmma16::mma(s_frag, qa, kb, s_frag);
         }
-        wmma::store_matrix_sync(w_sc, s_frag, 16, wmma::mem_row_major);
+        fn::wmma16::store_c_row(w_sc, s_frag, 16);
         __syncwarp();
 
         // Row-wise masking and online softmax (lanes 0..15 handle rows 0..15)
@@ -642,22 +649,22 @@ __global__ __launch_bounds__((HD == 128 ? 4 : 2) * 32) void fattn_wmma_kernel(pa
                     mt = fmaxf(mt, sr[c]);
                 }
             }
-            __half * pr = w_p + lane * 16;
+            uint16_t * pr = w_p + lane * 16;
             if (mt == -INFINITY) {
                 w_corr[lane] = 1.0f;
 #pragma unroll
                 for (int c = 0; c < 16; ++c) {
-                    pr[c] = __float2half(0.0f);
+                    pr[c] = 0u;
                 }
             } else {
                 const float mn   = fmaxf(m_row, mt);
-                const float corr = (m_row == -INFINITY) ? 0.0f : expf(m_row - mn);
+                const float corr = expf(m_row - mn);
                 float       sum  = 0.0f;
 #pragma unroll
                 for (int c = 0; c < 16; ++c) {
                     const float pv = (sr[c] == -INFINITY) ? 0.0f : expf(sr[c] - mn);
                     sum += pv;
-                    pr[c] = __float2half_rn(pv);
+                    pr[c] = __half_as_ushort(__float2half_rn(pv));
                 }
                 l_row        = l_row * corr + sum;
                 m_row        = mn;
@@ -673,29 +680,34 @@ __global__ __launch_bounds__((HD == 128 ? 4 : 2) * 32) void fattn_wmma_kernel(pa
             uint4 *       dv = reinterpret_cast<uint4 *>(s_kv + c * HD) + g8;
             if (c < tile_len) {
                 const int64_t off = kv_row_offset<HD, HEAD_MAJOR_KV>(p, kh, k_base + c);
-                *dv = reinterpret_cast<const uint4 *>(p.v_cache + off)[g8];
+                fn::wmma16::cp_async_16b(dv, reinterpret_cast<const uint4 *>(p.v_cache + off) + g8);
             } else {
                 *dv = make_uint4(0u, 0u, 0u, 0u);
             }
         }
+        fn::wmma16::cp_async_commit_and_wait();
         __syncthreads();
 
-        // Rescale o_frag by per-row corr via w_sc scratch and accumulate P[16,16] @ V[16,HD]
-        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pa;
-        wmma::load_matrix_sync(pa, w_p, 16);
+        // Rescale o_frag (in-register on RDNA3/4 & CUDA sm_80+, SMEM on sm_70/75) and accumulate P @ V
+        fn::wmma16::frag_a pa;
+        fn::wmma16::load_a_row(pa, w_p, 16);
 #pragma unroll
         for (int f = 0; f < NFRAG; ++f) {
-            wmma::store_matrix_sync(w_sc, o_frag[f], 16, wmma::mem_row_major);
+#if defined(FNFL_WMMA_CUDA_SM70)
+            fn::wmma16::store_c_row(w_sc, o_frag[f], 16);
             __syncwarp();
             for (int idx = lane; idx < 256; idx += 32) {
                 w_sc[idx] *= w_corr[idx >> 4];
             }
             __syncwarp();
-            wmma::load_matrix_sync(o_frag[f], w_sc, 16, wmma::mem_row_major);
-
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vb;
-            wmma::load_matrix_sync(vb, s_kv + f * 16, HD);
-            wmma::mma_sync(o_frag[f], pa, vb, o_frag[f]);
+            fn::wmma16::load_c_row(o_frag[f], w_sc, 16);
+            fn::wmma16::frag_b_row vb;
+#else
+            fn::wmma16::scale_c_rows(o_frag[f], w_corr);
+            fn::wmma16::frag_b vb;
+#endif
+            fn::wmma16::load_b_row(vb, s_kv + f * 16, HD);
+            fn::wmma16::mma(o_frag[f], pa, vb, o_frag[f]);
         }
         __syncthreads();
     }
@@ -708,7 +720,7 @@ __global__ __launch_bounds__((HD == 128 ? 4 : 2) * 32) void fattn_wmma_kernel(pa
     // Epilogue: normalize (and optional sigmoid gate) and store to global out
 #pragma unroll
     for (int f = 0; f < NFRAG; ++f) {
-        wmma::store_matrix_sync(w_sc, o_frag[f], 16, wmma::mem_row_major);
+        fn::wmma16::store_c_row(w_sc, o_frag[f], 16);
         __syncwarp();
         for (int idx = lane; idx < 256; idx += 32) {
             const int32_t r  = idx >> 4;
@@ -733,14 +745,17 @@ __global__ __launch_bounds__((HD == 128 ? 4 : 2) * 32) void fattn_wmma_kernel(pa
 #endif
 }
 
-inline bool cuda_has_wmma() {
+inline bool device_has_wmma() {
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         return false;
     }
-    return fn::arch::has_fp16_matrix_cores(dev);
+#ifdef FNFL_HIP
+    return fn::arch_caps::has_rdna_wmma(dev);
+#else
+    return fn::arch_caps::has_fp16_matrix_cores(dev);
+#endif
 }
-#endif // !FNFL_HIP
 
 } // namespace detail
 
@@ -751,9 +766,8 @@ inline void launch_prefill(const params & p, cudaStream_t st) {
     }
     const int32_t g_ratio = p.n_q / p.n_kv;
     const int32_t n_q_tot = p.T * g_ratio;
-#ifndef FNFL_HIP
     if constexpr (HD == 128 || HD == 256) {
-        if (n_q_tot >= 16 && detail::cuda_has_wmma()) {
+        if (n_q_tot >= 16 && detail::wmma_enabled() && detail::device_has_wmma()) {
             constexpr int NW = (HD == 128) ? 4 : 2;
             constexpr int BQ = NW * 16;
             const dim3    gr(static_cast<uint32_t>((n_q_tot + BQ - 1) / BQ), static_cast<uint32_t>(p.n_kv));
@@ -761,7 +775,6 @@ inline void launch_prefill(const params & p, cudaStream_t st) {
             return;
         }
     }
-#endif
     using C = detail::dot2_cfg<HD>;
     const dim3 gr(static_cast<uint32_t>((n_q_tot + C::BQ - 1) / C::BQ), static_cast<uint32_t>(p.n_kv));
     detail::fattn_dot2_kernel<HD, HEAD_MAJOR_KV, HAS_GATE><<<gr, C::NW * 32, 0, st>>>(p);

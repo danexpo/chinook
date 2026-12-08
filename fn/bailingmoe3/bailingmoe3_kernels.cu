@@ -21,6 +21,7 @@
 
 #include "fn/bailingmoe3/bailingmoe3_kernels.cuh"
 #include "fn/kernels/common/blas_prefill.cuh"
+#include "fn/kernels/common/fattn_prefill.cuh"
 #include "fn/kernels/common/iq4nl.cuh"
 #include "fn/kernels/common/load_2al.cuh"
 #include "fn/kernels/common/p2p_batch.cuh"
@@ -2204,6 +2205,156 @@ __global__ __launch_bounds__(k_mla_rpb * 32) void mla_attn_kernel(mla_attn_args 
     }
 }
 
+// Dot2 MLA prefill kernel (16 warps/CTA, 16 keys/tile, 18 KiB LDS, same occupancy as scalar):
+// Uses FP16-register Q (12 VGPRs vs 24) and v_dot2_f32_f16 for both Q@K^T (576 dim) and
+// paired-key P@V (512 dim) directly from s_k in F32 accumulation with zero extra LDS.
+__global__ __launch_bounds__(k_mla_rpb * 32) void mla_attn_prefill_dot2_kernel(mla_attn_args a, int32_t B,
+                                                                               float * out) {
+    __shared__ uint4 s_k[k_mla_tk * k_mla_gr]; // 16 * 72 * 16 B = 18 KiB
+
+    const int32_t warp  = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t lane  = static_cast<int32_t>(threadIdx.x & 31);
+    const int32_t tid   = static_cast<int32_t>(threadIdx.x);
+    const int32_t nthr  = k_mla_rpb * 32;
+    const int32_t rows  = B * a.n_h;
+    const int32_t r0    = static_cast<int32_t>(blockIdx.y) * k_mla_rpb;
+    const int32_t r     = r0 + warp;
+    const bool    valid = r < rows;
+    const int32_t pos0  = a.host_pos;
+    const int32_t b     = valid ? r / a.n_h : 0;
+    const int32_t h     = valid ? r - b * a.n_h : 0;
+    const int32_t qp    = pos0 + b;
+    const int32_t bhi   = pos0 + (min(rows, r0 + k_mla_rpb) - 1) / a.n_h;
+
+    uint32_t qh[12];
+    {
+        const float * q = a.q + static_cast<int64_t>(b) * a.ldq + static_cast<int64_t>(h) * k_mla_row;
+#pragma unroll
+        for (int g3 = 0; g3 < 3; ++g3) {
+            const int32_t gi = lane + 32 * g3;
+            if (valid && gi < k_mla_gr) {
+                const float4 v0 = *reinterpret_cast<const float4 *>(q + gi * 8 + 0);
+                const float4 v1 = *reinterpret_cast<const float4 *>(q + gi * 8 + 4);
+                qh[g3 * 4 + 0]  = fn::fattn::detail::pack_f16x2(v0.x * a.scale, v0.y * a.scale);
+                qh[g3 * 4 + 1]  = fn::fattn::detail::pack_f16x2(v0.z * a.scale, v0.w * a.scale);
+                qh[g3 * 4 + 2]  = fn::fattn::detail::pack_f16x2(v1.x * a.scale, v1.y * a.scale);
+                qh[g3 * 4 + 3]  = fn::fattn::detail::pack_f16x2(v1.z * a.scale, v1.w * a.scale);
+            } else {
+                qh[g3 * 4 + 0] = 0u; qh[g3 * 4 + 1] = 0u; qh[g3 * 4 + 2] = 0u; qh[g3 * 4 + 3] = 0u;
+            }
+        }
+    }
+
+    float o[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        o[i] = 0.0f;
+    }
+    float         m  = -INFINITY;
+    float         l  = 0.0f;
+    const uint4 * kc = reinterpret_cast<const uint4 *>(a.cache);
+
+    for (int32_t t0 = 0; t0 <= bhi; t0 += k_mla_tk) {
+        __syncthreads();
+        for (int32_t i = tid; i < k_mla_tk * k_mla_gr; i += nthr) {
+            const int32_t kk  = i / k_mla_gr;
+            const int32_t gi  = i - kk * k_mla_gr;
+            const int32_t key = t0 + kk;
+            s_k[i]            = key <= bhi ? kc[static_cast<int64_t>(key) * k_mla_gr + gi] : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+        if (!valid || t0 > qp) {
+            continue;
+        }
+
+        const bool full_tile = (t0 + k_mla_tk - 1 <= qp) && (t0 + k_mla_tk - 1 <= bhi);
+        float      sc[k_mla_tk];
+#pragma unroll
+        for (int kk = 0; kk < k_mla_tk; ++kk) {
+            float s = 0.0f;
+            {
+                const uint4 kv0 = s_k[kk * k_mla_gr + lane];
+                s               = fn::fattn::detail::fdot2_u32(qh[0], kv0.x, s);
+                s               = fn::fattn::detail::fdot2_u32(qh[1], kv0.y, s);
+                s               = fn::fattn::detail::fdot2_u32(qh[2], kv0.z, s);
+                s               = fn::fattn::detail::fdot2_u32(qh[3], kv0.w, s);
+            }
+            {
+                const uint4 kv1 = s_k[kk * k_mla_gr + lane + 32];
+                s               = fn::fattn::detail::fdot2_u32(qh[4], kv1.x, s);
+                s               = fn::fattn::detail::fdot2_u32(qh[5], kv1.y, s);
+                s               = fn::fattn::detail::fdot2_u32(qh[6], kv1.z, s);
+                s               = fn::fattn::detail::fdot2_u32(qh[7], kv1.w, s);
+            }
+            if (lane < k_mla_gr - 64) {
+                const uint4 kv2 = s_k[kk * k_mla_gr + lane + 64];
+                s               = fn::fattn::detail::fdot2_u32(qh[8], kv2.x, s);
+                s               = fn::fattn::detail::fdot2_u32(qh[9], kv2.y, s);
+                s               = fn::fattn::detail::fdot2_u32(qh[10], kv2.z, s);
+                s               = fn::fattn::detail::fdot2_u32(qh[11], kv2.w, s);
+            }
+            s = warp_sum(s);
+            if (full_tile) {
+                sc[kk] = s;
+            } else {
+                const int32_t key = t0 + kk;
+                sc[kk]            = (key > qp || key > bhi) ? -INFINITY : s;
+            }
+        }
+
+        float mt = -INFINITY;
+#pragma unroll
+        for (int kk = 0; kk < k_mla_tk; ++kk) {
+            mt = fmaxf(mt, sc[kk]);
+        }
+        if (mt == -INFINITY) {
+            continue;
+        }
+        const float mn   = fmaxf(m, mt);
+        const float corr = __expf(m - mn);
+        l *= corr;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            o[i] *= corr;
+        }
+
+#pragma unroll
+        for (int kp = 0; kp < k_mla_tk / 2; ++kp) {
+            const float    p0 = __expf(sc[kp * 2 + 0] - mn);
+            const float    p1 = __expf(sc[kp * 2 + 1] - mn);
+            l += p0 + p1;
+            const uint32_t pp = fn::fattn::detail::pack_f16x2(p0, p1);
+#pragma unroll
+            for (int g2 = 0; g2 < 2; ++g2) {
+                const uint4 a4 = s_k[(kp * 2 + 0) * k_mla_gr + lane + 32 * g2];
+                const uint4 b4 = s_k[(kp * 2 + 1) * k_mla_gr + lane + 32 * g2];
+                o[g2 * 8 + 0]  = fn::fattn::detail::fdot2_u32(pp, fn::fattn::detail::pack_lo16(a4.x, b4.x), o[g2 * 8 + 0]);
+                o[g2 * 8 + 1]  = fn::fattn::detail::fdot2_u32(pp, fn::fattn::detail::pack_hi16(a4.x, b4.x), o[g2 * 8 + 1]);
+                o[g2 * 8 + 2]  = fn::fattn::detail::fdot2_u32(pp, fn::fattn::detail::pack_lo16(a4.y, b4.y), o[g2 * 8 + 2]);
+                o[g2 * 8 + 3]  = fn::fattn::detail::fdot2_u32(pp, fn::fattn::detail::pack_hi16(a4.y, b4.y), o[g2 * 8 + 3]);
+                o[g2 * 8 + 4]  = fn::fattn::detail::fdot2_u32(pp, fn::fattn::detail::pack_lo16(a4.z, b4.z), o[g2 * 8 + 4]);
+                o[g2 * 8 + 5]  = fn::fattn::detail::fdot2_u32(pp, fn::fattn::detail::pack_hi16(a4.z, b4.z), o[g2 * 8 + 5]);
+                o[g2 * 8 + 6]  = fn::fattn::detail::fdot2_u32(pp, fn::fattn::detail::pack_lo16(a4.w, b4.w), o[g2 * 8 + 6]);
+                o[g2 * 8 + 7]  = fn::fattn::detail::fdot2_u32(pp, fn::fattn::detail::pack_hi16(a4.w, b4.w), o[g2 * 8 + 7]);
+            }
+        }
+        m = mn;
+    }
+
+    if (!valid) {
+        return;
+    }
+    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+    float *     dst = out + static_cast<int64_t>(r) * k_mla_lat;
+#pragma unroll
+    for (int g2 = 0; g2 < 2; ++g2) {
+        reinterpret_cast<float4 *>(dst + (lane + 32 * g2) * 8 + 0)[0] =
+            make_float4(o[g2 * 8 + 0] * inv, o[g2 * 8 + 1] * inv, o[g2 * 8 + 2] * inv, o[g2 * 8 + 3] * inv);
+        reinterpret_cast<float4 *>(dst + (lane + 32 * g2) * 8 + 4)[0] =
+            make_float4(o[g2 * 8 + 4] * inv, o[g2 * 8 + 5] * inv, o[g2 * 8 + 6] * inv, o[g2 * 8 + 7] * inv);
+    }
+}
+
 // the splits' partials of row r combined: f32 latent rows [B * n_h][512] and their q8 rows. 512 threads
 __global__ __launch_bounds__(k_mla_lat) void mla_combine_kernel(const float * part, int32_t n_split, float * out,
                                                                 q8a_blk * out_q8) {
@@ -3515,6 +3666,10 @@ void mla_attention_decode(const mla_attn_args & a, int32_t B, float * part, floa
 void mla_attention_prefill(const mla_attn_args & a, int32_t T, float * out, void * stream) {
     const int32_t rows = T * a.n_h;
     const dim3    gr(1u, static_cast<uint32_t>((rows + k_mla_rpb - 1) / k_mla_rpb));
+    if (fn::fattn::enabled() && a.d_pos == nullptr) {
+        mla_attn_prefill_dot2_kernel<<<gr, k_mla_rpb * 32, 0, to_stream(stream)>>>(a, T, out);
+        return;
+    }
     mla_attn_kernel<true><<<gr, k_mla_rpb * 32, 0, to_stream(stream)>>>(a, T, 1, nullptr, out);
 }
 
