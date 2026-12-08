@@ -5,6 +5,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-08
+
+### Added & Improved
+- **Optimal zero-flag presets for Volta MoE BLAS, SWA FA2, and auto `adaptive_d` (`fn/kernels/common/`, `fn/bailingmoe3/`, `fn/qwen35moe/`, `fn/glue/`; PR #23):**
+  - Gated grouped BLAS MoE prefill in `bailingmoe3` and `qwen35moe` on `n_expert <= 128` by default (explicit `FNFL_BM3_MOE_BLAS=1` / `FNFL_Q35M_MOE_BLAS=1` still overrides), recovering **+10.6%** 5K prefill (`665.8 -> 736.2 t/s`) and **+7.4%** 12K prefill (`562.4 -> 603.8 t/s`) on 256-expert `Ling-3.2-Air IQ2_S` on 2x Tesla V100 while keeping grouped BLAS MoE active on `gemma4` (+14.3% on V100) and `glm4moe`.
+  - Added `fn::arch_caps::is_volta_sm70()` and tri-state `FNFL_FATTN_WMMA` (`0` off, `1` on, unset auto) in `fattn_prefill.cuh`: under auto mode, `HD=256` head-major SWA ring-buffer layers (`gemma4`) use the faster `dot2` FA2 kernel on Volta (`sm_70`), lifting `Gemma-4 26B-A4B` 5K/12K prefill to `1,528.1 / 1,354.7 t/s` (+2.1% / +1.5%) and 12K decode to `206.8 t/s`, while full-context `qwen35` keeps Volta WMMA (+2.0%).
+  - Auto-enabled `adaptive_d` in `CHINOOK_PLAN` across all speculative engines when zero-flag autoconfig is active (opt-out with `--fnfl-adaptive-d 0`), lifting zero-flag prose decode on 2x Tesla V100 by **+23.1%** on `Swift-1.5 Qwen3.8-27B` (`58.0 -> 71.4 t/s`, LRU `86.3 t/s`) and **+27.4%** on `Inkling-2-Mini UD-Q8_K_XL + DSpark` (`58.3 -> 74.3 t/s`, LRU `80.6 t/s`).
+  - **Experimental note:** Verified live on 2x Tesla V100 (`sm_70`, CUDA 12.9) and 2x RX 6900 XT (`gfx1030`, ROCm HIP); physical runtime execution on NVIDIA Pascal (`sm_61`), Turing/Ampere/Ada (`sm_75`..`sm_89`), and AMD RDNA3/3.5/4 (`gfx11xx`/`gfx12xx`) remains **experimental**.
+
 ## [0.8.0] - 2026-12-08
 
 ### Added & Improved
