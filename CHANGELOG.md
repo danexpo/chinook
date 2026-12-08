@@ -5,6 +5,25 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-07
+
+### Added & Improved
+- **Multi-architecture prefill BLAS, FlashAttention-2, grouped MoE, KDA WY, and adaptive lookup depth (`fn/kernels/common/`, `fn/gemma4/`, `fn/qwen35/`, `fn/qwen35moe/`, `fn/glm4moe/`, `fn/bailingmoe3/`, `fn/inkling2/`, `fn/glue/`; PR #20):**
+  - Added shared `fn/kernels/common/` primitives: register-packed ALU IQ4_NL/IQ4_XS lookup (`iq4nl.cuh`), shared FP16 -> F32 prefill BLAS helper (`blas_prefill.cuh`: HIP HSH staging with exact `alpha=0.125f` + fused vectorized `uint2 -> float4` widen/rescale and `FNFL_HIP_HSH=0` opt-out; CUDA `CUBLAS_GEMM_DEFAULT_TENSOR_OP` with `#ifdef FNFL_PASCAL` safe default math/algo fallback), batched coherent 16-byte P2P loads (`p2p_batch.cuh`), zero-OOB 2-byte aligned loads (`load_2al.cuh`), atomic-cached runtime GPU capability detection (`arch_caps.h`, with `[UMA]` reporting in `CHINOOK_PLAN` and skipping auto `host_embd` on unified-memory APUs), and unified warp-level `16x16x16` FP16 -> F32 matrix multiply (`warp_mma.cuh`).
+  - Added shared FlashAttention-2 prefill (`fattn_prefill.cuh`) supporting `HD = 128, 256, 512`, head-major KV (including ring buffers and SWA), and token-major KV with fused sigmoid output gate (preserving `qwen35` DCA RoPE and FWHT-Q4/Q3 KV paths): paired-V `uint4` LDS + `v_dot2_f32_f16` on RDNA2 and `HD = 512` (`FNFL_FATTN_PREFILL=0` opt-out), plus `fn::wmma16` on RDNA3/3.5/4 and CUDA `sm_70+` (`FNFL_FATTN_WMMA=0` opt-out and defensive non-WMMA fallback).
+  - Added matrix-core grouped BLAS MoE prefill (`moe_route_grouped`, overlapped router D2H copy, fused gather/activation/scatter) across `gemma4`, `qwen35moe`, `glm4moe`, and `bailingmoe3`, auto-gated on `has_fp16_matrix_cores()` so RDNA2 and Pascal stay on faster `dp4a` tiles (`FNFL_*_MOE_BLAS` overrides).
+  - Added `bailingmoe3` 2D-tiled conv1d + chunk-32 WY KDA prefill with exact prompt checkpointing (`FNFL_BM3_KDA_WY=0` opt-out) and 18 KiB LDS `v_dot2_f32_f16` MLA prefill, and wired `--fnfl-adaptive-d` (`fn::dflash2::depth_policy`) into `glm4moe` and `bailingmoe3`.
+  - Verified on 2x RX 6900 XT (`gfx1030`): Gemma 4 26B 5K/12K prefill **1.41x / 1.51x** (`1,830 / 1,625 t/s`), Qwen 3.6 35B-A3B 5K/12K **1.16x / 1.15x** (`1,501 / 1,359 t/s`), Qwen 3.8 27B 5K/12K **1.41x / 1.40x** (`305 / 292 t/s`), single-card Qwen 3.5 9B 5K **1.90x** (`803 t/s`), BailingMoE3 KDA WY **1.16x-1.22x** (`max_diff <= 1.19e-7`), and MLA dot2 **1.08x**.
+  - **Experimental note:** All 6 `.cu` engines compile cleanly with zero warnings across 5 AMD HIP targets (`gfx1030`, `gfx1100`, `gfx1151`, `gfx1200`, `gfx1201`); NVIDIA CUDA (`sm_61`..`sm_89`) paths and AMD RDNA3/3.5/4 (`gfx11xx`/`gfx12xx`) runtime execution remain **experimental** pending live hardware testing.
+- **6-stream long-context enhancements, `qwen35` warp FP16 decode, and CLI flags (`fn/kv/`, `fn/qwen35/`, `fn/kernels/qsa/`, `fn/model/`, `fn/dflash2/`, `fn/runtime/`, `common/`, `tools/server/`; PR #17):**
+  - Promoted the faster warp FP16 decode attention kernel to default in `qwen35` (`CHINOOK_QWEN35_LEGACY_ATTN=1` fallback) and added opt-in FWHT-rotated 4-bit/3-bit KV cache (`--fnfl-kv-format fwht_q4|fwht_q3`) plus unified YaRN / Dynamic NTK / DCA RoPE scaling.
+  - Added 1M-cell Qwen4 host-tier Q8 gather with GPU block-4 clock-LRU cache, VMM CoW forkable contexts, context-aware adaptive depth, 1M-token suffix automaton drafter, 2-level hierarchical far-KV retrieval for DFlash2, non-destructive QSA context surgery, and persistent NVMe `FSB1` cartridges with pre-RoPE KV stitching (all opt-in, off by default).
+- **Native `IQ3_S` down and `IQ4_XS` gate/up expert codecs (`fn/kernels/experts/`, `fn/loader/`, `fn/model/`, `fn/quant/`; PR #19):**
+  - Added native `IQ3_S` routed down (`128 B/256` vs `272 B/256` for `Q8_0`, guarded by `n_ff_card % 256 == 0`) and native `IQ4_XS` routed gate/up across GPU decode, GPU prefill, and CPU AVX2 (with direct ME4 native reads) without expanding shared-memory budgets.
+- **Tiled direct packed CPU kernels & Pascal cuBLAS prefill (`fn/kernels/experts/`, `fn/kernels/dense/`, `fn/kernels/hc/`, `fn/model/`; PR #18):**
+  - Added cache-line-tiled direct packed-layout AVX2 CPU kernels (`kq_down_direct_q5k_rows`, `kq_down_direct_q8_0_rows`, `kq_gu_direct_q8_0_tile`) eliminating per-miss unpack overhead on load-converted routed tensors.
+  - Enabled cuBLAS F32 prefill on Pascal (`sm_61`, `-DFNFL_PASCAL=1`) for `dense_prompt` and `hc_prompt`, replacing slow software-emulated HMMA.884 (**experimental** pending physical P40 hardware benchmarks).
+
 ## [0.6.2] - 2026-12-07
 
 ### Added & Improved
