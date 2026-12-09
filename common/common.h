@@ -501,6 +501,7 @@ struct common_params_fnfl {
     int32_t              prompt_cache_min_tokens = 0;     // PC1: skip dumping prompts shorter than N tokens (0: no floor)
     bool                 adaptive_d          = false; // J12: adaptive spec_d (0|1): --fnfl-adaptive-d
     bool                 adaptive_d_explicit = false; // --fnfl-adaptive-d given: autoconfig keeps explicit choice
+    bool                 n_parallel_auto     = false; // true when -np was auto (-1) and defaulted in server.cpp
     bool                 deterministic       = false; // --fnfl-deterministic: GPU-only expert misses & lone joint router
     int32_t              adaptive_window   = 64;    // J12: accept-rate EMA time constant, spec steps
     int32_t              adaptive_cooldown = 64;    // J12: spec steps between policy changes

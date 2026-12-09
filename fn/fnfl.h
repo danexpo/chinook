@@ -131,6 +131,7 @@ struct fnfl_config {
     // Chinook autoconfig & memory levers
     bool spec_d_explicit     = false; // true when --fnfl-spec-d was explicitly passed on CLI
     bool adaptive_d_explicit = false; // true when --fnfl-adaptive-d was explicitly passed on CLI
+    bool n_parallel_auto     = false; // true when -np was auto (-1) and defaulted in server.cpp
     bool deterministic       = false; // --fnfl-deterministic: GPU-only expert misses & lone joint router for exact temp=0 repeatability
     bool host_embd           = false; // --fnfl-host-embd: keep untied token_embd in pinned host RAM (qwen35)
     bool no_autoconfig       = false; // --fnfl-no-autoconfig (or CHINOOK_AUTOCONFIG=0): disable auto defaults/discovery

@@ -42,6 +42,8 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "fn/kernels/common/arch_caps.h"
@@ -467,34 +469,115 @@ std::string find_inkling2_dspark(const std::filesystem::path & model) {
     return found.empty() ? std::string() : found.front().string();
 }
 
-// SR1's estimate of the device bytes one card holds with every routed expert resident, or -1 (err set) when a GGUF
-// cannot be read. The terms: every tensor of the model's shards but the host token table (per_layer_token_embd, read
-// on the host from the file mapping); the routed down held Q5_K where the file has Q4_K (src_conv::q4_k_q5_k, 176
-// bytes a block for 144); a separate draft file as stored; the KV at the context (fn::model::bytes_per_cell of both
-// logical cards: the target K/V, the draft's KV and the index keys); and sr1_work_bytes for the CUDA context, the
-// graphs, the prompt arena, the recurrent state, the checkpoints' device side and the scratch.
-constexpr int64_t  sr1_work_bytes   = 3ll << 30;   // context, graphs, prompt arena, state, scratch
-constexpr uint64_t sr1_margin_bytes = 1ull << 30;  // left free on the card at the estimate
+// SR1 / resident-TP estimate of the device bytes each card holds with every routed expert resident, or false (err set)
+// when a GGUF cannot be read. Terms: every model tensor except host-only tensors (per_layer_token_embd), using each
+// format's packed device size (matching fn/loader/loader.cpp); a separate draft file as stored; device-side mmproj if
+// not --fnfl-vision-host; the KV cache at the configured context; plus fixed context/graph/workspace/state overhead.
+constexpr int64_t  sr1_work_bytes   = 3ll << 30;    // 1 card: both logical cards' state, prompt arena, graphs, context
+constexpr uint64_t sr1_margin_bytes = 1ull << 30;   // 1 card: headroom left free at the estimate
+constexpr int64_t  tp_work_bytes    = 2ll << 30;    // 2-card TP: per-card state, prompt arena, graphs, context (~2 GiB measured)
+constexpr uint64_t tp_margin_bytes  = 512ull << 20; // 2-card TP: per-card headroom left free at the estimate
 // MS1: each slot past the first: its own classes (GDN state and histories, round and pass, draft round, sampler: 2 x
 // 108.6 MiB) and its graphs; measured 323 MiB a slot on one V100 (Qwen4-35B-A3B, 229376 cells, KV8, 1 vs 4 slots)
 constexpr int64_t  sr1_slot_bytes   = 336ll << 20;
 
-int64_t sr1_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g, bool kv_q8, std::string & err) {
-    std::vector<std::string> shards;
-    if (!fnfl_gguf_shard_paths(p.model_path, shards, err)) {
-        return -1;
-    }
-    const bool has_separate_draft = !p.draft_path.empty() && p.draft_path != p.model_path;
-    const std::string draft_pfx   = "blk." + std::to_string(fn::n_layer) + ".";
+int64_t core_tensor_device_bytes(const fnfl_gguf_tensor & t, bool is_draft, bool draft_q5k) {
     const auto ends_with = [](const std::string & s, const char * suf) {
         const size_t sl = std::strlen(suf);
         return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
     };
-    int64_t bytes = 0;
+    constexpr bool dn256_ok = (fn::n_ff_expert / 2) % 256 == 0;
+    const std::string & ty  = t.type_name;
+    const int64_t n         = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
+    const bool kq           = ty == "q4_K" || ty == "q5_K" || ty == "q6_K";
+    const bool iq1          = ty == "iq1_s" || ty == "iq1_m";
+    const bool is_down      = t.name.find("ffn_down_exps") != std::string::npos;
+    const bool is_gu        = t.name.find("ffn_gate_exps") != std::string::npos ||
+                              t.name.find("ffn_up_exps") != std::string::npos;
+    const bool is_shexp     = ends_with(t.name, ".ffn_gate_shexp.weight") ||
+                              ends_with(t.name, ".ffn_up_shexp.weight") ||
+                              ends_with(t.name, ".ffn_down_shexp.weight");
+    if (is_down) {
+        if (ty == "q2_0" || ty == "iq4_nl" || ty == "q5_1") {
+            return int64_t(t.bytes);
+        }
+        if (ty == "q8_0") {
+            if (is_draft && draft_q5k && dn256_ok && t.ne[0] % 256 == 0) {
+                return (n / 256) * 224;
+            }
+            return (n / 32) * 34;
+        }
+        if (ty == "q4_K") {
+            return (!is_draft && dn256_ok) ? (n / 256) * 160 : (n / 32) * 34;
+        }
+        if (ty == "q5_K") {
+            return dn256_ok ? (n / 256) * 224 : (n / 32) * 34;
+        }
+        if (ty == "q6_K") {
+            return (!is_draft && dn256_ok) ? (n / 256) * 224 : (n / 32) * 34;
+        }
+        if (ty == "iq3_s") {
+            return (!is_draft && dn256_ok) ? (n / 256) * 128 : (n / 32) * 34;
+        }
+        if (ty == "iq4_xs") {
+            return (!is_draft && dn256_ok) ? (n / 256) * 144 : (n / 32) * 34;
+        }
+        return (n / 32) * 34;
+    }
+    if (is_gu) {
+        if (ty == "q8_0") {
+            if (is_draft && draft_q5k && dn256_ok && t.ne[0] % 256 == 0) {
+                return (n / 256) * 180;
+            }
+            return (n / 32) * 34;
+        }
+        if (ty == "q4_K") {
+            return !is_draft ? (n / 256) * 148 : (n / 32) * 34;
+        }
+        if (ty == "q5_K") {
+            return (n / 256) * 180;
+        }
+        if (ty == "q6_K") {
+            return !is_draft ? int64_t(t.bytes) : (n / 32) * 34;
+        }
+        if (ty == "iq4_xs") {
+            return !is_draft ? (n / 256) * 138 : (n / 32) * 34;
+        }
+        if (iq1 || ty == "bf16") {
+            return (n / 32) * 34;
+        }
+        return int64_t(t.bytes);
+    }
+    if ((t.name == "token_embd.weight" && kq) ||
+        (t.name == "output.weight" && (ty == "q4_K" || ty == "iq4_xs")) ||
+        (is_shexp && (kq || ty == "iq4_xs" || ty == "bf16"))) {
+        return (n / 32) * 34;
+    }
+    return int64_t(t.bytes);
+}
+
+bool core_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g, bool kv_q8, bool single_card,
+                          int64_t est[2], std::string & err) {
+    est[0] = est[1] = 0;
+    std::vector<std::string> shards;
+    if (!fnfl_gguf_shard_paths(p.model_path, shards, err)) {
+        return false;
+    }
+    const bool has_separate_draft = !p.draft_path.empty() && p.draft_path != p.model_path;
+    const bool draft_q5k          = env_is("FNFL_DRAFT_EXPERTS_Q5K", "1");
+    const std::string draft_pfx   = "blk." + std::to_string(fn::n_layer) + ".";
+    std::unordered_map<std::string_view, const fn::model::tensor_place *> place_map;
+    if (!single_card) {
+        place_map.reserve(size_t(fn::model::n_tensors));
+        for (int32_t i = 0; i < fn::model::n_tensors; ++i) {
+            place_map.emplace(fn::model::tensors[i].name, &fn::model::tensors[i]);
+        }
+    }
+    int64_t wbytes[2] = {0, 0};
     for (const std::string & path : shards) {
         fnfl_gguf_dir dir;
         if (!fnfl_gguf_read_dir(path, dir, err)) {
-            return -1;
+            return false;
         }
         for (const fnfl_gguf_tensor & t : dir.tensors) {
             if (t.name == "per_layer_token_embd.weight") {
@@ -504,48 +587,76 @@ int64_t sr1_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g
             if (has_separate_draft && is_draft) {
                 continue;
             }
-            const std::string & ty = t.type_name;
-            const int64_t n        = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
-            const bool kq          = ty == "q4_K" || ty == "q5_K" || ty == "q6_K";
-            const bool iq1         = ty == "iq1_s" || ty == "iq1_m";
-            const bool iq_down     = iq1 || ty == "iq2_xxs" || ty == "iq2_xs" || ty == "iq2_s" ||
-                                     ty == "iq3_xxs" || ty == "iq3_s" || ty == "iq4_xs";
-            const bool is_down     = t.name.find("ffn_down_exps") != std::string::npos;
-            const bool is_gu       = t.name.find("ffn_gate_exps") != std::string::npos ||
-                                     t.name.find("ffn_up_exps") != std::string::npos;
-            const bool is_shexp    = ends_with(t.name, ".ffn_gate_shexp.weight") ||
-                                     ends_with(t.name, ".ffn_up_shexp.weight") ||
-                                     ends_with(t.name, ".ffn_down_shexp.weight");
-            if (is_down && ty == "q4_K" && !is_draft) {
-                bytes += int64_t(t.bytes / 144 * 176);
-            } else if ((is_down && (iq_down || (is_draft && ty == "q4_K") || ty == "bf16")) ||
-                       (is_gu && (iq1 || ty == "iq4_xs" || ty == "q6_K" || ty == "bf16" ||
-                                  (is_draft && ty == "q4_K"))) ||
-                       (t.name == "token_embd.weight" && kq) ||
-                       (t.name == "output.weight" && (ty == "q4_K" || ty == "iq4_xs")) ||
-                       (is_shexp && (kq || ty == "iq4_xs" || ty == "bf16"))) {
-                bytes += n / 32 * 34;
+            const int64_t tb = core_tensor_device_bytes(t, is_draft, draft_q5k);
+            if (single_card) {
+                wbytes[0] += tb;
             } else {
-                bytes += int64_t(t.bytes);
+                const auto it = place_map.find(t.name);
+                if (it != place_map.end()) {
+                    const fn::model::tensor_place & tp = *it->second;
+                    if (tp.card[0].bytes == 0 && tp.card[1].bytes == 0) {
+                        continue;
+                    }
+                    if (tp.card[0].bytes == tp.stored_bytes && tp.card[1].bytes == tp.stored_bytes) {
+                        wbytes[0] += tb;
+                        wbytes[1] += tb;
+                    } else if (tp.card[1].bytes == 0) {
+                        wbytes[0] += tb;
+                    } else if (tp.card[0].bytes == 0) {
+                        wbytes[1] += tb;
+                    } else {
+                        wbytes[0] += (tb + 1) / 2;
+                        wbytes[1] += (tb + 1) / 2;
+                    }
+                } else {
+                    wbytes[0] += (tb + 1) / 2;
+                    wbytes[1] += (tb + 1) / 2;
+                }
             }
         }
     }
     if (has_separate_draft) {
         std::error_code ec;
         const auto n = std::filesystem::file_size(std::filesystem::path(p.draft_path), ec);
-        bytes += ec ? 0 : int64_t(n);
+        const int64_t db = ec ? 0 : int64_t(n);
+        if (single_card) {
+            wbytes[0] += db;
+        } else {
+            wbytes[0] += (db + 1) / 2;
+            wbytes[1] += (db + 1) / 2;
+        }
     }
     if (!p.config.mmproj.empty() && !p.config.vision_host) {
         std::error_code ec;
         const auto n = std::filesystem::file_size(std::filesystem::path(p.config.mmproj), ec);
-        bytes += ec ? 0 : int64_t(n);
+        const int64_t mb = ec ? 0 : int64_t(n);
+        wbytes[0] += mb;
+        if (!single_card) {
+            wbytes[1] += mb;
+        }
     }
     // match fnfl_load_impl: clamp the slot context to min(n_ctx_train, fn::qsa::max_cells)
     const int64_t max_slot_ctx = g.n_ctx_train > 0 ? std::min<int64_t>(g.n_ctx_train, fn::qsa::max_cells)
                                                    : int64_t(fn::qsa::max_cells);
     const int64_t n_ctx        = p.n_ctx > 0 ? std::min<int64_t>(p.n_ctx, max_slot_ctx) : max_slot_ctx;
-    const int64_t cell         = fn::model::bytes_per_cell(0, kv_q8) + fn::model::bytes_per_cell(1, kv_q8);
-    return bytes + n_ctx * cell + sr1_work_bytes + int64_t(std::max(p.n_parallel, 1) - 1) * sr1_slot_bytes;
+    const int64_t kv_cells     = (kv_q8 && p.n_parallel > 1 && p.n_ctx > 0) ? int64_t(p.n_ctx) : n_ctx;
+    const int64_t extra_slots  = int64_t(std::max(p.n_parallel, 1) - 1);
+    if (single_card) {
+        const int64_t cell = fn::model::bytes_per_cell(0, kv_q8) + fn::model::bytes_per_cell(1, kv_q8);
+        est[0] = wbytes[0] + kv_cells * cell + sr1_work_bytes + extra_slots * sr1_slot_bytes;
+        est[1] = est[0];
+    } else {
+        for (int32_t c = 0; c < 2; ++c) {
+            est[c] = wbytes[c] + kv_cells * fn::model::bytes_per_cell(c, kv_q8) + tp_work_bytes +
+                     extra_slots * (sr1_slot_bytes / 2);
+        }
+    }
+    return true;
+}
+
+int64_t sr1_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g, bool kv_q8, std::string & err) {
+    int64_t est[2] = {0, 0};
+    return core_device_estimate(p, g, kv_q8, /*single_card=*/true, est, err) ? est[0] : -1;
 }
 
 // ADM2: the host bytes the expert cache holds for the core engine (fn/runtime/cache_residency.cpp): the pinned
@@ -574,23 +685,32 @@ int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t 
             const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
             const bool dn_small = down && (t.type_name == "q8_0" || t.type_name == "q5_1" ||
                                            t.type_name == "iq4_nl" || t.type_name == "q2_0");
-            const bool dn_k_native = down && k_down_ok && (t.type_name == "q5_K" || t.type_name == "q6_K");
-            const bool dn_q4k_widen = down && k_down_ok && t.type_name == "q4_K";
-            const bool dn_to_q8 = down && !dn_small && !dn_k_native && !dn_q4k_widen;
-            const bool gu_to_q8 = !down && (t.type_name == "q6_K" || t.type_name == "iq4_xs" ||
-                                            t.type_name == "iq1_s" || t.type_name == "iq1_m" ||
+            const bool dn_256_native = down && k_down_ok &&
+                                       (t.type_name == "q4_K" || t.type_name == "q5_K" || t.type_name == "q6_K" ||
+                                        t.type_name == "iq3_s" || t.type_name == "iq4_xs");
+            const bool dn_to_q8 = down && !dn_small && !dn_256_native;
+            const bool gu_to_q8 = !down && (t.type_name == "iq1_s" || t.type_name == "iq1_m" ||
                                             t.type_name == "bf16");
-            if (!dn_q4k_widen && !dn_to_q8 && !gu_to_q8) {
+            if (!dn_to_q8 && !gu_to_q8) {
                 native += int64_t(t.bytes);
             }
-            if (dn_k_native || dn_q4k_widen) {
+            if (dn_to_q8 || gu_to_q8) {
+                backing += (n / 32) * 34;
+            } else if (down && k_down_ok && t.type_name == "q4_K") {
+                backing += (n / 256) * 160;
+            } else if (down && k_down_ok && (t.type_name == "q5_K" || t.type_name == "q6_K")) {
                 // Packed Q5_K / Q6_K down: 56 bytes per 64 weights = 224 bytes per 256
                 backing += (n / 256) * 224;
-            } else if (dn_to_q8 || gu_to_q8) {
-                backing += (n / 32) * 34;
+            } else if (down && k_down_ok && t.type_name == "iq3_s") {
+                backing += (n / 256) * 128;
+            } else if (down && k_down_ok && t.type_name == "iq4_xs") {
+                backing += (n / 256) * 144;
             } else if (!down && (t.type_name == "q4_K" || t.type_name == "q5_K")) {
                 // Packed Q4_K / Q5_K gate/up adds 4 bytes per 256-weight super-block (unpacked scales)
                 backing += int64_t(t.bytes) + (n / 256) * 4;
+            } else if (!down && t.type_name == "iq4_xs") {
+                // Packed IQ4_XS gate/up adds 2 bytes per 256-weight super-block
+                backing += int64_t(t.bytes) + (n / 256) * 2;
             } else {
                 backing += int64_t(t.bytes);
             }
@@ -622,11 +742,15 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     const bool vision_host_in = c.vision_host;
 
 #ifndef FNFL_HIP
-    // ME1 on one card needs eager module loading, set before CUDA starts (arg.cpp does it for an explicit flag)
+    // ME1 (single-card or auto cached-TP) needs eager module loading, set before CUDA starts
+    // (arg.cpp does it for explicit flags)
     if (auto_on && core && c.single_card < 0 && !c.cached_tp && c.split_layer == 0 &&
-        std::getenv("CUDA_MODULE_LOADING") == nullptr &&
-        visible_gpus_before_init() == 1) {
-        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+        std::getenv("CUDA_MODULE_LOADING") == nullptr) {
+        const int32_t vis = visible_gpus_before_init();
+        const bool slots_allow_cached = p.n_parallel <= 1 || c.n_parallel_auto;
+        if (vis == 1 || (vis != 0 && slots_allow_cached && c.kv_format != "q8")) {
+            setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+        }
     }
 #endif
     int n_dev = 0;
@@ -652,13 +776,22 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         gpus += buf;
     }
 
+    const auto card_cap = [&](int32_t d) -> uint64_t {
+        uint64_t t = (d >= 0 && d < n_dev) ? total[size_t(d)] : 0;
+        if (c.device_cap_mib > 0) {
+            const uint64_t cap = uint64_t(c.device_cap_mib) << 20;
+            t = t > 0 ? std::min(t, cap) : cap;
+        }
+        return t;
+    };
+
     if (auto_on && core && n_dev == 1 && c.single_card < 0 && !c.cached_tp && c.split_layer == 0) {
         c.single_card = 0;
         why += " single_card=0 (one visible GPU);";
     }
     // SR1: one card with every routed expert resident (no expert cache) when the estimate fits the card: the weights
-    // the device holds (the GGUF's tensors less the host token table, the routed Q4_K down widened to Q5_K, the draft)
-    // + the KV and state at the context + the engine's workspace, against the card's total less a margin
+    // the device holds (the GGUF's tensors less the host token table, the draft) + the KV and state at the context +
+    // the engine's workspace, against the card's total less a margin
     std::string sr1_txt = "n/a";
     if (core && c.single_card >= 0) {
         // the KV resident would run (KV8-1: q8 unless bf16 is named; the host KV is never resident)
@@ -667,7 +800,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         if (est < 0) {
             return false;
         }
-        const uint64_t t     = c.single_card < n_dev ? total[size_t(c.single_card)] : 0;
+        const uint64_t t     = card_cap(c.single_card);
         const bool     fits  = t > 0 && uint64_t(est) + sr1_margin_bytes <= t;
         char           buf[192];
         std::snprintf(buf, sizeof(buf), "%s est=%.2fGiB of %.1fGiB",
@@ -693,6 +826,102 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
                 c.single_resident = fits ? 1 : 0;
                 why += fits ? " single_resident (the estimate fits the card);"
                             : " expert cache (the resident estimate does not fit the card);";
+            }
+        }
+        if (auto_on && c.single_resident == 0 && c.n_parallel_auto) {
+            const int32_t max_one_slots = c.kv_host ? 2 : 1;
+            if (p.n_parallel > max_one_slots) {
+                p.n_parallel = max_one_slots;
+                why += " n_parallel=" + std::to_string(max_one_slots) + " (single-card expert cache);";
+            }
+        }
+    }
+    // 2-card resident TP fit check: when 2+ GPUs are visible and resident TP does not fit on card 0 or card 1
+    // (for example 2x 11 GB 1080 Ti with Qwen4-35B-A3B IQ4_NL), fall back to --fnfl-cached-tp automatically when
+    // eligible (-np 1 or auto -np, and not --fnfl-kv-format q8).
+    std::string tp_txt = "n/a";
+    if (core && c.single_card < 0 && c.split_layer == 0 && n_dev >= 2) {
+        if (c.cached_tp) {
+            tp_txt = "off (--fnfl-cached-tp)";
+            if (auto_on && c.n_parallel_auto && p.n_parallel > 1) {
+                p.n_parallel = 1;
+                why += " n_parallel=1 (--fnfl-cached-tp);";
+            }
+        } else {
+            const bool q8 = c.kv_format != "bf16" && !c.kv_host;
+            int64_t est[2] = {0, 0};
+            if (!core_device_estimate(p, g, q8, /*single_card=*/false, est, err)) {
+                return false;
+            }
+            const uint64_t cap0 = card_cap(0);
+            const uint64_t cap1 = card_cap(1);
+            auto cards_fit = [&](const int64_t e[2]) {
+                return cap0 > 0 && cap1 > 0 &&
+                       uint64_t(e[0]) + tp_margin_bytes <= cap0 &&
+                       uint64_t(e[1]) + tp_margin_bytes <= cap1;
+            };
+            bool fits = cards_fit(est);
+            // If -np was auto-defaulted to 4 and barely exceeds card VRAM, try resident TP with 1 slot first
+            // before dropping all the way to cached TP.
+            if (auto_on && !fits && c.n_parallel_auto && p.n_parallel > 1) {
+                fnfl_load_params p1 = p;
+                p1.n_parallel = 1;
+                int64_t est1[2] = {0, 0};
+                if (!core_device_estimate(p1, g, q8, /*single_card=*/false, est1, err)) {
+                    return false;
+                }
+                if (cards_fit(est1)) {
+                    p.n_parallel = 1;
+                    est[0] = est1[0];
+                    est[1] = est1[1];
+                    fits   = true;
+                    why += " n_parallel=1 (fits resident TP);";
+                }
+            }
+            const bool explicit_multi = p.n_parallel > 1 && !c.n_parallel_auto;
+#ifdef FNFL_HIP
+            const bool hip_no_cache = true;
+#else
+            const bool hip_no_cache = false;
+#endif
+            const char * mode = !auto_on ? "on (autoconfig off)"
+                              : fits     ? "on (auto)"
+                              : hip_no_cache        ? "on (HIP: no expert cache)"
+                              : explicit_multi      ? "on (n_parallel > 1)"
+                              : c.kv_format == "q8" ? "on (--fnfl-kv-format q8)"
+                                                    : "off (auto)";
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "%s est=%.2f/%.2fGiB of %.1f/%.1fGiB", mode,
+                          double(est[0]) / 1073741824.0, double(est[1]) / 1073741824.0,
+                          double(cap0) / 1073741824.0, double(cap1) / 1073741824.0);
+            tp_txt = buf;
+            if (auto_on && !fits) {
+                if (hip_no_cache) {
+                    std::fprintf(stderr,
+                                 "CHINOOK_PLAN: warning: resident TP estimate %.2f/%.2f GiB may not fit on %.1f/%.1f GiB cards; "
+                                 "lower -c or use a smaller quant (expert cache is not available on HIP)\n",
+                                 double(est[0]) / 1073741824.0, double(est[1]) / 1073741824.0,
+                                 double(cap0) / 1073741824.0, double(cap1) / 1073741824.0);
+                } else if (explicit_multi) {
+                    std::fprintf(stderr,
+                                 "CHINOOK_PLAN: warning: resident TP estimate %.2f/%.2f GiB may not fit on %.1f/%.1f GiB cards; "
+                                 "auto --fnfl-cached-tp requires -np 1 (or lower -c)\n",
+                                 double(est[0]) / 1073741824.0, double(est[1]) / 1073741824.0,
+                                 double(cap0) / 1073741824.0, double(cap1) / 1073741824.0);
+                } else if (c.kv_format == "q8") {
+                    std::fprintf(stderr,
+                                 "CHINOOK_PLAN: warning: resident TP estimate %.2f/%.2f GiB may not fit on %.1f/%.1f GiB cards; "
+                                 "auto --fnfl-cached-tp requires bf16 KV (drop --fnfl-kv-format q8 or lower -c)\n",
+                                 double(est[0]) / 1073741824.0, double(est[1]) / 1073741824.0,
+                                 double(cap0) / 1073741824.0, double(cap1) / 1073741824.0);
+                } else {
+                    c.cached_tp = true;
+                    why += " cached_tp (the resident TP estimate does not fit on the cards);";
+                    if (p.n_parallel > 1) {
+                        p.n_parallel = 1;
+                        why += " n_parallel=1 (cached_tp);";
+                    }
+                }
             }
         }
     }
@@ -892,7 +1121,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
                                            : std::string(lookup_env ? "FNFL_LOOKUP" : "engine default");
     std::fprintf(stderr,
                  "CHINOOK_PLAN: gpus=%d [%s] arch=%s ftype=%s size=%.1fGiB engine=%s%s spec_d=%d (%s) adaptive_d=%s lookup=%s "
-                 "host_embd=%s md=%s%s mmproj=%s%s draft_subset=%s single_resident=%s host_avail=%s autoconfig=%s\n",
+                 "host_embd=%s md=%s%s mmproj=%s%s draft_subset=%s single_resident=%s resident_tp=%s host_avail=%s autoconfig=%s\n",
                  n_dev, gpus.c_str(), g.arch.c_str(), g.format_name.c_str(), double(g.size) / 1073741824.0, engine,
                  c.single_card >= 0 ? (" card " + std::to_string(c.single_card)).c_str() : "", c.spec_d,
                  c.spec_d_explicit ? "explicit" : spec_d_df2 ? "auto: dflash2" : auto_on ? "auto" : "default",
@@ -902,7 +1131,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
                  p.draft_path.empty() ? (no_mtp_subset ? "none" : "bundled/none") : p.draft_path.c_str(),
                  md_auto ? " (auto)" : "",
                  c.mmproj.empty() ? "none" : c.mmproj.c_str(), mmproj_auto ? " (auto, vision_host)" : "",
-                 subset.c_str(), sr1_txt.c_str(), host_txt.c_str(), auto_on ? "on" : "off");
+                 subset.c_str(), sr1_txt.c_str(), tp_txt.c_str(), host_txt.c_str(), auto_on ? "on" : "off");
     if (env_is("CHINOOK_EXPLAIN", "1")) {
         std::fprintf(stderr, "CHINOOK_EXPLAIN: auto changes:%s\n", why.empty() ? " none" : why.c_str());
         std::fprintf(stderr, "CHINOOK_EXPLAIN: dry run, exiting before any weight is loaded\n");
