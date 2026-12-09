@@ -1504,6 +1504,9 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     if (used_mtp) {
         n_draft = mtp_d;
         p.run_step(batch, n_draft + 1, n_draft, final_ids, drafts);
+        for (int32_t j = 0; j < n_draft; ++j) {
+            batch[j + 1] = drafts[j];
+        }
     } else {
         for (int32_t j = 0; j < n_draft; ++j) {
             batch[j + 1] = drafts[j];

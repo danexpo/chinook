@@ -621,7 +621,7 @@ __device__ void publish_and_verdict(const kargs & a, const rowres_t & res, bool 
 // ---------------------------------------------------------------------------------------------------------------
 // apply: the record's tokens join the penalty tables (one thread)
 __global__ void apply_kernel(const kargs a) {
-    if (threadIdx.x != 0 || (a.v.prm->flags & f_pen) == 0u) {
+    if (skip(a) || threadIdx.x != 0 || (a.v.prm->flags & f_pen) == 0u) {
         return;
     }
     record & r = *a.v.rec;
