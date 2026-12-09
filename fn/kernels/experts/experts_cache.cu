@@ -3,6 +3,7 @@
 #include "fn/kernels/experts/experts.h"
 #include "fn/kernels/sm61_compat.cuh"
 #include "fn/model/shapes.h"
+#include "fn/xchg/xchg.cuh"
 
 #include <cuda_runtime.h>
 
@@ -48,6 +49,10 @@ __global__ void __launch_bounds__(resolve_threads, 1) resolve_kernel(resolve_arg
         const uint32_t f = any == 0 ? a.set : 0u;
         a.flags[0] = f;
         a.flags[1] = f;
+    }
+    if (a.hmix != nullptr) {
+        // Two-device cached-TP: ensure the peer half of X-HMIX codes/scales has landed before card 0's D2H copy.
+        fn::xchg::hmix_acquire_act(a.hmix, a.hmix_peer_half, a.rows, p, resolve_threads, a.err);
     }
 }
 
@@ -174,7 +179,9 @@ bool resolve(const resolve_args & a, void * stream) {
     if (a.ids == nullptr || a.rows < 1 || a.rows > max_rows || a.res == nullptr || !aligned8(a.res) ||
         (a.parts != 2 && a.parts != 4) || a.zero == nullptr || a.tab == nullptr || !aligned8(a.tab) ||
         a.tab2 == nullptr || !aligned8(a.tab2) || a.flags == nullptr || a.ext_slots == nullptr ||
-        !aligned8(a.ext_slots) || a.run2 == nullptr || !aligned8(a.run2) || stream == nullptr) {
+        !aligned8(a.ext_slots) || a.run2 == nullptr || !aligned8(a.run2) || stream == nullptr ||
+        (a.hmix != nullptr && ((reinterpret_cast<uintptr_t>(a.hmix) & 15u) != 0 ||
+                               (a.hmix_peer_half != 0 && a.hmix_peer_half != 1) || a.err == nullptr))) {
         return false;
     }
     resolve_kernel<<<1, resolve_threads, 0, static_cast<cudaStream_t>(stream)>>>(a);

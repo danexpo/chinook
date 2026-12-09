@@ -75,6 +75,12 @@ bool window_service::enqueue(model::card_ctx * const c[2], const model::layer_we
         ra.set = flag_set;
         ra.ext_slots = r.words(d) + r.w_ext();
         ra.run2 = r.words(d) + r.w_run();
+        if (d == 0 && dv.nd == 2 && ga[0].hmix != nullptr) {
+            // ffn_router only polls X-HMIX's F32 region; acquire peer codes/scales before the D2H copies below.
+            ra.hmix = ga[0].hmix;
+            ra.hmix_peer_half = ga[0].hmix_peer_half;
+            ra.err = ga[0].err;
+        }
         if (ra.ids == nullptr || !fn::experts::resolve(ra, s)) {
             return fail(err, "resolve");
         }

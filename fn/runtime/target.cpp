@@ -23,6 +23,7 @@
 #include <cmath>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -38,6 +39,44 @@ using clock_t_ = std::chrono::steady_clock;
 bool fail(std::string & err, const std::string & what) {
     err = what;
     return false;
+}
+
+std::string format_error_word(int32_t idx, uint32_t word) {
+    char hex[24];
+    std::snprintf(hex, sizeof(hex), "0x%x", word);
+    std::string out = std::to_string(word) + " (" + hex;
+    if (idx == 0) {
+        std::string names;
+        uint32_t known = 0u;
+        for (const fn::xchg::error_bit & b : fn::xchg::card_error_bits) {
+            if ((word & b.value) != 0u) {
+                if (!names.empty()) {
+                    names += ", ";
+                }
+                names += b.name;
+                known |= b.value;
+            }
+        }
+        if ((word & ~known) != 0u) {
+            char unk[24];
+            std::snprintf(unk, sizeof(unk), "unknown 0x%x", word & ~known);
+            if (!names.empty()) {
+                names += ", ";
+            }
+            names += unk;
+        }
+        if (!names.empty()) {
+            out += ": " + names;
+        }
+    } else {
+        static constexpr const char * k_src[4] = {"exchange", "attend", "select", "experts"};
+        if (idx >= 1 && idx < 4) {
+            out += ": ";
+            out += k_src[idx];
+        }
+    }
+    out += ")";
+    return out;
 }
 
 bool cuda_ok(cudaError_t e, const char * what, std::string & err) {
@@ -1515,7 +1554,7 @@ bool target::round_collect(int32_t kind, int32_t rows, bool upload_e, bool timed
                     return false;
                 }
                 return fail(err, "round " + std::to_string(rd) + ": card " + std::to_string(c) + " error word " +
-                                     std::to_string(i) + " = " + std::to_string(r.err[c][i]) +
+                                     std::to_string(i) + " = " + format_error_word(i, r.err[c][i]) +
                                      " (recovered: both cards at the pre-step slot)");
             }
         }
@@ -1878,7 +1917,7 @@ bool target::front_wait(front_round & fr, round_result & r, std::string & err) {
                 front_abandon(fr);
                 r.recovered = clear_errors(e) && v_.restore(l_, e) && check_ledger(e);
                 return fail(err, "front round " + std::to_string(fr.sr.rd) + ": card " + std::to_string(c) +
-                                     " error word " + std::to_string(i) + " = " + std::to_string(r.err[c][i]) +
+                                     " error word " + std::to_string(i) + " = " + format_error_word(i, r.err[c][i]) +
                                      (r.recovered ? " (recovered: nothing committed)" : " (not recovered: " + e + ")"));
             }
         }
@@ -2290,6 +2329,7 @@ bool target::bootstrap(round_result & r, std::string & err, int32_t test_fail) {
                     return false;
                 }
                 return fail(err, "bootstrap: card " + std::to_string(c) + " error word " + std::to_string(i) +
+                                     " = " + format_error_word(i, r.err[c][i]) +
                                      " (recovered: the ledger and the retained row kept)");
             }
         }
@@ -2971,7 +3011,7 @@ bool target::draft_collect(int32_t kind, int32_t rows, const staged_round & sr, 
                     return false;
                 }
                 return fail(err, "draft round " + std::to_string(rd) + ": card " + std::to_string(c) + " error word " +
-                                     std::to_string(i) + " = " + std::to_string(r.err[c][i]) + " (cleared)");
+                                     std::to_string(i) + " = " + format_error_word(i, r.err[c][i]) + " (cleared)");
             }
         }
     }
