@@ -143,11 +143,15 @@ struct engine_config {
     int32_t test_fail_step = 0; // TEST (SV1, --fnfl-test-fail-step K): step K of the next request fails once; 0 off
     bool log_steps = false;     // TEST (SV1, with --fnfl-check-state): one line a step; off in timing runs
     double timeout_s = 60.0;    // a round's completion wait
-    // the launch sampling until a request sets its own (TK1: the server's --temp, --top-k, --top-p, --min-p)
+    // the launch sampling until a request sets its own (TK1: the server's --temp, --top-k, --top-p, --min-p, penalties)
     float temp = 1.0f;
     int32_t top_k = 20;
     float top_p = 0.95f;
     float min_p = 0.05f;
+    int32_t penalty_last_n = 64;
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
     int32_t spec_d = spec_d_default; // SP2: the drafts a speculative step proposes, 1..4 (--fnfl-spec-d)
     // J12 (--fnfl-adaptive-d/window/cooldown/margin): lagging accept-rate controller for spec_d
     bool    adaptive_d        = false;

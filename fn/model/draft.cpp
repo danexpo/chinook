@@ -463,6 +463,15 @@ bool pick(pass_card & p, draft_card & d, int32_t j, bool decide, const use_count
         io.n_dtok = j;
         io.proposal = p.desc->argmax + j;
         if (!decide) {
+            if (j == 0) {
+                // Commit the previous target round's tokens into the penalty tables before draft step 0 reads them
+                // (no-op when f_pen is off, idempotent with the subsequent verify round's stage::apply).
+                fn::samp::decide_io aio;
+                aio.desc = p.desc;
+                if (!fn::samp::enqueue(fn::samp::stage::apply, 1, p.samp, aio, p.c.stream)) {
+                    return fail(err, "draft sampled pick apply");
+                }
+            }
             const fn::head::logits_args la = { rg.slot(r, fn::xchg::msg::hmix, hc_slot_of(u, u.sub)),
                                                rg.err(r),
                                                r,
@@ -802,6 +811,16 @@ bool joint_pick_sampled(draft_joint & J, int32_t j, int32_t stage, int32_t rows,
         io[k].dtok = J.p[k]->desc->argmax;
         io[k].n_dtok = j;
         io[k].proposal = J.p[k]->desc->argmax + j;
+    }
+    if (j == 0 && stage == 0) {
+        // Commit each lane's previous target round tokens into its penalty tables before step 0 drafts (no-op if f_pen off).
+        for (int32_t k = 0; k < U; ++k) {
+            fn::samp::decide_io aio;
+            aio.desc = J.p[k]->desc;
+            if (!fn::samp::enqueue(fn::samp::stage::apply, 1, J.p[k]->samp, aio, p.c.stream)) {
+                return fail(err, "joint draft sampled pick apply");
+            }
+        }
     }
     if (!fn::samp::pick_lanes_stage(v, io, U, stage, p.c.stream)) {
         return fail(err, stage == 0 ? "joint draft sampled pick select" : "joint draft sampled pick decide");

@@ -233,7 +233,14 @@ std::vector<decision_part> decision_parts(const pass_options & o) {
         v.push_back({1, fn::samp::stage::apply});
     }
     if (o.sampling != nullptr) {
-        for (fn::samp::stage st : fn::samp::stages_of(*o.sampling, false)) {
+        const std::vector<fn::samp::stage> stages = fn::samp::stages_of(*o.sampling, false);
+        // Always include stage::apply on the top-k path so a captured top-k graph serves requests both with and
+        // without penalties (apply_kernel is a 1-thread no-op when f_pen is off).
+        if (fn::samp::path_of(*o.sampling) == fn::samp::path::topk &&
+            (stages.empty() || stages.front() != fn::samp::stage::apply)) {
+            v.push_back({2, fn::samp::stage::apply});
+        }
+        for (fn::samp::stage st : stages) {
             v.push_back({2, st});
         }
     }

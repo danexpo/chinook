@@ -581,7 +581,8 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
     // Pass through common params
     // FBH1 A2: reasoning_budget_message is the same field on every route
     for (const auto & key : {"temperature", "top_p", "top_k", "stream", "chat_template_kwargs",
-                             "reasoning_budget_message"}) {
+                             "reasoning_budget_message", "reasoning_loop_detect",
+                             "presence_penalty", "frequency_penalty", "repeat_penalty", "repeat_last_n"}) {
         if (body.contains(key)) {
             oai_body[key] = body.at(key);
         }

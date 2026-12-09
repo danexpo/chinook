@@ -927,6 +927,7 @@ __global__ void __launch_bounds__(n_thread) tk_decide_kernel(const kargs a) {
         }
     } else if (greedy) {
         res.draw = comp_id(s.L[0]);
+        res.resid = res.draw;
         res.accept = x == res.draw ? 1 : 0;
     } else {
         // top-p on the merged list (T = 1, at the list's maximum), then min-p, then temperature

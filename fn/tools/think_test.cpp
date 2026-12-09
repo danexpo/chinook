@@ -1361,6 +1361,192 @@ int think_test(const std::vector<std::string> & fixtures) {
                    "utf8: reopened after a wait the model's close ended: the close forced at once");
         }
     }
+    // Reasoning loop detection (budget = -1 and budget >= 0)
+    {
+        // 1. config::check requires close sequence when loop_detect is true
+        {
+            config c;
+            c.budget = -1;
+            c.loop_detect = true;
+            std::string err;
+            report(!check(c, err), "loop_detect: check refuses missing close sequence");
+            c.close = one;
+            report(check(c, err), "loop_detect: check accepts budget -1 with close sequence");
+        }
+        // 2. Productive long reasoning (4000 distinct tokens) never triggers loop detection
+        {
+            config c;
+            c.budget = -1;
+            c.loop_detect = true;
+            c.open = {tok_open};
+            c.close = one;
+            c.open_at_start = true;
+            c.lead = {90};
+            c.tail = {91};
+            c.message = {80, 81};
+            tracker tr;
+            tr.reset(c);
+            bool any_forced = false;
+            for (int32_t i = 0; i < 4000; ++i) {
+                any_forced = any_forced || tr.forced() >= 0;
+                tr.observe(1000 + i);
+            }
+            report(!any_forced && !tr.loop_broken() && tr.reasoning() && tr.counted() == 4000 &&
+                       tr.room() == INT32_MAX,
+                   "loop_detect: 4000 unique reasoning tokens never trigger");
+        }
+        // 3. Exact periodic tail (period 1, period 8, period 40) triggers and forces message + lead + close + tail
+        for (int32_t period : {1, 8, 40}) {
+            config c;
+            c.budget = -1;
+            c.loop_detect = true;
+            c.open = {tok_open};
+            c.close = one;
+            c.open_at_start = true;
+            c.lead = {90};
+            c.tail = {91};
+            c.message = {80, 81};
+            tracker tr;
+            tr.reset(c);
+            // Prefix of unique tokens, then periodic loop
+            for (int32_t i = 0; i < 30; ++i) {
+                tr.observe(2000 + i);
+            }
+            int32_t steps = 0;
+            while (!tr.loop_broken() && steps < 400) {
+                tr.observe(500 + (steps % period));
+                ++steps;
+            }
+            const bool caught = tr.loop_broken() && steps <= std::max(3 * period, fn::think::loop_min_span) + period;
+            // Drive forced close sequence: message (80, 81), lead (90), close (5), tail (91)
+            std::vector<int32_t> forced_seq;
+            while (tr.forced() >= 0 && forced_seq.size() < 16) {
+                const int32_t f = tr.forced();
+                forced_seq.push_back(f);
+                tr.observe(f);
+            }
+            const std::vector<int32_t> want_seq = {80, 81, 90, 5, 91};
+            // After closing, normal answer proposals must keep full speculation depth (cap == n + 1),
+            // while a proposal that reopens reasoning caps at the position after open.
+            const int32_t ans_props[3] = {3001, 3002, 3003};
+            const bool full_spec_after = tr.cap(ans_props, 3) == 4 && tr.room() == INT32_MAX;
+            const int32_t reopen_props[3] = {3001, tok_open, 3003};
+            const bool cap_on_reopen = tr.cap(reopen_props, 3) == 2;
+            // Reopening reasoning closes immediately (lead + close + tail, without repeating message)
+            tr.observe(tok_open);
+            std::vector<int32_t> reopen_seq;
+            while (tr.forced() >= 0 && reopen_seq.size() < 16) {
+                const int32_t f = tr.forced();
+                reopen_seq.push_back(f);
+                tr.observe(f);
+            }
+            const std::vector<int32_t> want_reopen = {90, 5, 91};
+            report(caught && forced_seq == want_seq && !tr.reasoning() && full_spec_after && cap_on_reopen &&
+                       reopen_seq == want_reopen,
+                   "loop_detect: exact period " + std::to_string(period) + " caught in " + std::to_string(steps) +
+                       " tokens and cleanly forced close");
+        }
+        // 4. Short 12-token refrain repeated 6x with varied filler in between ("OK, I'm going to write the code now...")
+        {
+            config c;
+            c.budget = -1;
+            c.loop_detect = true;
+            c.close = one;
+            c.open_at_start = true;
+            c.lead = {90};
+            c.tail = {91};
+            tracker tr;
+            tr.reset(c);
+            int32_t filler = 10000;
+            int32_t reps = 0;
+            for (int32_t r = 0; r < 10 && !tr.loop_broken(); ++r) {
+                ++reps;
+                for (int32_t k = 0; k < 12 && !tr.loop_broken(); ++k) {
+                    tr.observe(300 + k);
+                }
+                for (int32_t f = 0; f < 35 && !tr.loop_broken(); ++f) {
+                    tr.observe(filler++);
+                }
+            }
+            const bool caught = tr.loop_broken() && reps == fn::think::loop_short_hits;
+            const bool forces = tr.forced() == 90 && tr.room() == 0;
+            report(caught && forces,
+                   "loop_detect: 12-token refrain with varied filler caught on repetition " + std::to_string(reps));
+        }
+        // 5. Long 24-token plan block repeated 4x with 200-token varied filler in between
+        {
+            config c;
+            c.budget = -1;
+            c.loop_detect = true;
+            c.close = one;
+            c.open_at_start = true;
+            tracker tr;
+            tr.reset(c);
+            int32_t filler = 20000;
+            int32_t reps = 0;
+            for (int32_t r = 0; r < 8 && !tr.loop_broken(); ++r) {
+                ++reps;
+                for (int32_t k = 0; k < 24 && !tr.loop_broken(); ++k) {
+                    tr.observe(400 + k);
+                }
+                for (int32_t f = 0; f < 200 && !tr.loop_broken(); ++f) {
+                    tr.observe(filler++);
+                }
+            }
+            report(tr.loop_broken() && reps == fn::think::loop_long_hits && tr.forced() == 5,
+                   "loop_detect: 24-token plan block with 200-token varied filler caught on repetition " +
+                       std::to_string(reps));
+        }
+        // 6. Loop detection respects UTF-8 character boundaries before forcing close
+        {
+            const auto table = std::make_shared<std::vector<uint32_t>>(std::vector<uint32_t>{
+                fn::think::utf8_entry(500, "\xF0\x9F", 2), // needs 2 continuation bytes
+                fn::think::utf8_entry(501, "\x98\x80", 2), // 2 continuation bytes (completes character)
+            });
+            config c;
+            c.budget = -1;
+            c.loop_detect = true;
+            c.close = one;
+            c.open_at_start = true;
+            c.utf8 = table;
+            tracker tr;
+            tr.reset(c);
+            // 64 identical tokens of 500 (each leaves need_ = 2) -> loop_triggered_ on token 64, waits for 501
+            for (int32_t i = 0; i < 64; ++i) {
+                tr.observe(500);
+            }
+            const bool waits_for_utf8 = tr.loop_broken() && tr.forced() < 0 && tr.room() == 1;
+            tr.observe(501);
+            const bool closes_after_utf8 = tr.forced() == 5 && tr.room() == 0;
+            report(waits_for_utf8 && closes_after_utf8,
+                   "loop_detect: waits for in-progress UTF-8 character before forcing close");
+        }
+        // 7. Loop detection combined with a large reasoning budget (e.g. 16384): breaks early and keeps counted() <= budget
+        {
+            config c;
+            c.budget = 16384;
+            c.loop_detect = true;
+            c.close = one;
+            c.open_at_start = true;
+            c.lead = {90};
+            c.tail = {91};
+            c.message = {80, 81};
+            tracker tr;
+            tr.reset(c);
+            int32_t steps = 0;
+            while (!tr.loop_broken() && steps < 200) {
+                tr.observe(700 + (steps % 4));
+                ++steps;
+            }
+            const bool broke_early = tr.loop_broken() && tr.counted() < 100;
+            while (tr.forced() >= 0) {
+                tr.observe(tr.forced());
+            }
+            report(broke_early && !tr.reasoning() && tr.counted() <= c.budget && tr.forced_n() == 5,
+                   "loop_detect: combined with budget 16384 breaks early at " + std::to_string(tr.counted()) +
+                       " tokens with counted <= budget");
+        }
+    }
     // IFR1 R3: the engines' fixtures (the model's tokenizer and the server's table)
     for (const std::string & path : fixtures) {
         fixture f;

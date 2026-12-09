@@ -313,6 +313,10 @@ struct server_slot {
                     "%llu message, newline, closing and blank-line tokens forced\n", stats.think_budget,
                     (unsigned long long) stats.n_think, (unsigned long long) stats.n_think_extra,
                     (unsigned long long) stats.n_think_forced);
+        } else if (stats.n_think_forced > 0) {
+            SLT_INF(*this, "reasoning loop break: %llu reasoning tokens counted, %llu message, newline, closing and "
+                    "blank-line tokens forced\n", (unsigned long long) stats.n_think,
+                    (unsigned long long) stats.n_think_forced);
         }
     }
 
@@ -1138,10 +1142,14 @@ private:
         lp.n_batch    = params_base.n_batch;
         lp.n_ubatch   = params_base.n_ubatch;
         // TK1: the engine launches with the server's sampling arguments
-        lp.temperature = params_base.sampling.temp;
-        lp.top_k       = params_base.sampling.top_k;
-        lp.top_p       = params_base.sampling.top_p;
-        lp.min_p       = params_base.sampling.min_p;
+        lp.temperature     = params_base.sampling.temp;
+        lp.top_k           = params_base.sampling.top_k;
+        lp.top_p           = params_base.sampling.top_p;
+        lp.min_p           = params_base.sampling.min_p;
+        lp.penalty_last_n  = params_base.sampling.penalty_last_n;
+        lp.penalty_repeat  = params_base.sampling.penalty_repeat;
+        lp.penalty_freq    = params_base.sampling.penalty_freq;
+        lp.penalty_present = params_base.sampling.penalty_present;
         // SV1: every end-of-generation token of the vocabulary ends generation in the engine
         std::string eog_list;
         for (const auto & b : params_base.sampling.logit_bias_eog) {
@@ -1515,9 +1523,10 @@ private:
         SRV_INF("thinking budget: a forced close is a newline [%s], the closing sequence, then a blank line [%s], as "
                 "the model writes its own; the newline is reasoning, reserved inside the budget\n",
                 str(think_lead).c_str(), str(think_tail).c_str());
-        if (params_base.sampling.reasoning_budget_tokens >= 0 && think_close.empty()) {
-            SRV_ERR("--reasoning-budget %d needs the model's reasoning closing sequence; the chat template has none\n",
-                    params_base.sampling.reasoning_budget_tokens);
+        if ((params_base.sampling.reasoning_budget_tokens >= 0 || params_base.sampling.reasoning_loop_detect) &&
+            think_close.empty()) {
+            SRV_ERR("%s", "--reasoning-budget / --reasoning-loop-detect needs the model's reasoning closing sequence; "
+                          "the chat template has none\n");
             return false;
         }
         think_utf8 = think_utf8_table(vocab, params_base.special, fnfl_think_utf8_entry);
@@ -1537,8 +1546,9 @@ private:
         const common_params_sampling & sp = slot.task->params.sampling;
         const task_response_type       rt = slot.task->params.res_type;
         slot.think_hide.reset(think_close, rt != TASK_RESPONSE_TYPE_NONE && rt != TASK_RESPONSE_TYPE_OAI_CMPL);
-        fs.reasoning_budget = sp.reasoning_budget_tokens;
-        if (fs.reasoning_budget < 0 && think_close.empty()) {
+        fs.reasoning_budget      = sp.reasoning_budget_tokens;
+        fs.reasoning_loop_detect = sp.reasoning_loop_detect;
+        if (fs.reasoning_budget < 0 && !fs.reasoning_loop_detect && think_close.empty()) {
             return;
         }
         fs.think_open  = think_open;
@@ -1547,7 +1557,7 @@ private:
         std::vector<std::vector<int32_t>> all = think_ends;
         all.push_back(think_close);
         fs.think_open_at_start = prompt_opens_reasoning(slot.task->tokens.get_tokens(), think_open, all);
-        if (fs.reasoning_budget < 0) {
+        if (fs.reasoning_budget < 0 && !fs.reasoning_loop_detect) {
             return;
         }
         fs.think_utf8 = think_utf8;
@@ -1665,15 +1675,6 @@ private:
         if (s.temp > 0.0f && (s.top_k <= 0 || s.top_k > 256)) {
             v.push_back("top_k " + std::to_string(s.top_k) + " (at temperature > 0 FNFL serves top-k 1 .. 256: the "
                         "full-vocabulary pick is not built)");
-        }
-        if (s.penalty_repeat != 1.0f) {
-            v.push_back("repeat_penalty");
-        }
-        if (s.penalty_freq != 0.0f) {
-            v.push_back("frequency_penalty");
-        }
-        if (s.penalty_present != 0.0f) {
-            v.push_back("presence_penalty");
         }
         const size_t n_eog_bias = s.ignore_eos ? params_base.sampling.logit_bias_eog.size() : 0;
         if (s.logit_bias.size() > n_eog_bias) {
@@ -2522,11 +2523,15 @@ private:
             fnfl_sampling fs;
             fs.seed        = sp.seed == LLAMA_DEFAULT_SEED ? (uint64_t(std::random_device{}()) << 32) | std::random_device{}()
                                                            : uint64_t(sp.seed);
-            fs.temperature = sp.temp;
-            fs.top_k       = sp.top_k;
-            fs.top_p       = sp.top_p;
-            fs.min_p       = sp.min_p;
-            fs.max_tokens  = slot.n_predict_max;
+            fs.temperature     = sp.temp;
+            fs.top_k           = sp.top_k;
+            fs.top_p           = sp.top_p;
+            fs.min_p           = sp.min_p;
+            fs.penalty_last_n  = sp.penalty_last_n;
+            fs.penalty_repeat  = sp.penalty_repeat;
+            fs.penalty_freq    = sp.penalty_freq;
+            fs.penalty_present = sp.penalty_present;
+            fs.max_tokens      = slot.n_predict_max;
             fs.n_ctx       = slot.n_ctx;
             fs.ignore_eos  = sp.ignore_eos;
             think_sampling(slot, fs);
@@ -2998,11 +3003,15 @@ private:
             fnfl_sampling fs;
             fs.seed        = sp.seed == LLAMA_DEFAULT_SEED ? (uint64_t(std::random_device{}()) << 32) | std::random_device{}()
                                                            : uint64_t(sp.seed);
-            fs.temperature = sp.temp;
-            fs.top_k       = sp.top_k;
-            fs.top_p       = sp.top_p;
-            fs.min_p       = sp.min_p;
-            fs.max_tokens  = slot.n_predict_max;
+            fs.temperature     = sp.temp;
+            fs.top_k           = sp.top_k;
+            fs.top_p           = sp.top_p;
+            fs.min_p           = sp.min_p;
+            fs.penalty_last_n  = sp.penalty_last_n;
+            fs.penalty_repeat  = sp.penalty_repeat;
+            fs.penalty_freq    = sp.penalty_freq;
+            fs.penalty_present = sp.penalty_present;
+            fs.max_tokens      = slot.n_predict_max;
             fs.n_ctx       = slot.n_ctx;
             fs.ignore_eos  = sp.ignore_eos;
             think_sampling(slot, fs);

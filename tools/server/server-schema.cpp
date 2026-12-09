@@ -125,8 +125,8 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_desc("Dynamic temperature exponent, controls how entropy maps to temperature"));
 
     add((new field_num("repeat_last_n", params.sampling.penalty_last_n))
-        ->set_hard_limits(0, INT32_MAX)
-        ->set_desc("Last n tokens to consider for penalizing repetition (0 = disabled)"));
+        ->set_hard_limits(-1, INT32_MAX)
+        ->set_desc("Last n tokens to consider for penalizing repetition (0 = disabled, -1 = ctx_size)"));
 
     add((new field_num("repeat_penalty", params.sampling.penalty_repeat))
         ->set_desc("Control the repetition of token sequences in the generated text (1.0 = disabled)"));
@@ -384,6 +384,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             }
             ctx.params.sampling.reasoning_budget_message = text;
         }));
+
+    add((new field_bool("reasoning_loop_detect", params.sampling.reasoning_loop_detect))
+        ->set_desc("Detect stuck repetition loops inside reasoning and force a clean closing sequence"));
 
     add((new field_json("logit_bias"))
         ->set_desc("Modify the likelihood of specific tokens. Accepts an array of [token, bias] pairs or an object mapping token to bias. Use false as bias to ban a token")

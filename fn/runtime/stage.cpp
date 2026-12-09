@@ -818,9 +818,13 @@ run_status leader::set_sampling(int32_t slot, const request_options & o) {
     c.seed       = o.sampling.seed;
     c.temp       = o.sampling.temp;
     c.top_k      = o.sampling.top_k;
-    c.top_p      = o.sampling.top_p;
-    c.min_p      = o.sampling.min_p;
-    c.max_tokens = o.max_tokens;
+    c.top_p           = o.sampling.top_p;
+    c.min_p           = o.sampling.min_p;
+    c.penalty_last_n  = o.sampling.penalty_last_n;
+    c.penalty_repeat  = o.sampling.penalty_repeat;
+    c.penalty_freq    = o.sampling.penalty_freq;
+    c.penalty_present = o.sampling.penalty_present;
+    c.max_tokens      = o.max_tokens;
     c.n_ctx      = o.n_ctx;
     c.ignore_eos = o.ignore_eos ? 1 : 0;
     // GLFL16 thinking budget: the back decides, so it keeps its own tracker of the same request
@@ -2966,9 +2970,13 @@ bool follower::serve(std::string & why) {
                         ro.sampling.seed  = c.seed;
                         ro.sampling.temp  = c.temp;
                         ro.sampling.top_k = c.top_k;
-                        ro.sampling.top_p = c.top_p;
-                        ro.sampling.min_p = c.min_p;
-                        ro.max_tokens     = c.max_tokens;
+                        ro.sampling.top_p           = c.top_p;
+                        ro.sampling.min_p           = c.min_p;
+                        ro.sampling.penalty_last_n  = c.penalty_last_n;
+                        ro.sampling.penalty_repeat  = c.penalty_repeat;
+                        ro.sampling.penalty_freq    = c.penalty_freq;
+                        ro.sampling.penalty_present = c.penalty_present;
+                        ro.max_tokens               = c.max_tokens;
                         ro.n_ctx          = c.n_ctx;
                         ro.ignore_eos     = c.ignore_eos != 0;
                         // the payload is this command's only when it has one (tokens keeps the last one's)

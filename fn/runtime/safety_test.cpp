@@ -786,17 +786,17 @@ bool c_reuse(std::string & d) {
 // lead and tail with them (a budget's only), cut short or sent twice refused
 bool c_think_wire(std::string & d) {
     const auto table = [](const fn::think::config & t) {
-        return t.budget >= 0 && t.utf8 ? *t.utf8 : std::vector<uint32_t>();
+        return (t.budget >= 0 || t.loop_detect) && t.utf8 ? *t.utf8 : std::vector<uint32_t>();
     };
     const auto message = [](const fn::think::config & t) {
-        return t.budget >= 0 ? t.message : std::vector<int32_t>();
+        return (t.budget >= 0 || t.loop_detect) ? t.message : std::vector<int32_t>();
     };
     const auto form = [](const fn::think::config & t, bool lead) {
-        return t.budget >= 0 ? (lead ? t.lead : t.tail) : std::vector<int32_t>();
+        return (t.budget >= 0 || t.loop_detect) ? (lead ? t.lead : t.tail) : std::vector<int32_t>();
     };
     const auto same = [&](const fn::think::config & a, const fn::think::config & b) {
-        return a.budget == b.budget && a.open == b.open && a.close == b.close && a.ends == b.ends &&
-               a.open_at_start == b.open_at_start && table(a) == table(b) &&
+        return a.budget == b.budget && a.loop_detect == b.loop_detect && a.open == b.open && a.close == b.close &&
+               a.ends == b.ends && a.open_at_start == b.open_at_start && table(a) == table(b) &&
                (b.utf8 != nullptr) == !table(a).empty() && message(a) == b.message && form(a, true) == b.lead &&
                form(a, false) == b.tail;
     };
@@ -820,6 +820,8 @@ bool c_think_wire(std::string & d) {
     glm.tail   = { 11, 12 }; // a tail without a lead
     fn::think::config unlimited = qwen;
     unlimited.budget            = -1;
+    fn::think::config looped    = unlimited; // unlimited budget with loop_detect: sends table, message, lead, tail
+    looped.loop_detect          = true;
     fn::think::config said      = glm; // a message without endings or a table
     said.budget                 = 64;
     said.utf8                   = nullptr;
@@ -827,7 +829,7 @@ bool c_think_wire(std::string & d) {
     fn::think::config led       = said; // a lead without a tail, before the message
     led.lead                    = { 21, 22 };
     bool ok    = true;
-    for (const fn::think::config & t : { qwen, glm, fn::think::config{}, unlimited, said, led }) {
+    for (const fn::think::config & t : { qwen, glm, fn::think::config{}, unlimited, looped, said, led }) {
         st::ctrl             c;
         std::vector<int32_t> pay;
         st::think_pack(t, c, pay);
