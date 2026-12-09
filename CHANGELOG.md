@@ -5,6 +5,22 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-09
+
+### Added & Improved
+- **GPU sampling penalties with MTP drafting and opt-in reasoning loop detection (`fn/`, `common/`, `tools/server/`; PR #25):**
+  - Enabled `presence_penalty`, `frequency_penalty`, `repeat_penalty`, and `repeat_last_n` (`-1` for full slot context, `0` off, or `1..n_ctx` clamped automatically) across the server, glue, split-box wire protocol, core FNFL GPU sampler, and all 6 standalone engines (`qwen35`, `qwen35moe`, `gemma4`, `glm4moe`, `bailingmoe3`, `inkling2` via `fn/runtime/penalty_host.h`).
+  - Always included `fn::samp::stage::apply` on the top-k decision graph path (1-thread no-op when penalties are off, zero extra VRAM or graph variants), guarded `apply_kernel` with `skip(a)` on forced prefill rounds, and ran `stage::apply` before MTP draft step 0 (both single-slot and joint) so draft proposals see the exact committed penalty window plus per-step `dtok` deltas.
+  - Fixed `tk_decide_kernel` greedy-mode verify rejection leaving `res.resid` unset (`-1`) when `temp == 0` is combined with penalties, and routed `temp == 0` with penalties through the sampled MTP pick path.
+  - Added opt-in reasoning loop detection (`--reasoning-loop-detect` / `--no-reasoning-loop-detect` CLI flags, `LLAMA_ARG_REASONING_LOOP_DETECT`, and per-request `reasoning_loop_detect` including Anthropic `/v1/messages` passthrough) in `fn::think::tracker`: tracks a 2,048-token sliding ring of free reasoning tokens to detect exact periodic tails (`period 1..512`, `>= 3` periods and `>= 64` tokens), 12-token refrains (`>= 6` non-overlapping hits in 1,024 tokens), and 24-token plan re-draft blocks (`>= 4` hits in 2,048 tokens), forcing a clean closing sequence (respecting UTF-8 boundaries and keeping full MTP speed for the final answer) without capping productive long reasoning.
+  - Verified live on 2x Tesla V100 32GB (`sm_70`, CUDA 12.9, `Qwen4-35B-A3B-UD-Q8_K_XL` + MTP, `-np 4 -c 1048576`): `268.3 t/s` baseline vs `260.2 t/s` at `presence_penalty=1.5`, deterministic `temp=0` penalty suppression, `313.7 agg t/s` across 4 concurrent mixed-penalty joint slots (`closing check checked` on all slots), and `fnfl-drive samp-test` penalties top-k/full `chi2 p=0.72/0.67` (0 errors, bitwise repeatable); also verified on 2x RX 6900 XT (`gfx1030`, ROCm HIP) including live `--reasoning-loop-detect` loop break and full MTP answer recovery (`225.1 t/s`).
+
+### Fixed
+- **Per-card 2-GPU VRAM autoconfig & automatic cached-TP fallback (`fn/glue/fnfl_glue.cpp`, `common/common.h`, `fn/fnfl.h`, `tools/server/`; PR #24):**
+  - Replaced single-card-only `sr1_device_estimate` with shared `core_device_estimate` using `fn::model::tensors` placement metadata to check per-card VRAM across 2+ GPUs, updated native codec byte sizing (`Q4_K`/`IQ3_S`/`IQ4_XS` down, `Q6_K`/`IQ4_XS` gate/up, `FNFL_DRAFT_EXPERTS_Q5K=1`), honored `--fnfl-device-cap-mib`, and added `resident_tp=...` to `CHINOOK_PLAN`.
+  - Tracked auto-defaulted `-np` (`n_parallel_auto`) so zero-flag launches clamp `-np` to `1` to stay in resident TP when possible, or automatically fall back to `--fnfl-cached-tp` on CUDA (`spec_d=2`, `adaptive_d=on`, `CUDA_MODULE_LOADING=EAGER`) when 2-card resident TP still overflows VRAM; prints a clear VRAM warning on HIP instead of enabling unsupported HIP cached TP.
+  - **Experimental note:** Verified live on 2x Tesla V100 (`sm_70`, CUDA 12.9) and 2x RX 6900 XT (`gfx1030`, ROCm HIP); CUDA dual-GPU auto-`cached_tp` execution and physical runtime execution on NVIDIA Pascal (`sm_61`), Turing/Ampere/Ada (`sm_75`..`sm_89`), and AMD RDNA3/3.5/4 (`gfx11xx`/`gfx12xx`) remain **experimental**.
+
 ## [0.8.1] - 2026-12-08
 
 ### Added & Improved
