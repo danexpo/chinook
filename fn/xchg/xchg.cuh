@@ -497,4 +497,26 @@ __device__ __forceinline__ void hmix_acquire_f32(const float * slot, int32_t pee
     }
 }
 
+// Acquire (step 3) of the peer half's int8 codes and {d, s} scales of rows 0 .. rows-1, for a stream consumer (such as
+// the cached-TP host D2H copy) that reads those regions before gate_up polls them. Does not reset the slot.
+__device__ __forceinline__ void hmix_acquire_act(const float * slot, int32_t peer_half, int32_t rows, int32_t t,
+                                                 int32_t n, uint32_t * err) {
+    constexpr int32_t code_half_u4  = words_hmix / 16;  // 80 uint4s per half-row
+    constexpr int32_t scale_half_u4 = words_hmix / 64;  // 20 uint4s per half-row (40 float2s)
+    const uint4 * c4  = reinterpret_cast<const uint4 *>(slot + hmix_layout::code_at);
+    const uint4 * sc4 = reinterpret_cast<const uint4 *>(slot + hmix_layout::scale_at);
+    for (int32_t u = t; u < rows * code_half_u4; u += n) {
+        const int32_t b = u / code_half_u4, i = u - b * code_half_u4;
+        const uint4 * const p[1] = {c4 + b * (hmix_layout::width / 16) + peer_half * code_half_u4 + i};
+        uint4 v[1];
+        poll<1>(p, v, err, err_poll_hmix, code_sentinel);
+    }
+    for (int32_t u = t; u < rows * scale_half_u4; u += n) {
+        const int32_t b = u / scale_half_u4, i = u - b * scale_half_u4;
+        const uint4 * const p[1] = {sc4 + b * (hmix_layout::runs / 2) + peer_half * scale_half_u4 + i};
+        uint4 v[1];
+        poll<1>(p, v, err, err_poll_hmix);
+    }
+}
+
 } // namespace fn::xchg

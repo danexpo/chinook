@@ -36,6 +36,9 @@ struct resolve_args {
     uint32_t set;                      // the flags' set value
     uint64_t * ext_slots;              // out: 0
     uint64_t * run2;                   // out: 0 (its low word is gate_up_args::run_if)
+    const float * hmix = nullptr;      // optional X-HMIX slot: acquire peer codes/scales before host D2H copy
+    int32_t hmix_peer_half = 0;        // peer half of hmix (1 - card)
+    uint32_t * err = nullptr;          // card's error word (xchg::err_poll_hmix) when hmix != nullptr
 };
 
 // one block of 64 threads; false (nothing enqueued) on a bad argument

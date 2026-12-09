@@ -823,8 +823,11 @@ void quantize_q8_1(const float * x, void * vy, int64_t k) {
         __m256i i1 = _mm256_cvtps_epi32(v1);
         __m256i i2 = _mm256_cvtps_epi32(v2);
         __m256i i3 = _mm256_cvtps_epi32(v3);
-        y[i].s = f2h(d * static_cast<float>(hsum_i32_8(_mm256_add_epi32(_mm256_add_epi32(i0, i1),
-                                                                         _mm256_add_epi32(i2, i3)))));
+        const float s_val = d * static_cast<float>(hsum_i32_8(_mm256_add_epi32(_mm256_add_epi32(i0, i1),
+                                                                                _mm256_add_epi32(i2, i3))));
+        // Clamp to finite FP16 range so unnormalized MoE activation outliers cannot turn into +/-inf and produce
+        // 0 * inf = NaN in q5_1_dot.
+        y[i].s = f2h(s_val > 65504.0f ? 65504.0f : (s_val < -65504.0f ? -65504.0f : s_val));
         i0 = _mm256_packs_epi32(i0, i1);
         i2 = _mm256_packs_epi32(i2, i3);
         i0 = _mm256_packs_epi16(i0, i2);
