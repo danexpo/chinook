@@ -296,9 +296,8 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
                 return false;
             }
             carry_save_[c] = static_cast<float *>(cs);
-            // SP1: T > 0 on the top-k path draws the draft's proposals with SM1's pick (draft_card::sampled)
-            dc_[c].sampled =
-                o_.sample && o_.sampling.temp > 0.0f && fn::samp::path_of(o_.sampling) == fn::samp::path::topk;
+            // SP1: top-k path (T > 0, or T <= 0 with penalties) draws the draft's proposals with SM1's pick
+            dc_[c].sampled = o_.sample && fn::samp::path_of(o_.sampling) == fn::samp::path::topk;
         }
     }
     // ME12: one device's target HC is the paired cooperative launch (hc::pair, head_pair): its support and every
@@ -375,9 +374,8 @@ bool target::capture(std::string & err) {
         return false;
     }
     if (o.both_paths && !stage_front()) {
-        if (!o_.sample || o_.sampling.transform() || sp_path(o_.sampling) == fn::samp::path::full) {
-            return fail(err, "both decision variants need the sampler on its greedy or top-k path, with no penalties "
-                             "or bias (SV1)");
+        if (!o_.sample || !o_.sampling.bias.empty() || sp_path(o_.sampling) == fn::samp::path::full) {
+            return fail(err, "both decision variants need the sampler on its greedy or top-k path, with no logit bias (SV1)");
         }
         // the other variant's graphs differ only in the decision's stages and the draft's pick (samp.h stages_of)
         const fn::samp::options keep = o_.sampling;
@@ -387,6 +385,10 @@ bool target::capture(std::string & err) {
             other.top_k = keep.top_k > 0 ? keep.top_k : fn::samp::options().top_k;
         } else {
             other.temp = 0.0f;
+            other.penalty_last_n = 0;
+            other.penalty_repeat = 1.0f;
+            other.penalty_freq = 0.0f;
+            other.penalty_present = 0.0f;
         }
         size_t vf0[2] = {0, 0}, vf1[2] = {0, 0};
         for (int32_t c = 0; c < nd; ++c) {
@@ -754,8 +756,8 @@ bool target::capture_variant(int32_t v, std::string & err) {
 
 void target::set_pick(int32_t v) {
     for (int32_t c = 0; c < 2 && o_.draft.on; ++c) {
-        // SP1: T > 0 on the top-k path draws the draft's proposals with SM1's pick (draft_card::sampled)
-        dc_[c].sampled = v == 1 && o_.sample && o_.sampling.temp > 0.0f;
+        // SP1: top-k path (T > 0, or T <= 0 with penalties) draws the draft's proposals with SM1's pick (draft_card::sampled)
+        dc_[c].sampled = v == 1 && o_.sample;
     }
 }
 
@@ -767,9 +769,8 @@ bool target::set_sampling(const fn::samp::options & o, std::string & err) {
     if (!o.check(cells, err)) {
         return false;
     }
-    if (o.transform()) {
-        return fail(err,
-                    "sampling: penalties and logit bias are not served (SV1: their decision stages are not captured)");
+    if (!o.bias.empty()) {
+        return fail(err, "sampling: logit bias is not served (SV1)");
     }
     if (o_.draft.on && o.temp > 0.0f && sp_path(o) != fn::samp::path::topk) {
         return fail(err, "speculation at T > 0 off the sampler's top-k path (top-k 0, or above 256) is refused: the "

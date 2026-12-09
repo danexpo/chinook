@@ -123,8 +123,8 @@ bool check(const config & c, std::string & err) {
         err = "the reasoning budget " + std::to_string(c.budget) + " is below -1";
         return false;
     }
-    if (c.budget >= 0 && c.close.empty()) {
-        err = "a reasoning budget needs the model's closing sequence (the chat template has none)";
+    if ((c.budget >= 0 || c.loop_detect) && c.close.empty()) {
+        err = "a reasoning budget or loop detector needs the model's closing sequence (the chat template has none)";
         return false;
     }
     if (c.open.size() > max_seq || c.close.size() > max_seq || c.lead.size() > max_seq || c.tail.size() > max_seq) {
@@ -195,7 +195,7 @@ bool check(const config & c, std::string & err) {
 void tracker::reset(const config & c) {
     c_ = c;
     in_ = tracks() && c.open_at_start;
-    msg_on_ = c.budget >= 0 && reserve_ok(c.budget, c.message.size());
+    msg_on_ = !c.message.empty() && (c.budget >= 0 ? reserve_ok(c.budget, c.message.size()) : c.loop_detect);
     msg_ = 0;
     lead_m_ = 0;
     closing_ = false;
@@ -209,6 +209,116 @@ void tracker::reset(const config & c) {
     waited_ = 0;
     broken_ = false;
     n_extra_ = 0;
+    loop_triggered_ = false;
+    loop_pos_ = 0;
+    loop_len_ = 0;
+    if (c.loop_detect) {
+        loop_ring_.assign(static_cast<size_t>(loop_window), 0);
+    } else {
+        loop_ring_.clear();
+    }
+}
+
+bool tracker::over_limit() const {
+    return loop_triggered_ || (has_budget() && body_ + static_cast<int32_t>(pend_.size()) >= limit());
+}
+
+bool tracker::detect_loop() const {
+    const int32_t len = loop_len_;
+    if (len < loop_min_span) {
+        return false;
+    }
+    const auto at = [&](int32_t back) -> int32_t {
+        int32_t idx = loop_pos_ - 1 - back;
+        if (idx < 0) {
+            idx += loop_window;
+        }
+        return loop_ring_[static_cast<size_t>(idx)];
+    };
+    const int32_t t0 = at(0);
+    // 1. Exact periodic tail: period p in [1, loop_max_period], >= 3 consecutive periods and >= loop_min_span tokens
+    const int32_t max_p = std::min(loop_max_period, len / 3);
+    for (int32_t p = 1; p <= max_p; ++p) {
+        if (at(p) != t0 || at(2 * p) != t0) {
+            continue;
+        }
+        const int32_t need = std::max(3 * p, loop_min_span);
+        if (need > len) {
+            continue;
+        }
+        bool match = true;
+        for (int32_t i = 1; i < need - p; ++i) {
+            if (at(i) != at(i + p)) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    // Helper: count non-overlapping occurrences of the ending N-gram inside the last win tokens
+    const auto ngram_hits = [&](int32_t ngram, int32_t win, int32_t target) -> bool {
+        const int32_t lim = std::min(len, win);
+        if (lim < ngram * target) {
+            return false;
+        }
+        const int32_t t1 = at(1);
+        const int32_t tn = at(ngram - 1);
+        int32_t hits = 1;
+        for (int32_t off = ngram; off + ngram <= lim;) {
+            if (at(off) == t0 && at(off + 1) == t1 && at(off + ngram - 1) == tn) {
+                bool eq = true;
+                for (int32_t k = 2; k < ngram - 1; ++k) {
+                    if (at(off + k) != at(k)) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) {
+                    if (++hits >= target) {
+                        return true;
+                    }
+                    off += ngram; // non-overlapping
+                    continue;
+                }
+            }
+            ++off;
+        }
+        return false;
+    };
+    // 2. Short refrain loop (e.g. "OK, I'm going to write the code now. Here it is:") repeated >= 6 times in 1024 tokens
+    if (ngram_hits(loop_short_ngram, loop_short_win, loop_short_hits)) {
+        return true;
+    }
+    // 3. Long plan re-draft loop (24-token block repeated >= 4 times in 2048 tokens)
+    if (ngram_hits(loop_long_ngram, loop_window, loop_long_hits)) {
+        return true;
+    }
+    return false;
+}
+
+tracker tracker::budget_copy() const {
+    tracker x;
+    x.c_ = c_;
+    x.c_.loop_detect = false;
+    x.in_ = in_;
+    x.body_ = body_;
+    x.pend_ = pend_;
+    x.om_ = om_;
+    x.n_forced_ = n_forced_;
+    x.need_ = need_;
+    x.waited_ = waited_;
+    x.broken_ = broken_;
+    x.n_extra_ = n_extra_;
+    x.msg_on_ = msg_on_;
+    x.sent_ = sent_;
+    x.msg_ = msg_;
+    x.lead_m_ = lead_m_;
+    x.closing_ = closing_;
+    x.tail_ = tail_;
+    x.loop_triggered_ = loop_triggered_;
+    return x;
 }
 
 uint8_t tracker::class_of(int32_t token) const {
@@ -228,12 +338,12 @@ int32_t tracker::limit() const {
 }
 
 int32_t tracker::window() const {
-    return msg_on_ && c_.utf8 ? wait_window(c_.budget) : 0;
+    return has_budget() && msg_on_ && c_.utf8 ? wait_window(c_.budget) : 0;
 }
 
 bool tracker::early() const {
     // not while the model's own tokens may be the closing sequence under way
-    return msg_on_ && msg_ == 0 && sent_ && need_ == 0 && pend_.empty() && body_ >= limit() - window();
+    return has_budget() && msg_on_ && msg_ == 0 && sent_ && need_ == 0 && pend_.empty() && body_ >= limit() - window();
 }
 
 int32_t tracker::forced() const {
@@ -259,8 +369,8 @@ int32_t tracker::forced_from(part & p) const {
         return c_.message[static_cast<size_t>(msg_)];
     }
     // a fed message or a lead under way is followed by the close whatever the count
-    // FBH1 L1: free below the limit, unless the message starts early at a sentence's end
-    if (msg_ == 0 && !closing_ && !early() && (body_ + static_cast<int32_t>(pend_.size()) < limit() || waiting())) {
+    // FBH1 L1: free below the limit, unless the message starts early at a sentence's end or a loop was detected
+    if (msg_ == 0 && !closing_ && !early() && (!over_limit() || waiting())) {
         return -1;
     }
     // the close continues from the closing prefix the waiting tokens end with (they may begin another ending too)
@@ -286,7 +396,19 @@ int32_t tracker::cap(const int32_t * props, int32_t n) const {
     if (!active()) {
         return n + 1;
     }
-    tracker x = *this;
+    if (forced() >= 0) {
+        return 1;
+    }
+    if (!has_budget()) {
+        if (!loop_triggered_) {
+            return n + 1;
+        }
+        if (in_) {
+            return 1; // waiting for UTF-8 character completion before forcing close
+        }
+        // Outside reasoning after a loop break: full speculation unless a proposal reopens reasoning
+    }
+    tracker x = budget_copy();
     for (int32_t p = 0; p <= n; ++p) {
         if (x.forced() >= 0) {
             return std::max(p, 1);
@@ -310,6 +432,12 @@ int32_t tracker::room() const {
     }
     if (early()) {
         return 0;
+    }
+    if (loop_triggered_) {
+        return waiting() ? 1 : 0;
+    }
+    if (!has_budget()) {
+        return INT32_MAX;
     }
     const int32_t left = limit() - body_ - static_cast<int32_t>(pend_.size());
     if (left <= 0) {
@@ -336,7 +464,7 @@ int32_t tracker::observe(int32_t t) {
         if (c_.utf8 && active()) {
             const uint8_t k = class_of(t);
             const bool ok = utf8_next(need_, k);
-            if (f < 0 && body_ + static_cast<int32_t>(pend_.size()) >= limit()) {
+            if (f < 0 && over_limit()) {
                 ++waited_;
                 broken_ = broken_ || !ok;
             }
@@ -353,8 +481,12 @@ int32_t tracker::observe(int32_t t) {
         // K1: a forced lead token is the last of them (check: it extends no ending); it is counted when the budget has
         // room for it and otherwise not at all
         const auto take = [&](int32_t add) {
+            if (!has_budget()) {
+                body_ += add;
+                return add;
+            }
             const int32_t rest = add - (lead ? 1 : 0);
-            int32_t b = active() ? std::min(rest, std::max(0, cap - body_)) : rest;
+            int32_t b = std::min(rest, std::max(0, cap - body_));
             n_extra_ += rest - b;
             b += lead && body_ + b < c_.budget ? 1 : 0;
             body_ += b;
@@ -393,7 +525,18 @@ int32_t tracker::observe(int32_t t) {
         }
         const int32_t add = n - keep;
         pend_.erase(pend_.begin(), pend_.begin() + add);
-        return take(add);
+        const int32_t counted_add = take(add);
+        if (c_.loop_detect && !loop_triggered_ && f < 0) {
+            loop_ring_[static_cast<size_t>(loop_pos_)] = t;
+            loop_pos_ = (loop_pos_ + 1) % loop_window;
+            if (loop_len_ < loop_window) {
+                ++loop_len_;
+            }
+            if (detect_loop()) {
+                loop_triggered_ = true;
+            }
+        }
+        return counted_add;
     }
     if (tail_ >= 0) {
         // K1: a tail token (forced, never counted); any other token ends the tail

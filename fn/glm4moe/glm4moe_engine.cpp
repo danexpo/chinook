@@ -8,6 +8,7 @@
 #include "fn/borrowed/gguf_meta.h"
 #include "fn/dflash2/dflash2.h"
 #include "fn/runtime/think_budget.h"
+#include "fn/runtime/penalty_host.h"
 
 #include <algorithm>
 #include <chrono>
@@ -718,11 +719,12 @@ struct engine::impl {
     }
 
     void finish_prefill() {
-        if (samp.temperature <= 0.0f) {
+        if (samp.temperature <= 0.0f && !fn::runtime::host_penalties_active(samp)) {
             pending = cards[0].h_argmax_id[0];
         } else {
             std::vector<float> lg;
             gather_logits_row(0, lg);
+            fn::runtime::host_apply_penalties(lg.data(), hp.n_vocab, samp, tokens);
             pending = sample_from_logits(lg.data(), hp.n_vocab, samp, rng);
         }
         bootstrap          = true;
@@ -906,8 +908,12 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     p.use_graph        = env_flag("FNFL_GLM_GRAPHS", p.use_graph);
     p.samp.temperature = params.temperature;
     p.samp.top_k       = params.top_k;
-    p.samp.top_p       = params.top_p;
-    p.samp.min_p       = params.min_p;
+    p.samp.top_p           = params.top_p;
+    p.samp.min_p           = params.min_p;
+    p.samp.penalty_last_n  = params.penalty_last_n;
+    p.samp.penalty_repeat  = params.penalty_repeat;
+    p.samp.penalty_freq    = params.penalty_freq;
+    p.samp.penalty_present = params.penalty_present;
 
     if (!load_weights(params.model_path, n_cards, devices, params.n_ctx, p.hp, p.cards, p.lr, err)) {
         for (auto & c : p.cards) {
@@ -982,8 +988,12 @@ fnfl_status engine::set_sampling(int32_t slot, const fnfl_sampling & params, std
         err = "glm4moe: only slot 0";
         return FNFL_BAD_REQUEST;
     }
+    if (!fn::runtime::host_penalties_check(params, err)) {
+        return FNFL_BAD_REQUEST;
+    }
     fn::think::config tc;
     tc.budget        = params.reasoning_budget;
+    tc.loop_detect   = params.reasoning_loop_detect;
     tc.open          = params.think_open;
     tc.close         = params.think_close;
     tc.ends          = params.think_ends;
@@ -1106,16 +1116,18 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     p.run_step(batch, n_draft + 1, final_ids);
     const auto t1 = clk::now();
 
-    // verification: greedy (the exchanged argmax) or sampled from the full rows
+    // verification: greedy (the exchanged argmax) or sampled / penalized from the full rows
+    const bool         host_pen = fn::runtime::host_penalties_active(p.samp);
     int32_t            accepted = 0;
     int32_t            bonus    = -1;
     std::vector<float> row;
     for (int32_t j = 0; j < n_draft; ++j) {
         int32_t t;
-        if (p.samp.temperature <= 0.0f) {
+        if (p.samp.temperature <= 0.0f && !host_pen) {
             t = final_ids[j];
         } else {
             p.gather_logits_row(j, row);
+            fn::runtime::host_apply_penalties(row.data(), p.hp.n_vocab, p.samp, p.tokens, batch, j + 1);
             t = sample_from_logits(row.data(), p.hp.n_vocab, p.samp, p.rng);
         }
         if (t != drafts[j]) {
@@ -1125,10 +1137,11 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         ++accepted;
     }
     if (bonus < 0) {
-        if (p.samp.temperature <= 0.0f) {
+        if (p.samp.temperature <= 0.0f && !host_pen) {
             bonus = final_ids[n_draft];
         } else {
             p.gather_logits_row(n_draft, row);
+            fn::runtime::host_apply_penalties(row.data(), p.hp.n_vocab, p.samp, p.tokens, batch, n_draft + 1);
             bonus = sample_from_logits(row.data(), p.hp.n_vocab, p.samp, p.rng);
         }
     }

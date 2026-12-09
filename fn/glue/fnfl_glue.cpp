@@ -1494,6 +1494,12 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     c.top_k = params.top_k;
     c.top_p = params.top_p;
     c.min_p = params.min_p;
+    c.penalty_last_n = (params.penalty_last_n > 0 && c.n_ctx_slot > 0 && params.penalty_last_n > c.n_ctx_slot)
+                           ? c.n_ctx_slot
+                           : params.penalty_last_n;
+    c.penalty_repeat = params.penalty_repeat;
+    c.penalty_freq = params.penalty_freq;
+    c.penalty_present = params.penalty_present;
     c.log_steps = params.config.check_state;
 
     fn::loader::load_params lp;
@@ -1718,13 +1724,20 @@ fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sam
     o.sampling.top_k = params.top_k;
     o.sampling.top_p = params.top_p;
     o.sampling.min_p = params.min_p;
-    o.sampling.penalty_last_n = 0; // penalties are refused by the shell; off
+    const int32_t max_pen_n = engine->n_ctx_slot > 0 ? engine->n_ctx_slot : params.n_ctx;
+    o.sampling.penalty_last_n = (params.penalty_last_n > 0 && max_pen_n > 0 && params.penalty_last_n > max_pen_n)
+                                    ? max_pen_n
+                                    : params.penalty_last_n;
+    o.sampling.penalty_repeat = params.penalty_repeat;
+    o.sampling.penalty_freq = params.penalty_freq;
+    o.sampling.penalty_present = params.penalty_present;
     o.sampling.seed = params.seed;
     o.sampling.request = 0;
     o.max_tokens = params.max_tokens;
     o.n_ctx = params.n_ctx;
     o.ignore_eos = params.ignore_eos;
     o.think.budget = params.reasoning_budget;
+    o.think.loop_detect = params.reasoning_loop_detect;
     o.think.open = params.think_open;
     o.think.close = params.think_close;
     o.think.ends = params.think_ends;

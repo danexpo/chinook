@@ -8,6 +8,7 @@
 #include "fn/qwen35/qwen35_types.h"
 #include "fn/borrowed/gguf_meta.h"
 #include "fn/runtime/think_budget.h"
+#include "fn/runtime/penalty_host.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1573,10 +1574,10 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
 
 fnfl_status engine::set_sampling(int32_t slot, const fnfl_sampling & params, std::string & err) {
     if (slot != 0) { err = "qwen35: only slot 0 supported"; return FNFL_BAD_REQUEST; }
-    p_->samp = params;
-    p_->rng.seed(params.seed);
+    if (!fn::runtime::host_penalties_check(params, err)) return FNFL_BAD_REQUEST;
     fn::think::config tc;
     tc.budget        = params.reasoning_budget;
+    tc.loop_detect   = params.reasoning_loop_detect;
     tc.open          = params.think_open;
     tc.close         = params.think_close;
     tc.ends          = params.think_ends;
@@ -1586,6 +1587,8 @@ fnfl_status engine::set_sampling(int32_t slot, const fnfl_sampling & params, std
     tc.lead          = params.think_lead;
     tc.tail          = params.think_tail;
     if (!fn::think::check(tc, err)) return FNFL_BAD_REQUEST;
+    p_->samp = params;
+    p_->rng.seed(params.seed);
     p_->think.reset(tc);
     return FNFL_OK;
 }
@@ -1670,11 +1673,12 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
     if (n_processed) *n_processed = total - from;
 
     // Sample bootstrap token from last prompt row's logits
-    if (p_->samp.temperature <= 0.0f) {
+    if (p_->samp.temperature <= 0.0f && !fn::runtime::host_penalties_active(p_->samp)) {
         p_->pending = p_->best_greedy_row(0);
     } else {
         std::vector<float> logits;
         p_->gather_logits_row(0, logits);
+        fn::runtime::host_apply_penalties(logits.data(), p_->hp.n_vocab, p_->samp, p_->tokens);
         p_->pending = sample_from_logits(logits.data(), p_->hp.n_vocab, p_->samp, p_->rng);
     }
     p_->bootstrap = true;
@@ -1814,7 +1818,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     int32_t bonus    = -1;
     std::vector<float> logits_row;
 
-    if (p_->samp.temperature <= 0.0f) {
+    if (p_->samp.temperature <= 0.0f && !fn::runtime::host_penalties_active(p_->samp)) {
         // Exact greedy verification
         for (int32_t j = 0; j < n_draft; ++j) {
             const int32_t t_tok = p_->best_greedy_row(j);
@@ -1829,9 +1833,10 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
             bonus = p_->best_greedy_row(n_draft);
         }
     } else {
-        // Exact stochastic verification against target distribution
+        // Exact verification against target distribution (sampled, or greedy with penalties)
         for (int32_t j = 0; j < n_draft; ++j) {
             p_->gather_logits_row(j, logits_row);
+            fn::runtime::host_apply_penalties(logits_row.data(), p_->hp.n_vocab, p_->samp, p_->tokens, batch_toks, j + 1);
             const int32_t t_tok = sample_from_logits(logits_row.data(), p_->hp.n_vocab, p_->samp, p_->rng);
             if (t_tok == drafts[j]) {
                 ++accepted;
@@ -1842,6 +1847,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         }
         if (bonus < 0) {
             p_->gather_logits_row(n_draft, logits_row);
+            fn::runtime::host_apply_penalties(logits_row.data(), p_->hp.n_vocab, p_->samp, p_->tokens, batch_toks, n_draft + 1);
             bonus = sample_from_logits(logits_row.data(), p_->hp.n_vocab, p_->samp, p_->rng);
         }
     }

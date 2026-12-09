@@ -621,7 +621,7 @@ __device__ void publish_and_verdict(const kargs & a, const rowres_t & res, bool 
 // ---------------------------------------------------------------------------------------------------------------
 // apply: the record's tokens join the penalty tables (one thread)
 __global__ void apply_kernel(const kargs a) {
-    if (threadIdx.x != 0 || (a.v.prm->flags & f_pen) == 0u) {
+    if (skip(a) || threadIdx.x != 0 || (a.v.prm->flags & f_pen) == 0u) {
         return;
     }
     record & r = *a.v.rec;
@@ -927,6 +927,7 @@ __global__ void __launch_bounds__(n_thread) tk_decide_kernel(const kargs a) {
         }
     } else if (greedy) {
         res.draw = comp_id(s.L[0]);
+        res.resid = res.draw;
         res.accept = x == res.draw ? 1 : 0;
     } else {
         // top-p on the merged list (T = 1, at the list's maximum), then min-p, then temperature

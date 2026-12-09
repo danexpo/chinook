@@ -64,6 +64,7 @@ namespace fn::think {
 
 struct config {
     int32_t budget = -1;                    // reasoning tokens the turn may generate; -1: unlimited (nothing tracked)
+    bool loop_detect = false;               // detect stuck reasoning loops and force a clean close of thinking
     std::vector<int32_t> open;              // the opening sequence (may be empty: then reasoning opens only at start)
     std::vector<int32_t> close;             // the closing sequence (required with a budget), forced when it is spent
     std::vector<std::vector<int32_t>> ends; // other sequences its parser ends reasoning with (natural, never forced)
@@ -82,6 +83,16 @@ struct config {
 
 constexpr int32_t max_extra = 3; // the most extra tokens a spent budget waits for a character's bytes
 constexpr int32_t max_message = 256; // the most tokens a budget message may have
+
+// Reasoning loop detector parameters (CPU-only, inspected on free reasoning tokens when config::loop_detect is true)
+constexpr int32_t loop_window      = 2048; // sliding window of free reasoning tokens
+constexpr int32_t loop_max_period  = 512;  // max exact periodic tail cycle length
+constexpr int32_t loop_min_span    = 64;   // minimum consecutive tokens for an exact periodic tail
+constexpr int32_t loop_short_ngram = 12;   // short refrain length
+constexpr int32_t loop_short_hits  = 6;    // non-overlapping occurrences within loop_short_win
+constexpr int32_t loop_short_win   = 1024;
+constexpr int32_t loop_long_ngram  = 24;   // long plan block length
+constexpr int32_t loop_long_hits   = 4;    // non-overlapping occurrences within loop_window
 
 constexpr uint8_t class_sentence = 128; // FBH1 L1: a table entry's class bit for a token that ends a sentence
 
@@ -116,7 +127,11 @@ class tracker {
   public:
     void reset(const config & c);
 
-    bool active() const { return c_.budget >= 0; }
+    bool has_budget() const { return c_.budget >= 0; }
+
+    bool active() const { return c_.budget >= 0 || c_.loop_detect || loop_triggered_; }
+
+    bool loop_broken() const { return loop_triggered_; }
 
     // the reasoning is followed and counted: a budget, or the closing sequence alone (FBH1 A3)
     bool tracks() const { return !c_.close.empty(); }
@@ -146,7 +161,10 @@ class tracker {
     // what a forced token belongs to
     enum class part : uint8_t { none, message, lead, close, tail };
 
-    bool waiting() const; // the budget is spent and the next position waits for a character's bytes
+    bool waiting() const;    // the budget is spent (or loop detected) and the next position waits for a character's bytes
+    bool over_limit() const; // free reasoning ended (budget limit reached or loop detected)
+    bool detect_loop() const;
+    tracker budget_copy() const;
     // the count that ends the free reasoning: the budget, less the forced close's lead and a message still to feed
     int32_t limit() const;
     int32_t window() const; // the sentence-end window before limit() (0 without a reserved message or a table)
@@ -164,12 +182,16 @@ class tracker {
     int32_t waited_ = 0;  // positions taken while the spent budget waited for a character
     bool broken_ = false; // such a position's token could not continue the character
     int32_t n_extra_ = 0;
-    bool msg_on_ = false; // the budget reserves the message
+    bool msg_on_ = false; // the budget (or loop detector) uses the message
     bool sent_ = false;   // the last reasoning token was free and ended a sentence
     int32_t msg_ = 0;     // message tokens fed this turn
     int32_t lead_m_ = 0;  // the lead's prefix the reasoning's last tokens are (K1)
     bool closing_ = false; // a forced close's lead is under way or fed: every position up to the close is forced
     int32_t tail_ = -1;   // outside reasoning after a forced close: the tail tokens fed so far; -1: no tail due
+    bool loop_triggered_ = false;
+    std::vector<int32_t> loop_ring_;
+    int32_t loop_pos_ = 0;
+    int32_t loop_len_ = 0;
 };
 
 } // namespace fn::think

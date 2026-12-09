@@ -129,7 +129,10 @@ struct ctrl {
     // and whether the prompt ends inside reasoning. The record's
     // size is 5a674fe1's: its pad[7] became graphs, ignore_eos and these
     int32_t  think_budget = -1, think_open_n = 0, think_at_start = 0, think_close_n = 0;
-    int32_t  think_utf8_n = 0;
+    int32_t  think_utf8_n = 0, think_loop_detect = 0;
+    int32_t  penalty_last_n = 64, pad_pen = 0;
+    float    penalty_repeat = 1.0f, penalty_freq = 0.0f, penalty_present = 0.0f;
+    int32_t  pad_pen2 = 0;
 };
 
 static_assert(sizeof(ctrl) % 8 == 0, "X-CTRL's record");

@@ -459,6 +459,10 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     o.sampling.top_k = c_.top_k;
     o.sampling.top_p = c_.top_p;
     o.sampling.min_p = c_.min_p;
+    o.sampling.penalty_last_n = c_.penalty_last_n;
+    o.sampling.penalty_repeat = c_.penalty_repeat;
+    o.sampling.penalty_freq = c_.penalty_freq;
+    o.sampling.penalty_present = c_.penalty_present;
     o.draft = c_.draft;
     o.mtp_tau = c_.mtp_tau;
     o.draft.on       = c_.draft.on && c_.stage != 1;  // TTTS1: the draft is the back's
@@ -1416,6 +1420,7 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
     }
     // GLFL16 thinking budget: the step's tokens counted (each emitted token once: a rejected proposal never is);
     // FBH1 A3: counted without a budget too, when the request names the reasoning sequences
+    const bool was_loop_broken = x.think.loop_broken();
     for (int32_t j = 0; j < s.n_out && x.think.tracks(); ++j) {
         if (x.think.forced() == s.out[j]) {
             x.think_forced |= 1u << uint32_t(j);
@@ -1423,6 +1428,11 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
         const int32_t e0 = x.think.extra_n();
         x.think_add[j] = x.think.observe(s.out[j]);
         x.think_extra[j] = x.think.extra_n() - e0;
+    }
+    if (!was_loop_broken && x.think.loop_broken()) {
+        fprintf(stderr, "FNFL: reasoning loop detected on slot %d after %d reasoning tokens; forcing end of thinking\n",
+                slot, x.think.counted());
+        fflush(stderr);
     }
     if (c_.record_hash && !x.t->stage_front()) {
         // TTTS1: the step's decision hash (spec run's records; a front stage's comes from the back)

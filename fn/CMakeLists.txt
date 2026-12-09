@@ -225,6 +225,7 @@ add_library(fnfl-runtime STATIC
     runtime/layer_run.h
     runtime/page_cache.cpp
     runtime/page_cache.h
+    runtime/penalty_host.h
     runtime/ple_host.cpp
     runtime/ple_host.h
     runtime/prefill.cpp

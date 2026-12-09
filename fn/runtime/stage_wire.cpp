@@ -265,30 +265,32 @@ void think_pack(const fn::think::config & t, ctrl & c, std::vector<int32_t> & pa
         pay.push_back(int32_t(e.size()));
         pay.insert(pay.end(), e.begin(), e.end());
     }
-    // FBH1 K1: the forced close's lead and tail after the endings, with a budget only: one word below every negated
-    // message length, holding both lengths, then their tokens
-    if (t.budget >= 0 && (!t.lead.empty() || !t.tail.empty())) {
+    const bool force_on = t.budget >= 0 || t.loop_detect;
+    // FBH1 K1: the forced close's lead and tail after the endings, with a budget or loop detector only: one word below
+    // every negated message length, holding both lengths, then their tokens
+    if (force_on && (!t.lead.empty() || !t.tail.empty())) {
         pay.push_back(-(think_form_base + int32_t(t.lead.size()) * 256 + int32_t(t.tail.size())));
         pay.insert(pay.end(), t.lead.begin(), t.lead.end());
         pay.insert(pay.end(), t.tail.begin(), t.tail.end());
     }
-    // FBH1: the budget message after them, its length negated (an ending's is positive), with a budget only
-    if (t.budget >= 0 && !t.message.empty()) {
+    // FBH1: the budget message after them, its length negated (an ending's is positive), with a budget or loop detector
+    if (force_on && !t.message.empty()) {
         pay.push_back(-int32_t(t.message.size()));
         pay.insert(pay.end(), t.message.begin(), t.message.end());
     }
-    // IFR1 R3: the UTF-8 table with a budget only (an unlimited request forces nothing); each entry's bits as an int32
+    // IFR1 R3: the UTF-8 table with a budget or loop detector only; each entry's bits as an int32
     c.think_utf8_n = 0;
-    if (t.budget >= 0 && t.utf8) {
+    if (force_on && t.utf8) {
         for (const uint32_t e : *t.utf8) {
             pay.push_back(int32_t(e));
         }
         c.think_utf8_n = int32_t(t.utf8->size());
     }
-    c.think_budget   = t.budget;
-    c.think_open_n   = int32_t(t.open.size());
-    c.think_close_n  = int32_t(t.close.size());
-    c.think_at_start = t.open_at_start ? 1 : 0;
+    c.think_budget      = t.budget;
+    c.think_loop_detect = t.loop_detect ? 1 : 0;
+    c.think_open_n      = int32_t(t.open.size());
+    c.think_close_n     = int32_t(t.close.size());
+    c.think_at_start    = t.open_at_start ? 1 : 0;
 }
 
 bool think_unpack(const ctrl & c, const int32_t * pay, int32_t n, fn::think::config & t) {
@@ -297,7 +299,8 @@ bool think_unpack(const ctrl & c, const int32_t * pay, int32_t n, fn::think::con
         c.think_open_n > n - c.think_utf8_n - c.think_close_n) {
         return false;
     }
-    t.budget = c.think_budget;
+    t.budget      = c.think_budget;
+    t.loop_detect = c.think_loop_detect != 0;
     t.open.assign(pay, pay + c.think_open_n);
     t.close.assign(pay + c.think_open_n, pay + c.think_open_n + c.think_close_n);
     t.open_at_start = c.think_at_start != 0;

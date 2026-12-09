@@ -172,11 +172,15 @@ struct fnfl_load_params {
     int32_t n_ubatch = 0;
     std::vector<int32_t> eog_ids; // the vocabulary's end-of-generation IDs (the tokenizer's is_eog set)
     fnfl_config config;
-    // TK1: the launch sampling until a request sets its own (the server's --temp, --top-k, --top-p, --min-p)
+    // TK1: the launch sampling until a request sets its own (the server's --temp, --top-k, --top-p, --min-p, penalties)
     float temperature = 1.0f;
     int32_t top_k = 20;
     float top_p = 0.95f;
     float min_p = 0.05f;
+    int32_t penalty_last_n = 64;
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
 };
 
 // a request's sampling and token budget (SV1), set before its prefill
@@ -186,6 +190,10 @@ struct fnfl_sampling {
     int32_t top_k = 20;
     float top_p = 0.95f;
     float min_p = 0.05f;
+    int32_t penalty_last_n = 64; // -1: the context (n_ctx); 0: off
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
     int32_t max_tokens = -1; // the request's n_predict; -1: unlimited, which becomes the context room
     int32_t n_ctx = 0;       // the shell's slot context (the room is n_ctx less the tokens the slot holds)
     bool ignore_eos = false; // VBENCH: end only at the budget; an end-of-generation token is returned (vLLM's)
@@ -195,6 +203,7 @@ struct fnfl_sampling {
     // closing sequence's next token, fed through the model like any generated token (fn/runtime/think_budget.h).
     // FBH1 A3: with the sequences and no budget the reasoning tokens are still counted (think_add), nothing forced
     int32_t reasoning_budget = -1;
+    bool reasoning_loop_detect = false; // detect stuck reasoning loops and force a clean close of thinking
     std::vector<int32_t> think_open, think_close;
     // C2: the other sequences the model's parser ends reasoning with (Qwen's <tool_call>): natural ends, never forced
     std::vector<std::vector<int32_t>> think_ends;
