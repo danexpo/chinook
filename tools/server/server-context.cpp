@@ -1155,6 +1155,7 @@ private:
         lp.config.spec_d_explicit   = params_base.fnfl.spec_d_explicit;  // Chinook autoconfig
         lp.config.adaptive_d          = params_base.fnfl.adaptive_d;
         lp.config.adaptive_d_explicit = params_base.fnfl.adaptive_d_explicit;
+        lp.config.n_parallel_auto     = params_base.fnfl.n_parallel_auto;
         lp.config.deterministic       = params_base.fnfl.deterministic;
         lp.config.adaptive_window   = params_base.fnfl.adaptive_window;
         lp.config.adaptive_cooldown = params_base.fnfl.adaptive_cooldown;
@@ -1220,6 +1221,11 @@ private:
         }
 
         report_load_progress(1.0f);
+
+        if (model_meta.n_slots > 0 && model_meta.n_slots != params_base.n_parallel) {
+            SRV_INF("FNFL autoconfig adjusted n_slots from %d to %d\n", params_base.n_parallel, model_meta.n_slots);
+            params_base.n_parallel = model_meta.n_slots;
+        }
 
         n_ctx_slot_val = model_meta.n_ctx_slot;
         if (params_base.kv_unified_per_slot > 0) {
