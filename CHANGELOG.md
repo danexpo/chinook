@@ -5,6 +5,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-09
+
+### Fixed
+- **Two-device cached-TP `X-HMIX` race, CPU `Q5_1` FP16 clamp, and readable error-word decoding (`fn/xchg/`, `fn/kernels/experts/`, `fn/runtime/`; PR #26):**
+  - Added `fn::xchg::hmix_acquire_act` and wired `resolve_kernel` (`fn/kernels/experts/experts_cache.cu`, `fn/runtime/cache_window.cpp`) to poll the peer half of `X-HMIX` int8 codes and `{d, s}` scales on card 0 when `dv.nd == 2` before issuing D2H `cudaMemcpyAsync` for CPU misses (`ffn_router` only acquires the F32 region of `X-HMIX`), eliminating a race where unlanded `0x80` code sentinels or `0xffffffff` NaN scale sentinels could corrupt CPU expert outputs and trigger `err_all_nan`.
+  - Clamped `block_q8_1::s` (`d * sum`) in `quantize_q8_1` (`fn/kernels/experts/cpu_kq_avx2.cpp`) to `[-65504.0f, 65504.0f]` so unnormalized MoE activation outliers cannot overflow FP16 to `+/-inf` and produce `0 * inf = NaN` in `q5_1_dot`.
+  - Decoded runtime error-word bitmasks into readable hex + bit/source names in `fn/runtime/target.cpp` across all four error sites (`round`, `front round`, `bootstrap`, `draft round`), printing e.g. `131072 (0x20000: all NaN)`.
+  - Verified live on 2x Tesla V100 32GB (`sm_70`, CUDA 12.9) in 2-card auto cached-TP (`Qwen4-35B-A3B-UD-Q6_K_XL`, `-c 32768 --fnfl-device-cap-mib 14336`, 4x 512-token requests across 1,113 decode steps and ~115k CPU / ~75k GPU misses, 69.3-73.4 tok/s, zero error words), on 2x RX 6900 XT (`gfx1030`, ROCm HIP: `ex-cpu-test`, `fnfl-adaptive-test`, `fnfl-safety state-blob-test`), plus Pascal `sm_61` (`-DFNFL_PASCAL=1`) compile check.
+  - **Experimental note:** Physical runtime execution on NVIDIA Pascal (`sm_61`), Turing/Ampere/Ada (`sm_75`..`sm_89`), and AMD RDNA3/3.5/4 (`gfx11xx`/`gfx12xx`) remains **experimental**.
+
 ## [0.9.0] - 2026-12-09
 
 ### Added & Improved
