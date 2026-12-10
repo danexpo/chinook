@@ -719,6 +719,58 @@ int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t 
     return backing + native;
 }
 
+// VRAM admission for the standalone engines (gemma4, qwen35, qwen35moe, glm4moe, bailingmoe3, inkling2): a lower
+// bound on the weight bytes each card must hold, so a launch that cannot fit is refused before any cudaMalloc.
+// Counted: the trunk layers' tensors (blk.i with i < block_count - nextn_predict_layers; the bundled NextN/MTP
+// blocks are left out since some engines skip them), split evenly over the cards (TP=2 shards most of them and
+// replicates the rest, so the larger card holds at least half). Float tensors count at their Q8_0 size (qwen35moe
+// converts float experts to Q8_0). Not counted, so the bound stays low: token_embd (sharded, or on the host with
+// --fnfl-host-embd), output, the norms outside the layers, the KV cache, activations and graphs. inkling2 also leaves
+// out the routed experts (_exps), which its loader can spill to host RAM. A separate draft (-md) adds its tensors less
+// its token table, split the same way. -1 (err set) when a GGUF cannot be read.
+constexpr int64_t vram_floor_bytes = 256ll << 20; // per card: CUDA context plus a minimal KV and workspace
+
+int64_t standalone_weight_floor(const std::string & path, const std::string & arch, bool skip_experts,
+                                bool trunk_only, std::string & err) {
+    std::vector<std::string> shards;
+    if (!fnfl_gguf_shard_paths(path, shards, err)) {
+        return -1;
+    }
+    int64_t trunk = -1;
+    if (trunk_only) {
+        const int64_t blocks = fnfl_gguf_read_int(shards[0], arch + ".block_count");
+        const int64_t nextn  = std::max<int64_t>(0, fnfl_gguf_read_int(shards[0], arch + ".nextn_predict_layers"));
+        trunk                = blocks > 0 ? blocks - nextn : -1;
+    }
+    int64_t sum = 0;
+    for (const std::string & sp : shards) {
+        fnfl_gguf_dir dir;
+        if (!fnfl_gguf_read_dir(sp, dir, err)) {
+            return -1;
+        }
+        for (const fnfl_gguf_tensor & t : dir.tensors) {
+            if (trunk_only) {
+                if (trunk <= 0 || t.name.rfind("blk.", 0) != 0) {
+                    continue;
+                }
+                const int64_t il = std::strtoll(t.name.c_str() + 4, nullptr, 10);
+                if (il < 0 || il >= trunk) {
+                    continue;
+                }
+            } else if (t.name == "token_embd.weight" || t.name == "per_layer_token_embd.weight") {
+                continue;
+            }
+            if (skip_experts && t.name.find("_exps") != std::string::npos) {
+                continue;
+            }
+            const int64_t n   = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
+            const bool    flt = t.type_name == "f32" || t.type_name == "f16" || t.type_name == "bf16";
+            sum += flt ? std::min<int64_t>(int64_t(t.bytes), (n / 32) * 34) : int64_t(t.bytes);
+        }
+    }
+    return sum;
+}
+
 // the plan's adjustments on a copy of the launch parameters; false (err set) only when the GGUF cannot be read
 bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     namespace fs = std::filesystem;
@@ -1104,6 +1156,72 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     host_txt += " host_need=" + std::to_string(host_need) + "MiB host_reserve=" + std::to_string(host_reserve) +
                 "MiB" + (host_admit ? "" : " host_admit=off");
 
+    // Chinook VRAM admission (standalone engines): refuse a launch whose weight floor per card (see
+    // standalone_weight_floor) plus vram_floor_bytes is over the smallest card it uses (total memory, capped by
+    // --fnfl-device-cap-mib). The card count matches the engines' loaders: --fnfl-single-card N runs on card N, else
+    // cards 0 and 1 when 2+ are visible, else card 0. UMA APUs share system RAM and are not checked.
+    // CHINOOK_VRAM_ADMIT=0 turns it off
+    std::string vram_txt;
+    std::string vram_err;
+    if ((q35 || q35m || g4 || glm4 || bm3 || ink2) && n_dev > 0 && !env_is("CHINOOK_VRAM_ADMIT", "0")) {
+        const int32_t n_cards   = c.single_card >= 0 ? 1 : (n_dev >= 2 ? 2 : 1);
+        const int32_t first     = c.single_card >= 0 ? c.single_card : 0;
+        uint64_t      cap       = 0;
+        bool          any_uma   = false;
+        for (int32_t k = 0; k < n_cards; k++) {
+            const int32_t  d = first + k;
+            const uint64_t t = d < n_dev ? card_cap(d) : 0;
+            cap              = k == 0 ? t : std::min(cap, t);
+            any_uma          = any_uma || (d < n_dev && is_uma[size_t(d)]);
+        }
+        if (cap > 0 && !any_uma) {
+            int64_t wb = standalone_weight_floor(p.model_path, g.arch, ink2, /*trunk_only=*/true, err);
+            if (wb < 0) {
+                return false;
+            }
+            if (!p.draft_path.empty() && p.draft_path != p.model_path) {
+                fnfl_gguf_meta dg;
+                std::string    derr;
+                if (fnfl_gguf_read_meta(p.draft_path, dg, derr)) {
+                    const int64_t db = standalone_weight_floor(p.draft_path, dg.arch, ink2, /*trunk_only=*/false, derr);
+                    wb += db > 0 ? db : 0;
+                }
+            }
+            const int64_t per_card = (wb + n_cards - 1) / n_cards + vram_floor_bytes;
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "est>=%.2fGiB/card (weights %.2f + floor %.2f) of %.1fGiB on %d card(s)",
+                          double(per_card) / 1073741824.0, double(per_card - vram_floor_bytes) / 1073741824.0,
+                          double(vram_floor_bytes) / 1073741824.0, double(cap) / 1073741824.0, n_cards);
+            vram_txt = buf;
+            if (uint64_t(per_card) > cap) {
+                std::string fix;
+                if (c.single_card >= 0 && n_dev >= 2) {
+                    fix += "drop --fnfl-single-card to split over 2 cards, ";
+                }
+                fix += "use a smaller quant, ";
+                if (q35 && !c.host_embd) {
+                    fix += "pass --fnfl-host-embd, ";
+                }
+                if (c.device_cap_mib > 0) {
+                    fix += "raise --fnfl-device-cap-mib, ";
+                }
+                char msg[384];
+                std::snprintf(msg, sizeof(msg),
+                              "Chinook VRAM admission refused the launch: %s on %d GPU%s needs at least %.2f GiB per "
+                              "card (weights %.2f GiB + %.2f GiB floor, before KV) but %s %.1f GiB; ",
+                              g.arch.c_str(), n_cards, n_cards == 1 ? "" : "s", double(per_card) / 1073741824.0,
+                              double(per_card - vram_floor_bytes) / 1073741824.0,
+                              double(vram_floor_bytes) / 1073741824.0,
+                              n_cards == 1 ? "the card has" : "the smallest card has", double(cap) / 1073741824.0);
+                vram_err = std::string(msg) + fix + "or set CHINOOK_VRAM_ADMIT=0 to load anyway";
+            }
+        }
+    }
+    if (!vram_err.empty() && !env_is("CHINOOK_EXPLAIN", "1")) {
+        err = vram_err;
+        return false;
+    }
+
     const char * engine = q35 ? "qwen35" : q35m ? "qwen35moe" : g4 ? "gemma4" : glm4 ? "glm4moe" :
                           bm3 ? "bailingmoe3" : ink2 ? g.arch.c_str() : !core ? "unsupported" :
                           c.single_card >= 0 ? (c.single_resident == 1 ? "core single-card resident" : "core single-card") : c.cached_tp ? "core cached-TP" :
@@ -1134,6 +1252,10 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
                  subset.c_str(), sr1_txt.c_str(), tp_txt.c_str(), host_txt.c_str(), auto_on ? "on" : "off");
     if (env_is("CHINOOK_EXPLAIN", "1")) {
         std::fprintf(stderr, "CHINOOK_EXPLAIN: auto changes:%s\n", why.empty() ? " none" : why.c_str());
+        if (!vram_txt.empty()) {
+            std::fprintf(stderr, "CHINOOK_EXPLAIN: vram admission: %s\n",
+                         vram_err.empty() ? vram_txt.c_str() : vram_err.c_str());
+        }
         std::fprintf(stderr, "CHINOOK_EXPLAIN: dry run, exiting before any weight is loaded\n");
         std::fflush(stderr);
         std::exit(0);

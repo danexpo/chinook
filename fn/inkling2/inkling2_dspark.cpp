@@ -104,6 +104,7 @@ bool supported_fmt(qfmt f) {
         case qfmt::bf16:
         case qfmt::q8_0:
         case qfmt::q4_0:
+        case qfmt::q5_0:
         case qfmt::q4_k:
         case qfmt::q5_k:
         case qfmt::q6_k: return true;
@@ -1091,7 +1092,7 @@ bool dspark_drafter::fold_head(const qmat & lm, int32_t row0, void * stream, std
     const int32_t C = s.info.n_embd, R = s.info.markov_rank;
     if (lm.cols != C || !dk::gemv_supported(lm.fmt) || lm.cols % std::max(1, qfmt_block_elems(lm.fmt)) != 0) {
         err = std::string("dspark: the head fold reads an LM head of ") + std::to_string(C) + " columns in F32 / F16 / "
-              "BF16 / Q8_0 / Q4_0 / Q4_K / Q5_K / Q6_K (got " + qfmt_name(lm.fmt) + ")";
+              "BF16 / Q8_0 / Q4_0 / Q5_0 / Q4_K / Q5_K / Q6_K (got " + qfmt_name(lm.fmt) + ")";
         return false;
     }
     dev_guard dg(s.device);

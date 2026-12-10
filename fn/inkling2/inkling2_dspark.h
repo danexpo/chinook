@@ -160,7 +160,8 @@ public:
     bool uses_markov_head() const;    // always true for a loaded drafter (DSpark): the bias needs the base logits
     bool needs_head_fold() const;     // inkling2-mtp until finish_fold() succeeded
     // inkling2-mtp: fold the target head's rows [row0, row0 + lm.rows) (one call a vocab slice; lm's data readable
-    // from the drafter's device; formats F32 / F16 / BF16 / Q8_0 / Q4_0 / Q4_K / Q5_K / Q6_K). Then finish_fold().
+    // from the drafter's device; formats F32 / F16 / BF16 / Q8_0 / Q4_0 / Q5_0 / Q4_K / Q5_K / Q6_K). Then
+    // finish_fold().
     bool fold_head(const qmat & lm, int32_t row0, void * stream, std::string & err, int32_t lm_device = -1);
     bool finish_fold(void * stream, std::string & err); // every row [0, n_vocab_out) folded?
 
@@ -208,8 +209,8 @@ private:
 // ---- Device launchers (inkling2_dspark.cu), used by inkling2_dspark.cpp only ----
 namespace dspark_kern {
 
-// y[b * ldy + r] = W[r] . x[b * ldx ...] for r < w.rows, b < B <= 8. Formats: F32, F16, BF16, Q8_0, Q4_0, Q4_K,
-// Q5_K, Q6_K (w.cols a multiple of the block). False: format not handled.
+// y[b * ldy + r] = W[r] . x[b * ldx ...] for r < w.rows, b < B <= 8. Formats: F32, F16, BF16, Q8_0, Q4_0, Q5_0,
+// Q4_K, Q5_K, Q6_K (w.cols a multiple of the block). False: format not handled.
 // 4 lanes a 32-weight sub-block (8 contiguous weights a lane: coalesced W and float4 x reads) when the format's
 // alignment holds, else one lane a sub-block.
 bool gemv(const qmat & w, const float * x, int32_t ldx, float * y, int32_t ldy, int32_t B, void * stream);

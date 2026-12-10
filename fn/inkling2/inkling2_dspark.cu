@@ -127,6 +127,19 @@ __device__ __forceinline__ void dec32(const uint8_t * __restrict__ rw, int32_t s
                 w[16 + 2 * i + k]   = d * static_cast<float>(static_cast<int32_t>(byte >> 4) - 8);
             }
         }
+    } else if constexpr (F == qfmt::q5_0) {
+        // 22-byte blocks are only 2-byte aligned: qh as two 16-bit halves
+        const uint8_t * b  = rw + sb * k_q5_0_block;
+        const float     d  = half_to_f32(static_cast<uint16_t>(ld16(b)));
+        const uint32_t  qh = ld16(b + 2) | (ld16(b + 4) << 16);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t byte = b[6 + i];
+            const int32_t  lo   = static_cast<int32_t>((byte & 0xFu) | (((qh >> i) & 1u) << 4)) - 16;
+            const int32_t  hi   = static_cast<int32_t>((byte >> 4) | (((qh >> (i + 16)) & 1u) << 4)) - 16;
+            w[i]                = d * static_cast<float>(lo);
+            w[16 + i]           = d * static_cast<float>(hi);
+        }
     } else if constexpr (F == qfmt::q4_k || F == qfmt::q5_k) {
         constexpr bool  q5 = F == qfmt::q5_k;
         const uint8_t * b  = rw + (sb >> 3) * (q5 ? 176 : 144);
@@ -235,6 +248,22 @@ __device__ __forceinline__ void dec8(const uint8_t * __restrict__ rw, int32_t sb
             w[i]                = d * static_cast<float>(static_cast<int32_t>(byte & 0xFu) - 8);
             w[4 + i]            = d * static_cast<float>(static_cast<int32_t>(byte >> 4) - 8);
         }
+    } else if constexpr (F == qfmt::q5_0) {
+        // Q4_0's lane layout (qs bytes 4t .. 4t + 3) plus the 5th bits: element e takes bit e of qh
+        const uint8_t * blk = rw + sb * k_q5_0_block;
+        const float     d   = half_to_f32(static_cast<uint16_t>(ld16(blk)));
+        const uint32_t  qh  = ld16(blk + 2) | (ld16(blk + 4) << 16);
+        const uint32_t  u   = ld16(blk + 6 + 4 * t) | (ld16(blk + 8 + 4 * t) << 16);
+        o0                  = 4 * t;
+        o1                  = 16 + 4 * t;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t byte = (u >> (8 * i)) & 0xffu;
+            const int32_t  lo   = static_cast<int32_t>((byte & 0xFu) | (((qh >> (o0 + i)) & 1u) << 4)) - 16;
+            const int32_t  hi   = static_cast<int32_t>((byte >> 4) | (((qh >> (o1 + i)) & 1u) << 4)) - 16;
+            w[i]                = d * static_cast<float>(lo);
+            w[4 + i]            = d * static_cast<float>(hi);
+        }
     } else if constexpr (F == qfmt::q4_k || F == qfmt::q5_k) {
         constexpr bool  q5 = F == qfmt::q5_k;
         const uint8_t * b  = rw + (sb >> 3) * (q5 ? 176 : 144);
@@ -298,6 +327,7 @@ template <class Fn> bool with_fmt(qfmt f, Fn && fn) {
         case qfmt::bf16: fn(std::integral_constant<qfmt, qfmt::bf16>{}); return true;
         case qfmt::q8_0: fn(std::integral_constant<qfmt, qfmt::q8_0>{}); return true;
         case qfmt::q4_0: fn(std::integral_constant<qfmt, qfmt::q4_0>{}); return true;
+        case qfmt::q5_0: fn(std::integral_constant<qfmt, qfmt::q5_0>{}); return true;
         case qfmt::q4_k: fn(std::integral_constant<qfmt, qfmt::q4_k>{}); return true;
         case qfmt::q5_k: fn(std::integral_constant<qfmt, qfmt::q5_k>{}); return true;
         case qfmt::q6_k: fn(std::integral_constant<qfmt, qfmt::q6_k>{}); return true;

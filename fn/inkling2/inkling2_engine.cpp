@@ -145,6 +145,18 @@ template <qfmt F> inline void dec32_t(const uint8_t * rw, int32_t sb, const uint
                 w[16 + i] = d * static_cast<float>(k_iq4nl_h[byte >> 4]);
             }
         }
+    } else if constexpr (F == qfmt::q5_0) {
+        // ggml's dequantize_row_q5_0 (qh by memcpy as ggml reads it; 22-byte blocks are only 2-byte aligned)
+        const uint8_t * b  = rw + static_cast<size_t>(sb) * k_q5_0_block;
+        const float     d  = f16_to_f32(ld16h(b));
+        const uint32_t  qh = ld32h(b + 2);
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t byte = b[6 + i];
+            const int32_t  lo   = static_cast<int32_t>((byte & 0xFu) | (((qh >> i) & 1u) << 4)) - 16;
+            const int32_t  hi   = static_cast<int32_t>((byte >> 4) | (((qh >> (i + 16)) & 1u) << 4)) - 16;
+            w[i]                = d * static_cast<float>(lo);
+            w[16 + i]           = d * static_cast<float>(hi);
+        }
     } else if constexpr (F == qfmt::q2_0) {
         const uint8_t * b = rw + static_cast<size_t>(sb >> 1) * 18;
         const float     d = f16_to_f32(ld16h(b));
@@ -346,6 +358,7 @@ template <class Fn> bool with_fmt_h(qfmt f, Fn && fn) {
         case qfmt::f16:     fn(std::integral_constant<qfmt, qfmt::f16>{}); return true;
         case qfmt::bf16:    fn(std::integral_constant<qfmt, qfmt::bf16>{}); return true;
         case qfmt::q4_0:    fn(std::integral_constant<qfmt, qfmt::q4_0>{}); return true;
+        case qfmt::q5_0:    fn(std::integral_constant<qfmt, qfmt::q5_0>{}); return true;
         case qfmt::q8_0:    fn(std::integral_constant<qfmt, qfmt::q8_0>{}); return true;
         case qfmt::q2_0:    fn(std::integral_constant<qfmt, qfmt::q2_0>{}); return true;
         case qfmt::q4_k:    fn(std::integral_constant<qfmt, qfmt::q4_k>{}); return true;

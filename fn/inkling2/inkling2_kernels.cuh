@@ -29,8 +29,8 @@ struct q8_buf {
 inline int64_t q8_bytes(int32_t n, int32_t K) {
     return static_cast<int64_t>(n) * (K / 32) * k_q8_blk_bytes;
 }
-// the weight formats with a Q8_1 x dp4a GEMV (Q8_0, Q4_0, IQ4_NL, IQ4_XS, Q4_K, Q5_K, Q6_K); every other format keeps
-// the exact F32 path
+// the weight formats with a Q8_1 x dp4a GEMV (Q8_0, Q4_0, Q5_0, IQ4_NL, IQ4_XS, Q4_K, Q5_K, Q6_K; NVFP4 opt-in via
+// FNFL_INK_NVFP4_DP4A=1); every other format keeps the exact F32 path
 bool q8_capable(qfmt f);
 
 // ---- Dense products ----
