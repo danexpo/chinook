@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/Models-Qwen4_%7C_Gemma_4_%7C_Qwen3.5--3.8_%7C_Inkling--2_%7C_GLM--4_%7C_Ling--3.2-283140?style=flat-square&labelColor=171C25" alt="Supported Models">
   <img src="https://img.shields.io/badge/Parity-100%25_Greedy_Exact-283140?style=flat-square&labelColor=171C25" alt="100% Greedy Parity">
   <a href="https://github.com/danexpo/chinook/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/danexpo/chinook/ci.yml?branch=main&style=flat-square&label=CI&labelColor=171C25" alt="CI Status"></a>
-  <a href="https://github.com/danexpo/chinook/releases/tag/v0.9.2"><img src="https://img.shields.io/badge/Release-v0.9.2-283140?style=flat-square&labelColor=171C25" alt="Release v0.9.2"></a>
+  <a href="https://github.com/danexpo/chinook/releases/tag/v0.9.3"><img src="https://img.shields.io/badge/Release-v0.9.3-283140?style=flat-square&labelColor=171C25" alt="Release v0.9.3"></a>
   <img src="https://img.shields.io/badge/License-MIT-283140?style=flat-square&labelColor=171C25" alt="MIT License">
 </p>
 

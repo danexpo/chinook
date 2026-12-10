@@ -5,16 +5,19 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-10
+
 ### Fixed & Improved
-- **`inkling2` per-card DSpark reserve & right-sized auto LRU cache (`fn/inkling2/inkling2_types.h`, `fn/inkling2/inkling2_engine.cpp`, `fn/inkling2/inkling2_loader.cpp`):**
+- **`inkling2` per-card DSpark reserve & right-sized auto LRU cache (`fn/inkling2/inkling2_types.h`, `fn/inkling2/inkling2_engine.cpp`, `fn/inkling2/inkling2_loader.cpp`; PR #28):**
   - Split `draft_reserve_mib` out of `reserve_mib` and applied it to card 0 only (`max(384, file_mib + 256)` instead of adding `file_mib + 512` on top of the existing `768 MiB` reserve across every GPU), stopping tight dual-GPU setups (such as 2x 11 GB GPUs with auto-discovered DSpark) from unnecessarily spilling experts to host RAM.
   - Computed per-card expert budgets (`free_c`, `exp_budget_c`, `cache_bytes_c`) and capped auto `FNFL_INK_EXP_CACHE_MIB` to `min(2048 MiB, exp_budget_c / 2, max(256 MiB, overflow))` so cards that fit stay 100% VRAM-resident with decode graphs enabled and small overflows do not evict a full 2 GiB of static experts per card.
   - Verified on 2x RX 6900 XT (`gfx1030`, ROCm HIP) at `--fnfl-device-cap-mib 11160` (`10.9 GiB`, `-c 32768`, `Inkling-2-Mini NVFP4` + `dspark-Q8_0`): eliminated `4.21 GiB` of host-expert spill (`0.00 GiB` host, `graphs=on`), lifting short decode `+21.0%` (`67.7 -> 81.9 t/s`), 4.3K prefill `+39.8%` (`452.4 -> 632.6 t/s`), and 4.3K decode `+10.0%` (`97.1 -> 106.8 t/s`) with 100% bit-exact greedy parity; also verified tight asymmetric overflow (`--fnfl-device-cap-mib 10240`, `6.76/7.93 GiB` weights, `694/253 MiB` per-card LRU caches, 100% exact parity), unit tests (`fnfl-adaptive-test` 1666/0, `fnfl-safety state-blob-test` PASS), and CUDA 12.9 `sm_70` / `sm_61` (`-DFNFL_PASCAL=1`) compilation.
 
 ### Documentation
-- **NVIDIA Pascal GP102 (`sm_61`) live verification & `inkling2` host-spill note (`README.md`, Issue #3):**
+- **NVIDIA Pascal GP102 (`sm_61`) live verification & `inkling2` host-spill note (`README.md`, Issue #3; PR #28):**
   - Recorded community-verified live `sm_61` results on 2x GTX 1080 Ti (10.9 GiB each, CUDA 12.9, `-DFNFL_PASCAL=ON`) across `qwen4exp`, `gemma4` (+ MTP), `qwen35` (27B & 2B, including opt-in `FNFL_PASCAL_SGEMM=1` +8.5% dense prefill), and `inkling2` (`Inkling-2-Mini-UD-IQ4_XS` `Q5_0`/`NVFP4`/`IQ4_NL` + DSpark), while keeping physical Tesla P40 24 GB runs noted as pending.
-  - Documented the `inkling2` single-card host-expert spill prefill caveat (~3 t/s on 4K prompts on 11 GB GPUs) and updated the stale `README.md` release badge.
+  - Documented the `inkling2` single-card host-expert spill prefill caveat (~3 t/s on 4K prompts on 11 GB GPUs) and updated the `README.md` release badge to `v0.9.3`.
+  - **Experimental note:** Physical runtime execution on NVIDIA Tesla P40 24 GB, Turing/Ampere/Ada (`sm_75`..`sm_89`), and AMD RDNA3/3.5/4 (`gfx11xx`/`gfx12xx`), plus `inkling2` per-card DSpark reserve tuning on physical Pascal `sm_61`, remain **experimental**.
 
 ## [0.9.2] - 2026-12-10
 
