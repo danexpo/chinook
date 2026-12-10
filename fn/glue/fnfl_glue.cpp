@@ -563,7 +563,8 @@ bool core_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g, 
     if (!fnfl_gguf_shard_paths(p.model_path, shards, err)) {
         return false;
     }
-    const bool has_separate_draft = !p.draft_path.empty() && p.draft_path != p.model_path;
+    const bool skip_draft         = p.config.spec_d == 0 || (!p.config.dflash2_path.empty() && !p.config.hybrid);
+    const bool has_separate_draft = !skip_draft && !p.draft_path.empty() && p.draft_path != p.model_path;
     const bool draft_q5k          = env_is("FNFL_DRAFT_EXPERTS_Q5K", "1");
     const std::string draft_pfx   = "blk." + std::to_string(fn::n_layer) + ".";
     std::unordered_map<std::string_view, const fn::model::tensor_place *> place_map;
@@ -584,7 +585,7 @@ bool core_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g, 
                 continue;
             }
             const bool is_draft = t.name.rfind(draft_pfx, 0) == 0;
-            if (has_separate_draft && is_draft) {
+            if ((skip_draft || has_separate_draft) && is_draft) {
                 continue;
             }
             const int64_t tb = core_tensor_device_bytes(t, is_draft, draft_q5k);
@@ -1591,7 +1592,8 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         };
     }
     c.n_ctx_slot = meta.n_ctx_slot;
-    c.draft.on = params.config.spec_d > 0 && params.config.dflash2_path.empty();
+    const bool mtp_on = params.config.spec_d > 0 && (params.config.dflash2_path.empty() || params.config.hybrid);
+    c.draft.on = mtp_on;
     // SP2's switch: dense (DA-TC) unless the server names sparse
     c.draft.attention = params.config.draft_attention.empty() ? "dense" : params.config.draft_attention;
     c.spec_d = params.config.spec_d;
@@ -1608,7 +1610,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     c.hybrid            = params.config.hybrid;
     c.small_read_rows = params.config.small_read_rows;  // MUP1
     c.draft.subset = params.config.draft_subset.empty()
-                         ? resolve_default_subset(/*allow_empty=*/false)
+                         ? resolve_default_subset(/*allow_empty=*/!mtp_on)
                          : params.config.draft_subset;
     c.eog = params.eog_ids;
     for (const int32_t id : params.config.test_eog) {
@@ -1632,6 +1634,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     fn::loader::load_params lp;
     lp.model_path = params.model_path;
     lp.draft_path = params.draft_path;
+    lp.skip_draft = !mtp_on;
     if (one >= 0) {
         lp.device[0] = one;
         lp.device[1] = one;

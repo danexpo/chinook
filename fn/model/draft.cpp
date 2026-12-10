@@ -1371,6 +1371,10 @@ bool draft_head_fill(model & m, const std::vector<int32_t> & subset, std::string
 
 bool draft_init(model & m, const pass_card & p, draft_card & d, std::string & err) {
     d = draft_card();
+    if (m.skip_draft) {
+        err = "draft_init: MTP draft weights were skipped at load";
+        return false;
+    }
     const int32_t card = p.c.card;
     if (!resolve_draft_weights(m, card, d.w, err)) {
         return false;

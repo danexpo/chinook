@@ -418,7 +418,8 @@ void engine::lost(slot_rt & x) {
 }
 
 bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std::string & err) {
-    if (m == nullptr || c.n_ctx_slot < 1 || (c.spec_d > 0 && c.draft.subset.empty())) {
+    const bool mtp_on = c.spec_d > 0 && (c.dflash2_path.empty() || c.hybrid);
+    if (m == nullptr || c.n_ctx_slot < 1 || (mtp_on && c.draft.subset.empty())) {
         return fail(err, "engine: no model, cells or draft subset");
     }
     if (c.spec_d < 0 || c.spec_d > max_spec_d) {
@@ -434,6 +435,9 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     m_ = std::move(m);
     c_ = c;
     c_.draft.on = c_.spec_d > 0 && (c_.dflash2_path.empty() || c_.hybrid); // speculation is the served path (MTP, DFlash2, or Hybrid); spec_d=0 disables drafting
+    if (c_.draft.on && m_->skip_draft) {
+        return fail(err, "engine: MTP drafting requested but draft weights were skipped at load");
+    }
     const int32_t n = m_->n_slots;
     // MU1: 2..4 slots on resident TP; MXMU1: two on one card with the expert cache and the host-backed KV
     const bool one_card = m_->single && m_->kv_host && c_.experts != nullptr;

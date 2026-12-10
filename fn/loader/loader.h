@@ -78,6 +78,8 @@ struct load_params {
     // APF2 (prompt-tune): the weights alone, with no KV, state or exchange built on them, so a window may sit on one
     // device (both cards' halves there)
     bool                   weights_only = false;
+    // Skip loading, converting, and allocating the MTP draft block (blk.<n_layer>) when MTP drafting is disabled
+    bool                   skip_draft = false;
 };
 
 // Wall times are measured with steady_clock on the host; busy times are summed over threads (thread-seconds).

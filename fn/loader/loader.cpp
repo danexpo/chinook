@@ -881,7 +881,8 @@ bool plan_regions(model::model & m, std::string & err) {
             rg.cached = m.expert_cache && (rg.lay == layout::ex1_gate || rg.lay == layout::ex1_down) &&
                         model::components[m.tp(rg.members[0]).component].layer < fn::n_layer;
             rg.alias  = m.single && card == 1 && replicated(m, rg);
-            rg.absent = !holds(m.win, m.tp(rg.members[0]));
+            const bool skip_d = m.skip_draft && model::components[m.tp(rg.members[0]).component].layer == fn::n_layer;
+            rg.absent = !holds(m.win, m.tp(rg.members[0])) || skip_d;
             if (rg.cached || rg.alias || rg.absent) {
                 rg.offset = rg.alias ? m.regions[0][r].offset : -1;
                 continue;
@@ -1361,6 +1362,7 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     m.vision_host_cpus    = p.vision_host_cpus;    // VISH
     m.vision_host_f16     = p.vision_host_f16;     // VISH
     m.kv_window = p.kv_window;
+    m.skip_draft = p.skip_draft;
     m.win          = p.win;
     if (!m.win.valid() || (!m.win.whole() && ((m.single && !p.weights_only) || m.expert_cache || m.kv_host))) {
         err = "TTTS1: a window (layers " + std::to_string(m.win.lo) + " .. " + std::to_string(m.win.hi) +
@@ -1375,7 +1377,7 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     if (!fnfl_gguf_shard_paths(p.model_path, paths, err)) {
         return false;
     }
-    const bool has_separate_draft = !p.draft_path.empty() && p.draft_path != p.model_path;
+    const bool has_separate_draft = !p.skip_draft && !p.draft_path.empty() && p.draft_path != p.model_path;
     if (has_separate_draft) {
         paths.push_back(p.draft_path);
     }
@@ -1465,8 +1467,8 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
             return false;
         }
         for (const fnfl_gguf_tensor & g : expanded) {
-            if (!draft_file && has_separate_draft && g.name.rfind(draft_prefix, 0) == 0) {
-                continue; // separate draft file provides blk.N_LAYER.*
+            if ((p.skip_draft || (!draft_file && has_separate_draft)) && g.name.rfind(draft_prefix, 0) == 0) {
+                continue; // skip MTP draft block when drafting is off, or separate draft file provides blk.N_LAYER.*
             }
             const auto it = index.find(g.name);
             if (it == index.end()) {
@@ -1511,7 +1513,9 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
         m.files.push_back(std::move(f));
     }
     // ME7: the draft's routed gate, up and down in one format: Q8_0, Q2_0, or Q5_K (Qwen4 UD-Q4_K_XL); a mix is refused
-    {
+    if (m.skip_draft) {
+        m.draft_expert_format = "none";
+    } else {
         int32_t n_q8 = 0, n_q2 = 0, n_q5k = 0, n_seen = 0;
         std::string seen_fmts;
         for (int32_t t2 = 0; t2 < model::n_tensors; ++t2) {
@@ -1531,6 +1535,9 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
         m.draft_expert_format = n_q2 == 3 ? "Q2_0" : n_q5k == 3 ? "Q5_K" : "Q8_0";
     }
     for (int32_t t2 = 0; t2 < model::n_tensors; ++t2) {
+        if (m.skip_draft && model::components[model::tensors[t2].component].layer == fn::n_layer) {
+            continue;
+        }
         if (!seen[t2]) {
             err = std::string("placed tensor '") + model::tensors[t2].name + "' is in no file";
             return false;
@@ -1697,6 +1704,13 @@ const char * src_conv_label(model::src_conv c) {
 } // namespace
 
 std::string draft_expert_line(const model::model & m) {
+    if (m.skip_draft) {
+        char b[256];
+        std::snprintf(b, sizeof(b),
+                      "MTP draft weights: skipped (drafting off); device weights %.3f / %.3f GiB a card",
+                      double(m.weight_alloc[0]) / 1073741824.0, double(m.weight_alloc[1]) / 1073741824.0);
+        return b;
+    }
     int64_t now[2] = {0, 0}, q8[2] = {0, 0};
     for (int32_t t = 0; t < model::n_tensors; ++t) {
         if (draft_expert_tensor(model::tensors[t].name)) {
