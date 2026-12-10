@@ -536,18 +536,19 @@ struct load_result {
 };
 
 struct load_options {
-    int32_t n_ctx        = 0;     // 0: auto (the training context capped by memory)
-    int32_t reserve_mib  = 768;   // device memory left free after everything
-    int32_t n_ckpt       = 16;    // conv-state checkpoints
-    int32_t device_cap_mib = -1;  // a ceiling on each device's use; -1 none
-    bool    experts_host = false; // every expert in pinned host memory (testing)
-    int32_t cpu_experts  = 0;     // 0: off (default: GPU-mapped host experts + graphs), 1: on, -1: auto (on when experts overflow)
-                                  // experts are placed whole (device or host) so the CPU path can run it
+    int32_t n_ctx             = 0;     // 0: auto (the training context capped by memory)
+    int32_t reserve_mib       = 768;   // device memory left free after everything (every card)
+    int32_t draft_reserve_mib = 0;     // extra device memory reserved on card 0 only (DSpark drafter)
+    int32_t n_ckpt            = 16;    // conv-state checkpoints
+    int32_t device_cap_mib    = -1;    // a ceiling on each device's use; -1 none
+    bool    experts_host      = false; // every expert in pinned host memory (testing)
+    int32_t cpu_experts       = 0;     // 0: off (default: GPU-mapped host experts + graphs), 1: on, -1: auto (on when experts overflow)
+                                       // experts are placed whole (device or host) so the CPU path can run it
     // the LRU device cache of host experts (FNFL_INK_EXP_CACHE_MIB), MiB a card taken from the expert budget when the
     // experts overflow the cards (experts_host: an explicit size only); -1: auto (k_exp_cache_auto_mib = 2048 MiB,
-    // capped at half the expert budget — proven 2.1x faster on 594B Inkling-2-Small), 0: off. Never used with the CPU
-    // host-expert path or when every expert fits on the cards.
-    int32_t exp_cache_mib = -1;
+    // capped at half the expert budget and max(256 MiB, card overflow) so small spills do not evict 2 GiB of static
+    // VRAM layers), 0: off. Never used with the CPU host-expert path or when every expert fits on the card.
+    int32_t exp_cache_mib     = -1;
 };
 
 constexpr int32_t k_exp_cache_auto_mib = 2048;

@@ -1143,6 +1143,7 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
     lr.swa_cells        = hp.n_swa + mr;
 
     size_t min_free = SIZE_MAX;
+    std::vector<size_t> free_c(static_cast<size_t>(n_cards), 0);
     std::vector<size_t> expert_bytes(static_cast<size_t>(n_cards), 0);
     for (int32_t c = 0; c < n_cards; ++c) {
         size_t fr = 0, tot = 0;
@@ -1155,23 +1156,33 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             const size_t cap  = static_cast<size_t>(opt.device_cap_mib) * k_mib;
             fr                = cap > used ? std::min(fr, cap - used) : 0;
         }
-        const size_t fixed = sbs[static_cast<size_t>(c)].cursor + act_bytes + conv_bytes + k_grid_bytes +
-                             static_cast<size_t>(opt.reserve_mib) * k_mib +
-                             static_cast<size_t>(n_swa_slots) * lr.swa_cells * kv_tok;
-        min_free = std::min(min_free, fr > fixed ? fr - fixed : 0);
+        const int32_t reserve_c = opt.reserve_mib + (c == 0 ? std::max(0, opt.draft_reserve_mib) : 0);
+        const size_t  fixed     = sbs[static_cast<size_t>(c)].cursor + act_bytes + conv_bytes + k_grid_bytes +
+                                  static_cast<size_t>(reserve_c) * k_mib +
+                                  static_cast<size_t>(n_swa_slots) * lr.swa_cells * kv_tok;
+        free_c[static_cast<size_t>(c)] = fr > fixed ? fr - fixed : 0;
+        min_free = std::min(min_free, free_c[static_cast<size_t>(c)]);
         for (const auto & ep : eplans[static_cast<size_t>(c)]) {
             expert_bytes[static_cast<size_t>(c)] += static_cast<size_t>(ep.ebytes) * (E / n_cards);
         }
     }
-    const size_t exp_max = *std::max_element(expert_bytes.begin(), expert_bytes.end());
-    const int32_t train  = hp.n_ctx_train > 0 ? hp.n_ctx_train : 131072;
-    int32_t       n_ctx  = opt.n_ctx;
+    const int32_t train    = hp.n_ctx_train > 0 ? hp.n_ctx_train : 131072;
+    int32_t       n_ctx    = opt.n_ctx;
     const size_t  full_tok = static_cast<size_t>(std::max(1, n_full_slots)) * kv_tok;
     if (n_ctx <= 0) {
-        const bool experts_fit = !opt.experts_host && exp_max + 4096ull * full_tok <= min_free;
+        bool   experts_fit = !opt.experts_host;
+        size_t room_min    = SIZE_MAX;
+        for (int32_t c = 0; c < n_cards; ++c) {
+            const size_t fc = free_c[static_cast<size_t>(c)];
+            const size_t ec = expert_bytes[static_cast<size_t>(c)];
+            if (ec + 4096ull * full_tok > fc) {
+                experts_fit = false;
+                break;
+            }
+            room_min = std::min(room_min, (fc - ec) / full_tok);
+        }
         if (experts_fit) {
-            const size_t room = (min_free - exp_max) / full_tok;
-            n_ctx = static_cast<int32_t>(std::min<size_t>({room, static_cast<size_t>(train), 262144}));
+            n_ctx = static_cast<int32_t>(std::min<size_t>({room_min, static_cast<size_t>(train), 262144}));
         } else {
             n_ctx = std::min(train, 32768);
         }
@@ -1183,23 +1194,41 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
         return false;
     }
     lr.n_ctx = n_ctx;
-    const size_t avail      = min_free - static_cast<size_t>(n_ctx) * full_tok;
-    size_t       exp_budget = opt.experts_host ? 0 : avail;
+    const size_t        kv_full = static_cast<size_t>(n_ctx) * full_tok;
+    std::vector<size_t> avail_c(static_cast<size_t>(n_cards), 0);
+    std::vector<size_t> exp_budget_c(static_cast<size_t>(n_cards), 0);
+    std::vector<size_t> cache_bytes_c(static_cast<size_t>(n_cards), 0);
+    bool                any_overflow = false;
+    for (int32_t c = 0; c < n_cards; ++c) {
+        const size_t ci  = static_cast<size_t>(c);
+        avail_c[ci]      = free_c[ci] - kv_full;
+        exp_budget_c[ci] = opt.experts_host ? 0 : avail_c[ci];
+        if (expert_bytes[ci] > exp_budget_c[ci]) {
+            any_overflow = true;
+        }
+    }
     // the CPU host-expert path: on, off, or auto (on when some card's experts overflow its budget); it places each
     // layer's experts whole (all on the card or all in host memory), the mapped path tensor by tensor
-    const bool cpu_exp = opt.cpu_experts > 0 || (opt.cpu_experts < 0 && exp_max > exp_budget);
-    // the LRU device cache of host experts (mapped path only): only when the experts overflow the cards (the all-host
-    // test mode: an explicit size only), so a model that fits is never affected. Auto: k_exp_cache_auto_mib, at most half the expert
-    // budget; an explicit size: at most the whole budget. The rest of the budget keeps its static layer placement.
-    size_t cache_bytes = 0;
-    if (!cpu_exp && opt.exp_cache_mib != 0 && exp_max > exp_budget) {
-        const bool   autosz = opt.exp_cache_mib < 0;
-        const size_t want   = static_cast<size_t>(autosz ? k_exp_cache_auto_mib : opt.exp_cache_mib) * k_mib;
-        if (opt.experts_host) {
-            cache_bytes = autosz ? 0 : std::min(want, avail); // the all-host test mode: only an explicit size
-        } else {
-            cache_bytes = std::min(want, autosz ? exp_budget / 2 : exp_budget);
-            exp_budget -= cache_bytes;
+    const bool cpu_exp = opt.cpu_experts > 0 || (opt.cpu_experts < 0 && any_overflow);
+    // the LRU device cache of host experts (mapped path only): sized per card so a card that fits stays 100% resident
+    // and small spills do not evict a full 2 GiB of static VRAM layers. Auto: k_exp_cache_auto_mib, capped at half the
+    // expert budget and at least 256 MiB / the card's overflow; an explicit size: at most the whole budget.
+    for (int32_t c = 0; c < n_cards; ++c) {
+        const size_t ci       = static_cast<size_t>(c);
+        const size_t overflow = expert_bytes[ci] > exp_budget_c[ci] ? expert_bytes[ci] - exp_budget_c[ci] : 0;
+        if (!cpu_exp && opt.exp_cache_mib != 0 && overflow > 0) {
+            const bool   autosz = opt.exp_cache_mib < 0;
+            const size_t want   = static_cast<size_t>(autosz ? k_exp_cache_auto_mib : opt.exp_cache_mib) * k_mib;
+            if (opt.experts_host) {
+                cache_bytes_c[ci] = autosz ? 0 : std::min(want, avail_c[ci]); // the all-host test mode: only an explicit size
+            } else if (autosz) {
+                const size_t cap = std::max<size_t>(256ull * k_mib, overflow);
+                cache_bytes_c[ci] = std::min({want, exp_budget_c[ci] / 2, cap});
+                exp_budget_c[ci] -= cache_bytes_c[ci];
+            } else {
+                cache_bytes_c[ci] = std::min(want, exp_budget_c[ci]);
+                exp_budget_c[ci] -= cache_bytes_c[ci];
+            }
         }
     }
 
@@ -1299,6 +1328,8 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             ep.dst->ptr = dtab;
             return true;
         };
+        const size_t exp_budget  = exp_budget_c[static_cast<size_t>(c)];
+        const size_t cache_bytes = cache_bytes_c[static_cast<size_t>(c)];
         for (size_t i = 0; i < plans.size();) {
             size_t j      = i + 1;
             size_t lbytes = static_cast<size_t>(plans[i].ebytes) * cc.exp_n;
