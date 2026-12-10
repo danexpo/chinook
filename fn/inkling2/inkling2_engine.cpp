@@ -2621,9 +2621,11 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         const auto      fsz = std::filesystem::file_size(params.draft_path, ec);
         if (!ec && fsz > 0) {
             const int32_t mib = static_cast<int32_t>((fsz + (1ull << 20) - 1) >> 20);
-            opt.reserve_mib += std::max<int32_t>(512, mib + 512);
+            // DSpark lives on card 0 only; opt.reserve_mib already covers graph/runtime headroom, so reserve the
+            // drafter's weights plus ~256 MiB for its KV cache, activations, and head-fold scratch.
+            opt.draft_reserve_mib = std::max<int32_t>(384, mib + 256);
         } else {
-            opt.reserve_mib += 1024;
+            opt.draft_reserve_mib = 768;
         }
     }
     if (!load_weights(params.model_path, n_cards, devices, opt, p.hp, p.cards, p.lr, err)) {
@@ -2839,13 +2841,25 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     for (const auto & cc : p.cards) {
         host_gib += static_cast<double>(cc.host_expert_bytes) / gib;
     }
+    char w_buf[64];
+    const size_t w_diff = n_cards == 2
+                              ? (p.cards[0].weight_bytes > p.cards[1].weight_bytes
+                                     ? p.cards[0].weight_bytes - p.cards[1].weight_bytes
+                                     : p.cards[1].weight_bytes - p.cards[0].weight_bytes)
+                              : 0;
+    if (n_cards == 2 && w_diff >= (16ull << 20)) {
+        std::snprintf(w_buf, sizeof(w_buf), "%.2f/%.2f GiB", static_cast<double>(p.cards[0].weight_bytes) / gib,
+                      static_cast<double>(p.cards[1].weight_bytes) / gib);
+    } else {
+        std::snprintf(w_buf, sizeof(w_buf), "%.2f GiB/card", static_cast<double>(p.cards[0].weight_bytes) / gib);
+    }
     std::fprintf(stderr,
                  "FNFL inkling2: %s %dL (%d visits, %d full + %d SWA [window %d], D=%d, %d x top-%d experts, softcap "
-                 "%.1f) on %d GPU(s) in %.2f s | ctx %d | weights %.2f GiB/card, host experts %.2f GiB | lookup=%d "
+                 "%.1f) on %d GPU(s) in %.2f s | ctx %d | weights %s, host experts %.2f GiB | lookup=%d "
                  "graphs=%s\n",
                  p.hp.arch.c_str(), p.hp.n_layer, static_cast<int32_t>(p.sched.size()), n_full, p.hp.n_layer - n_full,
                  p.hp.n_swa, p.hp.n_embd, p.hp.n_expert, p.hp.n_expert_used, static_cast<double>(p.hp.softcap),
-                 n_cards, ms_since(t0) / 1000.0, p.n_ctx, static_cast<double>(p.cards[0].weight_bytes) / gib, host_gib,
+                 n_cards, ms_since(t0) / 1000.0, p.n_ctx, w_buf, host_gib,
                  p.lookup_n, p.use_graph ? "on" : "off");
     if (!p.cpuc.empty()) {
         std::fprintf(stderr,

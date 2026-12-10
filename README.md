@@ -3,18 +3,18 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/NVIDIA_CUDA-sm__70_Volta_%7C_sm__61_Pascal_(exp)-5B6E84?style=flat-square&labelColor=171C25&logo=nvidia&logoColor=EDE7DA" alt="NVIDIA CUDA sm_70 and experimental sm_61">
+  <img src="https://img.shields.io/badge/NVIDIA_CUDA-sm__70_Volta_%7C_sm__61_Pascal-5B6E84?style=flat-square&labelColor=171C25&logo=nvidia&logoColor=EDE7DA" alt="NVIDIA CUDA sm_70 Volta and sm_61 Pascal">
   <img src="https://img.shields.io/badge/AMD_ROCm_HIP-gfx1030_RDNA2-D95B32?style=flat-square&labelColor=171C25&logo=amd&logoColor=EDE7DA" alt="AMD ROCm HIP gfx1030">
   <img src="https://img.shields.io/badge/Models-Qwen4_%7C_Gemma_4_%7C_Qwen3.5--3.8_%7C_Inkling--2_%7C_GLM--4_%7C_Ling--3.2-283140?style=flat-square&labelColor=171C25" alt="Supported Models">
   <img src="https://img.shields.io/badge/Parity-100%25_Greedy_Exact-283140?style=flat-square&labelColor=171C25" alt="100% Greedy Parity">
   <a href="https://github.com/danexpo/chinook/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/danexpo/chinook/ci.yml?branch=main&style=flat-square&label=CI&labelColor=171C25" alt="CI Status"></a>
-  <a href="https://github.com/danexpo/chinook/releases/tag/v0.3.0"><img src="https://img.shields.io/badge/Release-v0.3.0-283140?style=flat-square&labelColor=171C25" alt="Release v0.3.0"></a>
+  <a href="https://github.com/danexpo/chinook/releases/tag/v0.9.2"><img src="https://img.shields.io/badge/Release-v0.9.2-283140?style=flat-square&labelColor=171C25" alt="Release v0.9.2"></a>
   <img src="https://img.shields.io/badge/License-MIT-283140?style=flat-square&labelColor=171C25" alt="MIT License">
 </p>
 
 <p align="center">
   <strong>Run Qwen4-35B-A3B (200–380 t/s), Gemma 4 26B-A4B (164–322 t/s), Qwen3.8-27B (85–145 t/s), Qwen3.6-35B-A3B (105 t/s), and Inkling-2-Mini + DSpark (92–111 t/s) on used workhorse GPUs.</strong><br>
-  A drop-in <code>llama-server</code> replacement for standard GGUF models supporting zero-flag auto-configuration, single-GPU (<code>--fnfl-single-card</code>), dual-GPU tensor/expert parallelism, and multi-node split stages — pushing <strong>2.1–5.6× stock <code>llama.cpp</code></strong> on <strong>NVIDIA Tesla V100</strong> and <strong>AMD RX 6900 XT</strong> (plus <strong>experimental Tesla P40 <code>sm_61</code></strong> 30-SM / 48 KiB support) with <strong>100% lossless greedy parity</strong>.
+  A drop-in <code>llama-server</code> replacement for standard GGUF models supporting zero-flag auto-configuration, single-GPU (<code>--fnfl-single-card</code>), dual-GPU tensor/expert parallelism, and multi-node split stages, pushing <strong>2.1–5.6× stock <code>llama.cpp</code></strong> on <strong>NVIDIA Tesla V100</strong> and <strong>AMD RX 6900 XT</strong> (plus live-verified <strong>NVIDIA Pascal GP102 <code>sm_61</code></strong> 30-SM / 48 KiB support on 2× GTX 1080 Ti; Tesla P40 24 GB pending) with <strong>100% lossless greedy parity</strong>.
 </p>
 
 <p align="center">
@@ -35,7 +35,7 @@ Older workhorse GPUs like used **Tesla V100 32GB** and **Radeon RX 6900 XT 16GB*
 - **Drop-in `llama-server` replacement:** Speaks the same OpenAI and Anthropic APIs with Jinja tool calling and multi-slot serving, auto-dispatching **Qwen4-35B-A3B** (`UD-Q4_K_XL` / `UD-Q6_K_XL` / `UD-Q8_K_XL` / `ggml-org` `Q4_K_M`–`Q6_K`, plus experimental `GSQ-RCO`), **Gemma 4 26B-A4B (+ `-md` MTP)**, **Qwen3.8-27B / Qwen3.5 (2B/9B/27B)**, **Qwen3.5/3.6-MoE (35B-A3B & 122B-A10B)**, **Thinking Machines Inkling-2-Mini & Inkling-2-Small (594B, + DSpark & native NVFP4)**, **GLM-4.5/4.6/4.7 MoE**, **Ling-3.2-Air (`bailingmoe3`)**, and **Qwen3.8-Flash-Next Coder** straight from standard GGUF files with zero model conversion.
 - **2.1–5.6× lossless speedups on older workhorse silicon:** Hand-tuned CUDA and ROCm HIP kernels paired with built-in speculative decoding (bundled MTP, 6-gram lookup, and native Q8 **DFlash2** block drafting) scale from single-card (`--fnfl-single-card`) to dual-GPU parallelism — hitting **286–380 t/s** on Qwen4-35B-A3B (**6,316 t/s** prefill), **164–277 t/s** on Gemma 4 26B-A4B, and **110–145 t/s** on dense Qwen3.8-27B on 2× Tesla V100, plus **200–322 t/s** on Gemma 4 26B-A4B, **204–238 t/s** on Qwen4-35B-A3B, and **85–110 t/s** on dense Qwen3.8-27B on 2× RX 6900 XT.
 - **Built for real multi-user & coding-agent workloads:** Simultaneous multi-slot serving with live 2 MiB VMM KV reclaim, instant host-RAM prompt restore (**11.9 ms** on 2.2K Qwen3.8-27B turns, **~123 ms** on evicted 12K Qwen4 conversations with 0 ms/turn steady-state tax), shared-prefix checkpoints & in-flight prefill coalescing, `/proc/meminfo` host-RAM admission, structured `context_over_budget` errors, and 0 GiB VRAM host-CPU vision (`mmproj-BF16.gguf`).
-- **One unified codebase across NVIDIA and AMD:** Over **97% shared** across NVIDIA Volta (`sm_70`), AMD RDNA2 (`gfx1030`), and NVIDIA Pascal (`sm_61` via auto-enabled `-DFNFL_PASCAL=ON`: 30 SMs, ≤48 KiB shared memory, native GP102 `dp4a`, FP32 MMA emulation) — **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, and **Qwen3.8-27B** are all verified live on both 2× Tesla V100 (CUDA) and 2× RX 6900 XT (ROCm HIP) — and pairs naturally with [Tarmac](https://github.com/danexpo/tarmac) when pooling mixed NVIDIA, AMD, and Intel Arc machines behind one local endpoint.
+- **One unified codebase across NVIDIA and AMD:** Over **97% shared** across NVIDIA Volta (`sm_70`), AMD RDNA2 (`gfx1030`), and NVIDIA Pascal (`sm_61` via auto-enabled `-DFNFL_PASCAL=ON`: 30 SMs, ≤48 KiB shared memory, native GP102 `dp4a`, FP32 MMA emulation). **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, **Qwen3.8-27B**, and **Inkling-2-Mini (+ DSpark)** are verified live on 2× Tesla V100 (CUDA), 2× RX 6900 XT (ROCm HIP), and 2× GTX 1080 Ti (`sm_61` Pascal, CUDA 12.9). Pairs naturally with [Tarmac](https://github.com/danexpo/tarmac) when pooling mixed NVIDIA, AMD, and Intel Arc machines behind one local endpoint.
 
 ---
 
@@ -163,6 +163,19 @@ Measured on 2× Tesla V100 32GB PCIe (`sm_70`, CUDA 12.9, auto-discovered siblin
 | **`Inkling-2-Small-IQ2_XXS-mix` (594B, 139.7 GiB)** | `3.7 t/s` *(mapped PCIe)* | **`7.9 t/s`** *(auto 2 GiB LRU cache, `49.1%` hit, `MTP-BF16 fwd 11.86 ms` — 3.77×)* | **2.1×** | **100% exact** *(5L folded head)* |
 | **`Qwen4-35B-A3B-UD-Q6_K_XL`** | — | **`266.6 t/s`** *(bundled MTP + lookup)* | — | Verified TP=2 |
 
+### NVIDIA Pascal (`sm_61`): 2× GTX 1080 Ti 11GB (`GP102`, `-DFNFL_PASCAL=ON`)
+
+Community-verified live on 2× GTX 1080 Ti (`sm_61`, 10.9 GiB each, CUDA 12.9, `-c 32768 -np 1`, `T=0`, zero Xids/wedges; Tesla P40 24 GB shares the same GP102 silicon and `sm_61` path and remains pending physical verification in [#3](https://github.com/danexpo/chinook/issues/3)):
+
+| Model (`sm_61`, 32K ctx, `-np 1`) | Config | Decode (short / ~4K) | Prefill (~4K) | VRAM / Notes |
+|---|---|---:|---:|---|
+| **`Qwen4-35B-A3B` (`UD-IQ4_NL`)** | 2× GPU (auto cached-TP) | **50–52 / 44–47 t/s** | **878–1,058 t/s** | `10.5 GiB/card` (46/46 clean on `v0.9.1+`) |
+| **`Qwen4-35B-A3B` (`UD-IQ4_NL`)** | 1× GPU (`--fnfl-single-card 0`) | **22–31 / 23–35 t/s** | **526–587 t/s** | Single-card expert cache |
+| **`Gemma 4 26B-A4B` (`UD-IQ4_XS` + MTP `Q8_0`)** | 2× GPU | **44.7 / 47.1 t/s** | **288 t/s** | `7.7 GiB/card` (1× GPU refused early by VRAM pre-check) |
+| **`Qwen3.8-27B` (`UD-Q5_K_M`)** | 2× GPU | **35.0 / 41.5 t/s** | **182 t/s** *(**198 t/s** w/ `FNFL_PASCAL_SGEMM=1`)* | `10.9–11.1 GiB/card` (+8.5% pp, ~48 MiB/card w/ SGEMM) |
+| **`Qwen3.5-2B` (`Q4_K_M`)** | 1× GPU | **160 / 144 t/s** | **2,150 t/s** | `2.2 GiB` |
+| **`Inkling-2-Mini` (`UD-IQ4_XS` + DSpark `Q8_0`)** | 2× / 1× GPU | **14.6 / 14.9 t/s** *(2×)* · **5.6 t/s** *(1×)* | **53 t/s** *(2×)* · **~3 t/s** *(1× host spill)* | `Q5_0`/`NVFP4`/`IQ4_NL` mixed quant; see host-spill note below |
+
 ---
 
 ## Architecture
@@ -194,7 +207,7 @@ flowchart LR
 - **Gemma 4 MoE + MTP Assistant (`fn/gemma4/`):** Automatically handles `general.architecture == "gemma4"` from the same `llama-server` binary on 1 or 2 GPUs (CUDA + ROCm HIP). Combines expert-parallel (`EP=2`) top-8 MoE (`IQ3_S`/`IQ4_XS`/`IQ4_NL`/`Q8_0`) with tensor-parallel shared MLP and fused `2·D` P2P AllReduce, ring-buffered SWA-1024 KV (<80 MiB/card at 32K ctx), proportional global RoPE, logit softcapping, and single-graph chained `-md` `gemma4-assistant` MTP drafting (`0.00 ms` host overhead).
 - **Qwen3.8-27B / Qwen3.5 Dense-Hybrid (`fn/qwen35/`):** Automatically handles `general.architecture == "qwen35"` across the full 2B / 9B / 27B lineup and quant formats (`Q2_0`–`Q8_0`, `Q4_K`/`Q5_K`/`Q6_K`/`Q6_K_L`, `IQ4_NL`/`IQ4_XS`, `BF16`, `F32`) on 1 or 2 GPUs, with tied-head support, 16-lane/superblock `uint2` coalesced GEMV + fused SwiGLU, modulo-striped lossless TP=2 GDN sharding, bundled `blk.64` MTP, native DFlash2, and `--fnfl-lookup`.
 - **Qwen3.5 / 3.6 MoE (`fn/qwen35moe/`):** Dedicated TP1/TP2 engine for `Qwen3.5/3.6-35B-A3B` and `122B-A10B` with coalesced `iq_quarter` IQ2/IQ3 decode, 4-warp `moe_q_kernel` across Q/K/IQ formats, bundled MTP, and external DFlash2 (`--fnfl-dflash2`, automatically skipping unused MTP VRAM upload).
-- **Thinking Machines Inkling-2 (`fn/inkling2/`, `inkling2` & `inkling2_loop`):** Dedicated TP1/TP2 engine for **Inkling-2-Mini** (looped 24L → 48 visits) and **Inkling-2-Small** (594B with pinned host-RAM expert overflow, auto 2 GiB GPU LRU expert cache via `FNFL_INK_EXP_CACHE_MIB`, and legacy PR #32187 `shortconv_*` unfolding). Features standalone **DSpark** speculative decoding (`fn/inkling2/inkling2_dspark.*`, supporting both `dflash` `dspark-*-Q8_0.gguf` and `inkling2-mtp` `*-MTP-BF16.gguf` folded heads with sibling auto-discovery, CUDA/HIP graph capture, fused `k_gemv_am` argmax, coalesced BF16/K GEMV, adaptive `spec_d` via `FNFL_INK_ADAPTIVE_D=1`, and async H2D overlap), native **`NVFP4`** + per-expert `.scale` kernels, zero-LDS direct `float4` GEMV/MoE across `B=1..8`, unified 4-lanes/sub-block `dec8` coalesced decode across all 18 quant formats, and opt-in multi-threaded AVX2/F16C CPU host-expert GEMV (`FNFL_INK_CPU_EXPERTS=1`).
+- **Thinking Machines Inkling-2 (`fn/inkling2/`, `inkling2` & `inkling2_loop`):** Dedicated TP1/TP2 engine for **Inkling-2-Mini** (looped 24L → 48 visits) and **Inkling-2-Small** (594B with pinned host-RAM expert overflow, auto 2 GiB GPU LRU expert cache via `FNFL_INK_EXP_CACHE_MIB`, and legacy PR #32187 `shortconv_*` unfolding). Features standalone **DSpark** speculative decoding (`fn/inkling2/inkling2_dspark.*`, supporting both `dflash` `dspark-*-Q8_0.gguf` and `inkling2-mtp` `*-MTP-BF16.gguf` folded heads with sibling auto-discovery, CUDA/HIP graph capture, fused `k_gemv_am` argmax, coalesced BF16/K GEMV, adaptive `spec_d` via `FNFL_INK_ADAPTIVE_D=1`, and async H2D overlap), native **`NVFP4`** + per-expert `.scale` kernels, zero-LDS direct `float4` GEMV/MoE across `B=1..8`, unified 4-lanes/sub-block `dec8` coalesced decode across all 18 quant formats, and opt-in multi-threaded AVX2/F16C CPU host-expert GEMV (`FNFL_INK_CPU_EXPERTS=1`). Note: single-card runs that spill experts to host RAM work as a fits-or-not fallback, but prefill over host-spilled experts is very slow (~3 t/s on 4K prompts on 11 GB GPUs), so 2 GPUs (or keeping experts resident in VRAM) are recommended for long prompts.
 - **GLM-4 MoE (`fn/glm4moe/`) & Bailing MoE 3 (`fn/bailingmoe3/`):** Dedicated TP1/TP2 engines for `GLM-4.5 / 4.5-Air / 4.6 / 4.7` and `Ling-3.2-Air` (KDA + absorbed MLA + grouped sigmoid MoE) with coalesced `Q8_0` / `Q4_0` / `IQ4_NL` / `Q4_K`–`Q6_K` GEMV kernels.
 
 ### Qwen4-35B-A3B Core, Speculation & Multi-Slot Features
@@ -222,7 +235,7 @@ flowchart LR
 CHINOOK_EXPLAIN=1 ./build-chinook-*/bin/llama-server -m /path/to/model.gguf
 ```
 
-> **Tesla P40 (`sm_61` Pascal) note:** Building with `--arch 61` (CUDA 12.x) automatically enables `-DFNFL_PASCAL=ON` (30-SM grids, ≤48 KiB shared memory across every kernel, non-cooperative HC launches, capped cooperative attention grids, `%globaltimer` poll deadlines, native GP102 `dp4a` INT8 dot products, and FP32 FMA MMA emulation in `fn/kernels/mma_sm61.cuh`). Supports **Qwen4-35B-A3B (`UD-Q4_K_XL` / `UD-Q8_K_XL`)**, **Gemma 4 26B-A4B / 31B (+ MTP)**, and **Qwen3.5/Qwen3.8-27B (+ MTP / DFlash2)**. Verified end-to-end in Pascal mode (`-np 1` and `-np 4`) on 2× V100; pass `-np 1` on `qwen4exp` if your driver does not expose CUDA VMM (`cuMemCreate`).
+> **NVIDIA Pascal (`sm_61`, GP102 / GTX 1080 Ti / Tesla P40) note:** Building with `--arch 61` (CUDA 12.x) automatically enables `-DFNFL_PASCAL=ON` (30-SM grids, ≤48 KiB shared memory across every kernel, non-cooperative HC launches, capped cooperative attention grids, `%globaltimer` poll deadlines, native GP102 `dp4a` INT8 dot products, and FP32 FMA MMA emulation in `fn/kernels/mma_sm61.cuh`). Verified live on 2× GTX 1080 Ti (`sm_61`, CUDA 12.9) across **Qwen4-35B-A3B**, **Gemma 4 26B-A4B (+ MTP)**, **Qwen3.8-27B / Qwen3.5**, and **Inkling-2-Mini (+ DSpark)**; physical Tesla P40 24 GB verification is still pending ([#3](https://github.com/danexpo/chinook/issues/3)). Pass `-np 1` on `qwen4exp` if your driver does not expose CUDA VMM (`cuMemCreate`). Opt-in `FNFL_PASCAL_SGEMM=1` widens FP16 prefill GEMMs to native FP32 `cublasSgemm` (~48 MiB extra VRAM/card, **+8.5%** prefill on dense `Qwen3.8-27B`; no gain on `gemma4` MoE). For `inkling2`, single-card host-expert spill works for short prompts (~5.6 t/s) but is very slow on long prefills (~3 t/s on 4K prompts), so use 2 cards when experts do not fit in a single card's VRAM.
 
 ### Option A: Build & Run on 2× AMD RX 6900 XT (ROCm HIP)
 
