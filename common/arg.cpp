@@ -4495,10 +4495,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     // FNFL (SP2): the proposal count and the draft attention switch
     add_opt(common_arg(
         {"--fnfl-spec-d"}, "N",
-        "FNFL: the MTP drafts a speculative step proposes, 1..4 (default: 2)",
+        "FNFL: the MTP drafts a speculative step proposes, 0 (off) or 1..7 (default: 2)",
         [](common_params & params, int value) {
-            if (value < 1 || value > 7) {
-                throw std::invalid_argument("--fnfl-spec-d is 1..7");
+            if (value < 0 || value > 7) {
+                throw std::invalid_argument("--fnfl-spec-d is 0..7");
             }
             params.fnfl.spec_d = value;
             params.fnfl.spec_d_explicit = true; // Chinook's autoconfig keeps an explicit depth
@@ -4861,6 +4861,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             const auto types_str = string_split<std::string>(value, ',');
             auto types = common_spec_types_from_names(types_str);
             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
+            if (types.size() == 1 && types[0] == COMMON_SPECULATIVE_TYPE_NONE) {
+                params.fnfl.spec_d = 0;
+                params.fnfl.spec_d_explicit = true;
+                if (params.fnfl.lookup < 0) {
+                    params.fnfl.lookup = 0;
+                }
+            }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(

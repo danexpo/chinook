@@ -977,15 +977,16 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
             }
         }
     }
+    const bool spec_off = c.spec_d == 0;
     bool md_auto = false;
-    if (auto_on && g4 && p.draft_path.empty()) {
+    if (auto_on && !spec_off && g4 && p.draft_path.empty()) {
         p.draft_path = find_gemma4_mtp(fs::path(p.model_path));
         md_auto      = !p.draft_path.empty();
         if (md_auto) {
             why += " -md sibling MTP found;";
         }
     }
-    if (auto_on && ink2 && p.draft_path.empty() && !env_is("CHINOOK_NO_AUTO_DRAFT", "1")) {
+    if (auto_on && !spec_off && ink2 && p.draft_path.empty() && !env_is("CHINOOK_NO_AUTO_DRAFT", "1")) {
         p.draft_path = find_inkling2_dspark(fs::path(p.model_path));
         md_auto      = !p.draft_path.empty();
         if (md_auto) {
@@ -1028,19 +1029,21 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         }
     }
     bool adaptive_d_auto = false;
-    const bool has_spec_draft =
+    const bool has_spec_draft = !spec_off && (
         (core && (!p.draft_path.empty() || fn::n_layer == 40)) ||
         ((g4 || ink2) && !p.draft_path.empty()) ||
-        q35 || q35m || bm3 || glm4;
+        q35 || q35m || bm3 || glm4);
     const bool df2_tau_active = !c.dflash2_path.empty() && !c.hybrid && c.dflash2_tau != 0.0f;
-    if (auto_on && has_spec_draft && !c.adaptive_d_explicit && !c.adaptive_d && !df2_tau_active) {
+    if (spec_off) {
+        c.adaptive_d = false;
+    } else if (auto_on && has_spec_draft && !c.adaptive_d_explicit && !c.adaptive_d && !df2_tau_active) {
         c.adaptive_d    = true;
         adaptive_d_auto = true;
         why += cached_core ? " adaptive_d (expert cache);" : " adaptive_d (auto);";
     }
     // qwen35 / qwen35moe + --fnfl-dflash2: the engine drafts a whole block (spec_d = k_dflash2_spec_d) unless
     // --fnfl-spec-d is explicit, with or without the autoconfig; the plan reports the depth that runs
-    const bool spec_d_df2 = (q35 || q35m) && !c.dflash2_path.empty() && !c.spec_d_explicit;
+    const bool spec_d_df2 = !spec_off && (q35 || q35m) && !c.dflash2_path.empty() && !c.spec_d_explicit;
     const int32_t df2_d = q35m ? fn::qwen35moe::k_dflash2_spec_d : fn::qwen35::k_dflash2_spec_d;
     if (spec_d_df2 && c.spec_d != df2_d) {
         c.spec_d = df2_d;
@@ -1048,7 +1051,9 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     }
     const bool lookup_env = std::getenv("FNFL_LOOKUP") != nullptr;
     bool lookup_auto = false;
-    if (auto_on && c.lookup < 0 && !lookup_env && (core || q35 || q35m || g4 || glm4 || bm3 || ink2)) {
+    if (spec_off && c.lookup < 0 && !lookup_env) {
+        c.lookup = 0;
+    } else if (auto_on && !spec_off && c.lookup < 0 && !lookup_env && (core || q35 || q35m || g4 || glm4 || bm3 || ink2)) {
         c.lookup    = 6;
         lookup_auto = true;
     }
@@ -1242,11 +1247,11 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
                  "host_embd=%s md=%s%s mmproj=%s%s draft_subset=%s single_resident=%s resident_tp=%s host_avail=%s autoconfig=%s\n",
                  n_dev, gpus.c_str(), g.arch.c_str(), g.format_name.c_str(), double(g.size) / 1073741824.0, engine,
                  c.single_card >= 0 ? (" card " + std::to_string(c.single_card)).c_str() : "", c.spec_d,
-                 c.spec_d_explicit ? "explicit" : spec_d_df2 ? "auto: dflash2" : auto_on ? "auto" : "default",
+                 spec_off ? "off" : c.spec_d_explicit ? "explicit" : spec_d_df2 ? "auto: dflash2" : auto_on ? "auto" : "default",
                  c.adaptive_d ? (adaptive_d_auto ? "on (auto)" : "on") : "off",
                  lookup_txt.c_str(),
                  c.host_embd ? (embd_auto ? "on (auto)" : "on") : "off",
-                 p.draft_path.empty() ? (no_mtp_subset ? "none" : "bundled/none") : p.draft_path.c_str(),
+                 spec_off ? "off" : p.draft_path.empty() ? (no_mtp_subset ? "none" : "bundled/none") : p.draft_path.c_str(),
                  md_auto ? " (auto)" : "",
                  c.mmproj.empty() ? "none" : c.mmproj.c_str(), mmproj_auto ? " (auto, vision_host)" : "",
                  subset.c_str(), sr1_txt.c_str(), tp_txt.c_str(), host_txt.c_str(), auto_on ? "on" : "off");
@@ -1586,7 +1591,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         };
     }
     c.n_ctx_slot = meta.n_ctx_slot;
-    c.draft.on = params.config.dflash2_path.empty();
+    c.draft.on = params.config.spec_d > 0 && params.config.dflash2_path.empty();
     // SP2's switch: dense (DA-TC) unless the server names sparse
     c.draft.attention = params.config.draft_attention.empty() ? "dense" : params.config.draft_attention;
     c.spec_d = params.config.spec_d;
@@ -1730,6 +1735,9 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         }
     }
     fprintf(stderr, "FNFL: %s\n", fn::loader::draft_expert_line(*m).c_str()); // ME7
+    for (const std::string & line : fn::loader::conversion_lines(*m)) {
+        fprintf(stderr, "FNFL: %s\n", line.c_str());
+    }
     fprintf(stderr, "FNFL: %s\n", fn::loader::router_f16_line(*m).c_str());   // FMS5
     if (!e->rt.init(std::move(m), c, err)) {
         err = "engine: " + err;

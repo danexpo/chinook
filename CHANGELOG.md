@@ -5,6 +5,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added & Improved
+- **`--spec-type none` / `--fnfl-spec-d 0` draft-off support & load-time format conversion logs (`common/arg.cpp`, `fn/glue/fnfl_glue.cpp`, `fn/loader/`, `fn/runtime/runtime.cpp`, standalone engines; Issue #4):**
+  - Wired `--spec-type none` and `--fnfl-spec-d 0` to cleanly disable speculative drafting (`spec_d=0 (off)`, `adaptive_d=off`, auto `lookup=0`, auto `-md` skipped, core `draft off` running direct `t.generate()`, and standalone engines skipping bundled MTP / DFlash2 / DSpark / assistant drafting).
+  - Added `fn::loader::conversion_lines()` printing explicit `FNFL: load conversions (target / draft blk.<N>): <src> -> <dst> (K tensors)` summaries at startup for non-PLE tensor conversions (such as `IQ1_S`/`IQ2_*`/`IQ3_XXS` -> `Q8_0` and `blk.40` `Q4_K`/`Q5_K` -> `Q8_0`), and updated `draft_expert_line()` to report actual load-time draft expert conversions instead of labeling converted tensors `(the draft file's)`.
+  - Verified live on 2x RX 6900 XT (`gfx1030`, ROCm HIP): `Qwen4-35B-A3B-UD-Q4_K_XL` default MTP (`195.0 t/s`) vs `--spec-type none` (`120.1 t/s`, `draft off`) produced 100% bit-exact SHA-256 greedy parity with explicit `load conversions (target / draft blk.40)` logs; `Inkling-2-Mini` `--spec-type none` skipped auto-DSpark cleanly (`54.4 t/s`, `md=off`, `lookup=0`, `graphs=on`); unit tests (`fnfl-adaptive-test` 1666/0, `fnfl-safety state-blob-test` PASS) and CUDA 12.9 `sm_70` / `sm_61` (`-DFNFL_PASCAL=1`) compile checks passed.
+
 ## [0.9.3] - 2026-12-10
 
 ### Fixed & Improved

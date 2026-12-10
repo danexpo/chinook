@@ -172,6 +172,9 @@ bool pack_expert_entry(const model::model & m, const expert_layer & l, int32_t e
 // the opt-in Q2_0), their packed bytes on each card and the placement's Q8_0 bytes, and the cards' weight totals that
 // follow (open_model's; the target cache's pool is sized after them)
 std::string draft_expert_line(const model::model & m);
+// Summary lines of load-time tensor format conversions (excluding the host PLE table, which logs its own line),
+// grouped into target tensors and draft (blk.<n_layer>) tensors. Empty when no non-PLE tensors were converted.
+std::vector<std::string> conversion_lines(const model::model & m);
 // FMS5: the startup line on the target's BF16 router weights (every layer's ffn_gate_inp and ffn_gate_inp_shexp, from
 // the file mappings): how many the tensor-core router's BF16 to FP16 conversion does not keep exactly, below FP16's
 // normal range (2^-14) and beyond its range (65,504). Reported, not a gate (fn/kernels/dense/dense.h router_tc)

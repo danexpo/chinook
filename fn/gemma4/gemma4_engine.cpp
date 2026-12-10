@@ -732,7 +732,7 @@ struct engine::impl {
             // [adapt.lo, adapt.hi]; at most k_max_spec_d graphs a card, the verify graphs above are shared)
             const int32_t d_lo = adapt.on ? adapt.lo : spec_d;
             const int32_t d_hi = adapt.on ? adapt.hi : spec_d;
-            for (int32_t d = d_lo; d <= d_hi && ok[static_cast<size_t>(c)] && use_asst; ++d) {
+            for (int32_t d = d_lo; d <= d_hi && d >= 1 && ok[static_cast<size_t>(c)] && use_asst; ++d) {
                 if (!capture(c, [&]() { enqueue_spec(c, d); }, cc.graph_spec[d], errs[static_cast<size_t>(c)])) {
                     ok[static_cast<size_t>(c)] = 0;
                 }
@@ -1259,7 +1259,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
     impl & p    = *p_;
     p.n_cards   = n_cards;
-    p.spec_d    = std::max(1, std::min(k_max_spec_d, params.config.spec_d));
+    p.spec_d    = std::max(0, std::min(k_max_spec_d, params.config.spec_d));
     p.lookup_n  = params.config.lookup > 0 ? params.config.lookup : 0;
     if (const char * lm = std::getenv("FNFL_G4_LOOKUP_MAX")) {
         p.look_max = std::max(1, std::min(k_max_b - 1, std::atoi(lm)));
@@ -1290,7 +1290,8 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     p.samp.penalty_freq    = params.penalty_freq;
     p.samp.penalty_present = params.penalty_present;
 
-    if (!load_weights(params.model_path, params.draft_path, n_cards, devices, params.n_ctx, slack, p.hp, p.ahp, p.cards,
+    const std::string asst_path = p.spec_d > 0 ? params.draft_path : std::string();
+    if (!load_weights(params.model_path, asst_path, n_cards, devices, params.n_ctx, slack, p.hp, p.ahp, p.cards,
                       p.lr, err)) {
         for (auto & c : p.cards) {
             free_card(c);

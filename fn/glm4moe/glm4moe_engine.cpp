@@ -880,7 +880,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
     impl & p   = *p_;
     p.n_cards  = n_cards;
-    p.spec_d   = std::max(1, std::min(k_max_b - 1, params.config.spec_d));
+    p.spec_d   = std::max(0, std::min(k_max_b - 1, params.config.spec_d));
     p.lookup_n = params.config.lookup;
     if (p.lookup_n < 0) {
         const char * fl = std::getenv("FNFL_LOOKUP");
