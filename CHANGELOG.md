@@ -5,6 +5,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-10
+
+### Added & Improved
+- **`inkling2` `Q5_0` support & loader diagnostics, standalone VRAM pre-check, and opt-in Pascal SGEMM prefill (`fn/inkling2/`, `fn/glue/fnfl_glue.cpp`, `fn/kernels/common/blas_prefill.cuh`; PR #27):**
+  - Added full `qfmt::q5_0` (`GGML_TYPE_Q5_0`, 22-byte 32-weight block) decoding across `inkling2` GPU F32 (`dec32`/`dec8`), `Q8_1` `dp4a` (`dec8_i8`), CPU experts, and DSpark LM head using 2-byte aligned loads so mixed-quant GGUFs such as Unsloth's `Inkling-2-Mini-UD-IQ4_XS` (`NVFP4` + `Q5_0` + `IQ4_NL`) load directly.
+  - Updated `inkling2_loader.cpp` errors to distinguish missing tensors from unsupported types / wrong shapes and include tensor name, GGML type ID/name, dimensions, and `layer N:` prefixes.
+  - Added a conservative lower-bound per-card VRAM pre-check (`standalone_weight_floor()` + 256 MiB floor, `CHINOOK_VRAM_ADMIT=0` opt-out, `CHINOOK_EXPLAIN=1` dry-run line) for standalone engines (`gemma4`, `qwen35`, `qwen35moe`, `glm4moe`, `bailingmoe3`, `inkling2`, excluding `inkling2` `_exps` for host spill) so obvious single-card OOMs fail early with actionable GiB estimates before `cudaMalloc`.
+  - Added an opt-in `#if defined(FNFL_PASCAL) && !defined(FNFL_HIP)` FP32 `cublasSgemm` / `cublasSgemmStridedBatched` prefill path (`FNFL_PASCAL_SGEMM=1`, default off; `FNFL_PASCAL_SGEMM_MIB` defaults to 48 MiB) in `blas_prefill.cuh` with bounded tiled FP16 -> FP32 widening, `cudaPointerGetAttributes` device guard, stream-event synchronization, outer-loop selection to avoid weight re-widening, and clean `cublasGemmEx` fallback.
+  - Verified on AMD ROCm HIP (`2x RX 6900 XT`, `gfx1030`: build, `fnfl-adaptive-test`, `fnfl-safety state-blob-test`, and standalone VRAM pre-check across `gemma4`, `qwen35` 27B, and `inkling2`), NVIDIA CUDA (`2x Tesla V100`, `sm_70`, CUDA 12.9: build + unit tests), and `nvcc -arch=sm_61 -DFNFL_PASCAL=1` across all 7 standalone engine `.cu` files.
+  - **Experimental note:** `inkling2` `Q5_0` runtime execution, opt-in `FNFL_PASCAL_SGEMM=1`, and physical runtime execution on NVIDIA Pascal (`sm_61`), Turing/Ampere/Ada (`sm_75`..`sm_89`), and AMD RDNA3/3.5/4 (`gfx11xx`/`gfx12xx`) remain **experimental**.
+
 ## [0.9.1] - 2026-12-09
 
 ### Fixed
