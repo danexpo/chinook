@@ -2555,7 +2555,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
     impl & p   = *p_;
     p.n_cards  = n_cards;
-    p.spec_d   = std::max(1, std::min(k_max_b - 1, params.config.spec_d));
+    p.spec_d   = std::max(0, std::min(k_max_b - 1, params.config.spec_d));
     if (params.config.lookup >= 0) {
         p.lookup_n = params.config.lookup;
     } else if (const char * fl = std::getenv("FNFL_LOOKUP")) {
@@ -2616,7 +2616,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
             opt.exp_cache_mib = std::max(0, std::atoi(xm));
         }
     }
-    if (!params.draft_path.empty()) {
+    if (p.spec_d > 0 && !params.draft_path.empty()) {
         std::error_code ec;
         const auto      fsz = std::filesystem::file_size(params.draft_path, ec);
         if (!ec && fsz > 0) {
@@ -2689,7 +2689,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
 
     // optional DSpark drafter (-md / auto sibling) on GPU 0
-    if (!params.draft_path.empty()) {
+    if (p.spec_d > 0 && !params.draft_path.empty()) {
         const int32_t n_visits = static_cast<int32_t>(p.sched.size());
         std::string   derr;
         if (!p.dspark.load(params.draft_path, p.cards[0].device, p.hp.n_embd, p.hp.n_vocab_out, n_visits, p.n_ctx,

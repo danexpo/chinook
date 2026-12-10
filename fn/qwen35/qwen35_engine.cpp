@@ -1314,7 +1314,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     int32_t n_ctx = params.n_ctx > 0 ? params.n_ctx : 32768;
     p_->n_cards   = n_cards;
     p_->n_ctx     = n_ctx;
-    const bool want_df2 = !params.config.dflash2_path.empty();
+    const bool want_df2 = params.config.spec_d != 0 && !params.config.dflash2_path.empty();
     if (want_df2) {
         // DFlash2 drafts a whole block per step: d = 7 (B = 8 verify) by default; an explicit --fnfl-spec-d is
         // honored within 1..7 (and later within the drafter's block_size - 1)
@@ -1322,7 +1322,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
                          ? std::max(1, std::min(k_max_verify - 1, params.config.spec_d))
                          : k_dflash2_spec_d;
     } else {
-        p_->spec_d = std::max(1, std::min(k_max_b - 1, params.config.spec_d));
+        p_->spec_d = std::max(0, std::min(k_max_b - 1, params.config.spec_d));
     }
     p_->lookup_n  = params.config.lookup > 0 ? params.config.lookup : 0;
     // Wide n-gram copy bursts (only with --fnfl-lookup): a copy of >= burst_min drafts is verified whole in one
@@ -1366,7 +1366,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         return false;
     }
     p_->use_host_embd = p_->host_embd.active();
-    p_->use_mtp = (p_->hp.n_nextn > 0) && p_->cards[0].mtp.present;
+    p_->use_mtp = (p_->spec_d > 0) && (p_->hp.n_nextn > 0) && p_->cards[0].mtp.present;
     // the same switches the loader sized the KV cache with
     if (!kern::attn_cfg_from_env(p_->hp, p_->acfg, err, &attn_cli)) return false;
     if (!p_->acfg.is_default()) {

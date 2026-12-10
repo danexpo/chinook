@@ -113,8 +113,8 @@ bool step(target & t, int32_t budget, int32_t d_max, const std::vector<int32_t> 
     if (budget < 1) {
         return fail(err, "step: no token budget left");
     }
-    if (d_max < 1 || d_max > max_spec_d) {
-        return fail(err, "step: d " + std::to_string(d_max) + " outside 1 .. " + std::to_string(max_spec_d));
+    if (d_max < 0 || d_max > max_spec_d) {
+        return fail(err, "step: d " + std::to_string(d_max) + " outside 0 .. " + std::to_string(max_spec_d));
     }
     round_result r;
     if (t.slot().u == 0) {
@@ -127,8 +127,8 @@ bool step(target & t, int32_t budget, int32_t d_max, const std::vector<int32_t> 
         s.out[0] = r.out[0];
         s.waits = 1;
         s.to_one_s = after(t0, r.t_done_s);
-    } else if (budget == 1) {
-        // one token left: a generate round (B <= budget, FC-RD1)
+    } else if (budget == 1 || d_max == 0) {
+        // one token left or drafting disabled: a generate round (B <= budget, FC-RD1)
         if (!t.generate(r, err)) {
             return false;
         }
@@ -418,22 +418,22 @@ void engine::lost(slot_rt & x) {
 }
 
 bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std::string & err) {
-    if (m == nullptr || c.n_ctx_slot < 1 || c.draft.subset.empty()) {
+    if (m == nullptr || c.n_ctx_slot < 1 || (c.spec_d > 0 && c.draft.subset.empty())) {
         return fail(err, "engine: no model, cells or draft subset");
     }
-    if (c.spec_d < 1 || c.spec_d > max_spec_d) {
-        return fail(err, "engine: the proposal count d " + std::to_string(c.spec_d) + " is outside 1 .. " +
+    if (c.spec_d < 0 || c.spec_d > max_spec_d) {
+        return fail(err, "engine: the proposal count d " + std::to_string(c.spec_d) + " is outside 0 .. " +
                              std::to_string(max_spec_d));
     }
 #if (defined(FNFL_HIP) || defined(FNFL_SMEM_64K)) && defined(FNFL_MODEL_FN)
     if (c.spec_d > 2) {
-        return fail(err, "engine: Flash-Next on 64 KiB shared-memory targets supports --fnfl-spec-d 1..2 (got " +
+        return fail(err, "engine: Flash-Next on 64 KiB shared-memory targets supports --fnfl-spec-d 0..2 (got " +
                              std::to_string(c.spec_d) + ")");
     }
 #endif
     m_ = std::move(m);
     c_ = c;
-    c_.draft.on = c_.dflash2_path.empty() || c_.hybrid; // speculation is the served path (MTP, DFlash2, or Hybrid)
+    c_.draft.on = c_.spec_d > 0 && (c_.dflash2_path.empty() || c_.hybrid); // speculation is the served path (MTP, DFlash2, or Hybrid); spec_d=0 disables drafting
     const int32_t n = m_->n_slots;
     // MU1: 2..4 slots on resident TP; MXMU1: two on one card with the expert cache and the host-backed KV
     const bool one_card = m_->single && m_->kv_host && c_.experts != nullptr;
@@ -492,7 +492,7 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         o.ple_use = &ple_use_;
         o.eager_uses = u_;
     }
-    if (!c_.dflash2_path.empty()) {
+    if (c_.spec_d > 0 && !c_.dflash2_path.empty()) {
         df2_ = std::make_unique<fn::dflash2::engine>();
         if (!df2_->init(c_.dflash2_path, n, m_->device[0], c_.dflash2_tap_pre, err, m_->device[1],
                         c_.dflash2_retrieve, 2, c_.dflash2_far_cap)) {
@@ -531,7 +531,7 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         }
         adaptive_cascade unused_c;
         const bool df2_only = df2_ != nullptr && !c_.hybrid;
-        const bool arm_adapt = c_.adaptive_d && !(df2_only && c_.dflash2_tau != 0.0f);
+        const bool arm_adapt = c_.spec_d > 0 && c_.adaptive_d && !(df2_only && c_.dflash2_tau != 0.0f);
         const int64_t row_frac_pm = (!df2_only && c_.experts) ? adaptive_depth::k_cached_row_frac_pm : 0;
         fnfl_arm_adaptive(s_[size_t(i)].adapt_d, unused_c, arm_adapt, c_.adaptive_window,
                           c_.adaptive_cooldown, c_.adaptive_margin, false,
@@ -645,14 +645,17 @@ std::string engine::settings() const {
         eog += (i ? "," : "") + std::to_string(c_.eog[i]);
     }
     const target * t = s_.empty() ? nullptr : s_[0].t.get();
+    const bool draft_active = c_.draft.on || df2_ != nullptr;
     char buf[1536];
     snprintf(buf, sizeof(buf),
-             "FNFL settings: slots %d; cells %d; draft on, attention %s (SP2's switch), d %d, subset %s; "
+             "FNFL settings: slots %d; cells %d; draft %s, attention %s (SP2's switch), d %d, subset %s; "
              "end-of-generation IDs [%s]; launch sampler T %.2f top-k %d top-p %.2f min-p %.2f (per request: "
              "fnfl_set_sampling); decision variants captured: 2 (the second: %d graphs, %.3f s, %.1f / %.1f MiB on "
              "cards 0 / 1); test-fail-step %d (SV1 test switch, 0 off); step log %s (SV1 test switch); executor %s "
              "(ME3; graphs %.1f / %.1f MiB on cards 0 / 1); adaptive depth %s (J12: window %d, cooldown %d, margin %d per-mille)",
-             n_slots(), c_.n_ctx_slot, (df2_ != nullptr ? "dflash2" : c_.draft.attention.c_str()), c_.spec_d, (df2_ != nullptr ? c_.dflash2_path.c_str() : c_.draft.subset.c_str()), eog.c_str(),
+             n_slots(), c_.n_ctx_slot, draft_active ? "on" : "off",
+             draft_active ? (df2_ != nullptr ? "dflash2" : c_.draft.attention.c_str()) : "off",
+             c_.spec_d, draft_active ? (df2_ != nullptr ? c_.dflash2_path.c_str() : c_.draft.subset.c_str()) : "off", eog.c_str(),
              s_.empty() ? 0.0 : double(s_[0].req.sampling.temp), s_.empty() ? 0 : s_[0].req.sampling.top_k,
              s_.empty() ? 0.0 : double(s_[0].req.sampling.top_p), s_.empty() ? 0.0 : double(s_[0].req.sampling.min_p),
              t ? t->variant_captures() : 0, t ? t->variant_capture_s() : 0.0,
@@ -1506,7 +1509,7 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
         const int32_t  mtp_base  = c_.hybrid ? std::min(c_.spec_d, hybrid_mtp_max_d) : c_.spec_d;
         const int32_t  dk = joint_df2 ? std::min(c_.spec_d, model::joint_lane_rows - 1)
                                       : xk.adapt_d.depth_or(mtp_base);  // J12 (off: c_.spec_d exactly)
-        const bool     lane = joint_ != nullptr && !joint_off_ && t.graph_executor() != joint_->eager() &&
+        const bool     lane = dk > 0 && joint_ != nullptr && !joint_off_ && t.graph_executor() != joint_->eager() &&
                               t.slot().u != 0 && b[k] >= 2 &&
                               std::min(dk, b[k] - 1) == dk;  // FMS13: the round's full d, any d in 1 .. 4
         (lane ? mem : alone).push_back(k);

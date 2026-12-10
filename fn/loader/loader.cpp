@@ -1663,6 +1663,39 @@ bool native_expert_layer(const model::model & m, const expert_layer & l, experts
     return true;
 }
 
+namespace {
+
+const char * src_conv_label(model::src_conv c) {
+    switch (c) {
+        case model::src_conv::none:         return nullptr;
+        case model::src_conv::f32_bf16:     return "F32 -> BF16";
+        case model::src_conv::bf16_q8_0:    return "BF16 -> Q8_0";
+        case model::src_conv::q8_bf16:      return "Q8_0 -> BF16";
+        case model::src_conv::q5_k_q8_0:    return "Q5_K -> Q8_0";
+        case model::src_conv::q4_k_q8_0:    return "Q4_K -> Q8_0";
+        case model::src_conv::q6_k_q8_0:    return "Q6_K -> Q8_0";
+        case model::src_conv::iq4_xs_q8_0:  return "IQ4_XS -> Q8_0";
+        case model::src_conv::bf16_f32:     return "BF16 -> F32";
+        case model::src_conv::q5_0_q8_0:    return "Q5_0 -> Q8_0";
+        case model::src_conv::q5_1_q8_0:    return "Q5_1 -> Q8_0";
+        case model::src_conv::q4_k_bf16:    return "Q4_K -> BF16";
+        case model::src_conv::q5_k_bf16:    return "Q5_K -> BF16";
+        case model::src_conv::q6_k_bf16:    return "Q6_K -> BF16";
+        case model::src_conv::iq1_s_q8_0:   return "IQ1_S -> Q8_0";
+        case model::src_conv::iq1_m_q8_0:   return "IQ1_M -> Q8_0";
+        case model::src_conv::iq2_xxs_q8_0: return "IQ2_XXS -> Q8_0";
+        case model::src_conv::iq2_xs_q8_0:  return "IQ2_XS -> Q8_0";
+        case model::src_conv::iq2_s_q8_0:   return "IQ2_S -> Q8_0";
+        case model::src_conv::iq3_xxs_q8_0: return "IQ3_XXS -> Q8_0";
+        case model::src_conv::iq3_s_q8_0:   return "IQ3_S -> Q8_0";
+        case model::src_conv::q4_k_q5_k:    return "Q4_K -> Q5_K";
+        case model::src_conv::q8_0_q5_k:    return "Q8_0 -> Q5_K";
+    }
+    return nullptr;
+}
+
+} // namespace
+
 std::string draft_expert_line(const model::model & m) {
     int64_t now[2] = {0, 0}, q8[2] = {0, 0};
     for (int32_t t = 0; t < model::n_tensors; ++t) {
@@ -1673,27 +1706,86 @@ std::string draft_expert_line(const model::model & m) {
             }
         }
     }
-    bool q8_to_q5k = false;
+    model::src_conv draft_conv = model::src_conv::none;
+    bool            mixed_conv = false;
     for (int32_t t = 0; t < model::n_tensors; ++t) {
-        if (draft_expert_tensor(model::tensors[t].name) && m.sources[size_t(t)].conv == model::src_conv::q8_0_q5_k) {
-            q8_to_q5k = true;
-            break;
+        if (!draft_expert_tensor(model::tensors[t].name)) {
+            continue;
+        }
+        const model::src_conv c = m.sources[size_t(t)].conv;
+        if (c != model::src_conv::none) {
+            if (draft_conv == model::src_conv::none) {
+                draft_conv = c;
+            } else if (draft_conv != c) {
+                mixed_conv = true;
+            }
         }
     }
-    const char * note = std::strcmp(m.draft_expert_format, "Q2_0") == 0
-                            ? "the draft file's; ME7's opt-in"
-                            : q8_to_q5k ? (m.expert_cache ? "Q8_0 -> Q5_K auto for expert cache" : "Q8_0 -> Q5_K via FNFL_DRAFT_EXPERTS_Q5K=1")
-                                        : "the draft file's";
+    std::string note;
+    if (std::strcmp(m.draft_expert_format, "Q2_0") == 0) {
+        note = "the draft file's; ME7's opt-in";
+    } else if (draft_conv == model::src_conv::q8_0_q5_k) {
+        note = m.expert_cache ? "Q8_0 -> Q5_K auto for expert cache" : "Q8_0 -> Q5_K via FNFL_DRAFT_EXPERTS_Q5K=1";
+    } else if (draft_conv != model::src_conv::none) {
+        const char * lbl = src_conv_label(draft_conv);
+        note             = mixed_conv || lbl == nullptr ? "converted at load" : std::string(lbl) + " at load";
+    } else {
+        note = "the draft file's";
+    }
     const double mib = 1048576.0;
     char b[512];
     std::snprintf(b, sizeof(b),
                   "MTP draft routed experts: %s (%s); packed %.1f / %.1f MiB on cards 0 / 1 (Q8_0: "
                   "%.1f / %.1f MiB, %+.1f MiB a card); weights %.3f / %.3f GiB a card",
-                  m.draft_expert_format, note,
+                  m.draft_expert_format, note.c_str(),
                   double(now[0]) / mib, double(now[1]) / mib, double(q8[0]) / mib, double(q8[1]) / mib,
                   double(now[0] - q8[0]) / mib, double(m.weight_bytes[0]) / 1073741824.0,
                   double(m.weight_bytes[1]) / 1073741824.0);
     return b;
+}
+
+std::vector<std::string> conversion_lines(const model::model & m) {
+    constexpr size_t n_conv = size_t(model::src_conv::q8_0_q5_k) + 1;
+    int32_t          tgt_cnt[n_conv] = {};
+    int32_t          drf_cnt[n_conv] = {};
+    const std::string draft_pfx      = "blk." + std::to_string(fn::n_layer) + ".";
+    for (int32_t t = 0; t < model::n_tensors; ++t) {
+        if (m.tp(t).lay == model::layout::host) {
+            continue; // host PLE table logs its own conversion line via ple_table_lines()
+        }
+        const model::src_conv c = m.sources[size_t(t)].conv;
+        if (c == model::src_conv::none || size_t(c) >= n_conv) {
+            continue;
+        }
+        const char * name = model::tensors[t].name;
+        const bool   is_d = std::strncmp(name, draft_pfx.c_str(), draft_pfx.size()) == 0;
+        (is_d ? drf_cnt : tgt_cnt)[size_t(c)] += 1;
+    }
+    auto format_group = [&](const std::string & tag, const int32_t * cnt) -> std::string {
+        std::string items;
+        for (size_t i = 1; i < n_conv; ++i) {
+            if (cnt[i] <= 0) {
+                continue;
+            }
+            const char * lbl = src_conv_label(static_cast<model::src_conv>(i));
+            if (lbl == nullptr) {
+                continue;
+            }
+            if (!items.empty()) {
+                items += ", ";
+            }
+            items += std::string(lbl) + " (" + std::to_string(cnt[i]) + (cnt[i] == 1 ? " tensor)" : " tensors)");
+        }
+        return items.empty() ? std::string() : ("load conversions (" + tag + "): " + items);
+    };
+    std::vector<std::string> out;
+    if (std::string l = format_group("target", tgt_cnt); !l.empty()) {
+        out.push_back(std::move(l));
+    }
+    if (std::string l = format_group("draft blk." + std::to_string(fn::n_layer), drf_cnt); !l.empty()) {
+        out.push_back(std::move(l));
+    }
+    return out;
 }
 
 namespace {
