@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 
@@ -213,17 +214,17 @@ inline size_t sg_cap_bytes() {
 // One scratch per device. Users on different streams are ordered through `done`, so a second stream on the
 // same card waits for the previous user's last SGEMM before it overwrites the buffer.
 struct sg_scratch {
-    std::mutex   mu;
-    float *      buf      = nullptr;
-    int64_t      elems    = 0;
-    bool         tried    = false;
-    cudaEvent_t  done     = nullptr;
-    cudaStream_t last     = nullptr;
-    bool         has_last = false;
+    std::mutex  mu;
+    float *     buf      = nullptr;
+    int64_t     elems    = 0;
+    bool        tried    = false;
+    cudaEvent_t done     = nullptr;
+    bool        has_last = false;
 };
 
 // Returns the device's scratch with its mutex held, or nullptr (no lock held) when the SGEMM path must not run.
-inline sg_scratch * sg_acquire(cublasHandle_t blas, cudaStream_t st, std::unique_lock<std::mutex> & lk) {
+inline sg_scratch * sg_acquire(cublasHandle_t blas, cudaStream_t st, const float * y_f32,
+                               std::unique_lock<std::mutex> & lk) {
     if (!sg_enabled()) {
         return nullptr;
     }
@@ -241,6 +242,11 @@ inline sg_scratch * sg_acquire(cublasHandle_t blas, cudaStream_t st, std::unique
     }
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= k_sg_max_devs) {
+        return nullptr;
+    }
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, y_f32) != cudaSuccess || attr.device != dev) {
+        (void) cudaGetLastError();
         return nullptr;
     }
     static sg_scratch slots[k_sg_max_devs];
@@ -261,6 +267,9 @@ inline sg_scratch * sg_acquire(cublasHandle_t blas, cudaStream_t st, std::unique
                 (void) cudaFree(p);
             }
             (void) cudaGetLastError(); // OOM: stay on cublasGemmEx for this device
+            std::fprintf(stderr,
+                         "FNFL: Pascal SGEMM scratch alloc failed on device %d (%zu MiB); falling back to cublasGemmEx\n",
+                         dev, bytes >> 20);
         }
     }
     if (s.buf == nullptr) {
@@ -271,14 +280,13 @@ inline sg_scratch * sg_acquire(cublasHandle_t blas, cudaStream_t st, std::unique
 }
 
 inline void sg_begin(sg_scratch & s, cudaStream_t st) {
-    if (s.has_last && s.last != st) {
+    if (s.has_last) {
         (void) cudaStreamWaitEvent(st, s.done, 0);
     }
 }
 
 inline void sg_end(sg_scratch & s, cudaStream_t st) {
     (void) cudaEventRecord(s.done, st);
-    s.last     = st;
     s.has_last = true;
 }
 
@@ -290,7 +298,7 @@ inline bool sg_gemm(cublasHandle_t blas, const uint16_t * w_f16, const uint16_t 
         return false;
     }
     std::unique_lock<std::mutex> lk;
-    sg_scratch * const           s = sg_acquire(blas, st, lk);
+    sg_scratch * const           s = sg_acquire(blas, st, y_f32, lk);
     if (s == nullptr) {
         return false;
     }
@@ -321,14 +329,28 @@ inline bool sg_gemm(cublasHandle_t blas, const uint16_t * w_f16, const uint16_t 
     const float   alpha = 1.0f;
     const float   beta  = 0.0f;
     bool          ok    = true;
-    for (int64_t t0 = 0; t0 < T && ok; t0 += tile_t) {
-        const int64_t tt = std::min<int64_t>(tile_t, T - t0);
-        sg_widen(a_f16 + t0 * k, 0, a32, 0, tt * k, 1, st);
+    if (tile_t < T && tile_m < M && M > T) {
+        // Both operands tile: keep the larger W matrix on the outer loop so W is widened once instead of per T tile.
         for (int64_t m0 = 0; m0 < M && ok; m0 += tile_m) {
             const int64_t tm = std::min<int64_t>(tile_m, M - m0);
             sg_widen(w_f16 + m0 * k, 0, w32, 0, tm * k, 1, st);
-            ok = cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(tm), static_cast<int>(tt), K, &alpha,
-                             w32, K, a32, K, &beta, y_f32 + t0 * ldy + m0, ldy) == CUBLAS_STATUS_SUCCESS;
+            for (int64_t t0 = 0; t0 < T && ok; t0 += tile_t) {
+                const int64_t tt = std::min<int64_t>(tile_t, T - t0);
+                sg_widen(a_f16 + t0 * k, 0, a32, 0, tt * k, 1, st);
+                ok = cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(tm), static_cast<int>(tt), K, &alpha,
+                                 w32, K, a32, K, &beta, y_f32 + t0 * ldy + m0, ldy) == CUBLAS_STATUS_SUCCESS;
+            }
+        }
+    } else {
+        for (int64_t t0 = 0; t0 < T && ok; t0 += tile_t) {
+            const int64_t tt = std::min<int64_t>(tile_t, T - t0);
+            sg_widen(a_f16 + t0 * k, 0, a32, 0, tt * k, 1, st);
+            for (int64_t m0 = 0; m0 < M && ok; m0 += tile_m) {
+                const int64_t tm = std::min<int64_t>(tile_m, M - m0);
+                sg_widen(w_f16 + m0 * k, 0, w32, 0, tm * k, 1, st);
+                ok = cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(tm), static_cast<int>(tt), K, &alpha,
+                                 w32, K, a32, K, &beta, y_f32 + t0 * ldy + m0, ldy) == CUBLAS_STATUS_SUCCESS;
+            }
         }
     }
     sg_end(*s, st);
@@ -343,7 +365,7 @@ inline bool sg_gemm_batched(cublasHandle_t blas, const uint16_t * w_f16, long lo
         return false;
     }
     std::unique_lock<std::mutex> lk;
-    sg_scratch * const           s = sg_acquire(blas, st, lk);
+    sg_scratch * const           s = sg_acquire(blas, st, y_f32, lk);
     if (s == nullptr) {
         return false;
     }
