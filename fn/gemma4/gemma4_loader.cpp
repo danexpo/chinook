@@ -3,6 +3,7 @@
 
 #include "fn/gemma4/gemma4_types.h"
 #include "fn/borrowed/gguf_tensors.h"
+#include "fn/borrowed/lora_merge.h"
 #include "fn/kernels/experts/grids.h"
 
 #include <cuda_runtime.h>
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <memory>
 #include <sys/mman.h>
@@ -57,9 +59,10 @@ struct tensor_loc {
 
 // one GGUF (all its shards) mapped and indexed by tensor name
 struct gguf_file {
-    std::vector<std::string>                    paths;
-    std::vector<std::unique_ptr<mapped_shard>>  shards;
-    std::unordered_map<std::string, tensor_loc> tmap;
+    std::vector<std::string>                           paths;
+    std::vector<std::unique_ptr<mapped_shard>>         shards;
+    std::vector<std::unique_ptr<std::vector<uint8_t>>> lora_owned;
+    std::unordered_map<std::string, tensor_loc>        tmap;
     uint64_t                                    params = 0;
     uint64_t                                    bytes  = 0;
 
@@ -354,7 +357,8 @@ void free_card(card_ctx & c) {
 
 bool load_weights(const std::string & model_path, const std::string & draft_path, int32_t n_cards,
                   const int32_t * devices, int32_t n_ctx, int32_t swa_slack, hparams & hp, ahparams & ahp,
-                  std::vector<card_ctx> & cards, load_result & lr, std::string & err) {
+                  std::vector<card_ctx> & cards, load_result & lr, std::string & err,
+                  const std::vector<fnfl_lora_adapter> * lora_adapters) {
     if (n_cards != 1 && n_cards != 2) {
         err = "gemma4: only 1 or 2 cards are supported";
         return false;
@@ -362,6 +366,52 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
     gguf_file tf;
     if (!tf.open(model_path, err)) {
         return false;
+    }
+    if (lora_adapters != nullptr && !lora_adapters->empty()) {
+        timespec lora_ts0{};
+        clock_gettime(CLOCK_MONOTONIC, &lora_ts0);
+        fnfl_lora_set loras;
+        if (!loras.open(*lora_adapters, "gemma4", err)) {
+            return false;
+        }
+        int32_t n_promoted = 0;
+        size_t  n_merged   = 0;
+        for (auto & kv : tf.tmap) {
+            tensor_loc & tl = kv.second;
+            if (!loras.has_target(kv.first)) {
+                continue;
+            }
+            const std::string src_type = tl.info.type_name;
+            std::string       dst_type = src_type;
+            if (fnfl_lora_set::dst_format_requires_imatrix(dst_type)) {
+                dst_type = "Q8_0";
+                ++n_promoted;
+            }
+            auto buf = std::make_unique<std::vector<uint8_t>>();
+            if (!loras.merge_tensor(kv.first, tl.base, src_type, dst_type, tl.info.ne[0], tl.info.ne[1],
+                                    std::max<int64_t>(1, tl.info.ne[2]), *buf, err)) {
+                return false;
+            }
+            tl.base       = buf->data();
+            tl.info.bytes = buf->size();
+            if (dst_type != src_type) {
+                tl.fmt              = qfmt::q8_0;
+                tl.info.type_name   = dst_type;
+                tl.info.block_elems = 32;
+                tl.info.block_bytes = 34;
+            }
+            tf.lora_owned.push_back(std::move(buf));
+            ++n_merged;
+        }
+        if (!loras.verify_all_consumed(err)) {
+            return false;
+        }
+        timespec lora_ts1{};
+        clock_gettime(CLOCK_MONOTONIC, &lora_ts1);
+        const double sec = (lora_ts1.tv_sec - lora_ts0.tv_sec) + (lora_ts1.tv_nsec - lora_ts0.tv_nsec) * 1e-9;
+        std::fprintf(stderr, "FNFL gemma4: LoRA merged %zu tensor(s) in %.2f s%s (%s)\n", n_merged, sec,
+                     n_promoted > 0 ? " (promoted imatrix-required tensors to Q8_0)" : "", loras.summary().c_str());
+        std::fflush(stderr);
     }
     const std::string a = "gemma4.";
     hp.n_layer       = tf.read_i(a + "block_count", -1);

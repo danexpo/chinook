@@ -1362,7 +1362,8 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
 
     uint64_t total_params = 0, total_bytes = 0;
     if (!load_weights(params.model_path, params.config.draft_subset, n_cards, devices, n_ctx, want_host_embd,
-                      p_->hp, p_->host_embd, p_->cards, total_params, total_bytes, err, &attn_cli)) {
+                      p_->hp, p_->host_embd, p_->cards, total_params, total_bytes, err, &attn_cli,
+                      &params.lora_adapters)) {
         return false;
     }
     p_->use_host_embd = p_->host_embd.active();

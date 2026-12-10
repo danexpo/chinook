@@ -170,9 +170,19 @@ struct tensor_source {
     // model::tp); 0: the resident format's (no conversion)
     int32_t             src_blk = 0, src_bb = 0;
     src_conv            conv      = src_conv::none;
+    std::string         file_type; // original GGUF type_name (for load-time LoRA merge before src_conv)
+    // Load-time LoRA merged bytes owned by model::lora_owned (already in resident format, conv == none)
+    const uint8_t *     owned       = nullptr;
+    uint64_t            owned_bytes = 0;
     // TTTS1 (split-test, fn/loader fill_weights_synth): the tensor's whole GGUF bytes in host memory, read in place of
     // the mapping while set (no model data); null: the mapping
     const uint8_t *     synth     = nullptr;
+
+    const uint8_t * data() const {
+        if (synth != nullptr) return synth;
+        if (owned != nullptr) return owned;
+        return file != nullptr ? file->data() + offset : nullptr;
+    }
 };
 
 constexpr int64_t region_align = 256;
@@ -207,6 +217,7 @@ class model {
     int32_t n_cells = 0;
 
     std::vector<std::unique_ptr<mapped_file>> files; // target shards, then the draft file
+    std::vector<std::unique_ptr<std::vector<uint8_t>>> lora_owned; // host buffers of LoRA-merged tensors
     std::vector<tensor_source> sources;              // per tensors[] entry
     std::vector<int32_t> region_of;                  // per tensors[] entry; -1 for the host PLE table
 

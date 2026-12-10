@@ -21,6 +21,7 @@
 // HC layouts and, for EX1, the pack permutation derived by index probes of pack_gate_up and pack_down), are hashed
 // with SHA-256 and compared with the hash of the GGUF slice read from the mapping.
 
+#include "fn/fnfl.h"
 #include "fn/kernels/experts/experts.h"
 #include "fn/kernels/experts/experts_cpu.h"
 #include "fn/loader/sha256.h"
@@ -38,6 +39,7 @@ namespace fn::loader {
 struct load_params {
     std::string model_path; // the first target shard
     std::string draft_path; // the MTP draft GGUF
+    std::vector<fnfl_lora_adapter> lora_adapters; // optional GGUF LoRA adapters merged at load time
     int32_t device[2] = {0, 1};
     int32_t threads_per_card = 5;
     int64_t piece_bytes = int64_t(64) << 20;

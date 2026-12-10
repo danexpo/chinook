@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+struct fnfl_lora_adapter;
+
 namespace fn::gemma4 {
 
 enum class qfmt : int32_t {
@@ -420,7 +422,8 @@ struct load_result {
 
 bool load_weights(const std::string & model_path, const std::string & draft_path, int32_t n_cards,
                   const int32_t * devices, int32_t n_ctx, int32_t swa_slack, hparams & hp, ahparams & ahp,
-                  std::vector<card_ctx> & cards, load_result & lr, std::string & err);
+                  std::vector<card_ctx> & cards, load_result & lr, std::string & err,
+                  const std::vector<fnfl_lora_adapter> * lora_adapters = nullptr);
 
 void free_card(card_ctx & c);
 

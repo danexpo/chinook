@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+struct fnfl_lora_adapter;
+
 namespace fn::qwen35moe {
 
 enum class qfmt : int32_t {
@@ -468,7 +470,8 @@ bool load_weights(const std::string & model_path,
                   std::vector<card_ctx> & cards,
                   uint64_t & total_params,
                   uint64_t & total_file_bytes,
-                  std::string & err);
+                  std::string & err,
+                  const std::vector<fnfl_lora_adapter> * lora_adapters = nullptr);
 
 void free_card(card_ctx & c);
 

@@ -1331,14 +1331,15 @@ bool draft_head_fill(model & m, const std::vector<int32_t> & subset, std::string
         return fail(err, "draft head: output.weight not placed");
     }
     const tensor_source & src = m.sources[size_t(oi)];
-    const uint8_t * vocab = src.file != nullptr ? src.file->data() + src.offset : nullptr;
+    const uint8_t * vocab = src.data();
     const bool            q8    = std::strcmp(m.tp(oi).format, "Q8_0") == 0;  // TTTS2: UD-Q4_K_XL
     const bool            q6_k  = std::strcmp(m.tp(oi).format, "Q6_K") == 0;
     const int64_t         hb    = fn::head::draft_head_bytes(NV, q8, q6_k);
     const fn::dense::fmt  hf    = q8 ? fn::dense::fmt::q8_0 : q6_k ? fn::dense::fmt::q6_k : fn::dense::fmt::q5_k;
-    if (vocab != nullptr &&
-        (src.row_bytes != fn::dense::row_bytes(hf, D) ||
-         src.offset + uint64_t(src.row_bytes) * fn::head::n_vocab > src.file->size())) {
+    const bool            fits  = src.owned != nullptr
+                                      ? (uint64_t(src.row_bytes) * fn::head::n_vocab <= src.owned_bytes)
+                                      : (src.file != nullptr && src.offset + uint64_t(src.row_bytes) * fn::head::n_vocab <= src.file->size());
+    if (vocab != nullptr && (src.row_bytes != fn::dense::row_bytes(hf, D) || !fits)) {
         return fail(err, "draft head: output.weight is not Q5_K, Q6_K or Q8_0 rows in its file");
     }
     std::vector<int32_t> ids(size_t(NV), 0);

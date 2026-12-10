@@ -159,10 +159,17 @@ bool fnfl_kv_format(const fnfl_config & c, fnfl_kv_choice & out, std::string & e
 // the request lines' JSON. No model or device is touched.
 bool fnfl_settings(const fnfl_config & c, fn::settings::values & v, std::string & text, std::string & err);
 
+// Load-time GGUF LoRA adapter (--lora / --lora-scaled), merged into weights on CPU before device upload
+struct fnfl_lora_adapter {
+    std::string path;
+    float       scale = 1.0f;
+};
+
 // the launch parameters the engine reads (the server's arguments, already parsed)
 struct fnfl_load_params {
     std::string model_path; // the first GGUF shard; the others are found by its split name
     std::string draft_path; // the MTP draft GGUF (required: speculation is the served path)
+    std::vector<fnfl_lora_adapter> lora_adapters; // optional GGUF LoRA adapters merged at load time
     int32_t n_ctx = 0;      // total context over all slots, 0 for the model's training context
     // slots: 1, or MU1's 2..4 on resident TP (no expert cache, no host KV), where n_ctx is the shared KV pool's cells
     // and every slot's logical context (a lone user has all of it); or MXMU1's 2 on one card with the host-backed KV,

@@ -325,7 +325,7 @@ const entry entries[] = {
      "one FNFL server, one model load: HTTP, auth, streaming, cancellation, errors, tool-call round trips, request "
       "isolation and the unsupported options' refusals (TFC item 5; tools/server/tests/README.md)"                                                                                                                                                                                                                },
     { "serving.startup",               C, S,  0, "pytest",           "tools/server/tests/tests.sh -m startup",                             "",
-     "the server binary refuses --embedding, --reranking, --lora and --mmproj at launch; no card, no model data"                                                                                                                                                                                                  },
+     "the server binary refuses --embedding, --reranking, --lora-init-without-apply and --mmproj-url at launch; no card, no model data"                                                                                                                                                                                                  },
 
     // optional tools: fixture generators, probes, benches and prototypes (not checks)
     { "ex-prep",                       T, HD, 0, "fnfl-drive",       "ex-prep {ex-cache}",                                                 "",                                                                                              "makes the synthetic experts (C1b)"                                   },

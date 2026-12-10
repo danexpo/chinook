@@ -261,7 +261,9 @@ add_library(fnfl-borrowed STATIC
     borrowed/gguf_meta.cpp
     borrowed/gguf_meta.h
     borrowed/gguf_tensors.cpp
-    borrowed/gguf_tensors.h)
+    borrowed/gguf_tensors.h
+    borrowed/lora_merge.cpp
+    borrowed/lora_merge.h)
 fnfl_target_flags(fnfl-borrowed)
 target_link_libraries(fnfl-borrowed PRIVATE llama ggml-base)
 # borrowed headers are third-party code here: their own warnings are not fn/'s
@@ -310,6 +312,15 @@ add_executable(fnfl-adaptive-test EXCLUDE_FROM_ALL
 )
 target_include_directories(fnfl-adaptive-test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_compile_definitions(fnfl-adaptive-test PRIVATE ${FNFL_MODEL_DEFS})
+
+# Load-time GGUF LoRA parser and merger CPU-only unit test (fn/borrowed/lora_merge.{h,cpp})
+add_executable(fnfl-lora-test EXCLUDE_FROM_ALL
+    borrowed/lora_merge_test.cpp
+)
+fnfl_target_flags(fnfl-lora-test)
+target_link_libraries(fnfl-lora-test PRIVATE fnfl-borrowed ggml-base)
+target_include_directories(fnfl-lora-test SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include)
+add_dependencies(fnfl-lora-test fnfl-check-includes)
 
 add_executable(fnfl-safety EXCLUDE_FROM_ALL
     tools/fnfl_safety.cpp

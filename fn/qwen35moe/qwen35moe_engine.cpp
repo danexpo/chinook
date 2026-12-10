@@ -1359,7 +1359,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     // --fnfl-hybrid keeps MTP live beside DFlash2 (then the bundled block, when the file has one, loads as usual)
     const bool load_mtp = (params.config.spec_d != 0) && (!want_df2 || params.config.hybrid);
     if (!load_weights(params.model_path, params.config.draft_subset, n_cards, devices, n_ctx, load_mtp,
-                      p_->hp, p_->cards, total_params, total_bytes, err)) {
+                      p_->hp, p_->cards, total_params, total_bytes, err, &params.lora_adapters)) {
         return false;
     }
     p_->use_mtp = (p_->spec_d > 0) && (p_->hp.n_nextn > 0) && p_->cards[0].mtp.present;
