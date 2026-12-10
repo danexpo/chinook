@@ -110,6 +110,7 @@ qmat plan_row_slice(slab_builder & sb, const tensor_loc & tl, const uint8_t * sh
         out_off = sb.add_fill(bytes, [=](uint8_t * out, size_t n, std::string & err) {
             return loras->merge_2d_slice(tname, src_base, stype, dtype, ne0, ne1, {{row0, n_rows}}, {{0, cols}}, out, n, err);
         });
+        loras->mark_consumed(tl.info.name);
         return {nullptr, tl.fmt, n_rows, cols, static_cast<int32_t>(rb)};
     }
     const uint8_t * p = shard_base + tl.info.offset + static_cast<size_t>(row0) * rb;
@@ -137,6 +138,7 @@ qmat plan_col_stripes(slab_builder & sb, const tensor_loc & tl, const uint8_t * 
         out_off = sb.add_fill(bytes, [=](uint8_t * out, size_t n, std::string & err) {
             return loras->merge_2d_slice(tname, src_base, stype, dtype, ne0, ne1, {{0, rows}}, col_ranges, out, n, err);
         });
+        loras->mark_consumed(tl.info.name);
         return {nullptr, tl.fmt, rows, dst_cols, static_cast<int32_t>(dst_rb)};
     }
 
@@ -177,6 +179,7 @@ qmat plan_row_stripes(slab_builder & sb, const tensor_loc & tl, const uint8_t * 
         out_off = sb.add_fill(bytes, [=](uint8_t * out, size_t n, std::string & err) {
             return loras->merge_2d_slice(tname, src_base, stype, dtype, ne0, ne1, row_ranges, {{0, cols}}, out, n, err);
         });
+        loras->mark_consumed(tl.info.name);
         return {nullptr, tl.fmt, dst_rows, cols, static_cast<int32_t>(rb)};
     }
 
@@ -531,6 +534,12 @@ bool load_weights(const std::string & model_path,
                 return false;
             }
         }
+        for (const std::string & tname : loras.target_names()) {
+            if (tmap.find(tname) == tmap.end()) {
+                err = "qwen35: LoRA adapter targets missing tensor '" + tname + "'";
+                return false;
+            }
+        }
         int32_t n_promoted = 0;
         for (auto & kv : tmap) {
             tensor_loc & tl = kv.second;
@@ -585,7 +594,10 @@ bool load_weights(const std::string & model_path,
     };
     // Column (K) slices of a quantized row must start and end on a quant block
     auto cols_ok = [&](const tensor_loc * tl, const std::vector<std::pair<int32_t, int32_t>> & ranges) -> bool {
-        const int32_t be = qfmt_block_elems(tl->fmt);
+        int32_t be = qfmt_block_elems(tl->fmt);
+        if (lora_ptr != nullptr && lora_ptr->has_target(tl->info.name) && tl->info.block_elems > be) {
+            be = tl->info.block_elems;
+        }
         for (auto [c0, cn] : ranges) {
             if (be <= 0 || c0 % be != 0 || cn % be != 0) {
                 err = "qwen35: tensor '" + tl->info.name + "' (" + qfmt_name(tl->fmt) + ", " + std::to_string(be) +
@@ -922,6 +934,11 @@ bool load_weights(const std::string & model_path,
             if (!plan_block(hp.n_layer, true, n_full, -1, cc.mtp.block, moffs.block)) {
                 return false;
             }
+        }
+
+        // Verify every LoRA target was actually planned before touching VRAM or spending CPU time merging
+        if (c == 0 && lora_ptr != nullptr && !lora_ptr->verify_all_consumed(err)) {
+            return false;
         }
 
         // Allocate single contiguous weight slab on device and copy via pinned staging

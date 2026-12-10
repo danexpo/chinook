@@ -1612,6 +1612,20 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
         if (!loras.verify_all_consumed(err)) {
             return false;
         }
+        m.lora_stamps.clear();
+        m.lora_stamps.reserve(p.lora_adapters.size());
+        for (const auto & la : p.lora_adapters) {
+            model::model::lora_stamp ls;
+            ls.path  = la.path;
+            ls.scale = la.scale;
+            struct stat st = {};
+            if (stat(la.path.c_str(), &st) == 0) {
+                ls.size       = (int64_t) st.st_size;
+                ls.mtime_sec  = (int64_t) st.st_mtim.tv_sec;
+                ls.mtime_nsec = (int64_t) st.st_mtim.tv_nsec;
+            }
+            m.lora_stamps.push_back(std::move(ls));
+        }
         fprintf(stderr, "FNFL: LoRA merged %zu tensor(s) in %.2f s (%s)\n", n_merged, seconds_since(lora_t0),
                 loras.summary().c_str());
         fflush(stderr);
@@ -2253,6 +2267,12 @@ std::string source_fingerprint(const model::model & m) {
         stat(f->path().c_str(), &st);
         const int64_t id[3] = {(int64_t)st.st_size, (int64_t)st.st_mtim.tv_sec, (int64_t)st.st_mtim.tv_nsec};
         h.update(f->path().c_str(), f->path().size() + 1);
+        h.update(id, sizeof(id));
+    }
+    for (const auto & ls : m.lora_stamps) {
+        const int64_t id[3] = {ls.size, ls.mtime_sec, ls.mtime_nsec};
+        h.update(ls.path.c_str(), ls.path.size() + 1);
+        h.update(&ls.scale, sizeof(ls.scale));
         h.update(id, sizeof(id));
     }
     return hex(h.finish());

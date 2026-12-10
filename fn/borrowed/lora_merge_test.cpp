@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -484,6 +485,83 @@ bool test_split_rows_and_quant_formats_and_slice_identity(const std::string & tm
     return true;
 }
 
+bool test_hardening_and_tok_embd_slice(const std::string & tmpdir) {
+    const int64_t n_embd  = 64;
+    const int64_t n_vocab = 24;
+    const int64_t rank    = 4;
+    const float   alpha   = 8.0f;
+
+    std::vector<float> a_f(static_cast<size_t>(rank * n_vocab));
+    std::vector<float> b_f(static_cast<size_t>(rank * n_embd));
+    std::vector<float> w_f(static_cast<size_t>(n_embd * n_vocab));
+    for (size_t i = 0; i < a_f.size(); ++i) a_f[i] = 0.25f * det_val(4100 + i);
+    for (size_t i = 0; i < b_f.size(); ++i) b_f[i] = 0.25f * det_val(4300 + i);
+    for (size_t i = 0; i < w_f.size(); ++i) w_f[i] = 0.40f * det_val(4700 + i);
+
+    const std::string p = tmpdir + "/tok_slice.gguf";
+    CHECK(write_gguf(p, "adapter", "lora", "qwen35", true, alpha, false, {
+        make_tensor("token_embd.weight.lora_a", GGML_TYPE_F16, rank, n_vocab, 1, a_f),
+        make_tensor("token_embd.weight.lora_b", GGML_TYPE_F16, rank, n_embd, 1, b_f),
+    }), "write tok_slice.gguf");
+
+    // 1. Non-finite user scale rejected
+    {
+        std::string err;
+        fnfl_lora_set ls;
+        CHECK(!ls.open({{p, std::numeric_limits<float>::quiet_NaN()}}, "qwen35", err), "expected NaN scale refusal");
+        CHECK(!ls.open({{p, std::numeric_limits<float>::infinity()}}, "qwen35", err), "expected Inf scale refusal");
+    }
+
+    // 2. target_names(), bad split_target_rows, and empty slice ranges rejected
+    std::string err;
+    fnfl_lora_set ls;
+    CHECK(ls.open({{p, 1.0f}}, "qwen35", err), err.c_str());
+    const auto tnames = ls.target_names();
+    CHECK(tnames.size() == 1 && tnames[0] == "token_embd.weight", "unexpected target_names()");
+    CHECK(!ls.split_target_rows("token_embd.weight", "a", 0, "b", n_vocab, err), "expected non-positive split refusal");
+    CHECK(ls.has_target("token_embd.weight"), "failed split_target_rows should not erase target");
+
+    const auto base_q = make_tensor("tok", GGML_TYPE_Q8_0, n_embd, n_vocab, 1, w_f);
+    std::vector<uint8_t> dummy(64);
+    CHECK(!ls.merge_2d_slice("token_embd.weight", base_q.bytes.data(), "Q8_0", "Q8_0", n_embd, n_vocab,
+                             {}, {{0, 32}}, dummy.data(), dummy.size(), err),
+          "expected empty row_ranges refusal");
+    CHECK(!ls.merge_2d_slice("token_embd.weight", base_q.bytes.data(), "Q8_0", "Q8_0", n_embd, n_vocab,
+                             {{0, 4}}, {}, dummy.data(), dummy.size(), err),
+          "expected empty col_ranges refusal");
+
+    // 3. token_embd.weight merge_2d_slice bitwise identical to full merge_tensor + slice
+    std::vector<uint8_t> full_q;
+    CHECK(ls.merge_tensor("token_embd.weight", base_q.bytes.data(), "Q8_0", "Q8_0",
+                          n_embd, n_vocab, 1, full_q, err), err.c_str());
+
+    const std::vector<std::pair<int32_t, int32_t>> r_ranges = {{2, 5}, {14, 6}};
+    const std::vector<std::pair<int32_t, int32_t>> c_ranges = {{32, 32}};
+    const int64_t slice_rows = 11;
+    const size_t  full_rb    = ggml_row_size(GGML_TYPE_Q8_0, n_embd);
+    const size_t  slice_rb   = ggml_row_size(GGML_TYPE_Q8_0, 32);
+    const size_t  col_boff   = ggml_row_size(GGML_TYPE_Q8_0, 32);
+
+    std::vector<uint8_t> slice_got(static_cast<size_t>(slice_rows) * slice_rb);
+    CHECK(ls.merge_2d_slice("token_embd.weight", base_q.bytes.data(), "Q8_0", "Q8_0", n_embd, n_vocab,
+                            r_ranges, c_ranges, slice_got.data(), slice_got.size(), err),
+          err.c_str());
+
+    std::vector<uint8_t> slice_ref(static_cast<size_t>(slice_rows) * slice_rb);
+    int64_t dr = 0;
+    for (auto [r0, rn] : r_ranges) {
+        for (int32_t i = 0; i < rn; ++i, ++dr) {
+            std::memcpy(slice_ref.data() + static_cast<size_t>(dr) * slice_rb,
+                        full_q.data() + static_cast<size_t>(r0 + i) * full_rb + col_boff, slice_rb);
+        }
+    }
+    CHECK(std::memcmp(slice_got.data(), slice_ref.data(), slice_ref.size()) == 0,
+          "token_embd slice merge not bitwise identical to full merge");
+
+    ++g_pass;
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -499,6 +577,7 @@ int main() {
     test_2d_math_and_stacking(tmpdir);
     test_3d_experts_and_token_embd(tmpdir);
     test_split_rows_and_quant_formats_and_slice_identity(tmpdir);
+    test_hardening_and_tok_embd_slice(tmpdir);
 
     std::error_code ec;
     std::filesystem::remove_all(tmpdir, ec);

@@ -1090,7 +1090,7 @@ private:
             // VIS1 Stage B: --mmproj PATH is FNFL's projector (the engine refuses any other at load)
             what = "a downloaded projector (--mmproj-url; give --mmproj PATH)";
         } else if (params.lora_init_without_apply) {
-            what = "deferred LoRA activation (--lora-init-without-apply; Chinook merges --lora at load time)";
+            what = "deferred LoRA activations (--lora-init-without-apply; Chinook merges --lora at load time)";
         }
         if (!what.empty()) {
             SRV_ERR("%s are not supported by FNFL\n", what.c_str());

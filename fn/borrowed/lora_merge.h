@@ -33,10 +33,11 @@ public:
     // Parse, validate, and mmap all adapters against expected_arch. Empty adapters list is a no-op returning true.
     bool open(const std::vector<fnfl_lora_adapter> & adapters, const std::string & expected_arch, std::string & err);
 
-    bool   empty() const;
-    size_t n_adapters() const;
-    size_t n_targets() const;
-    bool   has_target(const std::string & tensor_name) const;
+    bool                     empty() const;
+    size_t                   n_adapters() const;
+    size_t                   n_targets() const;
+    bool                     has_target(const std::string & tensor_name) const;
+    std::vector<std::string> target_names() const;
 
     // Human-readable startup summary of loaded adapters and target counts.
     std::string summary() const;

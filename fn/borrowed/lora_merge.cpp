@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -361,6 +363,16 @@ bool fnfl_lora_set::has_target(const std::string & tensor_name) const {
     return p_->targets.find(tensor_name) != p_->targets.end();
 }
 
+std::vector<std::string> fnfl_lora_set::target_names() const {
+    std::vector<std::string> names;
+    names.reserve(p_->targets.size());
+    for (const auto & kv : p_->targets) {
+        names.push_back(kv.first);
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
 std::string fnfl_lora_set::summary() const {
     if (p_->adapters.empty()) {
         return "none";
@@ -392,6 +404,10 @@ bool fnfl_lora_set::open(const std::vector<fnfl_lora_adapter> & adapters,
         const fnfl_lora_adapter & spec = adapters[ai];
         if (spec.path.empty()) {
             err = "LoRA adapter path is empty";
+            return false;
+        }
+        if (!std::isfinite(spec.scale)) {
+            err = "LoRA: non-finite scale for '" + spec.path + "'";
             return false;
         }
 
@@ -428,7 +444,10 @@ bool fnfl_lora_set::open(const std::vector<fnfl_lora_adapter> & adapters,
         }
 
         float alpha = 0.0f;
-        (void) kv_float(ctx.get(), "adapter.lora.alpha", alpha);
+        if (kv_float(ctx.get(), "adapter.lora.alpha", alpha) && !std::isfinite(alpha)) {
+            err = "LoRA: '" + spec.path + "' has non-finite adapter.lora.alpha";
+            return false;
+        }
 
         auto ma        = std::make_unique<mapped_adapter>();
         ma->path       = spec.path;
@@ -436,8 +455,8 @@ bool fnfl_lora_set::open(const std::vector<fnfl_lora_adapter> & adapters,
         ma->alpha      = alpha;
         struct stat st {};
         ma->fd = ::open(spec.path.c_str(), O_RDONLY);
-        if (ma->fd < 0 || fstat(ma->fd, &st) != 0 || st.st_size <= 0) {
-            err = "LoRA: cannot open/stat '" + spec.path + "'";
+        if (ma->fd < 0 || fstat(ma->fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+            err = "LoRA: cannot open/stat regular file '" + spec.path + "'";
             return false;
         }
         void * mem = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, ma->fd, 0);
@@ -483,17 +502,18 @@ bool fnfl_lora_set::open(const std::vector<fnfl_lora_adapter> & adapters,
                       ggml_type_name(t->type) + "' (expected F32, F16, or BF16)";
                 return false;
             }
-            if (t->ne[3] != 1) {
-                err = "LoRA: tensor '" + tname + "' in '" + spec.path + "' has unsupported 4D shape";
+            if (t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0 || t->ne[3] != 1) {
+                err = "LoRA: tensor '" + tname + "' in '" + spec.path + "' has unsupported or non-positive shape";
                 return false;
             }
 
-            const size_t off   = data_off + gguf_get_tensor_offset(ctx.get(), i);
-            const size_t bytes = gguf_get_tensor_size(ctx.get(), i);
-            if (off > ma->size || bytes > ma->size - off) {
+            const size_t rel_off = gguf_get_tensor_offset(ctx.get(), i);
+            const size_t bytes   = gguf_get_tensor_size(ctx.get(), i);
+            if (data_off > ma->size || rel_off > ma->size - data_off || bytes > ma->size - data_off - rel_off) {
                 err = "LoRA: tensor '" + tname + "' runs past the end of '" + spec.path + "'";
                 return false;
             }
+            const size_t off = data_off + rel_off;
 
             tensor_view tv;
             tv.data  = ma->base + off;
@@ -504,6 +524,10 @@ bool fnfl_lora_set::open(const std::vector<fnfl_lora_adapter> & adapters,
             }
 
             const std::string base_name = tname.substr(0, tname.size() - 7); // strip ".lora_a" / ".lora_b"
+            if (base_name.empty()) {
+                err = "LoRA: empty base tensor name for '" + tname + "' in '" + spec.path + "'";
+                return false;
+            }
             raw_pair &        rp        = pairs[base_name];
             if (is_a) {
                 if (rp.has_a) {
@@ -577,16 +601,23 @@ bool fnfl_lora_set::split_target_rows(const std::string & merged_name,
     if (it == p_->targets.end()) {
         return true;
     }
+    if (rows_a <= 0 || rows_b <= 0 || rows_a > std::numeric_limits<int64_t>::max() - rows_b) {
+        err = "LoRA: invalid split sizes for '" + merged_name + "'";
+        return false;
+    }
+    const int64_t want_rows = rows_a + rows_b;
+    for (const lora_entry & e : it->second.entries) {
+        if (e.is_tok_embd || e.b.ne[2] != 1 || e.b_rows != want_rows) {
+            err = "LoRA: merged target '" + merged_name + "' has " + std::to_string(e.b_rows) +
+                  " output rows, expected " + std::to_string(want_rows) + " for split into '" + name_a + "' + '" +
+                  name_b + "'";
+            return false;
+        }
+    }
     std::vector<lora_entry> src_entries = std::move(it->second.entries);
     p_->targets.erase(it);
 
     for (const lora_entry & e : src_entries) {
-        if (e.is_tok_embd || e.b.ne[2] != 1 || e.b_rows != rows_a + rows_b) {
-            err = "LoRA: merged target '" + merged_name + "' has " + std::to_string(e.b_rows) +
-                  " output rows, expected " + std::to_string(rows_a + rows_b) + " for split into '" + name_a +
-                  "' + '" + name_b + "'";
-            return false;
-        }
         lora_entry ea = e;
         ea.b_row_off  = e.b_row_off;
         ea.b_rows     = rows_a;
@@ -712,7 +743,15 @@ bool fnfl_lora_set::merge_tensor(const std::string &    tensor_name,
 
     const size_t src_row_bytes = ggml_row_size(src_type, ne0);
     const size_t dst_row_bytes = ggml_row_size(dst_type, ne0);
-    const size_t total_rows    = static_cast<size_t>(ne1) * static_cast<size_t>(ne2);
+    if (static_cast<uint64_t>(ne1) > std::numeric_limits<size_t>::max() / static_cast<uint64_t>(ne2)) {
+        err = "LoRA merge: row count overflow on '" + tensor_name + "'";
+        return false;
+    }
+    const size_t total_rows = static_cast<size_t>(ne1) * static_cast<size_t>(ne2);
+    if (dst_row_bytes > 0 && total_rows > std::numeric_limits<size_t>::max() / dst_row_bytes) {
+        err = "LoRA merge: output byte size overflow on '" + tensor_name + "'";
+        return false;
+    }
     dst_out.resize(total_rows * dst_row_bytes);
 
     // Initialize ggml quantization lookup tables once before worker threads run.
@@ -864,6 +903,10 @@ bool fnfl_lora_set::merge_2d_slice(const std::string &                          
             rows.push_back(r0 + i);
         }
     }
+    if (rows.empty()) {
+        err = "LoRA merge: empty row slice on '" + tensor_name + "'";
+        return false;
+    }
     int64_t dst_cols = 0;
     for (auto [c0, cn] : col_ranges) {
         if (c0 < 0 || cn <= 0 || static_cast<int64_t>(c0) + cn > full_ne0 ||
@@ -874,9 +917,17 @@ bool fnfl_lora_set::merge_2d_slice(const std::string &                          
         }
         dst_cols += cn;
     }
+    if (dst_cols <= 0) {
+        err = "LoRA merge: empty column slice on '" + tensor_name + "'";
+        return false;
+    }
     const size_t src_row_bytes = ggml_row_size(src_type, full_ne0);
     const size_t dst_row_bytes = ggml_row_size(dst_type, dst_cols);
-    const size_t need_bytes    = rows.size() * dst_row_bytes;
+    if (dst_row_bytes > 0 && rows.size() > std::numeric_limits<size_t>::max() / dst_row_bytes) {
+        err = "LoRA merge: output slice byte size overflow on '" + tensor_name + "'";
+        return false;
+    }
+    const size_t need_bytes = rows.size() * dst_row_bytes;
     if (dst_bytes < need_bytes) {
         err = "LoRA merge: destination buffer too small for '" + tensor_name + "' (" + std::to_string(dst_bytes) +
               " < " + std::to_string(need_bytes) + ")";

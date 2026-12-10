@@ -55,6 +55,7 @@ struct tensor_loc {
     const uint8_t *  base = nullptr; // the tensor's bytes in the mapped shard
     fnfl_gguf_tensor info;
     qfmt             fmt  = qfmt::unknown;
+    mutable bool     used = false;
 };
 
 // one GGUF (all its shards) mapped and indexed by tensor name
@@ -178,6 +179,7 @@ struct slab_builder {
 
 // the matrix's rows [r0, r0 + n) (GGUF ne[0] = cols, ne[1] = rows), whole rows
 qmat rows_of(const tensor_loc & t, int32_t r0, int32_t n, slab_builder & sb, size_t & off) {
+    t.used             = true;
     const int32_t cols = static_cast<int32_t>(t.info.ne[0]);
     const int64_t rb   = qfmt_row_bytes(t.fmt, cols);
     off                = sb.add_raw(t.base + static_cast<size_t>(r0) * rb, static_cast<size_t>(n) * rb);
@@ -197,6 +199,7 @@ qmat rows_packed(const std::vector<std::pair<const tensor_loc *, std::pair<int32
     std::vector<uint8_t> buf(static_cast<size_t>(rows) * rb);
     size_t               d = 0;
     for (const auto & p : parts) {
+        p.first->used    = true;
         const size_t len = static_cast<size_t>(p.second.second) * rb;
         std::memcpy(buf.data() + d, p.first->base + static_cast<size_t>(p.second.first) * rb, len);
         d += len;
@@ -207,6 +210,7 @@ qmat rows_packed(const std::vector<std::pair<const tensor_loc *, std::pair<int32
 
 // the matrix's columns [c0, c0 + n) of every row (row-parallel split), repacked
 qmat cols_of(const tensor_loc & t, int32_t c0, int32_t n, slab_builder & sb, size_t & off) {
+    t.used             = true;
     const int32_t cols = static_cast<int32_t>(t.info.ne[0]);
     const int32_t rows = static_cast<int32_t>(t.info.ne[1]);
     if (c0 == 0 && n == cols) {
@@ -367,52 +371,6 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
     if (!tf.open(model_path, err)) {
         return false;
     }
-    if (lora_adapters != nullptr && !lora_adapters->empty()) {
-        timespec lora_ts0{};
-        clock_gettime(CLOCK_MONOTONIC, &lora_ts0);
-        fnfl_lora_set loras;
-        if (!loras.open(*lora_adapters, "gemma4", err)) {
-            return false;
-        }
-        int32_t n_promoted = 0;
-        size_t  n_merged   = 0;
-        for (auto & kv : tf.tmap) {
-            tensor_loc & tl = kv.second;
-            if (!loras.has_target(kv.first)) {
-                continue;
-            }
-            const std::string src_type = tl.info.type_name;
-            std::string       dst_type = src_type;
-            if (fnfl_lora_set::dst_format_requires_imatrix(dst_type)) {
-                dst_type = "Q8_0";
-                ++n_promoted;
-            }
-            auto buf = std::make_unique<std::vector<uint8_t>>();
-            if (!loras.merge_tensor(kv.first, tl.base, src_type, dst_type, tl.info.ne[0], tl.info.ne[1],
-                                    std::max<int64_t>(1, tl.info.ne[2]), *buf, err)) {
-                return false;
-            }
-            tl.base       = buf->data();
-            tl.info.bytes = buf->size();
-            if (dst_type != src_type) {
-                tl.fmt              = qfmt::q8_0;
-                tl.info.type_name   = dst_type;
-                tl.info.block_elems = 32;
-                tl.info.block_bytes = 34;
-            }
-            tf.lora_owned.push_back(std::move(buf));
-            ++n_merged;
-        }
-        if (!loras.verify_all_consumed(err)) {
-            return false;
-        }
-        timespec lora_ts1{};
-        clock_gettime(CLOCK_MONOTONIC, &lora_ts1);
-        const double sec = (lora_ts1.tv_sec - lora_ts0.tv_sec) + (lora_ts1.tv_nsec - lora_ts0.tv_nsec) * 1e-9;
-        std::fprintf(stderr, "FNFL gemma4: LoRA merged %zu tensor(s) in %.2f s%s (%s)\n", n_merged, sec,
-                     n_promoted > 0 ? " (promoted imatrix-required tensors to Q8_0)" : "", loras.summary().c_str());
-        std::fflush(stderr);
-    }
     const std::string a = "gemma4.";
     hp.n_layer       = tf.read_i(a + "block_count", -1);
     hp.n_ctx_train   = tf.read_i(a + "context_length", 262144);
@@ -485,6 +443,61 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
                   std::to_string(n_cards) + " card(s)";
             return false;
         }
+    }
+
+    std::vector<std::string> lora_merged_names;
+    if (lora_adapters != nullptr && !lora_adapters->empty()) {
+        timespec lora_ts0{};
+        clock_gettime(CLOCK_MONOTONIC, &lora_ts0);
+        fnfl_lora_set loras;
+        if (!loras.open(*lora_adapters, "gemma4", err)) {
+            return false;
+        }
+        for (const std::string & tname : loras.target_names()) {
+            if (tf.tmap.find(tname) == tf.tmap.end()) {
+                err = "gemma4: LoRA adapter targets missing tensor '" + tname + "'";
+                return false;
+            }
+        }
+        int32_t n_promoted = 0;
+        size_t  n_merged   = 0;
+        for (auto & kv : tf.tmap) {
+            tensor_loc & tl = kv.second;
+            if (!loras.has_target(kv.first)) {
+                continue;
+            }
+            const std::string src_type = tl.info.type_name;
+            std::string       dst_type = src_type;
+            if (fnfl_lora_set::dst_format_requires_imatrix(dst_type)) {
+                dst_type = "Q8_0";
+                ++n_promoted;
+            }
+            auto buf = std::make_unique<std::vector<uint8_t>>();
+            if (!loras.merge_tensor(kv.first, tl.base, src_type, dst_type, tl.info.ne[0], tl.info.ne[1],
+                                    std::max<int64_t>(1, tl.info.ne[2]), *buf, err)) {
+                return false;
+            }
+            tl.base       = buf->data();
+            tl.info.bytes = buf->size();
+            if (dst_type != src_type) {
+                tl.fmt              = qfmt::q8_0;
+                tl.info.type_name   = dst_type;
+                tl.info.block_elems = 32;
+                tl.info.block_bytes = 34;
+            }
+            tf.lora_owned.push_back(std::move(buf));
+            lora_merged_names.push_back(kv.first);
+            ++n_merged;
+        }
+        if (!loras.verify_all_consumed(err)) {
+            return false;
+        }
+        timespec lora_ts1{};
+        clock_gettime(CLOCK_MONOTONIC, &lora_ts1);
+        const double sec = (lora_ts1.tv_sec - lora_ts0.tv_sec) + (lora_ts1.tv_nsec - lora_ts0.tv_nsec) * 1e-9;
+        std::fprintf(stderr, "FNFL gemma4: LoRA merged %zu tensor(s) in %.2f s%s (%s)\n", n_merged, sec,
+                     n_promoted > 0 ? " (promoted imatrix-required tensors to Q8_0)" : "", loras.summary().c_str());
+        std::fflush(stderr);
     }
 
     const tensor_loc * t_embd = tf.get("token_embd.weight");
@@ -642,6 +655,8 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
             err = "gemma4: token_embd width differs from embedding_length";
             return false;
         }
+        t_on->used = true;
+        if (t_rf != nullptr) t_rf->used = true;
         const size_t o_onorm = sb.add_raw(t_on->base, static_cast<size_t>(D) * 4);
         const size_t o_rf    = t_rf != nullptr ? sb.add_raw(t_rf->base, static_cast<size_t>(t_rf->info.ne[0]) * 4) : 0;
         if (t_rf != nullptr && t_rf->info.ne[0] * 2 != hp.n_rot_full) {
@@ -686,6 +701,7 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
                 err = "gemma4: " + n + " is not F32 [" + std::to_string(len) + "]";
                 return false;
             }
+            t->used = true;
             off = sb.add_raw(t->base, static_cast<size_t>(len) * 4);
             return true;
         };
@@ -769,6 +785,7 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
 
             const tensor_loc * t_os = tf.get(p + "layer_output_scale.weight");
             if (t_os != nullptr) {
+                t_os->used        = true;
                 o.out_scale       = sb.add_raw(t_os->base, 4);
                 o.has_out_scale   = true;
             }
@@ -932,6 +949,15 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
                 if (t_os != nullptr) {
                     o.out_scale     = sb.add_raw(t_os->base, 4);
                     o.has_out_scale = true;
+                }
+            }
+        }
+
+        if (c == 0 && !lora_merged_names.empty()) {
+            for (const std::string & tname : lora_merged_names) {
+                if (!tf.tmap[tname].used) {
+                    err = "gemma4: LoRA target '" + tname + "' exists in GGUF but is not loaded by this engine";
+                    return false;
                 }
             }
         }

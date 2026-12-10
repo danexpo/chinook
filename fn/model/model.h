@@ -216,8 +216,17 @@ class model {
     window  win;
     int32_t n_cells = 0;
 
+    struct lora_stamp {
+        std::string path;
+        float       scale = 1.0f;
+        int64_t     size  = 0;
+        int64_t     mtime_sec  = 0;
+        int64_t     mtime_nsec = 0;
+    };
+
     std::vector<std::unique_ptr<mapped_file>> files; // target shards, then the draft file
     std::vector<std::unique_ptr<std::vector<uint8_t>>> lora_owned; // host buffers of LoRA-merged tensors
+    std::vector<lora_stamp> lora_stamps;             // adapter metadata included in source_fingerprint()
     std::vector<tensor_source> sources;              // per tensors[] entry
     std::vector<int32_t> region_of;                  // per tensors[] entry; -1 for the host PLE table
 

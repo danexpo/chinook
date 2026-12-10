@@ -54,6 +54,7 @@ struct tensor_loc {
     const uint8_t *  data = nullptr; // mapped tensor bytes
     fnfl_gguf_tensor info;
     qfmt             fmt  = qfmt::unknown;
+    mutable bool     used = false;
 };
 
 constexpr size_t align256(size_t n) {
@@ -181,6 +182,7 @@ int64_t t_rows(const tensor_loc & tl) {
 
 // whole tensor, or any row ranges of its flattened rows, keeping the format
 qmat plan_rows(slab_builder & sb, const tensor_loc & tl, const ranges_t & rr, size_t & off) {
+    tl.used = true;
     const int32_t cols = static_cast<int32_t>(tl.info.ne[0]);
     const int64_t rb   = qfmt_row_bytes(tl.fmt, cols);
     int64_t       n    = 0;
@@ -202,6 +204,7 @@ qmat plan_rows(slab_builder & sb, const tensor_loc & tl, const ranges_t & rr, si
 
 // every flattened row, keeping the column ranges (row-parallel splits); rows: the flattened row count
 qmat plan_cols(slab_builder & sb, const tensor_loc & tl, const ranges_t & cr, size_t & off) {
+    tl.used = true;
     const int32_t total_cols = static_cast<int32_t>(tl.info.ne[0]);
     const int64_t rows       = t_rows(tl);
     const int64_t src_rb     = qfmt_row_bytes(tl.fmt, total_cols);
@@ -232,6 +235,7 @@ qmat plan_cols(slab_builder & sb, const tensor_loc & tl, const ranges_t & cr, si
 
 // float-format rows / column ranges converted to Q8_0 (routed experts stored as F32 / F16 / BF16)
 qmat plan_q8_0(slab_builder & sb, const tensor_loc & tl, const ranges_t & rr, const ranges_t & cr, size_t & off) {
+    tl.used = true;
     const int32_t total_cols = static_cast<int32_t>(tl.info.ne[0]);
     const int64_t src_rb     = qfmt_row_bytes(tl.fmt, total_cols);
     int64_t       n          = 0;
@@ -260,6 +264,7 @@ qmat plan_q8_0(slab_builder & sb, const tensor_loc & tl, const ranges_t & rr, co
 
 // 1D float-format tensor ranges -> F32
 size_t plan_f32_ranges(slab_builder & sb, const tensor_loc & tl, const ranges_t & rr) {
+    tl.used = true;
     int32_t total = 0;
     for (auto [i0, n] : rr) total += n;
     const uint8_t * src = tl.data;
@@ -274,12 +279,14 @@ size_t plan_f32_ranges(slab_builder & sb, const tensor_loc & tl, const ranges_t 
 }
 
 size_t plan_f32(slab_builder & sb, const tensor_loc & tl, int32_t n) {
+    tl.used = true;
     if (tl.fmt == qfmt::f32) return sb.add_raw(tl.data, static_cast<size_t>(n) * 4);
     return plan_f32_ranges(sb, tl, {{0, n}});
 }
 
 // ssm_conv1d [d_conv, conv_ch] -> the channel ranges, F32 [ch][d_conv]
 size_t plan_conv1d(slab_builder & sb, const tensor_loc & tl, int32_t d_conv, const ranges_t & cr) {
+    tl.used = true;
     int32_t total = 0;
     for (auto [c0, cn] : cr) total += cn;
     const uint8_t * src = tl.data;
@@ -296,6 +303,8 @@ size_t plan_conv1d(slab_builder & sb, const tensor_loc & tl, int32_t d_conv, con
 // the router F32 [n_expert (+1), D]: ffn_gate_inp rows, then the shared expert's gate row (ffn_gate_inp_shexp)
 qmat plan_router(slab_builder & sb, const tensor_loc & gi, const tensor_loc * gs, int32_t n_exp, int32_t D,
                  size_t & off) {
+    gi.used = true;
+    if (gs != nullptr) gs->used = true;
     const int32_t rows = n_exp + (gs != nullptr ? 1 : 0);
     const uint8_t * gsrc = gi.data;
     const qfmt      gf   = gi.fmt;
@@ -661,7 +670,32 @@ bool load_weights(const std::string & model_path,
         shards.push_back(std::move(ms));
     }
 
+    auto find_t = [&](const std::string & name, const tensor_loc *& out) -> bool {
+        auto it = tmap.find(name);
+        if (it == tmap.end()) {
+            err = "qwen35moe: missing tensor '" + name + "'";
+            return false;
+        }
+        out = &it->second;
+        return true;
+    };
+    auto opt_t = [&](const std::string & name) -> const tensor_loc * {
+        auto it = tmap.find(name);
+        return it == tmap.end() ? nullptr : &it->second;
+    };
+
+    const tensor_loc * tl_embd = nullptr;
+    if (!find_t("token_embd.weight", tl_embd)) return false;
+    hp.n_vocab = static_cast<int32_t>(tl_embd->info.ne[1]);
+
+    // Is the bundled MTP block blk.<n_layer> present? (and wanted: load_mtp = false leaves it in the file, with no
+    // weights and no KV layer on the cards)
+    const bool file_mtp = hp.n_nextn > 0 && opt_t("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight");
+    if (!file_mtp) hp.n_nextn = 0;
+    const bool has_mtp = file_mtp && load_mtp;
+
     std::vector<std::unique_ptr<std::vector<uint8_t>>> lora_owned;
+    std::vector<std::string>                           lora_merged_names;
     if (lora_adapters != nullptr && !lora_adapters->empty()) {
         timespec lora_ts0{};
         clock_gettime(CLOCK_MONOTONIC, &lora_ts0);
@@ -676,6 +710,17 @@ bool load_weights(const std::string & model_path,
                                          pfx + "attn_gate.weight", hp.ssm_d_inner, err) ||
                 !loras.split_target_rows(pfx + "ssm_beta_alpha.weight", pfx + "ssm_beta.weight", hp.ssm_dt_rank,
                                          pfx + "ssm_alpha.weight", hp.ssm_dt_rank, err)) {
+                return false;
+            }
+        }
+        const std::string mtp_pfx = "blk." + std::to_string(hp.n_layer) + ".";
+        for (const std::string & tname : loras.target_names()) {
+            if (!has_mtp && tname.rfind(mtp_pfx, 0) == 0) {
+                err = "qwen35moe: LoRA targets MTP draft tensor '" + tname + "' while MTP drafting is disabled";
+                return false;
+            }
+            if (tmap.find(tname) == tmap.end()) {
+                err = "qwen35moe: LoRA adapter targets missing tensor '" + tname + "'";
                 return false;
             }
         }
@@ -706,6 +751,7 @@ bool load_weights(const std::string & model_path,
                 tl.info.block_bytes = 34;
             }
             lora_owned.push_back(std::move(buf));
+            lora_merged_names.push_back(kv.first);
             ++n_merged;
         }
         if (!loras.verify_all_consumed(err)) {
@@ -718,30 +764,6 @@ bool load_weights(const std::string & model_path,
                      n_promoted > 0 ? " (promoted imatrix-required tensors to Q8_0)" : "", loras.summary().c_str());
         std::fflush(stderr);
     }
-
-    auto find_t = [&](const std::string & name, const tensor_loc *& out) -> bool {
-        auto it = tmap.find(name);
-        if (it == tmap.end()) {
-            err = "qwen35moe: missing tensor '" + name + "'";
-            return false;
-        }
-        out = &it->second;
-        return true;
-    };
-    auto opt_t = [&](const std::string & name) -> const tensor_loc * {
-        auto it = tmap.find(name);
-        return it == tmap.end() ? nullptr : &it->second;
-    };
-
-    const tensor_loc * tl_embd = nullptr;
-    if (!find_t("token_embd.weight", tl_embd)) return false;
-    hp.n_vocab = static_cast<int32_t>(tl_embd->info.ne[1]);
-
-    // Is the bundled MTP block blk.<n_layer> present? (and wanted: load_mtp = false leaves it in the file, with no
-    // weights and no KV layer on the cards)
-    const bool file_mtp = hp.n_nextn > 0 && opt_t("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight");
-    if (!file_mtp) hp.n_nextn = 0;
-    const bool has_mtp = file_mtp && load_mtp;
     // the shared expert: present when blk.0 has it
     const bool has_shexp = hp.n_ff_shexp > 0 && opt_t("blk.0.ffn_up_shexp.weight") != nullptr;
     if (!has_shexp) hp.n_ff_shexp = 0;
@@ -1042,6 +1064,15 @@ bool load_weights(const std::string & model_path,
             const tensor_loc * shn = opt_t(mp + "nextn.shared_head_norm.weight");
             moffs.shared_head_norm = shn != nullptr ? plan_f32(sb, *shn, D) : off_onorm;
             if (!plan_block(hp.n_layer, true, n_full, -1, cc.mtp.block, moffs.block)) return false;
+        }
+
+        if (c == 0 && !lora_merged_names.empty()) {
+            for (const std::string & tname : lora_merged_names) {
+                if (!tmap[tname].used) {
+                    err = "qwen35moe: LoRA target '" + tname + "' exists in GGUF but is not loaded by this engine";
+                    return false;
+                }
+            }
         }
 
         // Allocate the slab and stream it up
