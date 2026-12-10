@@ -199,6 +199,8 @@ class model {
     // KV8 (--fnfl-kv-format q8): the target KV classes hold the 8-bit format (state_params::kv_q8), set by
     // reserve_state
     bool kv_q8 = false;
+    // Skip loading/converting/allocating the MTP draft block (blk.<n_layer>) when MTP drafting is off
+    bool skip_draft = false;
     // TTTS1: the layers and extras this box holds (fn/model/state.h window; the loader's load_params::win), and the
     // cells a slot of the reservation (reserve_state's state_params::n_cells)
     window  win;

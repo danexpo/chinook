@@ -3,13 +3,16 @@
 All notable changes to **Chinook** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.4] - 2026-12-10
 
 ### Added & Improved
-- **`--spec-type none` / `--fnfl-spec-d 0` draft-off support & load-time format conversion logs (`common/arg.cpp`, `fn/glue/fnfl_glue.cpp`, `fn/loader/`, `fn/runtime/runtime.cpp`, standalone engines; Issue #4):**
+- **`--spec-type none` / `--fnfl-spec-d 0` draft-off support, skipped MTP weight loading, and load-time format conversion logs (`common/arg.cpp`, `fn/glue/fnfl_glue.cpp`, `fn/loader/`, `fn/model/`, `fn/runtime/runtime.cpp`, standalone engines; PR #29, Issue #4):**
   - Wired `--spec-type none` and `--fnfl-spec-d 0` to cleanly disable speculative drafting (`spec_d=0 (off)`, `adaptive_d=off`, auto `lookup=0`, auto `-md` skipped, core `draft off` running direct `t.generate()`, and standalone engines skipping bundled MTP / DFlash2 / DSpark / assistant drafting).
+  - Skipped loading, converting, repacking, and VRAM-allocating the MTP draft block (`blk.<n_layer>`, including `blk.40` routed experts and separate `-md` MTP files) in `fn/loader/loader.cpp` and `core_device_estimate()` when MTP drafting is disabled (`--spec-type none`, `--fnfl-spec-d 0`, or DFlash2-only without `--fnfl-hybrid`). Saves ~323-440 MiB/card in weight VRAM plus ~32 MiB/card in capture graphs (~710-944 MiB total across two cards) and logs `MTP draft weights: skipped (drafting off)`.
   - Added `fn::loader::conversion_lines()` printing explicit `FNFL: load conversions (target / draft blk.<N>): <src> -> <dst> (K tensors)` summaries at startup for non-PLE tensor conversions (such as `IQ1_S`/`IQ2_*`/`IQ3_XXS` -> `Q8_0` and `blk.40` `Q4_K`/`Q5_K` -> `Q8_0`), and updated `draft_expert_line()` to report actual load-time draft expert conversions instead of labeling converted tensors `(the draft file's)`.
-  - Verified live on 2x RX 6900 XT (`gfx1030`, ROCm HIP): `Qwen4-35B-A3B-UD-Q4_K_XL` default MTP (`195.0 t/s`) vs `--spec-type none` (`120.1 t/s`, `draft off`) produced 100% bit-exact SHA-256 greedy parity with explicit `load conversions (target / draft blk.40)` logs; `Inkling-2-Mini` `--spec-type none` skipped auto-DSpark cleanly (`54.4 t/s`, `md=off`, `lookup=0`, `graphs=on`); unit tests (`fnfl-adaptive-test` 1666/0, `fnfl-safety state-blob-test` PASS) and CUDA 12.9 `sm_70` / `sm_61` (`-DFNFL_PASCAL=1`) compile checks passed.
+  - Verified live on AMD ROCm HIP (`2x RX 6900 XT`, `gfx1030`): `Qwen4-35B-A3B-UD-Q4_K_XL` default MTP (`199.1 t/s`, `12.389/12.386 GiB` weights, `1.676/1.678 GiB` free) vs `--spec-type none` (`120.7 t/s`, `12.074/12.074 GiB` weights, `1.992/1.990 GiB` free, `+323 MiB/card` free before graphs, `-32 MiB/card` graphs, `draft blk.40` skipped) produced 100% bit-exact SHA-256 greedy parity; `Inkling-2-Mini` `--spec-type none` skipped auto-DSpark cleanly (`54.4 t/s`, `md=off`, `lookup=0`, `graphs=on`); unit tests (`fnfl-adaptive-test` 1666/0, `fnfl-safety state-blob-test` PASS) and CUDA 12.9 `sm_70` / `sm_61` (`-DFNFL_PASCAL=1`) compile checks passed.
+  - Community-verified on 2x GTX 1080 Ti (`sm_61`, CUDA 12.9, `Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL`): `--spec-type none`, `--fnfl-spec-d 0`, `load conversions` lines, and 100% bit-exact greedy parity between MTP on and MTP off with `--fnfl-deterministic` (`92/93 t/s` vs `63/59.6 t/s`, 12/12 short and 9/9 long).
+  - **Experimental note:** Skipping `blk.<n_layer>` loading when drafting is off on physical NVIDIA Pascal (`sm_61`) / Volta (`sm_70`), as well as physical runtime execution on NVIDIA Tesla P40 24 GB, Turing/Ampere/Ada (`sm_75`..`sm_89`), and AMD RDNA3/3.5/4 (`gfx11xx`/`gfx12xx`), remain **experimental**.
 
 ## [0.9.3] - 2026-12-10
 
