@@ -34,7 +34,8 @@ constexpr int32_t flight_bytes = 27000;
 
 static_assert(head_dim == 4 * 32, "a warp holds a row as 4 values a lane");
 static_assert(n_rot == 64, "rope pairs (l, l + 32) sit in one lane");
-static_assert(max_blocks <= 65536, "block IDs fit 16 bits in the tie select");
+static_assert(max_blocks <= (1 << 18), "block IDs fit 18 bits in the tie select");
+static_assert(max_tiles <= 65536, "tile IDs fit 16 bits in fails");
 static_assert(fn::rms_eps == 1e-6f, "indexer norms use the model's rms eps");
 
 // launch 1's threads a CTA by stream depth: deeper rings hold more registers, so fewer warps
@@ -248,6 +249,8 @@ struct score_kargs {
     uint32_t * best1;
     uint32_t * best2;
     uint16_t * lanes;
+    int32_t stride_blocks;
+    int32_t stride_tiles;
     uint32_t mz; // an opaque zero (order_after)
     const int32_t * off; // MUP1: the rotary offset (device word; null: 0)
 };
@@ -421,7 +424,7 @@ __device__ __forceinline__ void score_body(const score_kargs & a, const uint32_t
             } else {
                 key = b < n_vis ? select_key(sc) : 0u;
             }
-            a.keys[t * max_blocks + b] = key;
+            a.keys[static_cast<int64_t>(t) * a.stride_blocks + b] = key;
             const uint32_t m1 = warp_max_u32(key);
             const uint32_t bal1 = __ballot_sync(0xffffffffu, m1 != 0 && key == m1);
             const int l1 = bal1 != 0 ? __ffs(bal1) - 1 : 0xff;
@@ -430,9 +433,9 @@ __device__ __forceinline__ void score_body(const score_kargs & a, const uint32_t
             const uint32_t bal2 = __ballot_sync(0xffffffffu, m2 != 0 && k2 == m2);
             const int l2 = bal2 != 0 ? __ffs(bal2) - 1 : 0xff;
             if (lane == 0) {
-                a.best1[t * max_tiles + tile] = m1;
-                a.best2[t * max_tiles + tile] = m2;
-                a.lanes[t * max_tiles + tile] = static_cast<uint16_t>(l1 | (l2 << 8));
+                a.best1[static_cast<int64_t>(t) * a.stride_tiles + tile] = m1;
+                a.best2[static_cast<int64_t>(t) * a.stride_tiles + tile] = m2;
+                a.lanes[static_cast<int64_t>(t) * a.stride_tiles + tile] = static_cast<uint16_t>(l1 | (l2 << 8));
             }
         }
         cur = nxt;
@@ -481,32 +484,40 @@ struct select_kargs {
     const uint32_t * best1;
     const uint32_t * best2;
     const uint16_t * lanes;
+    uint32_t * fails;
+    uint32_t * words;
     uint32_t * error;
     uint32_t * stats;
     uint32_t * body;
     int32_t * offsets;
     const int32_t * depth; // device (FC-RD1)
     int32_t max_cells, rows;
+    int32_t stride_blocks, stride_tiles;
 };
 
 #if defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
-constexpr int32_t top_bits = 14;          // 16K bins = 32 KB hist so sel_smem (50.5 KB) fits 64 KiB (RDNA2-4 / Turing)
+constexpr int32_t top_bits = 14;          // 16K bins = 32 KB hist so sel_smem (~41.3 KB) fits 64 KiB (RDNA2-4 / Turing)
 #elif defined(FNFL_PASCAL)
-constexpr int32_t top_bits = 13;          // 8K bins = 16 KB hist so sel_smem (34.3 KB) fits Pascal's 48 KB a block
+constexpr int32_t top_bits = 13;          // 8K bins = 16 KB hist so sel_smem (~25.3 KB) fits Pascal's 48 KB a block
 #else
-constexpr int32_t top_bits = 15;          // the first digit: a key's top 15 bits
+constexpr int32_t top_bits = 15;          // the first digit: a key's top 15 bits (64 KB hist, ~73.3 KB sel_smem <= 96 KB)
 #endif
 constexpr int32_t n_bins = 1 << top_bits; // 16-bit counts, two a word: 64 KB (CUDA), 32 KB (HIP), 16 KB (Pascal)
 constexpr int32_t bins_per_thread = n_bins / sel_threads;
 constexpr int32_t fine_bits = 9;          // the digits after it, only for a bin over fin_cap (ties)
 constexpr int32_t fin_cap = 128;          // a bin one warp finishes: four order values a lane
 constexpr int32_t fail_regs = 8;          // failing tiles a warp keeps in registers (256 a CTA)
-constexpr int32_t fail_packed_max = 2000; // up to this many failing tiles no 16-bit count can wrap
-constexpr int32_t order_bits = 48;        // an order value: the key, then the inverted block ID
+constexpr int32_t fail_packed_max = 1600; // up to this many failing tiles no 16-bit count can wrap at 8,192 tiles
+constexpr int32_t blk_bits = 18;          // 262,144 blocks (1M cells) fit 18 bits
+constexpr uint32_t blk_mask = (1u << blk_bits) - 1u;
+constexpr int32_t order_bits = 32 + blk_bits; // 50: the key (32), then the inverted block ID (18)
+constexpr int32_t tiles_per_thread = max_tiles / sel_threads; // 8 tiles per thread at 8,192 tiles / 1,024 threads
+constexpr int32_t smem_fails = 2048;      // fast-path failing tiles in shared memory (8 KB); overflow uses a.fails
+constexpr bool words_in_smem = (n_bins / 2) >= max_tiles; // true on V100/HIP/Turing; Pascal uses a.words
 static_assert(bins_per_thread == 32 || bins_per_thread == 16 || bins_per_thread == 8,
               "find_top walks 4, 8 or 16 count words a thread");
 static_assert((1 << fine_bits) <= n_bins / 2, "a fine pass's 32-bit counts fit the histogram's words");
-static_assert(2 * sel_threads == max_tiles, "a thread owns two tiles");
+static_assert(tiles_per_thread * sel_threads == max_tiles && tiles_per_thread == 8, "a thread owns eight tiles");
 static_assert(2 * max_tiles + (tile_blocks - 2) * fail_packed_max < 65536, "16-bit counts");
 static_assert((1 << fine_bits) <= sel_threads, "find_small: a bin a thread");
 
@@ -516,22 +527,24 @@ __host__ __device__ __forceinline__ int32_t row_words_of(int32_t q) {
     return 2 + (n_vis < top_blocks ? n_vis : top_blocks) + (q + 1 - n_vis * ratio);
 }
 
-// larger first: key descending, then block ascending (block IDs are below 65,536)
+// larger first: key descending, then block ascending (block IDs are below 262,144)
 __device__ __forceinline__ uint64_t order_value(uint32_t key, int32_t blk) {
-    return (static_cast<uint64_t>(key) << 16) | static_cast<uint64_t>(0xffff - blk);
+    return (static_cast<uint64_t>(key) << blk_bits) | static_cast<uint64_t>(blk_mask - static_cast<uint32_t>(blk));
 }
 
-// dynamic shared memory of launch 2
+// dynamic shared memory of launch 2: hist, words (when hist >= max_tiles words) and sel have disjoint lifetimes
 struct sel_smem {
-    uint32_t hist[n_bins / 2]; // the top digit's counts: bin 2i in the low half of word i, 2i + 1 in the high
-    uint32_t words[max_tiles]; // a failing tile's taken blocks, a bit a block
-    uint32_t fails[max_tiles]; // failing tiles: the tile, and its best two lanes << 16
-    uint64_t fin[fin_cap];     // the threshold bin's order values
-    uint16_t sel[top_blocks];  // a row's taken blocks, ascending
-    int s_w[2][32];            // warp totals of the CTA scans (two, so a scan never waits on the last one)
+    union {
+        uint32_t hist[n_bins / 2]; // the top digit's counts: bin 2i in the low half of word i, 2i + 1 in the high
+        uint32_t words[words_in_smem ? max_tiles : 1]; // a failing tile's taken blocks, a bit a block
+        uint32_t sel[top_blocks];  // a row's taken blocks, ascending (18-bit block IDs)
+    } u;
+    uint32_t fails[smem_fails]; // failing tiles: the tile (13 bits), and its best two lanes << 16
+    uint64_t fin[fin_cap];      // the threshold bin's order values
+    int s_w[2][32];             // warp totals of the CTA scans (two, so a scan never waits on the last one)
     int n_fail, n_fin;
-    int bin, rank, cnt, total; // find_top and find_small
-    uint64_t tv;               // the 512th order value
+    int bin, rank, cnt, total;  // find_top and find_small
+    uint64_t tv;                // the 512th order value
 };
 #ifdef FNFL_PASCAL
 // Pascal (sm_6x): 48 KB of shared memory a block at most, no opt-in above it (select_kernel and select_lanes_kernel
@@ -582,7 +595,7 @@ __device__ void find_top(sel_smem & s, const int rank, int * sw) {
     const int lo = n_bins - bins_per_thread * (tid + 1);
     // the counts as 16-byte vectors; lo / 2 is a multiple of 8 or 16 words
     constexpr int n_vec = bins_per_thread / 8;
-    const uint4 * h4 = reinterpret_cast<const uint4 *>(s.hist + lo / 2);
+    const uint4 * h4 = reinterpret_cast<const uint4 *>(s.u.hist + lo / 2);
     uint4 v[n_vec];
     int sum = 0;
 #pragma unroll
@@ -631,7 +644,7 @@ __device__ void find_top(sel_smem & s, const int rank, int * sw) {
 __device__ void find_small(sel_smem & s, const int nb, const int rank, int * sw) {
     const int tid = threadIdx.x;
     const int bin = nb - 1 - tid;
-    const int h = tid < nb ? static_cast<int>(s.hist[bin]) : 0;
+    const int h = tid < nb ? static_cast<int>(s.u.hist[bin]) : 0;
     int total = 0;
     const int c = cta_scan(h, &total, sw);
     if (tid == 0) {
@@ -659,6 +672,7 @@ __device__ void find_small(sel_smem & s, const int nb, const int rank, int * sw)
 template <bool TB = false>
 __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, const uint32_t * tomb = nullptr) {
     constexpr int NT = sel_threads;
+    constexpr int TPT = tiles_per_thread;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -670,22 +684,48 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, co
     const int n_t = q + 1 - tail_start;
     int n_sel = min(n_vis, top_blocks);
     bool big = n_vis > top_blocks;
-    const int w0 = 2 * tid;
-    const uint32_t * keys_row = a.keys + static_cast<int64_t>(t) * max_blocks;
+    const int w0 = TPT * tid;
+    const uint32_t * keys_row = a.keys + static_cast<int64_t>(t) * a.stride_blocks;
+    uint32_t * fails_row = a.fails + static_cast<int64_t>(t) * a.stride_tiles;
+    uint32_t * words_row = a.words != nullptr ? a.words + static_cast<int64_t>(t) * a.stride_tiles : nullptr;
+    const auto put_fail = [&](int f, uint32_t info) {
+        if (f < smem_fails) {
+            s.fails[f] = info;
+        } else {
+            fails_row[f] = info;
+        }
+    };
+    const auto get_fail = [&](int f) -> uint32_t {
+        return f < smem_fails ? s.fails[f] : fails_row[f];
+    };
+    const auto put_word = [&](int w, uint32_t bits) {
+        if constexpr (words_in_smem) {
+            s.u.words[w] = bits;
+        } else {
+            words_row[w] = bits;
+        }
+    };
+    const auto get_word = [&](int w) -> uint32_t {
+        if constexpr (words_in_smem) {
+            return s.u.words[w];
+        } else {
+            return words_row[w];
+        }
+    };
     int off = 0; // the row's word offset in the body: the rows before it, packed
-    uint32_t tmask[2] = {0u, 0u}; // PoC Stream E: tiles w0 and w0 + 1's evicted blocks
+    uint32_t tmask[TPT] = {}; // PoC Stream E: tiles w0 .. w0 + TPT - 1's evicted blocks
     if (!TB || tomb == nullptr) {
         for (int r = 0; r < t; ++r) {
             off += row_words_of(depth + r);
         }
     } else {
         // PoC Stream E: each row's K is min(n_live, 512). The evicted blocks below row 0's n_vis are counted over the
-        // CTA (a thread its two mask words), and each later row's (at most two more blocks) by every thread alone, so
+        // CTA (a thread its TPT mask words), and each later row's (at most two more blocks) by every thread alone, so
         // every row's CTA forms the same offsets with no communication between CTAs.
         const int nv0 = (depth + 1) / ratio;
         int part = 0;
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < TPT; ++i) {
             const int w = w0 + i;
             if (w * tile_blocks < n_vis) {
                 tmask[i] = __ldg(tomb + w);
@@ -715,20 +755,30 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, co
     }
     uint32_t * out = a.body + off;
 
-    // the tiles' lists first, so their L2 latency overlaps the writes below; two tiles' entries are 8-byte aligned
-    // (max_tiles and w0 are even) and their lanes 4-byte aligned. A tile at or past nt is not this row's: launch 1 may
-    // not have written its list this time (an odd tile count), so its entries are cleared.
-    uint2 k1 = make_uint2(0u, 0u);
-    uint2 k2 = make_uint2(0u, 0u);
-    uint32_t ln = 0xffffffffu;
+    // the tiles' lists first, so their L2 latency overlaps the writes below; eight tiles' entries are 16-byte aligned
+    // (stride_tiles and w0 are multiples of 8). A tile at or past nt is not this row's: launch 1 may not have written
+    // its list this time, so its entries are cleared.
+    uint32_t k1[TPT] = {};
+    uint32_t k2[TPT] = {};
+    uint32_t ln[TPT / 2] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
     if (big && w0 < nt) {
-        const int64_t i = static_cast<int64_t>(t) * max_tiles + w0;
-        k1 = __ldcg(reinterpret_cast<const uint2 *>(a.best1 + i));
-        k2 = __ldcg(reinterpret_cast<const uint2 *>(a.best2 + i));
-        ln = __ldcg(reinterpret_cast<const uint32_t *>(a.lanes + i));
-        if (w0 + 1 >= nt) {
-            k1.y = 0u;
-            k2.y = 0u;
+        const int64_t i = static_cast<int64_t>(t) * a.stride_tiles + w0;
+        const uint4 a1 = __ldcg(reinterpret_cast<const uint4 *>(a.best1 + i));
+        const uint4 b1 = __ldcg(reinterpret_cast<const uint4 *>(a.best1 + i + 4));
+        const uint4 a2 = __ldcg(reinterpret_cast<const uint4 *>(a.best2 + i));
+        const uint4 b2 = __ldcg(reinterpret_cast<const uint4 *>(a.best2 + i + 4));
+        const uint4 lv = __ldcg(reinterpret_cast<const uint4 *>(a.lanes + i));
+        k1[0] = a1.x; k1[1] = a1.y; k1[2] = a1.z; k1[3] = a1.w;
+        k1[4] = b1.x; k1[5] = b1.y; k1[6] = b1.z; k1[7] = b1.w;
+        k2[0] = a2.x; k2[1] = a2.y; k2[2] = a2.z; k2[3] = a2.w;
+        k2[4] = b2.x; k2[5] = b2.y; k2[6] = b2.z; k2[7] = b2.w;
+        ln[0] = lv.x; ln[1] = lv.y; ln[2] = lv.z; ln[3] = lv.w;
+#pragma unroll
+        for (int j = 0; j < TPT; ++j) {
+            if (w0 + j >= nt) {
+                k1[j] = 0u;
+                k2[j] = 0u;
+            }
         }
     }
     // the counts, the tail and the offsets do not depend on the selection
@@ -744,7 +794,7 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, co
         out[2 + n_sel + tid] = static_cast<uint32_t>(tail_start + tid);
     }
     if (big) {
-        uint4 * h4 = reinterpret_cast<uint4 *>(s.hist); // n_bins / 2 words, 16-byte aligned (first member)
+        uint4 * h4 = reinterpret_cast<uint4 *>(s.u.hist); // n_bins / 2 words, 16-byte aligned (first member)
         for (int i = tid; i < n_bins / 8; i += NT) {
             h4[i] = make_uint4(0u, 0u, 0u, 0u);
         }
@@ -755,13 +805,13 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, co
     }
     __syncthreads();
 
-    uint32_t word[2] = {0u, 0u};
+    uint32_t word[TPT] = {};
     if (!big) {
         if (tid < n_stats) {
             a.stats[t * n_stats + tid] = 0;
         }
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < TPT; ++i) {
             const int w = w0 + i;
             if (w < nt) {
                 const int nb = min(tile_blocks, n_vis - w * tile_blocks);
@@ -769,15 +819,21 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, co
             }
         }
     } else {
-        // the listed entries: tile w0's best and second, then tile w0 + 1's (a key is 0 where its lane is 0xff)
-        const uint32_t ek[4] = {k1.x, k2.x, k1.y, k2.y};
-        // entry i's block: lanes hold l1 and l2 of tile w0, then of w0 + 1, a byte each (recomputed, not kept)
-        const auto eb = [&](int i) { return (w0 + (i >> 1)) * tile_blocks + static_cast<int>((ln >> (8 * i)) & 0xff); };
+        const auto tile_ln = [&](int j) -> uint32_t {
+            return (ln[j >> 1] >> (16 * (j & 1))) & 0xffffu;
+        };
+        const auto eb = [&](int j, int e) -> int {
+            return (w0 + j) * tile_blocks + static_cast<int>((tile_ln(j) >> (8 * e)) & 0xffu);
+        };
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if (ek[i] != 0) {
-                const uint32_t d = ek[i] >> (32 - top_bits);
-                atomicAdd(&s.hist[d >> 1], (d & 1) ? 0x10000u : 1u);
+        for (int j = 0; j < TPT; ++j) {
+            if (k1[j] != 0) {
+                const uint32_t d = k1[j] >> (32 - top_bits);
+                atomicAdd(&s.u.hist[d >> 1], (d & 1) ? 0x10000u : 1u);
+            }
+            if (k2[j] != 0) {
+                const uint32_t d = k2[j] >> (32 - top_bits);
+                atomicAdd(&s.u.hist[d >> 1], (d & 1) ? 0x10000u : 1u);
             }
         }
         __syncthreads();
@@ -787,16 +843,16 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, co
         const int listed = s.total;
         const int bin1 = s.bin;
 
-        bool fail[2];
+        uint32_t fail_mask = 0u;
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int w = w0 + i;
+        for (int j = 0; j < TPT; ++j) {
+            const int w = w0 + j;
             const int nb = w < nt ? min(tile_blocks, n_vis - w * tile_blocks) : 0;
-            const uint32_t z = ek[2 * i + 1];
-            fail[i] = nb > 2 && z != 0 && static_cast<int>(z >> (32 - top_bits)) >= b1;
-            if (fail[i]) {
+            const uint32_t z = k2[j];
+            if (nb > 2 && z != 0 && static_cast<int>(z >> (32 - top_bits)) >= b1) {
+                fail_mask |= 1u << j;
                 const int f = atomicAdd(&s.n_fail, 1);
-                s.fails[f] = static_cast<uint32_t>(w) | (((ln >> (16 * i)) & 0xffffu) << 16);
+                put_fail(f, static_cast<uint32_t>(w) | (tile_ln(j) << 16));
             }
         }
         __syncthreads();
@@ -809,27 +865,32 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, co
             const int f = warp + 32 * j;
             fk[j] = 0u;
             if (f < n_fail) {
-                const int blk = static_cast<int>(s.fails[f] & 0xffff) * tile_blocks + lane;
+                const int blk = static_cast<int>(get_fail(f) & 0xffffu) * tile_blocks + lane;
                 fk[j] = blk < n_vis ? __ldg(keys_row + blk) : 0u;
             }
         }
         // every candidate's order value, to f (the failing tiles past fail_regs a warp are read again each time)
         const auto visit = [&](auto && fn) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                if (ek[i] != 0 && !fail[i >> 1]) {
-                    fn(order_value(ek[i], eb(i)));
+            for (int j = 0; j < TPT; ++j) {
+                if ((fail_mask & (1u << j)) == 0u) {
+                    if (k1[j] != 0) {
+                        fn(order_value(k1[j], eb(j, 0)));
+                    }
+                    if (k2[j] != 0) {
+                        fn(order_value(k2[j], eb(j, 1)));
+                    }
                 }
             }
 #pragma unroll
             for (int j = 0; j < fail_regs; ++j) {
                 const int f = warp + 32 * j;
                 if (f < n_fail && fk[j] != 0) {
-                    fn(order_value(fk[j], static_cast<int>(s.fails[f] & 0xffff) * tile_blocks + lane));
+                    fn(order_value(fk[j], static_cast<int>(get_fail(f) & 0xffffu) * tile_blocks + lane));
                 }
             }
             for (int f = warp + 32 * fail_regs; f < n_fail; f += 32) {
-                const int blk = static_cast<int>(s.fails[f] & 0xffff) * tile_blocks + lane;
+                const int blk = static_cast<int>(get_fail(f) & 0xffffu) * tile_blocks + lane;
                 const uint32_t key = blk < n_vis ? __ldg(keys_row + blk) : 0u;
                 if (key != 0) {
                     fn(order_value(key, blk));
@@ -841,12 +902,12 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, co
         const bool packed = n_fail <= fail_packed_max;
         if (packed) {
             const auto add = [&](uint32_t key, int f) {
-                const uint32_t info = s.fails[f];
+                const uint32_t info = get_fail(f);
                 const int l1 = static_cast<int>((info >> 16) & 0xff);
                 const int l2 = static_cast<int>(info >> 24);
                 const uint32_t d = key >> (32 - top_bits);
                 if (key != 0 && lane != l1 && lane != l2 && static_cast<int>(d) >= b1) {
-                    atomicAdd(&s.hist[d >> 1], (d & 1) ? 0x10000u : 1u);
+                    atomicAdd(&s.u.hist[d >> 1], (d & 1) ? 0x10000u : 1u);
                 }
             };
 #pragma unroll
@@ -856,7 +917,7 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, co
                 }
             }
             for (int f = warp + 32 * fail_regs; f < n_fail; f += 32) {
-                const int blk = static_cast<int>(s.fails[f] & 0xffff) * tile_blocks + lane;
+                const int blk = static_cast<int>(get_fail(f) & 0xffffu) * tile_blocks + lane;
                 add(blk < n_vis ? __ldg(keys_row + blk) : 0u, f);
             }
             __syncthreads();
@@ -878,12 +939,12 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, co
             const int nb = 1 << bits;
             const int nsh = sh - bits;
             for (int i = tid; i < nb; i += NT) {
-                s.hist[i] = 0u;
+                s.u.hist[i] = 0u;
             }
             __syncthreads();
             visit([&](uint64_t v) {
                 if ((v >> sh) == prefix) {
-                    atomicAdd(&s.hist[static_cast<int>(v >> nsh) & (nb - 1)], 1u);
+                    atomicAdd(&s.u.hist[static_cast<int>(v >> nsh) & (nb - 1)], 1u);
                 }
             });
             __syncthreads();
@@ -940,14 +1001,15 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, co
         }
 
         // the taken blocks: passing tiles from their two listed entries, failing tiles by their warp's ballot
+        // s.u.hist is dead past this point (preceded by a barrier on every path), so s.u.words reuses it safely
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            if (w0 + i < nt && !fail[i]) {
-#pragma unroll
-                for (int e = 2 * i; e < 2 * i + 2; ++e) {
-                    if (ek[e] != 0 && order_value(ek[e], eb(e)) >= tv) {
-                        word[i] |= 1u << (eb(e) & 31);
-                    }
+        for (int j = 0; j < TPT; ++j) {
+            if (w0 + j < nt && (fail_mask & (1u << j)) == 0u) {
+                if (k1[j] != 0 && order_value(k1[j], eb(j, 0)) >= tv) {
+                    word[j] |= 1u << (eb(j, 0) & 31);
+                }
+                if (k2[j] != 0 && order_value(k2[j], eb(j, 1)) >= tv) {
+                    word[j] |= 1u << (eb(j, 1) & 31);
                 }
             }
         }
@@ -955,28 +1017,28 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, co
         for (int j = 0; j < fail_regs; ++j) {
             const int f = warp + 32 * j;
             if (f < n_fail) {
-                const int w = static_cast<int>(s.fails[f] & 0xffff);
+                const int w = static_cast<int>(get_fail(f) & 0xffffu);
                 const uint32_t bits =
                     __ballot_sync(0xffffffffu, fk[j] != 0 && order_value(fk[j], w * tile_blocks + lane) >= tv);
                 if (lane == 0) {
-                    s.words[w] = bits;
+                    put_word(w, bits);
                 }
             }
         }
         for (int f = warp + 32 * fail_regs; f < n_fail; f += 32) {
-            const int w = static_cast<int>(s.fails[f] & 0xffff);
+            const int w = static_cast<int>(get_fail(f) & 0xffffu);
             const int blk = w * tile_blocks + lane;
             const uint32_t key = blk < n_vis ? __ldg(keys_row + blk) : 0u;
             const uint32_t bits = __ballot_sync(0xffffffffu, key != 0 && order_value(key, blk) >= tv);
             if (lane == 0) {
-                s.words[w] = bits;
+                put_word(w, bits);
             }
         }
         __syncthreads();
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            if (fail[i]) {
-                word[i] = s.words[w0 + i];
+        for (int j = 0; j < TPT; ++j) {
+            if ((fail_mask & (1u << j)) != 0u) {
+                word[j] = get_word(w0 + j);
             }
         }
         if (tid == 0) {
@@ -992,18 +1054,23 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, co
         }
     }
 
+    int pop = 0;
+#pragma unroll
+    for (int j = 0; j < TPT; ++j) {
+        pop += __popc(word[j]);
+    }
     int n_got = 0;
-    int r = cta_scan(__popc(word[0]) + __popc(word[1]), &n_got, s.s_w[1]);
+    int r = cta_scan(pop, &n_got, s.s_w[1]);
     if (tid == 0 && n_got != n_sel) {
         *a.error = 1u; // the selection's self-check
     }
-    // the taken blocks into a list in ascending order, then into the body, coalesced
+    // the taken blocks into a list in ascending order, then into the body, coalesced; cta_scan synced after word[] reads
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        uint32_t bits = word[i];
+    for (int j = 0; j < TPT; ++j) {
+        uint32_t bits = word[j];
         while (bits != 0) {
             if (r < top_blocks) {
-                s.sel[r] = static_cast<uint16_t>((w0 + i) * tile_blocks + __ffs(bits) - 1);
+                s.u.sel[r] = static_cast<uint32_t>((w0 + j) * tile_blocks + __ffs(bits) - 1);
             }
             bits &= bits - 1;
             ++r;
@@ -1011,7 +1078,7 @@ __device__ void select_row(const select_kargs & a, const int t, sel_smem & s, co
     }
     __syncthreads();
     for (int j = tid; j < n_sel; j += NT) {
-        out[2 + j] = s.sel[j];
+        out[2 + j] = s.u.sel[j];
     }
 }
 
@@ -1240,24 +1307,45 @@ bool summary_update_lanes(int32_t lanes, const round_update_args * a, const int3
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-size_t workspace_bytes() {
-    const size_t rb = static_cast<size_t>(max_rows) * max_blocks * 4;
-    const size_t rt = static_cast<size_t>(max_rows) * max_tiles;
-    return rb + rt * 4 * 2 + rt * 2 + 64 + static_cast<size_t>(max_rows) * n_stats * 4;
+int32_t stride_tiles_of(int32_t cap_cells) {
+    const int32_t c = std::clamp(cap_cells, ratio, max_cells);
+    const int32_t blocks = c / ratio;
+    const int32_t tiles = std::max<int32_t>(1, (blocks + tile_blocks - 1) / tile_blocks);
+    const int32_t rem = tiles % tiles_per_thread;
+    return rem == 0 ? tiles : tiles + (tiles_per_thread - rem);
 }
 
-workspace carve(void * base) {
+size_t workspace_bytes(int32_t cap_cells) {
+    const int32_t st = stride_tiles_of(cap_cells);
+    const int32_t sb = st * tile_blocks;
+    const size_t rb = static_cast<size_t>(max_rows) * sb * 4;
+    const size_t rt = static_cast<size_t>(max_rows) * st;
+    const size_t fw = rt * 4 + (words_in_smem ? 0 : rt * 4);
+    return rb + rt * 4 * 2 + rt * 2 + fw + 64 + static_cast<size_t>(max_rows) * n_stats * 4;
+}
+
+workspace carve(void * base, int32_t cap_cells) {
+    const int32_t st = stride_tiles_of(cap_cells);
+    const int32_t sb = st * tile_blocks;
     uint8_t * p = static_cast<uint8_t *>(base);
-    const size_t rt = static_cast<size_t>(max_rows) * max_tiles;
+    const size_t rt = static_cast<size_t>(max_rows) * st;
     workspace w = {};
+    w.stride_blocks = sb;
+    w.stride_tiles = st;
     w.keys = reinterpret_cast<uint32_t *>(p);
-    p += static_cast<size_t>(max_rows) * max_blocks * 4;
+    p += static_cast<size_t>(max_rows) * sb * 4;
     w.best1 = reinterpret_cast<uint32_t *>(p);
     p += rt * 4;
     w.best2 = reinterpret_cast<uint32_t *>(p);
     p += rt * 4;
     w.lanes = reinterpret_cast<uint16_t *>(p);
     p += rt * 2;
+    w.fails = reinterpret_cast<uint32_t *>(p);
+    p += rt * 4;
+    if constexpr (!words_in_smem) {
+        w.words = reinterpret_cast<uint32_t *>(p);
+        p += rt * 4;
+    }
     w.error = reinterpret_cast<uint32_t *>(p);
     p += 64;
     w.stats = reinterpret_cast<uint32_t *>(p);
@@ -1291,8 +1379,10 @@ int32_t select_launches(int32_t rows, int32_t depth) {
 bool select(int32_t rows, const select_args & a, void * stream) {
     if (rows < 1 || rows > max_rows || (a.q_ahead != 0 && (a.q_ahead != 1 || rows != 1)) || stream == nullptr ||
         a.summaries == nullptr || a.q == nullptr || a.q_norm == nullptr || a.body == nullptr || a.offsets == nullptr ||
-        a.ws.keys == nullptr || a.depth == nullptr || a.max_cells < rows || a.max_cells > max_cells ||
-        !aligned16(a.summaries) ||
+        a.ws.keys == nullptr || a.ws.fails == nullptr || (!words_in_smem && a.ws.words == nullptr) ||
+        a.ws.stride_tiles <= 0 || a.ws.stride_tiles > max_tiles || a.ws.stride_tiles % tiles_per_thread != 0 ||
+        a.ws.stride_blocks != a.ws.stride_tiles * tile_blocks || a.depth == nullptr || a.max_cells < rows ||
+        a.max_cells > max_cells || a.max_cells > a.ws.stride_blocks * ratio || !aligned16(a.summaries) ||
         !aligned16(a.q) || !aligned16(a.body) || !aligned16(a.offsets)) {
         return false;
     }
@@ -1313,6 +1403,8 @@ bool select(int32_t rows, const select_args & a, void * stream) {
                             a.ws.best1,
                             a.ws.best2,
                             a.ws.lanes,
+                            a.ws.stride_blocks,
+                            a.ws.stride_tiles,
                             0u,
                             a.rope_off};
     const uint32_t * tb_bits = a.tombstone_bits; // PoC Stream E (null: the kernels from before the mask)
@@ -1348,8 +1440,9 @@ bool select(int32_t rows, const select_args & a, void * stream) {
     if (!ok) {
         return false;
     }
-    const select_kargs k = {a.ws.keys,  a.ws.best1, a.ws.best2, a.ws.lanes, a.ws.error, a.ws.stats,
-                            a.body,     a.offsets,  a.depth,    a.max_cells, rows};
+    const select_kargs k = {a.ws.keys,          a.ws.best1, a.ws.best2, a.ws.lanes,  a.ws.fails,
+                            a.ws.words,         a.ws.error, a.ws.stats, a.body,      a.offsets,
+                            a.depth,            a.max_cells, rows,      a.ws.stride_blocks, a.ws.stride_tiles};
     // more than 48 KB of dynamic shared memory needs the opt-in; cudaFuncSetAttribute sets it for the current device
     // only, so once a device (R14: a process that runs select on both cards)
     static std::atomic<uint32_t> smem_done[2] = {{0u}, {0u}}; // a kernel: no mask, mask (PoC Stream E)
@@ -1409,8 +1502,11 @@ bool launch_score_lanes_b(const score_grid & g, int32_t lanes, const score_lanes
 bool select_args_ok(int32_t rows, const select_args & a) {
     return rows >= 1 && rows <= max_rows && (a.q_ahead == 0 || (a.q_ahead == 1 && rows == 1)) &&
            a.summaries != nullptr && a.q != nullptr && a.q_norm != nullptr && a.body != nullptr &&
-           a.offsets != nullptr && a.ws.keys != nullptr && a.depth != nullptr && a.max_cells >= rows &&
-           a.max_cells <= max_cells && aligned16(a.summaries) && aligned16(a.q) && aligned16(a.body) &&
+           a.offsets != nullptr && a.ws.keys != nullptr && a.ws.fails != nullptr &&
+           (words_in_smem || a.ws.words != nullptr) && a.ws.stride_tiles > 0 && a.ws.stride_tiles <= max_tiles &&
+           a.ws.stride_tiles % tiles_per_thread == 0 && a.ws.stride_blocks == a.ws.stride_tiles * tile_blocks &&
+           a.depth != nullptr && a.max_cells >= rows && a.max_cells <= max_cells &&
+           a.max_cells <= a.ws.stride_blocks * ratio && aligned16(a.summaries) && aligned16(a.q) && aligned16(a.body) &&
            aligned16(a.offsets);
 }
 
@@ -1468,10 +1564,13 @@ bool select_lanes(int32_t lanes, int32_t rows, const select_args * a, void * str
                    x.ws.best1,
                    x.ws.best2,
                    x.ws.lanes,
+                   x.ws.stride_blocks,
+                   x.ws.stride_tiles,
                    0u,
                    x.rope_off};
-        k.a[u]                = { x.ws.keys, x.ws.best1, x.ws.best2, x.ws.lanes,  x.ws.error, x.ws.stats,
-                                  x.body,    x.offsets,  x.depth,    x.max_cells, rows };
+        k.a[u]                = { x.ws.keys,  x.ws.best1, x.ws.best2, x.ws.lanes,  x.ws.fails,
+                                  x.ws.words, x.ws.error, x.ws.stats, x.body,      x.offsets,
+                                  x.depth,    x.max_cells, rows,      x.ws.stride_blocks, x.ws.stride_tiles };
         tl.w[u] = x.tombstone_bits;
         tb = tb || x.tombstone_bits != nullptr;
     }
@@ -1634,6 +1733,8 @@ __global__ void __launch_bounds__(256, 2) prompt_score_tc_kernel(int32_t        
 #endif
                                                                  int32_t          pos0,
                                                                  int32_t          tiles,
+                                                                 int32_t          stride_blocks,
+                                                                 int32_t          stride_tiles,
                                                                  const uint4 *    summaries,
                                                                  const uint16_t * q16,
                                                                  const float *    qs,
@@ -1761,11 +1862,11 @@ __global__ void __launch_bounds__(256, 2) prompt_score_tc_kernel(int32_t        
                 // Under -ffast-math, Clang can reassociate the even/odd lane branches of `s` differently by 1 ULP;
                 // always store `keys[b]` from the even lane so `keys[b]` is bitwise identical to `best1`/`best2`.
                 if (on && (lane & 1) == 0) {
-                    keys[static_cast<int64_t>(row) * max_blocks + b] = key;
+                    keys[static_cast<int64_t>(row) * stride_blocks + b] = key;
                 }
 #else
                 if (on && (lane & 1) == ni) {
-                    keys[static_cast<int64_t>(row) * max_blocks + b] = key;
+                    keys[static_cast<int64_t>(row) * stride_blocks + b] = key;
                 }
 #endif
                 sc_push(k1, i1, k2, i2, key == 0u ? 0u : key, key == 0u ? 0xffu : static_cast<uint32_t>(col));
@@ -1775,9 +1876,10 @@ __global__ void __launch_bounds__(256, 2) prompt_score_tc_kernel(int32_t        
         sc_merge(k1, i1, k2, i2, 2);
         sc_merge(k1, i1, k2, i2, 8);
         if (on && (lane & 11) == 0) {
-            best1[row * max_tiles + tile] = k1;
-            best2[row * max_tiles + tile] = k2;
-            lanes[row * max_tiles + tile] = static_cast<uint16_t>((k1 != 0u ? i1 : 0xffu) | ((k2 != 0u ? i2 : 0xffu) << 8));
+            best1[static_cast<int64_t>(row) * stride_tiles + tile] = k1;
+            best2[static_cast<int64_t>(row) * stride_tiles + tile] = k2;
+            lanes[static_cast<int64_t>(row) * stride_tiles + tile] =
+                static_cast<uint16_t>((k1 != 0u ? i1 : 0xffu) | ((k2 != 0u ? i2 : 0xffu) << 8));
         }
     }
 }
@@ -1790,25 +1892,38 @@ std::atomic<uint32_t> prompt_select_smem{ 0u };
 
 }  // namespace
 
-size_t prompt_ws_bytes(int32_t /*max_cells*/) {
-    const size_t rt = static_cast<size_t>(prompt_slab) * max_tiles;
-    return static_cast<size_t>(prompt_slab) * max_blocks * 4 + rt * 4 * 2 + rt * 2 +
+size_t prompt_ws_bytes(int32_t cap_cells) {
+    const int32_t st = stride_tiles_of(cap_cells);
+    const int32_t sb = st * tile_blocks;
+    const size_t rt = static_cast<size_t>(prompt_slab) * st;
+    const size_t fw = rt * 4 + (words_in_smem ? 0 : rt * 4);
+    return static_cast<size_t>(prompt_slab) * sb * 4 + rt * 4 * 2 + rt * 2 + fw +
            static_cast<size_t>(prompt_slab) * n_idx_head * head_dim * 2 + static_cast<size_t>(prompt_slab) * n_idx_head * 4 +
            256 + static_cast<size_t>(prompt_slab) * n_stats * 4 + 256;
 }
 
-prompt_ws prompt_carve(void * base, int32_t /*max_cells*/) {
+prompt_ws prompt_carve(void * base, int32_t cap_cells) {
+    const int32_t st = stride_tiles_of(cap_cells);
+    const int32_t sb = st * tile_blocks;
     uint8_t *    p  = static_cast<uint8_t *>(base);
-    const size_t rt = static_cast<size_t>(prompt_slab) * max_tiles;
+    const size_t rt = static_cast<size_t>(prompt_slab) * st;
     prompt_ws    w;
+    w.stride_blocks = sb;
+    w.stride_tiles  = st;
     w.keys = reinterpret_cast<uint32_t *>(p);
-    p += static_cast<size_t>(prompt_slab) * max_blocks * 4;
+    p += static_cast<size_t>(prompt_slab) * sb * 4;
     w.best1 = reinterpret_cast<uint32_t *>(p);
     p += rt * 4;
     w.best2 = reinterpret_cast<uint32_t *>(p);
     p += rt * 4;
     w.lanes = reinterpret_cast<uint16_t *>(p);
     p += rt * 2;
+    w.fails = reinterpret_cast<uint32_t *>(p);
+    p += rt * 4;
+    if constexpr (!words_in_smem) {
+        w.words = reinterpret_cast<uint32_t *>(p);
+        p += rt * 4;
+    }
     w.q16 = reinterpret_cast<uint16_t *>(p);
     p += static_cast<size_t>(prompt_slab) * n_idx_head * head_dim * 2;
     w.qs = reinterpret_cast<float *>(p);
@@ -1834,6 +1949,9 @@ bool qsp_select(const qsp_index_args & a, void * stream) {
     if (a.rows < 1 || a.rows > prompt_max_rows || a.pos0 < 0 || a.pos0 + a.rows > a.max_cells ||
         a.max_cells > max_cells || stream == nullptr || a.summaries == nullptr || a.iq == nullptr ||
         a.q_norm == nullptr || a.body == nullptr || a.offsets == nullptr || a.ws.keys == nullptr ||
+        a.ws.fails == nullptr || (!words_in_smem && a.ws.words == nullptr) || a.ws.stride_tiles <= 0 ||
+        a.ws.stride_tiles > max_tiles || a.ws.stride_tiles % tiles_per_thread != 0 ||
+        a.ws.stride_blocks != a.ws.stride_tiles * tile_blocks || a.max_cells > a.ws.stride_blocks * ratio ||
         !aligned16(a.summaries) || !aligned16(a.body)) {
         return false;
     }
@@ -1859,22 +1977,26 @@ bool qsp_select(const qsp_index_args & a, void * stream) {
             a.planes != nullptr ? a.planes + int64_t(r0) * 4 : nullptr);
         if ((pos + n) / ratio > top_blocks && tiles > 0) {
             const dim3 grid((n + sc_rows - 1) / sc_rows, (tiles + sc_tpc - 1) / sc_tpc);
-            prompt_score_tc_kernel<<<grid, 256, 0, st>>>(n, pos, tiles, reinterpret_cast<const uint4 *>(a.summaries),
-                                                         a.ws.q16, a.ws.qs, a.ws.keys, a.ws.best1, a.ws.best2,
-                                                         a.ws.lanes);
+            prompt_score_tc_kernel<<<grid, 256, 0, st>>>(n, pos, tiles, a.ws.stride_blocks, a.ws.stride_tiles,
+                                                         reinterpret_cast<const uint4 *>(a.summaries), a.ws.q16,
+                                                         a.ws.qs, a.ws.keys, a.ws.best1, a.ws.best2, a.ws.lanes);
         }
         set_int_kernel<<<1, 1, 0, st>>>(a.ws.depth + s, pos);
         const select_kargs k = { a.ws.keys,
                                  a.ws.best1,
                                  a.ws.best2,
                                  a.ws.lanes,
+                                 a.ws.fails,
+                                 a.ws.words,
                                  a.ws.error,
                                  a.ws.stats,
                                  a.body + int64_t(s) * prompt_slab_words,
                                  a.offsets + s * (prompt_slab + 1),
                                  a.ws.depth + s,
                                  a.max_cells,
-                                 n };
+                                 n,
+                                 a.ws.stride_blocks,
+                                 a.ws.stride_tiles };
         select_kernel<<<n, sel_threads, sizeof(sel_smem), st>>>(k);
     }
     return cudaPeekAtLastError() == cudaSuccess;

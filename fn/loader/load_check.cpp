@@ -804,7 +804,7 @@ bool plan_stage(const std::string & model_path,
                 b.allocation(c) * (model::slot_class(b.name) ? n_slots : 1);
         }
     }
-    for (const model::buffer_class & b : n_slots > 1 ? model::lane_classes() : std::vector<model::buffer_class>()) {
+    for (const model::buffer_class & b : n_slots > 1 ? model::lane_classes(sp.n_cells) : std::vector<model::buffer_class>()) {
         for (int32_t c = 0; c < 2; ++c) {
             p.lanes[c] += b.allocation(c);
         }

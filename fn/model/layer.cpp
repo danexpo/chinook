@@ -654,7 +654,7 @@ bool qsa_body(card_ctx & c, const layer_weights & w, const layer_state & st, int
         sa.rope_off  = c.pos_off;
         sa.max_cells = st.n_cells;
         sa.rope = fn::qsa::model_rope();
-        sa.ws = fn::qsa::carve(c.qsa_ws);
+        sa.ws = fn::qsa::carve(c.qsa_ws, c.qsa_ws_cells);
         sa.body = ws.sel_body;
         sa.offsets = ws.sel_off;
         if (!fn::qsa::select(rows, sa, c.stream)) {
@@ -1677,6 +1677,7 @@ bool resolve_card(const model & m, int32_t card, void * stream, card_ctx & out, 
     out.ex.status =
         reinterpret_cast<uint32_t *>(ex + off[7]); // off[6]: the kernels' out, unused (the X-F partial is ours)
     out.qsa_ws = ws->part_ptr(p_qsa, card);
+    out.qsa_ws_cells = m.n_cells > 0 ? m.n_cells : fn::qsa::max_cells;
     out.qsa_io = ws->part_ptr(p_io, card);
     out.grids = ws->part_ptr(p_grid, card);
     out.dense_work = ws->part_ptr(p_dw, card);
@@ -2075,7 +2076,7 @@ bool qsa_joint(joint_lanes & j, const layer_weights & w, const layer_state * con
             sa[k].rope_off         = c.pos_off;
             sa[k].max_cells = sk.n_cells;
             sa[k].rope = fn::qsa::model_rope();
-            sa[k].ws = fn::qsa::carve(c.qsa_ws);
+            sa[k].ws = fn::qsa::carve(c.qsa_ws, c.qsa_ws_cells);
             sa[k].body = c.ws.sel_body;
             sa[k].offsets = c.ws.sel_off;
             off[k] = c.ws.sel_off;
@@ -2300,21 +2301,24 @@ size_t joint_route_bytes() {
 
 namespace {
 
-int64_t lane_kernel_ws_bytes() {
-    return align256(int64_t(fn::qsa::workspace_bytes())) + align256(int64_t(fn::qsa::attn::workspace_bytes())) +
+int64_t lane_kernel_ws_bytes(int32_t max_cells) {
+    const int32_t cells = max_cells > 0 ? max_cells : fn::qsa::max_cells;
+    return align256(int64_t(fn::qsa::workspace_bytes(cells))) + align256(int64_t(fn::qsa::attn::workspace_bytes())) +
            align256(int64_t(fn::gdn::workspace_bytes()));
 }
 
 } // namespace
 
-size_t joint_kernel_ws_bytes() {
-    return static_cast<size_t>(fn::xchg::max_lanes * lane_kernel_ws_bytes());
+size_t joint_kernel_ws_bytes(int32_t max_cells) {
+    return static_cast<size_t>(fn::xchg::max_lanes * lane_kernel_ws_bytes(max_cells));
 }
 
-void joint_lane_kernel_ws(void * base, int32_t u, card_ctx & c) {
-    uint8_t * p = static_cast<uint8_t *>(base) + int64_t(u) * lane_kernel_ws_bytes();
+void joint_lane_kernel_ws(void * base, int32_t u, card_ctx & c, int32_t max_cells) {
+    const int32_t cells = max_cells > 0 ? max_cells : fn::qsa::max_cells;
+    uint8_t * p = static_cast<uint8_t *>(base) + int64_t(u) * lane_kernel_ws_bytes(cells);
     c.qsa_ws = p;
-    p += align256(int64_t(fn::qsa::workspace_bytes()));
+    c.qsa_ws_cells = cells;
+    p += align256(int64_t(fn::qsa::workspace_bytes(cells)));
     c.attn_ws = p;
     p += align256(int64_t(fn::qsa::attn::workspace_bytes()));
     c.gdn_ws = p;

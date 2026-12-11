@@ -994,6 +994,15 @@ int fnfl_qsa_test(int device, const std::vector<int32_t> & depths_in, const std:
     if (depths_in.empty() && rows_in.empty()) {
         ok = ok && run_case(make_all_tied(262140, 1), st, orc, ck);
         ++n_cases;
+        // 1M context coverage (>65,536 blocks, 18-bit block IDs, 8,192 tiles, global fails overflow & 50-bit fallback)
+        ok = ok && run_case(make_synthetic(300000, 3), st, orc, ck);
+        ++n_cases;
+        ok = ok && run_case(make_synthetic(1048572, 1), st, orc, ck);
+        ++n_cases;
+        ok = ok && run_case(make_synthetic(1048572, 4), st, orc, ck);
+        ++n_cases;
+        ok = ok && run_case(make_all_tied(1048572, 1), st, orc, ck);
+        ++n_cases;
         // MUP1 piece 5: a nonzero rotary offset (positive and negative), the CPU reference at cell + offset
         for (const auto & [d, b, x] : {
                  std::tuple<int32_t, int32_t, int32_t>{ 8192,  3, 99991 },

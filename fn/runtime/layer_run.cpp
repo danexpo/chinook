@@ -411,7 +411,7 @@ bool pair_runner::step(int32_t rows, int32_t depth, const float * const in0[2], 
                 const fn::qsa::attn::workspace aw = fn::qsa::attn::carve(cc_[c].attn_ws);
                 ok = cuda_ok(cudaMemcpyAsync(&r->attn_err, aw.error, 4, cudaMemcpyDeviceToHost, s), "attn err", err);
                 if (ok && c == w.index_owner) {
-                    const fn::qsa::workspace qw = fn::qsa::carve(cc_[c].qsa_ws);
+                    const fn::qsa::workspace qw = fn::qsa::carve(cc_[c].qsa_ws, cc_[c].qsa_ws_cells);
                     ok = cuda_ok(cudaMemcpyAsync(&r->sel_err, qw.error, 4, cudaMemcpyDeviceToHost, s), "sel err", err);
                 }
             }

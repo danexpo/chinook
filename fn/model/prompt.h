@@ -58,11 +58,11 @@ constexpr int32_t prompt_piece_grid = 64;  // every cut sits on the 64-row grid 
 // anything else, or two cards, keeps prompt_chunk_rows. Read once
 int32_t one_card_prompt_rows(bool single);
 
-// the arena's bytes a card (n_cells sizes nothing here: the QSA slab is the full 262,144-cell scratch, 32 MiB); ME3:
+// the arena's bytes a card (max_cells sizes the QSA prompt workspace); ME3:
 // for a layout of chunks of at most chunk_rows rows in halves of at most half_rows (prompt_path::layout); MX6: single
 // omits peer receive buffers and card 1's shared buffers (aliased to card 0 in set_links)
 int64_t prompt_arena_bytes(int32_t chunk_rows = prompt_chunk_rows, int32_t half_rows = prompt_half_rows,
-                           bool single = false, int32_t card = 0);
+                           bool single = false, int32_t card = 0, int32_t max_cells = fn::qsa::max_cells);
 // the replicas' bytes a card: the peer's half of the 96 target HC sublayers' coefficients and of PLE's, and the draft's
 // full enorm and hnorm; single (ME1, both logical cards on one device): the draft's full norms only, the peer's HC
 // and PLE tensors being read where they are resident
@@ -435,7 +435,8 @@ class prompt_path {
     std::array<int64_t, n_psites> sites_{};
     int32_t                       hist_cur_  = 0;  // which of the two PLE full histories holds the latest
     int32_t                       rc_ = prompt_chunk_rows, rh_ = prompt_half_rows;  // ME3: the layout
-    int32_t rc_max_ = prompt_chunk_rows, rh_max_ = prompt_half_rows;                // MU1: the arena's largest layout
+    int32_t                       rc_max_ = prompt_chunk_rows, rh_max_ = prompt_half_rows;  // MU1: the arena's largest layout
+    int32_t                       max_cells_ = fn::qsa::max_cells;                          // QSA workspace capacity
     bool                          held_ = false, held_whole_ = false;  // ME3: borrowed (hold), the whole region
     int32_t                       test_fail_ = -1;
     const float *                 test_h_      = nullptr;

@@ -939,7 +939,7 @@ int fnfl_kv_tier_test(int device, const std::string & mode) {
     }
     if (!cuda_ok(cudaSetDevice(device), "device")) { return 1; }
     world w;
-    const int32_t n_cells = san ? 32768 : lru ? 65536 : qs::max_cells, window = san ? 1024 : lru ? 2048 : 4096;
+    const int32_t n_cells = san ? 32768 : lru ? 65536 : 262144, window = san ? 1024 : lru ? 2048 : 4096;
     if (!build(w, device, n_cells, window, two_devices, lru ? 4096 : 0)) {
         return 1;
     }

@@ -278,7 +278,7 @@ bool draft_select(pass_card & p, draft_card & d, std::string & err) {
     sa.depth = d.sel_depth;
     sa.max_cells = d.max_cells;
     sa.rope = fn::qsa::model_rope();
-    sa.ws = fn::qsa::carve(p.c.qsa_ws);
+    sa.ws = fn::qsa::carve(p.c.qsa_ws, p.c.qsa_ws_cells);
     sa.body = ws.sel_body;
     sa.offsets = ws.sel_off;
     sa.q_ahead = 1;
@@ -750,7 +750,7 @@ bool joint_attn(draft_joint & J, int32_t j, const use_counters & u, std::string 
             sa.depth = dk.sel_depth;
             sa.max_cells = dk.max_cells;
             sa.rope = fn::qsa::model_rope();
-            sa.ws = fn::qsa::carve(p.c.qsa_ws);
+            sa.ws = fn::qsa::carve(p.c.qsa_ws, p.c.qsa_ws_cells);
             sa.body = J.sel_body[k];
             sa.offsets = J.sel_off[k];
             sa.q_ahead = 1;
