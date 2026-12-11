@@ -139,7 +139,7 @@ The server stops at load with a message for:
 
 - `--embedding` or `--rerank`
 - `--mmproj` with any projector other than the model's own `mmproj-BF16.gguf`, or `--mmproj-url`
-- `--lora`
+- `--lora-init-without-apply` (Chinook merges `--lora` / `--lora-scaled` adapters at load time)
 
 ### Accepted but without effect
 
@@ -227,7 +227,7 @@ Measured speeds are in the [README](../../README.md#which-setup-for-your-cards).
 - **Web UI:** `GET /`, when the build embedded it.
 - **Refused:**
   - embeddings and reranking
-  - LoRA adapters
+  - runtime `/lora-adapters` management (use load-time `--lora` / `--lora-scaled`)
   - `POST /slots/0?action=save` and `restore`
 
   `action=erase` works and empties the slot.
