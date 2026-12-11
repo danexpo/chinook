@@ -1243,9 +1243,10 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     }
     std::string lookup_txt = c.lookup >= 0 ? std::to_string(c.lookup) + (lookup_auto ? " (auto)" : " (explicit)")
                                            : std::string(lookup_env ? "FNFL_LOOKUP" : "engine default");
+    std::string lora_txt = p.lora_adapters.empty() ? "none" : std::to_string(p.lora_adapters.size());
     std::fprintf(stderr,
                  "CHINOOK_PLAN: gpus=%d [%s] arch=%s ftype=%s size=%.1fGiB engine=%s%s spec_d=%d (%s) adaptive_d=%s lookup=%s "
-                 "host_embd=%s md=%s%s mmproj=%s%s draft_subset=%s single_resident=%s resident_tp=%s host_avail=%s autoconfig=%s\n",
+                 "host_embd=%s md=%s%s mmproj=%s%s lora=%s draft_subset=%s single_resident=%s resident_tp=%s host_avail=%s autoconfig=%s\n",
                  n_dev, gpus.c_str(), g.arch.c_str(), g.format_name.c_str(), double(g.size) / 1073741824.0, engine,
                  c.single_card >= 0 ? (" card " + std::to_string(c.single_card)).c_str() : "", c.spec_d,
                  spec_off ? "off" : c.spec_d_explicit ? "explicit" : spec_d_df2 ? "auto: dflash2" : auto_on ? "auto" : "default",
@@ -1255,6 +1256,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
                  spec_off ? "off" : p.draft_path.empty() ? (no_mtp_subset ? "none" : "bundled/none") : p.draft_path.c_str(),
                  md_auto ? " (auto)" : "",
                  c.mmproj.empty() ? "none" : c.mmproj.c_str(), mmproj_auto ? " (auto, vision_host)" : "",
+                 lora_txt.c_str(),
                  subset.c_str(), sr1_txt.c_str(), tp_txt.c_str(), host_txt.c_str(), auto_on ? "on" : "off");
     if (env_is("CHINOOK_EXPLAIN", "1")) {
         std::fprintf(stderr, "CHINOOK_EXPLAIN: auto changes:%s\n", why.empty() ? " none" : why.c_str());
@@ -1337,6 +1339,10 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         return eng;
     }
     if (g.arch == "glm4moe") {
+        if (!params.lora_adapters.empty()) {
+            err = "glm4moe: LoRA adapters (--lora) are not yet supported on glm4moe";
+            return nullptr;
+        }
         if (params.n_parallel != 1) {
             err = "glm4moe: the GLM-4.5 MoE engine serves one slot (-np 1); the slot count is " +
                   std::to_string(params.n_parallel);
@@ -1351,6 +1357,10 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         return eng;
     }
     if (g.arch == "bailingmoe3") {
+        if (!params.lora_adapters.empty()) {
+            err = "bailingmoe3: LoRA adapters (--lora) are not yet supported on bailingmoe3";
+            return nullptr;
+        }
         if (params.n_parallel != 1) {
             err = "bailingmoe3: the BailingMoE3 engine serves one slot (-np 1); the slot count is " +
                   std::to_string(params.n_parallel);
@@ -1632,9 +1642,10 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     c.log_steps = params.config.check_state;
 
     fn::loader::load_params lp;
-    lp.model_path = params.model_path;
-    lp.draft_path = params.draft_path;
-    lp.skip_draft = !mtp_on;
+    lp.model_path    = params.model_path;
+    lp.draft_path    = params.draft_path;
+    lp.lora_adapters = params.lora_adapters;
+    lp.skip_draft    = !mtp_on;
     if (one >= 0) {
         lp.device[0] = one;
         lp.device[1] = one;

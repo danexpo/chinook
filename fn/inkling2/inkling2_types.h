@@ -43,6 +43,8 @@
 #include <string>
 #include <vector>
 
+struct fnfl_lora_adapter;
+
 // host + device helpers (the kernels and the CPU host-expert path share them)
 #if defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP__)
 #    define FN_INK_HD __host__ __device__ inline
@@ -549,6 +551,7 @@ struct load_options {
     // capped at half the expert budget and max(256 MiB, card overflow) so small spills do not evict 2 GiB of static
     // VRAM layers), 0: off. Never used with the CPU host-expert path or when every expert fits on the card.
     int32_t exp_cache_mib     = -1;
+    const std::vector<fnfl_lora_adapter> * lora_adapters = nullptr;
 };
 
 constexpr int32_t k_exp_cache_auto_mib = 2048;

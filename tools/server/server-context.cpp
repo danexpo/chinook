@@ -1089,8 +1089,8 @@ private:
         } else if (!params.mmproj.url.empty()) {
             // VIS1 Stage B: --mmproj PATH is FNFL's projector (the engine refuses any other at load)
             what = "a downloaded projector (--mmproj-url; give --mmproj PATH)";
-        } else if (!params.lora_adapters.empty()) {
-            what = "LoRA adapters (--lora)";
+        } else if (params.lora_init_without_apply) {
+            what = "deferred LoRA activations (--lora-init-without-apply; Chinook merges --lora at load time)";
         }
         if (!what.empty()) {
             SRV_ERR("%s are not supported by FNFL\n", what.c_str());
@@ -1137,6 +1137,10 @@ private:
         fnfl_load_params lp;
         lp.model_path = params_base.model.path;
         lp.draft_path = params_base.speculative.draft.mparams.path;
+        lp.lora_adapters.reserve(params_base.lora_adapters.size());
+        for (const auto & la : params_base.lora_adapters) {
+            lp.lora_adapters.push_back({la.path, la.scale});
+        }
         lp.n_ctx      = params_base.n_ctx;
         lp.n_parallel = params_base.n_parallel;
         lp.n_batch    = params_base.n_batch;

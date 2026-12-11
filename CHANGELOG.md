@@ -3,6 +3,18 @@
 All notable changes to **Chinook** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-11
+
+### Added
+- **Load-time GGUF LoRA adapter merging (`--lora` / `--lora-scaled`, multi-adapter stacking) (`fn/borrowed/lora_merge.{h,cpp}`, `fn/loader/`, `fn/qwen35/`, `fn/inkling2/`, `fn/gemma4/`, `fn/qwen35moe/`, `fn/glue/`, `tools/server/`):**
+  - Added a shared CPU GGUF v3 LoRA parser and merger (`fnfl_lora_set` in `fn/borrowed/`) supporting standard `adapter.type = "lora"` adapters (`F32`/`F16`/`BF16`), optional `adapter.lora.alpha` (`eff_scale = alpha ? scale * alpha / rank : scale`), multiple stacked adapters (overlapping and disjoint targets), 2D/3D expert weights, `token_embd.weight` orientation, merged GGUF row splits (`split_target_rows`), multi-threaded merging, and streaming block-aligned 2D slice merging (`merge_2d_slice`).
+  - Wired `--lora` and `--lora-scaled` across `tools/server/server-context.cpp`, `fn/glue/fnfl_glue.cpp` (logging `lora=` in `CHINOOK_PLAN`), the core `qwen4exp` loader (`fn/loader/loader.cpp`, supporting both split and merged GGUF tensor names and including adapter stamps in `source_fingerprint()` for `--hash-cache`), `qwen35` (streaming per-slice upload with ~60 MiB peak extra host RAM and `host_embd` support), `inkling2` / `inkling2_loop`, `gemma4`, and `qwen35moe`.
+  - Enforced fail-loud validation: refuses `--lora-init-without-apply`, runtime `/lora-adapters` HTTP endpoints, ALoRA (`adapter.alora.invocation_tokens`), architecture mismatches, non-finite scale/alpha, quantized LoRA tensors, `.scale`-bearing targets, shape mismatches, missing/unused targets, and unwired engines (`glm4moe`, `bailingmoe3`). Automatically promotes imatrix-required base tensors to `Q8_0` in standalone engines when merged.
+  - Added CPU unit test target `fnfl-lora-test` (`fn/borrowed/lora_merge_test.cpp`, wired into `fn/CMakeLists.txt` and `tools/install.sh`) covering refusals, `(alpha / r) * scale` math, stacking, 3D experts, `token_embd.weight`, `split_target_rows`, quantize-merge-requantize accuracy, and `merge_2d_slice` bitwise identity.
+  - Verified live on NVIDIA CUDA (`2x Tesla V100 32GB`, `sm_70`, CUDA 12.9): `Qwen4-35B-A3B-UD-Q8_K_XL` + MTP `Q8_0` with real Pi LoRAs (`harness-hub/Qwen4-35B-A3B-pi-adapted`, `AtomicChat/Qwen4-35B-A3B-Pi-LoRA`, and stacked `--lora-scaled` overlapping `blk.39`) merged in `0.03-0.64 s`, achieved `267/267` and `311/311` exact greedy parity vs stock CUDA `llama-server`, preserved identical VRAM (`17.959/17.957 GiB/card`), and decoded at `247.6-368.8 t/s` vs `62.8-65.9 t/s` on stock (zero regression vs `292.5-312.2 t/s` base).
+  - Verified live on AMD ROCm HIP (`2x RX 6900 XT`, `gfx1030`): `Qwen3.8-27B-UD-Q5_K_XL` + 305 MB 512-tensor Pi LoRA (`158/158` and `295/295` exact greedy match vs stock, `28.6 t/s` vs `28.6 t/s` base, `103.0 / 48.3 t/s` with DFlash2 bitwise identical to draft-off), `Inkling-2-Mini` + 96-pair LoRA (`105/105` and `206/206` exact match at scale 2.5, `53.2 / 85.7 t/s`), and `Qwen4-35B-A3B-UD-Q4_K_XL` + MTP (`199.3-213.5 t/s`, `247/247` exact match on prompt 0, plus merged-name `attn_qkv_gate.weight` split verification). All self-tests (`check-includes.py`, `fnfl-lora-test` 5/0, `fnfl-adaptive-test` 1666/0, `fnfl-safety state-blob-test` PASS) passed on both HIP and CUDA.
+  - **Experimental note:** Load-time LoRA merging on `gemma4` and `qwen35moe` (wired via the shared merger, not yet GPU-tested on live adapters), as well as physical runtime execution on NVIDIA Pascal (`sm_61`), Tesla P40 24 GB, Turing/Ampere/Ada (`sm_75`..`sm_89`), and AMD RDNA3/3.5/4 (`gfx11xx`/`gfx12xx`), remain **experimental**.
+
 ## [0.9.4] - 2026-12-10
 
 ### Added & Improved

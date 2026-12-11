@@ -3,6 +3,7 @@
 #include "fn/qwen35/qwen35_types.h"
 #include "fn/qwen35/qwen35_kernels.cuh"
 #include "fn/borrowed/gguf_tensors.h"
+#include "fn/borrowed/lora_merge.h"
 #include "fn/kernels/experts/grids.h"
 
 #include <cuda_runtime.h>
@@ -13,8 +14,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -46,17 +49,19 @@ struct tensor_loc {
     int32_t          shard = 0;
     fnfl_gguf_tensor info;
     qfmt             fmt   = qfmt::unknown;
+    std::string      dst_type_name; // resident type name (equals info.type_name unless promoted for LoRA merge)
 };
 
 constexpr size_t align256(size_t n) {
     return (n + 255u) & ~size_t(255u);
 }
 
-// A planned copy from a mapped shard into a card's contiguous weight slab
+// A planned copy from a mapped shard (or streaming LoRA merge producer) into a card's contiguous weight slab
 struct copy_op {
     const uint8_t * src   = nullptr;
     size_t          dst   = 0;
     size_t          bytes = 0;
+    std::function<bool(uint8_t * out, size_t bytes, std::string & err)> fill;
 };
 
 struct slab_builder {
@@ -68,7 +73,7 @@ struct slab_builder {
     size_t add_raw(const uint8_t * src, size_t bytes) {
         const size_t off = align256(cursor);
         cursor = off + bytes;
-        ops.push_back({src, off, bytes});
+        ops.push_back({src, off, bytes, nullptr});
         return off;
     }
 
@@ -77,31 +82,67 @@ struct slab_builder {
         const size_t sz  = buf.size();
         cursor = off + sz;
         staged.push_back(std::move(buf));
-        ops.push_back({staged.back().data(), off, sz});
+        ops.push_back({staged.back().data(), off, sz, nullptr});
+        return off;
+    }
+
+    size_t add_fill(size_t bytes, std::function<bool(uint8_t *, size_t, std::string &)> fn) {
+        const size_t off = align256(cursor);
+        cursor = off + bytes;
+        ops.push_back({nullptr, off, bytes, std::move(fn)});
         return off;
     }
 };
 
 // Slice a 2D tensor [cols, rows] along rows using contiguous [row0, row0 + n_rows)
 qmat plan_row_slice(slab_builder & sb, const tensor_loc & tl, const uint8_t * shard_base,
-                    int32_t row0, int32_t n_rows, size_t & out_off) {
-    const int32_t cols = static_cast<int32_t>(tl.info.ne[0]);
-    const int64_t rb   = qfmt_row_bytes(tl.fmt, cols);
-    const uint8_t * p  = shard_base + tl.info.offset + static_cast<size_t>(row0) * rb;
-    out_off = sb.add_raw(p, static_cast<size_t>(n_rows) * rb);
+                    int32_t row0, int32_t n_rows, size_t & out_off, fnfl_lora_set * loras = nullptr) {
+    const int32_t cols  = static_cast<int32_t>(tl.info.ne[0]);
+    const int64_t rb    = qfmt_row_bytes(tl.fmt, cols);
+    const size_t  bytes = static_cast<size_t>(n_rows) * static_cast<size_t>(rb);
+    if (loras != nullptr && loras->has_target(tl.info.name)) {
+        const uint8_t * src_base = shard_base + tl.info.offset;
+        const std::string tname  = tl.info.name;
+        const std::string stype  = tl.info.type_name;
+        const std::string dtype  = tl.dst_type_name;
+        const int64_t     ne0    = tl.info.ne[0];
+        const int64_t     ne1    = tl.info.ne[1];
+        out_off = sb.add_fill(bytes, [=](uint8_t * out, size_t n, std::string & err) {
+            return loras->merge_2d_slice(tname, src_base, stype, dtype, ne0, ne1, {{row0, n_rows}}, {{0, cols}}, out, n, err);
+        });
+        loras->mark_consumed(tl.info.name);
+        return {nullptr, tl.fmt, n_rows, cols, static_cast<int32_t>(rb)};
+    }
+    const uint8_t * p = shard_base + tl.info.offset + static_cast<size_t>(row0) * rb;
+    out_off = sb.add_raw(p, bytes);
     return {nullptr, tl.fmt, n_rows, cols, static_cast<int32_t>(rb)};
 }
 
 // Slice a 2D tensor [cols, rows] along cols (row-parallel) taking byte segments [(c0, cn), ...] per row
 qmat plan_col_stripes(slab_builder & sb, const tensor_loc & tl, const uint8_t * shard_base,
-                      const std::vector<std::pair<int32_t, int32_t>> & col_ranges, size_t & out_off) {
+                      const std::vector<std::pair<int32_t, int32_t>> & col_ranges, size_t & out_off,
+                      fnfl_lora_set * loras = nullptr) {
     const int32_t total_cols = static_cast<int32_t>(tl.info.ne[0]);
     const int32_t rows       = static_cast<int32_t>(tl.info.ne[1]);
-    const int64_t src_rb     = qfmt_row_bytes(tl.fmt, total_cols);
     int32_t dst_cols = 0;
     for (auto [c0, cn] : col_ranges) dst_cols += cn;
     const int64_t dst_rb = qfmt_row_bytes(tl.fmt, dst_cols);
+    if (loras != nullptr && loras->has_target(tl.info.name)) {
+        const uint8_t * src_base = shard_base + tl.info.offset;
+        const std::string tname  = tl.info.name;
+        const std::string stype  = tl.info.type_name;
+        const std::string dtype  = tl.dst_type_name;
+        const int64_t     ne0    = tl.info.ne[0];
+        const int64_t     ne1    = tl.info.ne[1];
+        const size_t      bytes  = static_cast<size_t>(rows) * static_cast<size_t>(dst_rb);
+        out_off = sb.add_fill(bytes, [=](uint8_t * out, size_t n, std::string & err) {
+            return loras->merge_2d_slice(tname, src_base, stype, dtype, ne0, ne1, {{0, rows}}, col_ranges, out, n, err);
+        });
+        loras->mark_consumed(tl.info.name);
+        return {nullptr, tl.fmt, rows, dst_cols, static_cast<int32_t>(dst_rb)};
+    }
 
+    const int64_t src_rb = qfmt_row_bytes(tl.fmt, total_cols);
     std::vector<uint8_t> buf(static_cast<size_t>(rows) * dst_rb);
     const uint8_t * src_base = shard_base + tl.info.offset;
     for (int32_t r = 0; r < rows; ++r) {
@@ -121,11 +162,26 @@ qmat plan_col_stripes(slab_builder & sb, const tensor_loc & tl, const uint8_t * 
 
 // Slice a 2D tensor [cols, rows] along rows taking multiple row ranges [(r0, rn), ...]
 qmat plan_row_stripes(slab_builder & sb, const tensor_loc & tl, const uint8_t * shard_base,
-                      const std::vector<std::pair<int32_t, int32_t>> & row_ranges, size_t & out_off) {
+                      const std::vector<std::pair<int32_t, int32_t>> & row_ranges, size_t & out_off,
+                      fnfl_lora_set * loras = nullptr) {
     const int32_t cols = static_cast<int32_t>(tl.info.ne[0]);
     const int64_t rb   = qfmt_row_bytes(tl.fmt, cols);
     int32_t dst_rows = 0;
     for (auto [r0, rn] : row_ranges) dst_rows += rn;
+    if (loras != nullptr && loras->has_target(tl.info.name)) {
+        const uint8_t * src_base = shard_base + tl.info.offset;
+        const std::string tname  = tl.info.name;
+        const std::string stype  = tl.info.type_name;
+        const std::string dtype  = tl.dst_type_name;
+        const int64_t     ne0    = tl.info.ne[0];
+        const int64_t     ne1    = tl.info.ne[1];
+        const size_t      bytes  = static_cast<size_t>(dst_rows) * static_cast<size_t>(rb);
+        out_off = sb.add_fill(bytes, [=](uint8_t * out, size_t n, std::string & err) {
+            return loras->merge_2d_slice(tname, src_base, stype, dtype, ne0, ne1, row_ranges, {{0, cols}}, out, n, err);
+        });
+        loras->mark_consumed(tl.info.name);
+        return {nullptr, tl.fmt, dst_rows, cols, static_cast<int32_t>(rb)};
+    }
 
     std::vector<uint8_t> buf(static_cast<size_t>(dst_rows) * rb);
     const uint8_t * src_base = shard_base + tl.info.offset;
@@ -306,7 +362,8 @@ bool load_weights(const std::string & model_path,
                   uint64_t & total_params,
                   uint64_t & total_file_bytes,
                   std::string & err,
-                  const kern::attn_cli_overrides * attn_cli) {
+                  const kern::attn_cli_overrides * attn_cli,
+                  const std::vector<fnfl_lora_adapter> * lora_adapters) {
     if (n_cards != 1 && n_cards != 2) {
         err = "qwen35: only 1 or 2 cards supported";
         return false;
@@ -455,9 +512,55 @@ bool load_weights(const std::string & model_path,
             uint64_t nel = 1;
             for (int d = 0; d < 4; ++d) nel *= static_cast<uint64_t>(std::max<int64_t>(1, t.ne[d]));
             total_params += nel;
-            tmap[t.name] = {static_cast<int32_t>(s), t, f};
+            tmap[t.name] = {static_cast<int32_t>(s), t, f, t.type_name};
         }
     }
+
+    // Optional load-time LoRA adapters (validated eagerly before any GPU allocation; merged streaming per slice)
+    fnfl_lora_set loras;
+    timespec lora_ts0{};
+    clock_gettime(CLOCK_MONOTONIC, &lora_ts0);
+    if (lora_adapters != nullptr && !lora_adapters->empty()) {
+        if (!loras.open(*lora_adapters, "qwen35", err)) {
+            return false;
+        }
+        const int64_t conv_dim = 2 * static_cast<int64_t>(hp.ssm_n_group) * hp.ssm_d_state + hp.ssm_d_inner;
+        for (int32_t il = 0; il <= hp.n_layer; ++il) {
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+            if (!loras.split_target_rows(pfx + "attn_qkv_gate.weight", pfx + "attn_qkv.weight", conv_dim,
+                                         pfx + "attn_gate.weight", hp.ssm_d_inner, err) ||
+                !loras.split_target_rows(pfx + "ssm_beta_alpha.weight", pfx + "ssm_beta.weight", hp.ssm_dt_rank,
+                                         pfx + "ssm_alpha.weight", hp.ssm_dt_rank, err)) {
+                return false;
+            }
+        }
+        for (const std::string & tname : loras.target_names()) {
+            if (tmap.find(tname) == tmap.end()) {
+                err = "qwen35: LoRA adapter targets missing tensor '" + tname + "'";
+                return false;
+            }
+        }
+        int32_t n_promoted = 0;
+        for (auto & kv : tmap) {
+            tensor_loc & tl = kv.second;
+            if (!loras.has_target(kv.first)) {
+                continue;
+            }
+            if (fnfl_lora_set::dst_format_requires_imatrix(tl.info.type_name)) {
+                tl.fmt           = qfmt::q8_0;
+                tl.dst_type_name = "Q8_0";
+                ++n_promoted;
+            }
+            if (!loras.validate_tensor(kv.first, tl.info.type_name, tl.dst_type_name, tl.info.ne[0], tl.info.ne[1],
+                                       tl.info.ne[2], err)) {
+                return false;
+            }
+        }
+        if (n_promoted > 0) {
+            std::fprintf(stderr, "FNFL qwen35: LoRA promoted %d imatrix-required tensor(s) to Q8_0\n", n_promoted);
+        }
+    }
+    fnfl_lora_set * lora_ptr = loras.empty() ? nullptr : &loras;
 
     auto find_t = [&](const std::string & name, const tensor_loc *& out) -> bool {
         auto it = tmap.find(name);
@@ -491,7 +594,10 @@ bool load_weights(const std::string & model_path,
     };
     // Column (K) slices of a quantized row must start and end on a quant block
     auto cols_ok = [&](const tensor_loc * tl, const std::vector<std::pair<int32_t, int32_t>> & ranges) -> bool {
-        const int32_t be = qfmt_block_elems(tl->fmt);
+        int32_t be = qfmt_block_elems(tl->fmt);
+        if (lora_ptr != nullptr && lora_ptr->has_target(tl->info.name) && tl->info.block_elems > be) {
+            be = tl->info.block_elems;
+        }
         for (auto [c0, cn] : ranges) {
             if (be <= 0 || c0 % be != 0 || cn % be != 0) {
                 err = "qwen35: tensor '" + tl->info.name + "' (" + qfmt_name(tl->fmt) + ", " + std::to_string(be) +
@@ -521,9 +627,8 @@ bool load_weights(const std::string & model_path,
     } else if (host_embd_req) {
         const int32_t cols = static_cast<int32_t>(tl_embd->info.ne[0]);
         const int64_t rb   = qfmt_row_bytes(tl_embd->fmt, cols);
-        const size_t  nb   = static_cast<size_t>(hp.n_vocab) * static_cast<size_t>(rb);
         const mapped_shard & sh = shards[tl_embd->shard];
-        if (cols != hp.n_embd || rb <= 0 || tl_embd->info.offset + nb > sh.size || tl_embd->fmt == qfmt::unknown) {
+        if (cols != hp.n_embd || rb <= 0 || tl_embd->info.offset + tl_embd->info.bytes > sh.size || tl_embd->fmt == qfmt::unknown) {
             err = "qwen35: token_embd.weight has an unexpected shape for host_embd";
             return false;
         }
@@ -533,7 +638,15 @@ bool load_weights(const std::string & model_path,
         host_embd.row_bytes = rb;
         host_embd.saved_bytes_per_card =
             static_cast<uint64_t>(hp.n_vocab) * static_cast<uint64_t>(std::max<int64_t>(0, qfmt_row_bytes(tl_embd->fmt, cols / n_cards)));
-        host_embd.data.assign(sh.base + tl_embd->info.offset, sh.base + tl_embd->info.offset + nb);
+        if (lora_ptr != nullptr && lora_ptr->has_target("token_embd.weight")) {
+            if (!lora_ptr->merge_tensor("token_embd.weight", sh.base + tl_embd->info.offset, tl_embd->info.type_name,
+                                        tl_embd->dst_type_name, cols, hp.n_vocab, 1, host_embd.data, err)) {
+                return false;
+            }
+        } else {
+            const size_t nb = static_cast<size_t>(hp.n_vocab) * static_cast<size_t>(rb);
+            host_embd.data.assign(sh.base + tl_embd->info.offset, sh.base + tl_embd->info.offset + nb);
+        }
     }
 
     // Check if MTP block blk.<n_layer> is actually present
@@ -646,7 +759,7 @@ bool load_weights(const std::string & model_path,
         // on one card with a tied output, where it aliases the LM head below)
         size_t off_embd = 0;
         if (!host_embd.active() && !embd_alias) {
-            cc.tok_embd = plan_col_stripes(sb, *tl_embd, shards[tl_embd->shard].base, {{c * D_card, D_card}}, off_embd);
+            cc.tok_embd = plan_col_stripes(sb, *tl_embd, shards[tl_embd->shard].base, {{c * D_card, D_card}}, off_embd, lora_ptr);
         }
 
         // output_norm: replicated [D]
@@ -658,7 +771,7 @@ bool load_weights(const std::string & model_path,
         cc.vocab_off = v0;
         cc.vocab_n   = vn;
         size_t off_head = 0;
-        cc.lm_head = plan_row_slice(sb, *tl_out, shards[tl_out->shard].base, v0, vn, off_head);
+        cc.lm_head = plan_row_slice(sb, *tl_out, shards[tl_out->shard].base, v0, vn, off_head, lora_ptr);
 
         // Optional draft subset LM head for this card's vocab slice
         size_t off_dhead = 0;
@@ -676,7 +789,7 @@ bool load_weights(const std::string & model_path,
                 }
             }
             if (!card_sub_ids.empty()) {
-                cc.draft_lm_head  = plan_row_stripes(sb, *tl_out, shards[tl_out->shard].base, ranges, off_dhead);
+                cc.draft_lm_head  = plan_row_stripes(sb, *tl_out, shards[tl_out->shard].base, ranges, off_dhead, lora_ptr);
                 cc.draft_subset_n = static_cast<int32_t>(card_sub_ids.size());
             }
         }
@@ -708,17 +821,17 @@ bool load_weights(const std::string & model_path,
                 const int32_t o_cols_c  = n_head_card * hp.head_dim;
 
                 if (!m("attn_q.weight", D, static_cast<int64_t>(hp.n_head) * 2 * hp.head_dim)) return false;
-                lw.attn_q = plan_row_slice(sb, *tl, shards[tl->shard].base, c * q_rows_c, q_rows_c, lo.attn_q);
+                lw.attn_q = plan_row_slice(sb, *tl, shards[tl->shard].base, c * q_rows_c, q_rows_c, lo.attn_q, lora_ptr);
 
                 if (!m("attn_k.weight", D, static_cast<int64_t>(hp.n_head_kv) * hp.head_dim)) return false;
-                lw.attn_k = plan_row_slice(sb, *tl, shards[tl->shard].base, c * kv_rows_c, kv_rows_c, lo.attn_k);
+                lw.attn_k = plan_row_slice(sb, *tl, shards[tl->shard].base, c * kv_rows_c, kv_rows_c, lo.attn_k, lora_ptr);
 
                 if (!m("attn_v.weight", D, static_cast<int64_t>(hp.n_head_kv) * hp.head_dim)) return false;
-                lw.attn_v = plan_row_slice(sb, *tl, shards[tl->shard].base, c * kv_rows_c, kv_rows_c, lo.attn_v);
+                lw.attn_v = plan_row_slice(sb, *tl, shards[tl->shard].base, c * kv_rows_c, kv_rows_c, lo.attn_v, lora_ptr);
 
                 if (!m("attn_output.weight", static_cast<int64_t>(hp.n_head) * hp.head_dim, D) ||
                     !cols_ok(tl, {{c * o_cols_c, o_cols_c}})) return false;
-                lw.attn_out = plan_col_stripes(sb, *tl, shards[tl->shard].base, {{c * o_cols_c, o_cols_c}}, lo.attn_out);
+                lw.attn_out = plan_col_stripes(sb, *tl, shards[tl->shard].base, {{c * o_cols_c, o_cols_c}}, lo.attn_out, lora_ptr);
 
                 if (!v("attn_q_norm.weight", hp.head_dim, 1)) return false;
                 lo.attn_q_norm = sb.add_raw(shards[tl->shard].base + tl->info.offset, static_cast<size_t>(hp.head_dim) * 4);
@@ -741,16 +854,16 @@ bool load_weights(const std::string & model_path,
                 }
 
                 if (!m("attn_qkv.weight", D, conv_dim)) return false;
-                lw.attn_qkv = plan_row_stripes(sb, *tl, shards[tl->shard].base, qkv_r, lo.attn_qkv);
+                lw.attn_qkv = plan_row_stripes(sb, *tl, shards[tl->shard].base, qkv_r, lo.attn_qkv, lora_ptr);
 
                 if (!m("attn_gate.weight", D, hp.ssm_d_inner)) return false;
-                lw.attn_gate = plan_row_stripes(sb, *tl, shards[tl->shard].base, vc_r, lo.attn_gate);
+                lw.attn_gate = plan_row_stripes(sb, *tl, shards[tl->shard].base, vc_r, lo.attn_gate, lora_ptr);
 
                 if (!m("ssm_alpha.weight", D, hp.ssm_dt_rank)) return false;
-                lw.ssm_alpha = plan_row_stripes(sb, *tl, shards[tl->shard].base, vh_r, lo.ssm_alpha);
+                lw.ssm_alpha = plan_row_stripes(sb, *tl, shards[tl->shard].base, vh_r, lo.ssm_alpha, lora_ptr);
 
                 if (!m("ssm_beta.weight", D, hp.ssm_dt_rank)) return false;
-                lw.ssm_beta = plan_row_stripes(sb, *tl, shards[tl->shard].base, vh_r, lo.ssm_beta);
+                lw.ssm_beta = plan_row_stripes(sb, *tl, shards[tl->shard].base, vh_r, lo.ssm_beta, lora_ptr);
 
                 if (!v("ssm_a", hp.ssm_dt_rank, 1)) return false;
                 lo.ssm_a = plan_f32_stripes(sb, *tl, shards[tl->shard].base, vh_r);
@@ -765,18 +878,18 @@ bool load_weights(const std::string & model_path,
                 lo.ssm_norm = sb.add_raw(shards[tl->shard].base + tl->info.offset, static_cast<size_t>(hp.ssm_d_state) * 4);
 
                 if (!m("ssm_out.weight", hp.ssm_d_inner, D) || !cols_ok(tl, vc_r)) return false;
-                lw.ssm_out = plan_col_stripes(sb, *tl, shards[tl->shard].base, vc_r, lo.ssm_out);
+                lw.ssm_out = plan_col_stripes(sb, *tl, shards[tl->shard].base, vc_r, lo.ssm_out, lora_ptr);
             }
 
             // Dense SwiGLU FFN
             if (!m("ffn_gate.weight", D, hp.n_ff)) return false;
-            lw.ffn_gate = plan_row_slice(sb, *tl, shards[tl->shard].base, c * n_ff_card, n_ff_card, lo.ffn_gate);
+            lw.ffn_gate = plan_row_slice(sb, *tl, shards[tl->shard].base, c * n_ff_card, n_ff_card, lo.ffn_gate, lora_ptr);
 
             if (!m("ffn_up.weight", D, hp.n_ff)) return false;
-            lw.ffn_up = plan_row_slice(sb, *tl, shards[tl->shard].base, c * n_ff_card, n_ff_card, lo.ffn_up);
+            lw.ffn_up = plan_row_slice(sb, *tl, shards[tl->shard].base, c * n_ff_card, n_ff_card, lo.ffn_up, lora_ptr);
 
             if (!m("ffn_down.weight", hp.n_ff, D) || !cols_ok(tl, {{c * n_ff_card, n_ff_card}})) return false;
-            lw.ffn_down = plan_col_stripes(sb, *tl, shards[tl->shard].base, {{c * n_ff_card, n_ff_card}}, lo.ffn_down);
+            lw.ffn_down = plan_col_stripes(sb, *tl, shards[tl->shard].base, {{c * n_ff_card, n_ff_card}}, lo.ffn_down, lora_ptr);
 
             return true;
         };
@@ -804,7 +917,7 @@ bool load_weights(const std::string & model_path,
 
             if (!find_t(mp + "nextn.eh_proj.weight", tl) || !expect(tl, 2 * static_cast<int64_t>(D), D, false)) return false;
             // Replicated [D, 2*D] on each card to save a P2P round-trip per MTP step
-            cc.mtp.eh_proj = plan_row_slice(sb, *tl, shards[tl->shard].base, 0, D, moffs.eh_proj);
+            cc.mtp.eh_proj = plan_row_slice(sb, *tl, shards[tl->shard].base, 0, D, moffs.eh_proj, lora_ptr);
 
             if (tmap.find(mp + "nextn.shared_head_head.weight") != tmap.end() && c == 0) {
                 std::fprintf(stderr, "FNFL qwen35: %snextn.shared_head_head.weight present but unused: the MTP draft "
@@ -823,6 +936,11 @@ bool load_weights(const std::string & model_path,
             }
         }
 
+        // Verify every LoRA target was actually planned before touching VRAM or spending CPU time merging
+        if (c == 0 && lora_ptr != nullptr && !lora_ptr->verify_all_consumed(err)) {
+            return false;
+        }
+
         // Allocate single contiguous weight slab on device and copy via pinned staging
         cc.weight_bytes = align256(sb.cursor);
         if (!cuda_ok(cudaMalloc(&cc.weight_slab, cc.weight_bytes), "cudaMalloc weight_slab", err)) return false;
@@ -839,9 +957,21 @@ bool load_weights(const std::string & model_path,
 #endif
 
         const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
+        std::vector<uint8_t> fill_buf;
         for (const auto & op : sb.ops) {
-            if (!cuda_ok(cudaMemcpyAsync(cc.weight_slab + op.dst, op.src, op.bytes, cudaMemcpyHostToDevice, st),
-                         "cudaMemcpyAsync weights", err)) {
+            if (op.fill) {
+                fill_buf.resize(op.bytes);
+                if (!op.fill(fill_buf.data(), op.bytes, err)) {
+                    return false;
+                }
+                if (!cuda_ok(cudaMemcpyAsync(cc.weight_slab + op.dst, fill_buf.data(), op.bytes,
+                                             cudaMemcpyHostToDevice, st),
+                             "cudaMemcpyAsync lora weights", err) ||
+                    !cuda_ok(cudaStreamSynchronize(st), "cudaStreamSynchronize lora weights", err)) {
+                    return false;
+                }
+            } else if (!cuda_ok(cudaMemcpyAsync(cc.weight_slab + op.dst, op.src, op.bytes, cudaMemcpyHostToDevice, st),
+                                "cudaMemcpyAsync weights", err)) {
                 return false;
             }
         }
@@ -1028,6 +1158,18 @@ bool load_weights(const std::string & model_path,
         cards[0].p2p.flag_rem = cards[1].p2p.flag_loc;
         cards[1].p2p.peer_buf = cards[0].p2p.send_buf;
         cards[1].p2p.flag_rem = cards[0].p2p.flag_loc;
+    }
+
+    if (lora_ptr != nullptr) {
+        if (!lora_ptr->verify_all_consumed(err)) {
+            return false;
+        }
+        timespec lora_ts1{};
+        clock_gettime(CLOCK_MONOTONIC, &lora_ts1);
+        const double sec = (lora_ts1.tv_sec - lora_ts0.tv_sec) + (lora_ts1.tv_nsec - lora_ts0.tv_nsec) * 1e-9;
+        std::fprintf(stderr, "FNFL qwen35: LoRA merged %zu target tensor(s) across %d card(s) in %.2f s (%s)\n",
+                     lora_ptr->n_targets(), n_cards, sec, lora_ptr->summary().c_str());
+        std::fflush(stderr);
     }
 
     return true;

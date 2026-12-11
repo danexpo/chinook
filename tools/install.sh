@@ -282,9 +282,9 @@ fi
 run ${envp[@]+"${envp[@]}"} "${cfg[@]}"
 
 # ---------------------------------------------------------------------------------------------------------------
-step "Step 4/6: Building llama-server, fnfl-adaptive-test, fnfl-safety"
+step "Step 4/6: Building llama-server, fnfl-adaptive-test, fnfl-lora-test, fnfl-safety"
 
-run ${envp[@]+"${envp[@]}"} cmake --build "$BUILD_DIR" --target llama-server fnfl-adaptive-test fnfl-safety -j "$JOBS"
+run ${envp[@]+"${envp[@]}"} cmake --build "$BUILD_DIR" --target llama-server fnfl-adaptive-test fnfl-lora-test fnfl-safety -j "$JOBS"
 
 # ---------------------------------------------------------------------------------------------------------------
 step "Step 5/6: Self-tests"
@@ -293,6 +293,7 @@ if [[ "$SKIP_TESTS" == 1 ]]; then
     info "skipped (--skip-tests)"
 else
     run "$BUILD_DIR/bin/fnfl-adaptive-test"
+    run "$BUILD_DIR/bin/fnfl-lora-test"
     run "$BUILD_DIR/bin/fnfl-safety" state-blob-test
 fi
 

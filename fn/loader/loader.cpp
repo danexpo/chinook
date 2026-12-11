@@ -2,6 +2,7 @@
 
 #include "fn/borrowed/ggml/bridge.h"
 #include "fn/borrowed/gguf_tensors.h"
+#include "fn/borrowed/lora_merge.h"
 #include "fn/kernels/experts/experts.h"
 #include "fn/model/shapes.h"
 #include "fn/quant/decode.h"
@@ -76,7 +77,7 @@ slice_info info_of(const model::model & m, int32_t t, int32_t card) {
     s.blk          = src.src_blk > 0 ? src.src_blk : tp.block_elems;
     s.bb           = src.src_blk > 0 ? src.src_bb : tp.block_bytes;
     s.conv         = src.conv;
-    s.base         = src.synth != nullptr ? src.synth : src.file->data() + src.offset;
+    s.base         = src.data();
     s.row_bytes    = tp.ne[0] / s.blk * s.bb;
     s.matrix_bytes = s.row_bytes * tp.ne[1];
     s.n_matrix = tp.ne[2];
@@ -1505,6 +1506,7 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
             s.src_blk        = g.block_elems;
             s.src_bb         = g.block_bytes;
             s.row_bytes      = tp.ne[0] / g.block_elems * g.block_bytes;
+            s.file_type      = g.type_name;
             if (tp.lay == layout::host) {
                 m.ple_table = f->data() + g.offset;
                 m.ple_bytes = g.bytes;
@@ -1548,6 +1550,85 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     }
     if (!check_hc_formats(m, err) || !own_host_table(m, err)) {
         return false;
+    }
+    if (!p.lora_adapters.empty()) {
+        const auto lora_t0 = clock_type::now();
+        fnfl_lora_set loras;
+        if (!loras.open(p.lora_adapters, fn::arch, err)) {
+            return false;
+        }
+        // Map merged GGUF tensor names (matching expand_merged) to the split placement names
+        const int64_t qkv_rows  = 2 * int64_t(model::gdn_conv_channels_card);
+        const int64_t gate_rows = 2 * int64_t(model::gdn_heads_card) * model::gdn_head_dim;
+        for (int32_t il = 0; il <= fn::n_layer; ++il) {
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+            if (!loras.split_target_rows(pfx + "hc_attn_down_inject.weight", pfx + "hc_attn_down.weight",
+                                         fn::n_hc_lowrank, pfx + "hc_attn_inject.weight", fn::n_hc, err) ||
+                !loras.split_target_rows(pfx + "hc_ffn_down_inject.weight", pfx + "hc_ffn_down.weight",
+                                         fn::n_hc_lowrank, pfx + "hc_ffn_inject.weight", fn::n_hc, err) ||
+                !loras.split_target_rows(pfx + "attn_qkv_gate.weight", pfx + "attn_qkv.weight", qkv_rows,
+                                         pfx + "attn_gate.weight", gate_rows, err) ||
+                !loras.split_target_rows(pfx + "ssm_beta_alpha.weight", pfx + "ssm_beta.weight", fn::ssm_dt_rank,
+                                         pfx + "ssm_alpha.weight", fn::ssm_dt_rank, err)) {
+                return false;
+            }
+        }
+        size_t n_merged = 0;
+        for (int32_t t2 = 0; t2 < model::n_tensors; ++t2) {
+            const model::tensor_place & tp = m.tp(t2);
+            if (!loras.has_target(tp.name)) {
+                continue;
+            }
+            if (m.skip_draft && model::components[model::tensors[t2].component].layer == fn::n_layer) {
+                err = std::string("LoRA targets MTP draft tensor '") + tp.name +
+                      "' while MTP drafting is disabled (--spec-type none / --fnfl-spec-d 0)";
+                return false;
+            }
+            if (tp.lay == layout::host) {
+                err = std::string("LoRA on host PLE table '") + tp.name + "' is not supported";
+                return false;
+            }
+            model::tensor_source & s = m.sources[size_t(t2)];
+            if (s.file == nullptr) {
+                err = std::string("LoRA target '") + tp.name + "' has no mapped base tensor";
+                return false;
+            }
+            // Merge directly from file_type -> F32 + delta -> resident tp.format (single quant pass, avoids f32_bf16 exactness check)
+            auto buf = std::make_unique<std::vector<uint8_t>>();
+            if (!loras.merge_tensor(tp.name, s.file->data() + s.offset, s.file_type, tp.format, tp.ne[0], tp.ne[1],
+                                    tp.ne[2], *buf, err)) {
+                return false;
+            }
+            s.owned       = buf->data();
+            s.owned_bytes = buf->size();
+            s.conv        = model::src_conv::none;
+            s.src_blk     = tp.block_elems;
+            s.src_bb      = tp.block_bytes;
+            s.row_bytes   = tp.ne[0] / tp.block_elems * tp.block_bytes;
+            m.place[size_t(t2)].stored_bytes = static_cast<int64_t>(s.owned_bytes);
+            m.lora_owned.push_back(std::move(buf));
+            ++n_merged;
+        }
+        if (!loras.verify_all_consumed(err)) {
+            return false;
+        }
+        m.lora_stamps.clear();
+        m.lora_stamps.reserve(p.lora_adapters.size());
+        for (const auto & la : p.lora_adapters) {
+            model::model::lora_stamp ls;
+            ls.path  = la.path;
+            ls.scale = la.scale;
+            struct stat st = {};
+            if (stat(la.path.c_str(), &st) == 0) {
+                ls.size       = (int64_t) st.st_size;
+                ls.mtime_sec  = (int64_t) st.st_mtim.tv_sec;
+                ls.mtime_nsec = (int64_t) st.st_mtim.tv_nsec;
+            }
+            m.lora_stamps.push_back(std::move(ls));
+        }
+        fprintf(stderr, "FNFL: LoRA merged %zu tensor(s) in %.2f s (%s)\n", n_merged, seconds_since(lora_t0),
+                loras.summary().c_str());
+        fflush(stderr);
     }
     const int64_t kern = fnfl_gguf_read_int(paths[0], std::string(fn::arch) + ".ple.conv_kernel");
     const int64_t ngram = fnfl_gguf_read_int(paths[0], std::string(fn::arch) + ".ple.ngram_size");
@@ -1616,7 +1697,7 @@ bool native_expert_layer(const model::model & m, const expert_layer & l, experts
     int64_t row[3] = {0, 0, 0}, mat[3] = {0, 0, 0};
     for (int32_t i = 0; i < 3; ++i) {
         const int32_t t = model::model::find((pre + names[i]).c_str());
-        if (t < 0 || size_t(t) >= m.sources.size() || m.sources[size_t(t)].file == nullptr) {
+        if (t < 0 || size_t(t) >= m.sources.size() || m.sources[size_t(t)].data() == nullptr) {
             err = pre + names[i] + ": not placed or not mapped (native expert views)";
             return false;
         }
@@ -1644,12 +1725,17 @@ bool native_expert_layer(const model::model & m, const expert_layer & l, experts
                   std::to_string(want);
             return false;
         }
-        // every expert's bytes inside the mapping
-        if (!experts::cpu::native_fits(uint64_t(src.offset), uint64_t(src.file->size()), mat[i], fn::n_expert)) {
+        // every expert's bytes inside the mapping or LoRA-merged host buffer
+        if (src.owned != nullptr) {
+            if (uint64_t(mat[i]) * uint64_t(fn::n_expert) > src.owned_bytes) {
+                err = pre + names[i] + ": its " + std::to_string(fn::n_expert) + " experts run past the merged buffer";
+                return false;
+            }
+        } else if (!experts::cpu::native_fits(uint64_t(src.offset), uint64_t(src.file->size()), mat[i], fn::n_expert)) {
             err = pre + names[i] + ": its " + std::to_string(fn::n_expert) + " experts run past the end of " + src.file->path();
             return false;
         }
-        base[i] = src.file->data() + src.offset;
+        base[i] = src.data();
     }
     if ((base[0] == nullptr) != (base[1] == nullptr)) {
         base[0] = base[1] = nullptr;
@@ -1845,11 +1931,11 @@ std::string router_f16_line(const model::model & m) {
     for (int32_t t = 0; t < model::n_tensors; ++t) {
         const model::tensor_place & p = m.tp(t);
         if (!router_tensor(p.name) || std::strcmp(p.format, "BF16") != 0 || size_t(t) >= m.sources.size() ||
-            m.sources[size_t(t)].file == nullptr) {
+            m.sources[size_t(t)].data() == nullptr) {
             continue;
         }
         const model::tensor_source & s = m.sources[size_t(t)];
-        const uint8_t * b = s.file->data() + s.offset;
+        const uint8_t * b = s.data();
         // TTTS2: F32->BF16 reads each value's high half; quantized routers convert via convert_run()
         if (s.conv == model::src_conv::none || s.conv == model::src_conv::f32_bf16) {
             const bool    wide = s.conv == model::src_conv::f32_bf16;
@@ -2181,6 +2267,12 @@ std::string source_fingerprint(const model::model & m) {
         stat(f->path().c_str(), &st);
         const int64_t id[3] = {(int64_t)st.st_size, (int64_t)st.st_mtim.tv_sec, (int64_t)st.st_mtim.tv_nsec};
         h.update(f->path().c_str(), f->path().size() + 1);
+        h.update(id, sizeof(id));
+    }
+    for (const auto & ls : m.lora_stamps) {
+        const int64_t id[3] = {ls.size, ls.mtime_sec, ls.mtime_nsec};
+        h.update(ls.path.c_str(), ls.path.size() + 1);
+        h.update(&ls.scale, sizeof(ls.scale));
         h.update(id, sizeof(id));
     }
     return hex(h.finish());

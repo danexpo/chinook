@@ -1292,7 +1292,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
 
     const std::string asst_path = p.spec_d > 0 ? params.draft_path : std::string();
     if (!load_weights(params.model_path, asst_path, n_cards, devices, params.n_ctx, slack, p.hp, p.ahp, p.cards,
-                      p.lr, err)) {
+                      p.lr, err, &params.lora_adapters)) {
         for (auto & c : p.cards) {
             free_card(c);
         }

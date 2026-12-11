@@ -4,6 +4,7 @@
 
 #include "fn/qwen35moe/qwen35moe_types.h"
 #include "fn/borrowed/gguf_tensors.h"
+#include "fn/borrowed/lora_merge.h"
 #include "fn/kernels/experts/grids.h"
 
 #include <cuda_runtime.h>
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
@@ -52,6 +54,7 @@ struct tensor_loc {
     const uint8_t *  data = nullptr; // mapped tensor bytes
     fnfl_gguf_tensor info;
     qfmt             fmt  = qfmt::unknown;
+    mutable bool     used = false;
 };
 
 constexpr size_t align256(size_t n) {
@@ -179,6 +182,7 @@ int64_t t_rows(const tensor_loc & tl) {
 
 // whole tensor, or any row ranges of its flattened rows, keeping the format
 qmat plan_rows(slab_builder & sb, const tensor_loc & tl, const ranges_t & rr, size_t & off) {
+    tl.used = true;
     const int32_t cols = static_cast<int32_t>(tl.info.ne[0]);
     const int64_t rb   = qfmt_row_bytes(tl.fmt, cols);
     int64_t       n    = 0;
@@ -200,6 +204,7 @@ qmat plan_rows(slab_builder & sb, const tensor_loc & tl, const ranges_t & rr, si
 
 // every flattened row, keeping the column ranges (row-parallel splits); rows: the flattened row count
 qmat plan_cols(slab_builder & sb, const tensor_loc & tl, const ranges_t & cr, size_t & off) {
+    tl.used = true;
     const int32_t total_cols = static_cast<int32_t>(tl.info.ne[0]);
     const int64_t rows       = t_rows(tl);
     const int64_t src_rb     = qfmt_row_bytes(tl.fmt, total_cols);
@@ -230,6 +235,7 @@ qmat plan_cols(slab_builder & sb, const tensor_loc & tl, const ranges_t & cr, si
 
 // float-format rows / column ranges converted to Q8_0 (routed experts stored as F32 / F16 / BF16)
 qmat plan_q8_0(slab_builder & sb, const tensor_loc & tl, const ranges_t & rr, const ranges_t & cr, size_t & off) {
+    tl.used = true;
     const int32_t total_cols = static_cast<int32_t>(tl.info.ne[0]);
     const int64_t src_rb     = qfmt_row_bytes(tl.fmt, total_cols);
     int64_t       n          = 0;
@@ -258,6 +264,7 @@ qmat plan_q8_0(slab_builder & sb, const tensor_loc & tl, const ranges_t & rr, co
 
 // 1D float-format tensor ranges -> F32
 size_t plan_f32_ranges(slab_builder & sb, const tensor_loc & tl, const ranges_t & rr) {
+    tl.used = true;
     int32_t total = 0;
     for (auto [i0, n] : rr) total += n;
     const uint8_t * src = tl.data;
@@ -272,12 +279,14 @@ size_t plan_f32_ranges(slab_builder & sb, const tensor_loc & tl, const ranges_t 
 }
 
 size_t plan_f32(slab_builder & sb, const tensor_loc & tl, int32_t n) {
+    tl.used = true;
     if (tl.fmt == qfmt::f32) return sb.add_raw(tl.data, static_cast<size_t>(n) * 4);
     return plan_f32_ranges(sb, tl, {{0, n}});
 }
 
 // ssm_conv1d [d_conv, conv_ch] -> the channel ranges, F32 [ch][d_conv]
 size_t plan_conv1d(slab_builder & sb, const tensor_loc & tl, int32_t d_conv, const ranges_t & cr) {
+    tl.used = true;
     int32_t total = 0;
     for (auto [c0, cn] : cr) total += cn;
     const uint8_t * src = tl.data;
@@ -294,6 +303,8 @@ size_t plan_conv1d(slab_builder & sb, const tensor_loc & tl, int32_t d_conv, con
 // the router F32 [n_expert (+1), D]: ffn_gate_inp rows, then the shared expert's gate row (ffn_gate_inp_shexp)
 qmat plan_router(slab_builder & sb, const tensor_loc & gi, const tensor_loc * gs, int32_t n_exp, int32_t D,
                  size_t & off) {
+    gi.used = true;
+    if (gs != nullptr) gs->used = true;
     const int32_t rows = n_exp + (gs != nullptr ? 1 : 0);
     const uint8_t * gsrc = gi.data;
     const qfmt      gf   = gi.fmt;
@@ -534,7 +545,8 @@ bool load_weights(const std::string & model_path,
                   std::vector<card_ctx> & cards,
                   uint64_t & total_params,
                   uint64_t & total_file_bytes,
-                  std::string & err) {
+                  std::string & err,
+                  const std::vector<fnfl_lora_adapter> * lora_adapters) {
     if (n_cards != 1 && n_cards != 2) {
         err = "qwen35moe: only 1 or 2 cards supported";
         return false;
@@ -681,6 +693,77 @@ bool load_weights(const std::string & model_path,
     const bool file_mtp = hp.n_nextn > 0 && opt_t("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight");
     if (!file_mtp) hp.n_nextn = 0;
     const bool has_mtp = file_mtp && load_mtp;
+
+    std::vector<std::unique_ptr<std::vector<uint8_t>>> lora_owned;
+    std::vector<std::string>                           lora_merged_names;
+    if (lora_adapters != nullptr && !lora_adapters->empty()) {
+        timespec lora_ts0{};
+        clock_gettime(CLOCK_MONOTONIC, &lora_ts0);
+        fnfl_lora_set loras;
+        if (!loras.open(*lora_adapters, "qwen35moe", err)) {
+            return false;
+        }
+        const int64_t conv_dim = 2 * static_cast<int64_t>(hp.ssm_n_group) * hp.ssm_d_state + hp.ssm_d_inner;
+        for (int32_t il = 0; il <= hp.n_layer; ++il) {
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+            if (!loras.split_target_rows(pfx + "attn_qkv_gate.weight", pfx + "attn_qkv.weight", conv_dim,
+                                         pfx + "attn_gate.weight", hp.ssm_d_inner, err) ||
+                !loras.split_target_rows(pfx + "ssm_beta_alpha.weight", pfx + "ssm_beta.weight", hp.ssm_dt_rank,
+                                         pfx + "ssm_alpha.weight", hp.ssm_dt_rank, err)) {
+                return false;
+            }
+        }
+        const std::string mtp_pfx = "blk." + std::to_string(hp.n_layer) + ".";
+        for (const std::string & tname : loras.target_names()) {
+            if (!has_mtp && tname.rfind(mtp_pfx, 0) == 0) {
+                err = "qwen35moe: LoRA targets MTP draft tensor '" + tname + "' while MTP drafting is disabled";
+                return false;
+            }
+            if (tmap.find(tname) == tmap.end()) {
+                err = "qwen35moe: LoRA adapter targets missing tensor '" + tname + "'";
+                return false;
+            }
+        }
+        int32_t n_promoted = 0;
+        size_t  n_merged   = 0;
+        for (auto & kv : tmap) {
+            tensor_loc & tl = kv.second;
+            if (!loras.has_target(kv.first)) {
+                continue;
+            }
+            const std::string src_type = tl.info.type_name;
+            std::string       dst_type = src_type;
+            if (fnfl_lora_set::dst_format_requires_imatrix(dst_type)) {
+                dst_type = "Q8_0";
+                ++n_promoted;
+            }
+            auto buf = std::make_unique<std::vector<uint8_t>>();
+            if (!loras.merge_tensor(kv.first, tl.data, src_type, dst_type, tl.info.ne[0], tl.info.ne[1],
+                                    std::max<int64_t>(1, tl.info.ne[2]), *buf, err)) {
+                return false;
+            }
+            tl.data       = buf->data();
+            tl.info.bytes = buf->size();
+            if (dst_type != src_type) {
+                tl.fmt              = qfmt::q8_0;
+                tl.info.type_name   = dst_type;
+                tl.info.block_elems = 32;
+                tl.info.block_bytes = 34;
+            }
+            lora_owned.push_back(std::move(buf));
+            lora_merged_names.push_back(kv.first);
+            ++n_merged;
+        }
+        if (!loras.verify_all_consumed(err)) {
+            return false;
+        }
+        timespec lora_ts1{};
+        clock_gettime(CLOCK_MONOTONIC, &lora_ts1);
+        const double sec = (lora_ts1.tv_sec - lora_ts0.tv_sec) + (lora_ts1.tv_nsec - lora_ts0.tv_nsec) * 1e-9;
+        std::fprintf(stderr, "FNFL qwen35moe: LoRA merged %zu tensor(s) in %.2f s%s (%s)\n", n_merged, sec,
+                     n_promoted > 0 ? " (promoted imatrix-required tensors to Q8_0)" : "", loras.summary().c_str());
+        std::fflush(stderr);
+    }
     // the shared expert: present when blk.0 has it
     const bool has_shexp = hp.n_ff_shexp > 0 && opt_t("blk.0.ffn_up_shexp.weight") != nullptr;
     if (!has_shexp) hp.n_ff_shexp = 0;
@@ -981,6 +1064,15 @@ bool load_weights(const std::string & model_path,
             const tensor_loc * shn = opt_t(mp + "nextn.shared_head_norm.weight");
             moffs.shared_head_norm = shn != nullptr ? plan_f32(sb, *shn, D) : off_onorm;
             if (!plan_block(hp.n_layer, true, n_full, -1, cc.mtp.block, moffs.block)) return false;
+        }
+
+        if (c == 0 && !lora_merged_names.empty()) {
+            for (const std::string & tname : lora_merged_names) {
+                if (!tmap[tname].used) {
+                    err = "qwen35moe: LoRA target '" + tname + "' exists in GGUF but is not loaded by this engine";
+                    return false;
+                }
+            }
         }
 
         // Allocate the slab and stream it up

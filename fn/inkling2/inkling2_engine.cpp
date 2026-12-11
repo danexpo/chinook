@@ -2628,6 +2628,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
             opt.draft_reserve_mib = 768;
         }
     }
+    opt.lora_adapters = &params.lora_adapters;
     if (!load_weights(params.model_path, n_cards, devices, opt, p.hp, p.cards, p.lr, err)) {
         for (auto & c : p.cards) {
             free_card(c);

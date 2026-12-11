@@ -289,8 +289,8 @@ int llama_server(common_params & params, int argc, char ** argv) {
     for (const char * path : { "/rerank", "/reranking", "/v1/rerank", "/v1/reranking" }) {
         ctx_http.post(path, ex_wrapper(not_supported("reranking is")));
     }
-    ctx_http.get ("/lora-adapters", ex_wrapper(not_supported("LoRA adapters are")));
-    ctx_http.post("/lora-adapters", ex_wrapper(not_supported("LoRA adapters are")));
+    ctx_http.get ("/lora-adapters", ex_wrapper(not_supported("runtime /lora-adapters management is (use load-time --lora / --lora-scaled)")));
+    ctx_http.post("/lora-adapters", ex_wrapper(not_supported("runtime /lora-adapters management is (use load-time --lora / --lora-scaled)")));
 
     // Google Cloud Platform (Vertex AI) compat
     ctx_http.register_gcp_compat();

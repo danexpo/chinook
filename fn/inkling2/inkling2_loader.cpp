@@ -7,6 +7,7 @@
 #include "fn/inkling2/inkling2_kernels.cuh"
 #include "fn/inkling2/inkling2_types.h"
 #include "fn/borrowed/gguf_tensors.h"
+#include "fn/borrowed/lora_merge.h"
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <functional>
 #include <memory>
@@ -61,6 +63,7 @@ struct tensor_loc {
     fnfl_gguf_tensor   info;
     qfmt               fmt   = qfmt::unknown;
     const tensor_loc * scale = nullptr; // "<name>.scale" of a "<name>.weight" (llama.cpp's matmul weight scale)
+    mutable bool       used  = false;
 };
 
 int64_t tensor_nel(const tensor_loc & t) {
@@ -130,9 +133,10 @@ std::string tensor_desc(const tensor_loc & t) {
 }
 
 struct gguf_file {
-    std::vector<std::string>                    paths;
-    std::vector<std::unique_ptr<mapped_shard>>  shards;
-    std::unordered_map<std::string, tensor_loc> tmap;
+    std::vector<std::string>                           paths;
+    std::vector<std::unique_ptr<mapped_shard>>         shards;
+    std::vector<std::unique_ptr<std::vector<uint8_t>>> lora_owned;
+    std::unordered_map<std::string, tensor_loc>        tmap;
     uint64_t                                    params = 0;
     uint64_t                                    bytes  = 0;
     std::string                                 arch;
@@ -333,6 +337,7 @@ float bf16_bits_to_f32(uint16_t b) {
 
 // elements [e0, e0 + n) of a float-typed tensor as F32
 bool f32_elems(const tensor_loc & t, int64_t e0, int64_t n, std::vector<float> & out) {
+    t.used = true;
     out.resize(static_cast<size_t>(n));
     for (int64_t i = 0; i < n; ++i) {
         const int64_t e = e0 + i;
@@ -364,6 +369,7 @@ bool add_vec(slab_builder & sb, const tensor_loc * t, int64_t e0, int64_t n, con
         return false;
     }
     if (t->fmt == qfmt::f32) {
+        t->used = true;
         sb.bind_f(p, sb.add_raw(t->base + 4 * e0, static_cast<size_t>(n) * 4));
         return true;
     }
@@ -470,6 +476,7 @@ bool add_rows(slab_builder & sb, const tensor_loc * t, int32_t r0, int32_t n, qm
               ", needs rows [" + std::to_string(r0) + ", " + std::to_string(r0 + n) + "))";
         return false;
     }
+    t->used = true;
     m      = {nullptr, t->fmt, n, cols, rb};
     sb.bind_q(m, sb.add_raw(t->base + static_cast<size_t>(r0) * static_cast<size_t>(rb), static_cast<size_t>(n) * rb));
     return !with_scale || bind_dense_scale(sb, t, r0, n, m, err, what);
@@ -524,6 +531,7 @@ bool add_cols(slab_builder & sb, const tensor_loc * t, int32_t c0, int32_t n, qm
               ", columns [" + std::to_string(c0) + ", " + std::to_string(c0 + n) + "))";
         return false;
     }
+    t->used = true;
     const int64_t        src_rb = qfmt_row_bytes(t->fmt, cols);
     const int64_t        dst_rb = qfmt_row_bytes(t->fmt, n);
     const size_t         skip   = static_cast<size_t>(qfmt_row_bytes(t->fmt, c0));
@@ -792,6 +800,66 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
         }
     }
 
+    std::vector<std::string> lora_merged_names;
+    if (opt.lora_adapters != nullptr && !opt.lora_adapters->empty()) {
+        timespec lora_ts0{};
+        clock_gettime(CLOCK_MONOTONIC, &lora_ts0);
+        fnfl_lora_set loras;
+        if (!loras.open(*opt.lora_adapters, hp.arch, err)) {
+            return false;
+        }
+        for (const std::string & tname : loras.target_names()) {
+            if (gf.tmap.find(tname) == gf.tmap.end()) {
+                err = "inkling2: LoRA adapter targets missing tensor '" + tname + "'";
+                return false;
+            }
+        }
+        int32_t n_promoted = 0;
+        size_t  n_merged   = 0;
+        for (auto & kv : gf.tmap) {
+            tensor_loc & tl = kv.second;
+            if (!loras.has_target(kv.first)) {
+                continue;
+            }
+            if (tl.scale != nullptr) {
+                err = "inkling2: LoRA target '" + kv.first +
+                      "' has an external weight scale tensor (.scale), which is not supported for load-time merge";
+                return false;
+            }
+            const std::string src_type = tl.info.type_name;
+            std::string       dst_type = src_type;
+            if (fnfl_lora_set::dst_format_requires_imatrix(dst_type)) {
+                dst_type = "Q8_0";
+                ++n_promoted;
+            }
+            auto buf = std::make_unique<std::vector<uint8_t>>();
+            if (!loras.merge_tensor(kv.first, tl.base, src_type, dst_type, tl.info.ne[0], tl.info.ne[1],
+                                    std::max<int64_t>(1, tl.info.ne[2]), *buf, err)) {
+                return false;
+            }
+            tl.base       = buf->data();
+            tl.info.bytes = buf->size();
+            if (dst_type != src_type) {
+                tl.fmt              = qfmt::q8_0;
+                tl.info.type_name   = dst_type;
+                tl.info.block_elems = 32;
+                tl.info.block_bytes = 34;
+            }
+            gf.lora_owned.push_back(std::move(buf));
+            lora_merged_names.push_back(kv.first);
+            ++n_merged;
+        }
+        if (!loras.verify_all_consumed(err)) {
+            return false;
+        }
+        timespec lora_ts1{};
+        clock_gettime(CLOCK_MONOTONIC, &lora_ts1);
+        const double sec = (lora_ts1.tv_sec - lora_ts0.tv_sec) + (lora_ts1.tv_nsec - lora_ts0.tv_nsec) * 1e-9;
+        std::fprintf(stderr, "FNFL inkling2: LoRA merged %zu tensor(s) in %.2f s%s (%s)\n", n_merged, sec,
+                     n_promoted > 0 ? " (promoted imatrix-required tensors to Q8_0)" : "", loras.summary().c_str());
+        std::fflush(stderr);
+    }
+
     const int32_t D     = hp.n_embd;
     const int32_t hd    = hp.hd;
     const int32_t nq_c  = hp.n_head[0] / n_cards;
@@ -1012,6 +1080,7 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                           std::to_string(E) + "]";
                     return layer_fail();
                 }
+                t->used     = true;
                 m.fmt       = t->fmt;
                 m.rows      = rows;
                 m.cols      = cols;
@@ -1228,6 +1297,15 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             } else {
                 cache_bytes_c[ci] = std::min(want, exp_budget_c[ci]);
                 exp_budget_c[ci] -= cache_bytes_c[ci];
+            }
+        }
+    }
+
+    if (!lora_merged_names.empty()) {
+        for (const std::string & tname : lora_merged_names) {
+            if (!gf.tmap[tname].used) {
+                err = "inkling2: LoRA target '" + tname + "' exists in GGUF but is not loaded by this engine";
+                return false;
             }
         }
     }
