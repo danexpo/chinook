@@ -53,19 +53,23 @@ constexpr int64_t prompt_body_words = prompt_slabs * prompt_slab_words;
 constexpr int64_t prompt_sel_bytes  = prompt_body_words * 4 + int64_t(prompt_slabs) * (prompt_slab + 1) * 4;
 
 struct prompt_ws {
-    uint32_t * keys  = nullptr;  // [128][max_blocks]
-    uint32_t * best1 = nullptr;  // [128][max_tiles]
+    uint32_t * keys  = nullptr;  // [128][stride_blocks]
+    uint32_t * best1 = nullptr;  // [128][stride_tiles]
     uint32_t * best2 = nullptr;
     uint16_t * lanes = nullptr;
+    uint32_t * fails = nullptr;  // [128][stride_tiles] failing-tile overflow past shared memory
+    uint32_t * words = nullptr;  // [128][stride_tiles] failing-tile bitmasks on Pascal (null otherwise)
     uint16_t * q16 = nullptr;    // [128][4][128] the slab's prepared queries, FP16, each scaled by a power of two
     float * qs = nullptr;        // [128][4] the scales' inverses (PB3: the tensor scorer's operands)
     int32_t *  depth = nullptr;  // [prompt_slabs] the slabs' first positions (select reads its depth on the device)
     uint32_t * stats = nullptr;  // [128][n_stats]
     uint32_t * error = nullptr;  // select's self-check word
+    int32_t stride_blocks = max_blocks;
+    int32_t stride_tiles  = max_blocks / tile_blocks;
 };
 
-size_t    prompt_ws_bytes(int32_t max_cells);
-prompt_ws prompt_carve(void * base, int32_t max_cells);
+size_t    prompt_ws_bytes(int32_t max_cells = fn::qsa::max_cells);
+prompt_ws prompt_carve(void * base, int32_t max_cells = fn::qsa::max_cells);
 
 bool qsp_keys(int32_t rows, int32_t pos0, const float * ik, uint16_t * keys, int32_t max_cells, void * stream);
 

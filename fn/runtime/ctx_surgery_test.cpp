@@ -959,6 +959,18 @@ bool gpu_tests(int device, int32_t iters) {
         }
         (void) cudaStreamDestroy(g.st);
     }
+    {
+        gpu_ctx g;
+        ok = gpu_setup(g, 300000) && ok;
+        if (ok) {
+            printf("  -- 300K (>262K, 18-bit block IDs), half the context evicted --\n");
+            ok = gpu_case(g, 300000, 0.5, 2048, 300, true).ok && ok;
+#ifndef FNFL_CTX_BASELINE
+            expect(gpu_lanes_check(g, 3), "gpu mask >262K: select_lanes per lane equals select()");
+#endif
+        }
+        (void) cudaStreamDestroy(g.st);
+    }
     expect(ok, "gpu: every launch and copy succeeded");
     return ok;
 }

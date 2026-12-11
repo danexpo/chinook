@@ -297,7 +297,8 @@ std::vector<buffer_class> state_classes(const state_params & p) {
          "qsa::attn::workspace_bytes",
          {both("HC sublayer (B <= 5)", (int64_t)fn::hc::workspace_bytes()),
           both("EX1 decode (B <= 5)", (int64_t)fn::experts::workspace_bytes()),
-          both("QSA select scratch", (int64_t)fn::qsa::workspace_bytes()), both("QSA select I/O (B <= 5)", select_io),
+          both("QSA select scratch", (int64_t)fn::qsa::workspace_bytes(p.n_cells > 0 ? p.n_cells : fn::qsa::max_cells)),
+          both("QSA select I/O (B <= 5)", select_io),
           both("EX1 grid table", (int64_t)fn::experts::grid_bytes),
           both("R2 layer activations (B <= 5)", (int64_t)layer_ws_bytes()),
           both("DP2 work (B <= 5)", (int64_t)dense_work_bytes()),
@@ -381,12 +382,13 @@ std::vector<buffer_class> state_classes(const state_params & p) {
     // PB1: the bulk prompt path's arena (fn/model/prompt.h: the streams, the messages, the family scratch) and the
     // replicas of the peer's HC and PLE coefficients (FC-PF3's replicated HC) and the draft's full norms
     const int32_t arena_rows = single_res ? one_card_prompt_rows(true) : prompt_chunk_rows;  // HR1 (PR E)
+    const int32_t arena_cells = p.n_cells > 0 ? p.n_cells : fn::qsa::max_cells;
     out.push_back({"prefill arena (PB1)",
                    "prompt.h prompt_arena_bytes: S [8192][4][2560], embeddings, mixed rows, the partial, the prompt "
                    "messages (P, EMB, SEL, MOM, DMIX), PLE's full history, the family scratch",
                    {part{"prompt arena",
-                         {prompt_arena_bytes(arena_rows, arena_rows / 2, p.single, 0),
-                          prompt_arena_bytes(arena_rows, arena_rows / 2, p.single, 1)}}}});
+                         {prompt_arena_bytes(arena_rows, arena_rows / 2, p.single, 0, arena_cells),
+                          prompt_arena_bytes(arena_rows, arena_rows / 2, p.single, 1, arena_cells)}}}});
     out.push_back({ "HC and PLE replicas (PB1)",
                     "prompt.h prompt_replica_bytes: the peer's w_down, w_up and gamma of the 96 HC sublayers, its PLE "
                     "key, value, norms and taps, the draft's full enorm and hnorm",
@@ -407,11 +409,12 @@ bool pooled_class(const std::string & name) {
            name == "draft index (SP2)";
 }
 
-std::vector<buffer_class> lane_classes() {
+std::vector<buffer_class> lane_classes(int32_t max_cells) {
+    const int32_t cells = max_cells > 0 ? max_cells : fn::qsa::max_cells;
     return {{"other-reader arena (MU1)",
              "prompt.h prompt_arena_bytes(4096, 2048): the other-reader lane's streams, messages, PLE history and "
              "family scratch",
-             {both("lane arena", prompt_arena_bytes(lane_rows, lane_half_rows))}},
+             {both("lane arena", prompt_arena_bytes(lane_rows, lane_half_rows, false, 0, cells))}},
             {"other-reader staging (MU1)",
              "FC-PLE1 at prompt rows: one slot of 4,096 rows x 2,560 F32 (the lane's chunk's PLE input e)",
              {both("lane PLE staging", int64_t(lane_rows) * fn::n_embd * 4)}}};

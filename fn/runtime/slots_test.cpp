@@ -36,7 +36,13 @@ bool slots_cpu_test() {
         const int32_t r5 = kv_pages::pages_for(32768 + 128 + 69, pc, np);
         // C4's: R4 (131,072 + 32 + 69) is 9 pages; two do not fit
         const int32_t r4 = kv_pages::pages_for(131072 + 32 + 69, pc, np);
-        ok = put("pool page rounding", r && r5 == 3 && 4 * r5 <= np && r4 == 9 && 2 * r4 > np,
+        // 1M pool: 64 pages of 16,384 cells; checkpoint book stays capped at 33 per slot by default
+        const int32_t np1m = 1048576 / pc;
+        const bool r1m = np1m == 64 && kv_pages::pages_for(1048576, pc, np1m) == 64 &&
+                         kv_pages::pages_for(262145, pc, np1m) == 17 &&
+                         model::prefill_checkpoints_per_slot(262144) == 33 &&
+                         model::prefill_checkpoints_per_slot(1048576) <= 33;
+        ok = put("pool page rounding", r && r5 == 3 && 4 * r5 <= np && r4 == 9 && 2 * r4 > np && r1m,
                  "R5 " + std::to_string(r5) + " pages, R4 " + std::to_string(r4)) &&
              ok;
     }

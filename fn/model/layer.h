@@ -470,6 +470,7 @@ struct card_ctx {
     // DP2's work and grid table, gdn_core's and attend's workspaces
     ex_bufs ex;
     uint8_t * qsa_ws = nullptr;
+    int32_t qsa_ws_cells = fn::qsa::max_cells;
     uint8_t * qsa_io = nullptr;
     const uint8_t * grids = nullptr;
     void * dense_work = nullptr;
@@ -673,9 +674,9 @@ void joint_lane_ex(void * base, int32_t u, ex_bufs & ex);
 // gdn_core each run in one launch: lane after lane, the QSA select scratch (fn::qsa::workspace_bytes), attend's
 // (fn::qsa::attn::workspace_bytes) and gdn_core's (fn::gdn::workspace_bytes). Zeroed once; every complete launch
 // leaves its counters as it found them, and the joint frame zeroes the region again after an error.
-size_t joint_kernel_ws_bytes();
+size_t joint_kernel_ws_bytes(int32_t max_cells = fn::qsa::max_cells);
 // lane u's workspaces in that region (base), into c.qsa_ws, c.attn_ws and c.gdn_ws
-void joint_lane_kernel_ws(void * base, int32_t u, card_ctx & c);
+void joint_lane_kernel_ws(void * base, int32_t u, card_ctx & c, int32_t max_cells = fn::qsa::max_cells);
 step_status layer_joint_step(joint_lanes & j, const layer_weights & w, const layer_state * const st[],
                              const layer_input in[], use_counters & u, std::string & err);
 // Both cards' joint lanes (j[0] on card 0, j[1] on card 1, the same lanes) in layer_pair_step's phases, sends before

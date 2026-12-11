@@ -285,7 +285,7 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
     }
     // MS1: no other-reader lane on one device (its prompts read one at a time in lane 0)
     const bool lane = pooled && !m.single;
-    for (const model::buffer_class & plan : lane ? model::lane_classes() : std::vector<model::buffer_class>()) {
+    for (const model::buffer_class & plan : lane ? model::lane_classes(sp.n_cells) : std::vector<model::buffer_class>()) {
         std::unique_ptr<model::reserved_class> rc;
         if (!reserve_class(m, plan, host_bytes, rc, err)) {
             return false;

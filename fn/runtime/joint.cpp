@@ -129,7 +129,7 @@ bool joint_frame::init(model::model & m,
                                                     {&errs_[c], errs_bytes},
                                                     {&jd_[c], jd_bytes},
                                                     {&cu_[c], cu_bytes()},
-                                                    {&kw_[c], model::joint_kernel_ws_bytes()}};
+                                                    {&kw_[c], model::joint_kernel_ws_bytes(m.n_cells)}};
         if (!cuda_ok(cudaSetDevice(m.device[c]), "cudaSetDevice", err)) {
             return false;
         }
@@ -147,7 +147,7 @@ bool joint_frame::init(model::model & m,
         lws_[c] = model::carve_layer_ws(ws_[c], fn::xchg::joint_rows);
         bytes_[c] =
             fn::xchg::joint_rings_card_bytes() + int64_t(ws_bytes + work_bytes + route_bytes + errs_bytes + jd_bytes +
-                                                         cu_bytes() + model::joint_kernel_ws_bytes());
+                                                         cu_bytes() + model::joint_kernel_ws_bytes(m.n_cells));
         if (!cuda_ok(cudaDeviceSynchronize(), "joint frame init", err)) {
             return false;
         }
@@ -411,7 +411,7 @@ bool joint_frame::clear_after_error(std::string & err) {
         // TTTS3: the lanes' HC up run counters and the joint catch-up's, which every complete launch leaves at zero
         // (clear_workspaces' rule for the lone ones)
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-            !cuda_ok(cudaMemset(kw_[c], 0, model::joint_kernel_ws_bytes()), "joint kernel workspaces", err) ||
+            !cuda_ok(cudaMemset(kw_[c], 0, model::joint_kernel_ws_bytes(m_->n_cells)), "joint kernel workspaces", err) ||
             !cuda_ok(cudaMemset(lws_[c].hc_runs, 0, size_t(fn::xchg::max_lanes) * fn::hc::n_runs_card * 4),
                      "joint hc run counters", err) ||
             !cuda_ok(cudaMemset(cu_[c], 0, cu_runs_bytes), "joint catch-up run counters", err)) {

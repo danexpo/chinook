@@ -7,7 +7,7 @@
 //   shapes:  indexer keys and queries are 128 wide (fn::qsa::head_dim); 4 query heads a row; blocks of 4 cells; the
 //            top 512 blocks a row. Rows B in {1, 2, 3, 4, 5} (SP2: 5) at consecutive positions depth ..
 //            depth + B - 1 of one sequence, so n_kv = depth + B cells and cell c holds position c. History up to
-//            262,144 cells (65,536 blocks). Anything else is rejected (the call returns false, nothing enqueued).
+//            1,048,576 cells (262,144 blocks). Anything else is rejected (the call returns false, nothing enqueued).
 //   math, one QSA layer (source: qwen4exp.cpp build_qsa_top_k, 1124-1360 at 66e11c3, and ggml_qsa_select):
 //            summary[b] = rope(rms_norm(mean(k[4b..4b+3])) * k_norm, position 4b), the F32 pooled key, stored when
 //                         block b completes (summary_update)
@@ -78,7 +78,7 @@ constexpr int32_t ratio = 4;        // cells a block (compress ratio of the QSA 
 constexpr int32_t top_blocks = 512; // indexer_top_k / ratio
 constexpr int32_t n_tail = ratio - 1;
 constexpr int32_t max_rows = 8; // DF2: up to 8-row verification pass
-constexpr int32_t max_cells = 262144;
+constexpr int32_t max_cells = 1048576;
 constexpr int32_t max_blocks = max_cells / ratio;
 constexpr int32_t tile_blocks = 32;            // blocks a tile: one warp, one lane a block
 constexpr int32_t n_chunk = head_dim * 4 / 16; // 16-byte chunks of a summary (F32)
@@ -162,18 +162,22 @@ bool summary_update_lanes(int32_t lanes, const round_update_args * a, const int3
 
 // Scratch of select(), reused across layers and rounds; carve() lays it out in one allocation of workspace_bytes().
 struct workspace {
-    uint32_t * keys;  // [max_rows][max_blocks] the selection key of every block
-    uint32_t * best1; // [max_rows][tiles] each tile's best key
-    uint32_t * best2; // [max_rows][tiles] its second
-    uint16_t * lanes; // [max_rows][tiles] their lanes (low byte best, high byte second; 0xff: none)
-    uint32_t * error; // [1] nonzero after a failed self-check; cleared by the caller
-    uint32_t * stats; // [max_rows][n_stats] each row's selection path in the last select() (tests and benches)
+    uint32_t * keys = nullptr;  // [max_rows][stride_blocks] the selection key of every block
+    uint32_t * best1 = nullptr; // [max_rows][stride_tiles] each tile's best key
+    uint32_t * best2 = nullptr; // [max_rows][stride_tiles] its second
+    uint16_t * lanes = nullptr; // [max_rows][stride_tiles] their lanes (low byte best, high byte second; 0xff: none)
+    uint32_t * fails = nullptr; // [max_rows][stride_tiles] failing-tile overflow past shared memory
+    uint32_t * words = nullptr; // [max_rows][stride_tiles] failing-tile bitmasks when hist < max_tiles words (Pascal)
+    uint32_t * error = nullptr; // [1] nonzero after a failed self-check; cleared by the caller
+    uint32_t * stats = nullptr; // [max_rows][n_stats] each row's selection path in the last select() (tests and benches)
+    int32_t stride_blocks = max_blocks;
+    int32_t stride_tiles = max_blocks / tile_blocks;
 };
 // stats: listed blocks counted, T1's bin (or -1), failing tiles, 16-bit counts used (1/0), T2's bin count, 9-bit
 // passes, the bin one warp finished (0 when a pass left one value), 1 when the row selected (more than 512 blocks)
 constexpr int32_t n_stats = 8;
-size_t workspace_bytes();
-workspace carve(void * base);
+size_t workspace_bytes(int32_t cap_cells = max_cells);
+workspace carve(void * base, int32_t cap_cells = max_cells);
 
 struct select_args {
     const float * summaries; // tiled F32: every block a row sees whole, (depth + B) / 4 of them, valid (the runtime's

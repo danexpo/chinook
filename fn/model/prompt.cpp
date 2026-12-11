@@ -150,11 +150,11 @@ int64_t hc_base_bytes(int64_t H) {
     return al(H * fn::hc::hcp_mom * 4) + al(H * HCD * 4) + al(H * 4 * 4) + al(fn::hc::hct_scratch_bytes(int32_t(H)));
 }
 
-int64_t family_bytes(int64_t H) {
+int64_t family_bytes(int64_t H, int32_t max_cells) {
     const int64_t gdn = al(H * (GC + GV) * 2) + al(H * GC * 4) + al(H * GV * 2) + 4 * al(H * GH * 4) + al(H * GV * 2) +
                         al(fn::gdn::prompt_wy_bytes(int32_t(H)));
     const int64_t qsa = al(H * QF * 4) + 2 * al(H * 256 * 4) + al(H * 512 * 4) + al(H * 128 * 4) +
-                        al(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(fn::qsa::max_cells))) + al(H * GV * 2);
+                        al(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(max_cells))) + al(H * GV * 2);
     const int64_t ffn = al(int64_t(H) * NE * 4) + al(int64_t(H) * 8 * 4) + 2 * al(int64_t(H) * 4) +
                         al(int64_t(H) * NU * 4) * 2 + al(int64_t(NE + 1) * 4) + 2 * al(int64_t(H) * NU * 4) +
                         al(int64_t(fn::experts::ep_max_tasks) * 16) + al(int64_t(8) * 4) + al(int64_t(NE + 1) * 4) +
@@ -168,13 +168,13 @@ int64_t family_bytes(int64_t H) {
     return std::max({gdn, qsa, ffn, ple, drf, hc});
 }
 
-int64_t family_bytes_single(int64_t rc, int64_t H, int32_t card) {
+int64_t family_bytes_single(int64_t rc, int64_t H, int32_t card, int32_t max_cells) {
     const int64_t emb = al(emb_slot(rc));
     const int64_t gdn_c0 =
         al(H * (GC + GV) * 2) + al(H * GC * 4) + al(H * GV * 2) + 4 * al(H * GH * 4) + al(H * GV * 2);
     const int64_t gdn_c1 = al(fn::gdn::prompt_wy_bytes(int32_t(H)));
     const int64_t qsa = al(H * QF * 4) + 2 * al(H * 256 * 4) + al(H * 512 * 4) + al(H * 128 * 4) +
-                        al(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(fn::qsa::max_cells))) + al(H * GV * 2);
+                        al(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(max_cells))) + al(H * GV * 2);
     const int64_t ffn_rt  = al(int64_t(H) * NE * 4) + al(int64_t(H) * 8 * 4) + 2 * al(int64_t(H) * 4) +
                             al(int64_t(H) * NU * 4) * 2 + al(int64_t(NE + 1) * 4) + 2 * al(int64_t(H) * NU * 4) +
                             al(int64_t(fn::experts::ep_max_tasks) * 16) + al(int64_t(8) * 4) + al(int64_t(NE + 1) * 4) +
@@ -309,7 +309,7 @@ namespace {
 // MUP2: a P link a piece (its events and generations; its slot's place is the chunk's, p_msg)
 enum link_id : int32_t { lk_emb, lk_sel0, lk_sel1, lk_mom, lk_dmix, lk_p0, n_links = lk_p0 + prompt_max_pieces };
 
-int64_t arena_bytes_a(int64_t rc, int64_t rh, bool single, int32_t card) {
+int64_t arena_bytes_a(int64_t rc, int64_t rh, bool single, int32_t card, int32_t max_cells) {
     if (!single) {
         int64_t n = 0;
         n += al(rc * 4 * D * 4) + al(rc * D * 4) + al(rc * 4) + al(rc * 4 * 4);
@@ -317,7 +317,7 @@ int64_t arena_bytes_a(int64_t rc, int64_t rh, bool single, int32_t card) {
         n += 2 * al(p_region(rh)) + 2 * al(emb_slot(rc)) + 4 * al(sel_slot) + 2 * al(mom_slot(rh)) +
              2 * al(dmix_slot(rh));
         n += al(int64_t(4) * D * 4) + 2 * al(int64_t(4) * D * 9 * 4) + al(ple_hist_card * 4) + al(64);
-        n += al(family_bytes(rh)) + al(conv_bytes()) + lad_ws_bytes;
+        n += al(family_bytes(rh, max_cells)) + al(conv_bytes()) + lad_ws_bytes;
         return n;
     }
     int64_t n = 0;
@@ -329,7 +329,7 @@ int64_t arena_bytes_a(int64_t rc, int64_t rh, bool single, int32_t card) {
     if (card == 0) {
         n += al(int64_t(4) * D * 4) + 2 * al(int64_t(4) * D * 9 * 4);
     }
-    n += al(64) + al(family_bytes_single(rc, rh, card)) + al(conv_bytes(true, card)) + lad_ws_bytes;
+    n += al(64) + al(family_bytes_single(rc, rh, card, max_cells)) + al(conv_bytes(true, card)) + lad_ws_bytes;
     return n;
 }
 
@@ -343,8 +343,8 @@ int32_t one_card_prompt_rows(bool single) {
     return single ? rows : prompt_chunk_rows;
 }
 
-int64_t prompt_arena_bytes(int32_t chunk_rows, int32_t half_rows, bool single, int32_t card) {
-    return arena_bytes_a(chunk_rows, half_rows, single, card);
+int64_t prompt_arena_bytes(int32_t chunk_rows, int32_t half_rows, bool single, int32_t card, int32_t max_cells) {
+    return arena_bytes_a(chunk_rows, half_rows, single, card, max_cells);
 }
 
 namespace {
@@ -897,7 +897,7 @@ bool prompt_path::carve(card_arena & a, int32_t rc, int32_t rh, bool single, int
         }
     }
     a.err = b.take<uint32_t>(64);
-    a.scratch = b.take<uint8_t>(single ? family_bytes_single(rc, rh, card) : family_bytes(rh));
+    a.scratch = b.take<uint8_t>(single ? family_bytes_single(rc, rh, card, max_cells_) : family_bytes(rh, max_cells_));
     if (single) {
         a.emb_send = a.scratch;
         if (card == 0) {
@@ -916,8 +916,8 @@ bool prompt_path::carve(card_arena & a, int32_t rc, int32_t rh, bool single, int
     a.lws.part_floats = lad_ws_floats;
     a.lws.count       = b.take<int32_t>(int64_t(lad_ws_counts) * 4);
     a.lws.count_len   = lad_ws_counts;
-    if (b.off != prompt_arena_bytes(rc, rh, single, card) ||
-        b.off > prompt_arena_bytes(rc_max_, rh_max_, single, card)) {
+    if (b.off != prompt_arena_bytes(rc, rh, single, card, max_cells_) ||
+        b.off > prompt_arena_bytes(rc_max_, rh_max_, single, card, max_cells_)) {
         return fail(err, "prompt: the arena's carve disagrees with its size");
     }
     return true;
@@ -987,7 +987,7 @@ void prompt_path::bind(pass_card * const p[2], draft_card * const d[2]) {
 
 void prompt_path::arena_spans(std::vector<byte_span> & out) const {
     for (int32_t c = 0; c < 2; ++c) {
-        out.push_back({a_[size_t(c)].base, prompt_arena_bytes(rc_, rh_, m_->single, c)});
+        out.push_back({a_[size_t(c)].base, prompt_arena_bytes(rc_, rh_, m_->single, c, max_cells_)});
     }
 }
 
@@ -1012,6 +1012,7 @@ bool prompt_path::init(model & m, pass_card * const p[2], draft_card * const d[2
     }
     rc_max_ = rc_max;
     rh_max_ = rh_max;
+    max_cells_ = m.n_cells > 0 ? m.n_cells : fn::qsa::max_cells;
     for (int32_t c = 0; c < 2; ++c) {
         p_[c]          = p[c];
         d_[c]          = d[c];
@@ -1019,7 +1020,7 @@ bool prompt_path::init(model & m, pass_card * const p[2], draft_card * const d[2
         uint8_t * rep  = class_part0(m, "HC and PLE replicas (PB1)", c);
         const reserved_class * ac = m.state_class(arena_class);
         if (base == nullptr || rep == nullptr ||
-            ac->plan.parts[0].bytes[c] < prompt_arena_bytes(rc_max, rh_max, m.single, c)) {
+            ac->plan.parts[0].bytes[c] < prompt_arena_bytes(rc_max, rh_max, m.single, c, max_cells_)) {
             return fail(err, std::string("prompt: the arena (") + arena_class +
                                  ") or the replicas are not reserved at their size (PB1)");
         }
@@ -1318,7 +1319,7 @@ bool prompt_path::test_poison(std::string & err) {
     for (int32_t c = 0; c < 2; ++c) {
         const card_arena & a = a_[size_t(c)];
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
-            !cuda_ok(cudaMemset(a.base, 0xff, size_t(prompt_arena_bytes(rc_max_, rh_max_, m_->single, c))), "poison",
+            !cuda_ok(cudaMemset(a.base, 0xff, size_t(prompt_arena_bytes(rc_max_, rh_max_, m_->single, c, max_cells_))), "poison",
                      err) ||
             !cuda_ok(cudaMemset(a.err, 0, 64), "poison", err) || !cuda_ok(cudaDeviceSynchronize(), "poison", err)) {
             return false;
@@ -2495,7 +2496,7 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 float *   vv    = b.take<float>(int64_t(n) * 256 * 4);
                 float *   iq    = b.take<float>(int64_t(n) * 512 * 4);
                 float *   ik    = b.take<float>(int64_t(n) * 128 * 4);
-                uint8_t * wsb   = b.take<uint8_t>(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(fn::qsa::max_cells)));
+                uint8_t * wsb   = b.take<uint8_t>(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(max_cells_)));
                 (void) b.take<uint16_t>(int64_t(n) * GV * 2);  // the attention's output (phase 2)
                 if (w.wq.n_out != QF || w.wk.n_out != 256 || w.wv.n_out != 256 || w.wo.n_out != D || w.wo.k != GV) {
                     return fail(err, "prompt: QSA weight shapes");
@@ -2547,7 +2548,7 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                     ia.rope_off  = c.rope_off;
                     ia.planes    = c.planes[k] != nullptr ? c.planes[k] + 4 * (pos0 - c.start) : nullptr;
                     ia.max_cells = st.n_cells;
-                    ia.ws        = fn::qsa::prompt_carve(wsb, st.n_cells);
+                    ia.ws        = fn::qsa::prompt_carve(wsb, max_cells_);
                     ia.ws.error  = a.err + 1;
                     ia.body      = reinterpret_cast<uint32_t *>(a.sel_send[sh] + fn::xchg::pmsg_payload_at);
                     ia.offsets   = reinterpret_cast<int32_t *>(ia.body + fn::qsa::prompt_body_words);
@@ -2754,7 +2755,7 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                 float * vv    = b.take<float>(int64_t(n) * 256 * 4);
                 (void) b.take<float>(int64_t(n) * 512 * 4);
                 (void) b.take<float>(int64_t(n) * 128 * 4);
-                (void) b.take<uint8_t>(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(fn::qsa::max_cells)));
+                (void) b.take<uint8_t>(static_cast<int64_t>(fn::qsa::prompt_ws_bytes(max_cells_)));
                 uint16_t *      att16 = b.take<uint16_t>(int64_t(n) * GV * 2);
                 const bool      owner = k == w.index_owner;
                 const uint8_t * sel   = owner ? a.sel_send[sh] : a.sel_recv[sh];

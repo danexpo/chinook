@@ -66,6 +66,14 @@ struct fixture {
     std::vector<uint16_t> keys;  // the raw index keys [cells][128] BF16
     dbuf                  dkeys{ size_t(16384) * KD * 2 }, dsum{ qsa::summary_bytes(16384 / 4) }, dkn{ size_t(KD) * 4 },
         dqn{ size_t(KD) * 4 };
+
+    fixture() = default;
+    explicit fixture(int32_t n_cells)
+        : cells(n_cells),
+          dkeys(size_t(n_cells) * KD * 2),
+          dsum(qsa::summary_bytes(n_cells / 4)),
+          dkn(size_t(KD) * 4),
+          dqn(size_t(KD) * 4) {}
 };
 
 // The selection of rows [pos0, pos0 + n): the prompt path's against the decode select's, one row at a time. PB3
@@ -774,5 +782,26 @@ int fnfl_qsp_test(int device, const char * mode, bool q8) {
         return v.finish();
     }
     select_case(fx, 3000, san ? 12 : 200, v, "pathological: ");
+    if (!san) {
+        // >262K prompt selection (18-bit block IDs > 65,535 and capacity-scaled prompt_ws)
+        fixture fx_big(300000);
+        fx_big.keys.resize(size_t(fx_big.cells) * KD);
+        for (size_t i = 0; i < fx_big.keys.size(); ++i) {
+            fx_big.keys[i] = fn::quant::f32_to_bf16(static_cast<float>(r.normal()));
+        }
+        qsa::update_args ubig;
+        ubig.keys      = fx_big.dkeys.as<uint16_t>();
+        ubig.k_norm    = fx_big.dkn.as<float>();
+        ubig.summaries = fx_big.dsum.as<float>();
+        ubig.first     = 0;
+        ubig.count     = fx_big.cells / 4;
+        ubig.rope      = qsa::model_rope();
+        if (!fx_big.dkeys.put(fx_big.keys) || !fx_big.dkn.put(kn) || !fx_big.dqn.put(qn) ||
+            !qsa::summary_update(ubig, fn::ptest::test_stream()) || !cuda_ok(cudaDeviceSynchronize(), "big summaries")) {
+            v.put("big setup", false, "a launch or copy failed");
+            return v.finish();
+        }
+        select_case(fx_big, 280000, 130, v, ">262K: ");
+    }
     return v.finish();
 }
