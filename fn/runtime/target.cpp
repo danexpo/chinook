@@ -654,6 +654,7 @@ bool target::restore_ready(const ready_state & s, std::string & err) {
             return fail(err, "restore_ready: the saved state does not match the regions");
         }
     }
+    lookup_.reset();
     l_ = s.l;
     l_.cur = 0;
     l_.gdn = 0;
@@ -855,6 +856,7 @@ bool target::keep_processed(std::string & err) {
     if (l_.n < 0 || l_.n > static_cast<int64_t>(l_.tok.size())) {
         return fail(err, "keep_processed: N beyond the ledger");
     }
+    lookup_.reset();
     l_.tok.resize(static_cast<size_t>(l_.n));
     l_.u = 0;
     l_.pending = -1;
@@ -1156,12 +1158,14 @@ bool target::clear_slot(bool zero_state, std::string & err) {
         }
     }
     invalid_ = false;
+    lookup_.reset();
     return v_.reset(l_, err); // the ledger emptied and cur 0 on both cards
 }
 
 void target::set_prompt(const std::vector<int32_t> & tokens) {
     const uint32_t cur = l_.cur; // the cards' committed slot and GDN selector stay
     const uint32_t gdn = l_.gdn;
+    lookup_.reset();
     l_ = ledger();
     l_.cur = cur;
     l_.gdn = gdn;
@@ -2143,6 +2147,7 @@ bool target::restore_carry(std::string & err) {
 }
 
 bool target::cut(int32_t j, int64_t n_keep, std::string & err) {
+    lookup_.reset();
     if (!v_.cut(l_, j, n_keep, err) || !check_ledger(err)) {
         return false;
     }

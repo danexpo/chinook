@@ -971,7 +971,6 @@ bool gpu_tests(int device, int32_t iters) {
         }
         (void) cudaStreamDestroy(g.st);
     }
-    expect(ok, "gpu: every launch and copy succeeded");
     return ok;
 }
 
@@ -996,7 +995,7 @@ int main(int argc, char ** argv) {
     head_tests();
 #endif
     if (!cpu_only) {
-        gpu_tests(device, iters);
+        expect(gpu_tests(device, iters), "GPU tests completed");
     }
     printf("\nfnfl-ctx-surgery-test: %d passed, %d failed: %s\n", n_pass, n_fail, n_fail == 0 ? "PASS" : "FAIL");
     return n_fail == 0 ? 0 : 1;

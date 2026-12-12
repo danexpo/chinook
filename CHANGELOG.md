@@ -3,6 +3,30 @@
 All notable changes to **Chinook** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-12
+
+### Added
+- Qwen4 supports up to 1,048,576 context positions per slot with 18-bit block selection (#32). Available context still depends on memory and the model configuration.
+
+### Fixed
+- Standalone engines apply top-k, top-p and min-p before temperature. A zero top-p keeps the highest logit, ties favour the lower token ID, and disabling top-k allows the full vocabulary.
+- Cache-only requests finish after prefill with zero generated tokens. Standalone engines can return one token when the prompt leaves exactly one context position free.
+- Split mode rejects load-time LoRA adapters because the follower cannot apply them.
+- The context surgery test now reports GPU setup failures through its exit status.
+- Prefix checks include retained tokens that need replay after a rewind. This prevents a false HTTP 500 with `--fnfl-check-state`.
+- Sampler and state replay tests now cover all eight verification rows and use the configured model dimensions.
+- The DFlash2 test uses the checkpoint's convolution and attention dimensions and models FP16 projection inputs in its CPU reference.
+
+### Performance
+- Long prompts use a per-slot n-gram index. Standalone engines update penalty counts incrementally and roll back speculative tokens after each verification row.
+- Dense Qwen3.5 and Qwen3.8 skip bundled MTP weights, KV storage and scratch buffers when drafting is disabled or only DFlash2 is active.
+
+### Verification and compatibility
+- Across dual Tesla V100 and dual Radeon RX 6900 XT systems, all 72 greedy comparisons produced identical tokens against the pre-fix build at `cbb422e9`. The standalone Qwen sampler passed 576 of 576 synthetic probability checks, up from 353. These checks measure adherence to sampling settings. Answer quality was not evaluated.
+- With full-history penalties and 512-token prompts on the V100 pair, median sampled decode rose from 66.64 to 71.62 tokens/s for Qwen3.8-27B MTP and from 87.35 to 97.00 tokens/s for Qwen3.6-35B-A3B. Each comparison used three prompts with 128 output tokens. The 27B model used 568 to 573 MiB less VRAM with drafting disabled and 304 MiB less with DFlash2 across both cards.
+- Seeded results can change after upgrading. The six sampled Radeon comparisons produced different tokens, so those timings are excluded from the speed claims.
+- Full 1M-token generation, production GLM-4 MoE checkpoints and hardware outside the two tested GPU configurations remain **experimental** for this release. The 27B DFlash2 FP16 reference test on V100 exceeded the 0.05 hidden-state tolerance (0.052426), although the top 16 selections and end-to-end greedy tokens matched. Q8 checkpoint parity against the unquantized reference remains unverified.
+
 ## [0.10.0] - 2026-12-11
 
 ### Added

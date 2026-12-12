@@ -15,7 +15,8 @@
 #include "fn/borrowed/gguf_meta.h"
 #include "fn/dflash2/dflash2.h"
 #include "fn/runtime/think_budget.h"
-#include "fn/runtime/penalty_host.h"
+#include "fn/runtime/ngram_lookup.h"
+#include "fn/runtime/sampling_host.h"
 
 #include <algorithm>
 #include <chrono>
@@ -146,78 +147,6 @@ struct tp_pool {
     ~tp_pool() { shutdown(); }
 };
 
-struct prob_entry {
-    int32_t id;
-    float   p;
-};
-
-// the request's sampler over full (soft-capped) logits: greedy at temperature 0, else top-k, softmax, min-p, top-p
-int32_t sample_from_logits(const float * logits, int32_t V, const fnfl_sampling & s, std::mt19937_64 & rng) {
-    if (s.temperature <= 0.0f) {
-        int32_t best = 0;
-        float   bv   = logits[0];
-        for (int32_t i = 1; i < V; ++i) {
-            if (logits[i] > bv) {
-                bv   = logits[i];
-                best = i;
-            }
-        }
-        return best;
-    }
-    const int32_t           k = (s.top_k > 0 && s.top_k < V) ? s.top_k : std::min(V, 256);
-    std::vector<prob_entry> cand(static_cast<size_t>(V));
-    for (int32_t i = 0; i < V; ++i) {
-        cand[static_cast<size_t>(i)] = {i, logits[i]};
-    }
-    auto gt = [](const prob_entry & a, const prob_entry & b) { return a.p > b.p || (a.p == b.p && a.id < b.id); };
-    std::nth_element(cand.begin(), cand.begin() + (k - 1), cand.end(), gt);
-    cand.resize(static_cast<size_t>(k));
-    std::sort(cand.begin(), cand.end(), gt);
-    const float max_l = cand[0].p;
-    const float inv_t = 1.0f / s.temperature;
-    double      sum   = 0.0;
-    for (auto & e : cand) {
-        e.p = std::exp((e.p - max_l) * inv_t);
-        sum += e.p;
-    }
-    for (auto & e : cand) {
-        e.p = static_cast<float>(e.p / sum);
-    }
-    if (s.min_p > 0.0f && cand.size() > 1) {
-        const float thresh = cand[0].p * s.min_p;
-        size_t      keep   = 1;
-        while (keep < cand.size() && cand[keep].p >= thresh) {
-            ++keep;
-        }
-        cand.resize(keep);
-    }
-    if (s.top_p > 0.0f && s.top_p < 1.0f && cand.size() > 1) {
-        float  cum  = 0.0f;
-        size_t keep = 0;
-        while (keep < cand.size()) {
-            cum += cand[keep].p;
-            ++keep;
-            if (cum >= s.top_p) {
-                break;
-            }
-        }
-        cand.resize(std::max<size_t>(1, keep));
-    }
-    double rsum = 0.0;
-    for (const auto & e : cand) {
-        rsum += e.p;
-    }
-    std::uniform_real_distribution<double> dist(0.0, rsum);
-    double                                 u = dist(rng);
-    for (const auto & e : cand) {
-        u -= e.p;
-        if (u <= 0.0) {
-            return e.id;
-        }
-    }
-    return cand.back().id;
-}
-
 constexpr uint32_t k_blob_magic   = 0x53334d42u; // "BM3S"
 constexpr uint32_t k_blob_version = 1u;
 
@@ -263,6 +192,8 @@ struct engine::impl {
     // the slot
     fnfl_sampling        samp;
     std::mt19937_64      rng{0};
+    fn::runtime::host_sampler sampler;
+    fn::runtime::ngram_lookup lookup;
     fn::think::tracker   think;
     std::vector<int32_t> tokens;            // known history; its first pos tokens are in the state
     int32_t              pos        = 0;    // the state's tokens
@@ -933,18 +864,30 @@ struct engine::impl {
         }
     }
 
-    void finish_prefill() {
+    bool finish_prefill() {
+        sampler.reset();
+        lookup.reset();
+        if (samp.max_tokens == 0) {
+            pending = -1;
+            bootstrap = false;
+            budget = 0;
+            return true;
+        }
         if (samp.temperature <= 0.0f && !fn::runtime::host_penalties_active(samp)) {
             pending = cards[0].h_argmax_id[0];
         } else {
             std::vector<float> lg;
             gather_logits_row(0, lg);
-            fn::runtime::host_apply_penalties(lg.data(), hp.n_vocab, samp, tokens);
-            pending = sample_from_logits(lg.data(), hp.n_vocab, samp, rng);
+            pending = sampler.sample(lg.data(), hp.n_vocab, samp, rng, tokens);
+            if (pending < 0) {
+                last_err = "bailingmoe3: no finite candidate";
+                return false;
+            }
         }
         bootstrap          = true;
         const int32_t room = n_ctx - pos;
         budget             = samp.max_tokens >= 0 ? std::min(samp.max_tokens, room) : room;
+        return true;
     }
 
     void reset_state() {
@@ -1004,42 +947,6 @@ struct engine::impl {
         }
     }
 
-    // the n-gram lookup drafter (--fnfl-lookup N): the latest earlier match of the last N tokens; ctx: how many tokens
-    // before the match also agree (up to k_lookup_ctx_max), the evidence for a long burst
-    static constexpr int32_t k_lookup_ctx_max = 32;
-    int32_t try_lookup(int32_t cur, int32_t max_d, int32_t * out, int32_t * ctx) const {
-        *ctx = 0;
-        if (lookup_n <= 0 || max_d <= 0) {
-            return 0;
-        }
-        const int32_t len  = static_cast<int32_t>(tokens.size());
-        const int32_t tail = lookup_n - 1;
-        if (len < lookup_n) {
-            return 0;
-        }
-        for (int32_t i = len - lookup_n; i >= 0; --i) {
-            bool m = tokens[static_cast<size_t>(i + tail)] == cur;
-            for (int32_t j = 0; m && j < tail; ++j) {
-                m = tokens[static_cast<size_t>(i + j)] == tokens[static_cast<size_t>(len - tail + j)];
-            }
-            if (m) {
-                int32_t got = 0;
-                for (int32_t k = 0; k < max_d && i + lookup_n + k < len; ++k) {
-                    out[got++] = tokens[static_cast<size_t>(i + lookup_n + k)];
-                }
-                if (got > 0) {
-                    int32_t c = 0;
-                    while (c < k_lookup_ctx_max && i - 1 - c >= 0 &&
-                           tokens[static_cast<size_t>(i - 1 - c)] == tokens[static_cast<size_t>(len - tail - 1 - c)]) {
-                        ++c;
-                    }
-                    *ctx = c;
-                    return got;
-                }
-            }
-        }
-        return 0;
-    }
 };
 
 engine::engine() : p_(std::make_unique<impl>()) {}
@@ -1247,7 +1154,7 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
             return FNFL_CANCELLED;
         }
     }
-    p.finish_prefill();
+    if (!p.finish_prefill()) return FNFL_ERROR;
     if (n_processed != nullptr) {
         *n_processed = total - from;
     }
@@ -1264,11 +1171,11 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         p.last_err = "bailingmoe3: invalid slot";
         return FNFL_BAD_REQUEST;
     }
-    if (p.pending < 0) {
+    if (p.pending < 0 && p.samp.max_tokens != 0) {
         p.last_err = "bailingmoe3: step without a prefill";
         return FNFL_BAD_REQUEST;
     }
-    if (p.budget <= 0 || p.pos >= p.n_ctx - 1) {
+    if (p.budget <= 0 || (!p.bootstrap && p.pos >= p.n_ctx - 1)) {
         result.end = true;
         p.print_profile();
         return FNFL_OK;
@@ -1304,7 +1211,8 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         // the match agree, or the last lookup step took all its drafts
         constexpr int32_t k_lookup_long_ctx = 8;
         int32_t           ctx               = 0;
-        n_draft = p.try_lookup(p.pending, std::max(max_d, std::min(p.look_max, room)), drafts, &ctx);
+        n_draft = p.lookup.propose(p.tokens, p.lookup_n, std::max(max_d, std::min(p.look_max, room)),
+                                   drafts, &p.pending, &ctx);
         if (n_draft > max_d && !(p.look_full || ctx >= k_lookup_long_ctx)) {
             n_draft = max_d;
         }
@@ -1331,8 +1239,11 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
             t = final_ids[j];
         } else {
             p.gather_logits_row(j, row);
-            fn::runtime::host_apply_penalties(row.data(), p.hp.n_vocab, p.samp, p.tokens, batch, j + 1);
-            t = sample_from_logits(row.data(), p.hp.n_vocab, p.samp, p.rng);
+            t = p.sampler.sample(row.data(), p.hp.n_vocab, p.samp, p.rng, p.tokens, batch, j + 1);
+            if (t < 0) {
+                p.last_err = "bailingmoe3: no finite candidate";
+                return FNFL_ERROR;
+            }
         }
         if (t != drafts[j]) {
             bonus = t;
@@ -1345,8 +1256,11 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
             bonus = final_ids[n_draft];
         } else {
             p.gather_logits_row(n_draft, row);
-            fn::runtime::host_apply_penalties(row.data(), p.hp.n_vocab, p.samp, p.tokens, batch, n_draft + 1);
-            bonus = sample_from_logits(row.data(), p.hp.n_vocab, p.samp, p.rng);
+            bonus = p.sampler.sample(row.data(), p.hp.n_vocab, p.samp, p.rng, p.tokens, batch, n_draft + 1);
+            if (bonus < 0) {
+                p.last_err = "bailingmoe3: no finite candidate";
+                return FNFL_ERROR;
+            }
         }
     }
 
@@ -1465,8 +1379,8 @@ fnfl_status engine::slot_tokens(int32_t slot, std::vector<int32_t> & tokens, int
     if (slot != 0) {
         return FNFL_BAD_REQUEST;
     }
-    tokens.assign(p_->tokens.begin(),
-                  p_->tokens.begin() + std::min<size_t>(p_->tokens.size(), static_cast<size_t>(p_->pos)));
+    // Truncate retains the full prefix even when prefill must replay part of it.
+    tokens = p_->tokens;
     pending = p_->pending;
     return FNFL_OK;
 }
@@ -1544,8 +1458,8 @@ fnfl_read_status engine::read_step(int32_t slot, int32_t n_groups) {
     if (!last) {
         return FNFL_READ_CHUNK_DONE;
     }
-    p.finish_prefill();
-    p.rj.active    = false;
+    p.rj.active = false;
+    if (!p.finish_prefill()) return FNFL_READ_ERROR;
     const double s = ms_since(p.rj.t0) / 1000.0;
     std::fprintf(stderr, "FNFL bailingmoe3 read: %d tokens (%d kept, %d read) in %.3f s (%.1f tok/s)\n", p.rj.total,
                  p.rj.from, p.rj.total - p.rj.from, s, (p.rj.total - p.rj.from) / std::max(s, 1e-6));

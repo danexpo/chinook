@@ -248,6 +248,7 @@ struct fnfl_model_meta {
     int32_t pool_page_cells = 0;
     bool single_resident = false; // SR1/WP1: resolved after chinook_autoconfig (one card with experts resident)
     bool adaptive_d      = false; // J12: resolved after chinook_autoconfig (explicit or auto-enabled on expert cache)
+    bool full_vocab_sampling = false; // Supports sampling without a top-k cap.
 };
 
 // one step's result: the 1-5 accepted tokens (SP2), and whether the slot's generation ended (an end-of-generation

@@ -1114,7 +1114,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     if (!mmproj_auto && !c.mmproj.empty() && c.vision_host) {
         add_need(need_mmproj, "CPU vision (--mmproj, --fnfl-vision-host)");
     }
-    if (!c.dflash2_path.empty()) {
+    if (!spec_off && !c.dflash2_path.empty()) {
         add_need(need_dflash2, "--fnfl-dflash2 selector");
     }
     // ADM2: the expert cache's pinned backing and held native pages (the core engine's single card and cached TP)
@@ -1185,7 +1185,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
             if (wb < 0) {
                 return false;
             }
-            if (!p.draft_path.empty() && p.draft_path != p.model_path) {
+            if (!spec_off && !p.draft_path.empty() && p.draft_path != p.model_path) {
                 fnfl_gguf_meta dg;
                 std::string    derr;
                 if (fnfl_gguf_read_meta(p.draft_path, dg, derr)) {
@@ -1235,7 +1235,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     std::string subset = c.draft_subset;
     if (no_mtp_subset) {
         subset = "n/a";
-    } else if (subset == "none") {
+    } else if (spec_off || subset == "none") {
         subset = "off";
     } else if (subset.empty()) {
         subset = resolve_default_subset(/*allow_empty=*/!core);
@@ -1285,7 +1285,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     }
     if (g.arch == "qwen35") {
         fnfl_load_params q35_params = params;
-        if (q35_params.config.draft_subset == "none") {
+        if (params.config.spec_d == 0 || q35_params.config.draft_subset == "none") {
             q35_params.config.draft_subset.clear();
         } else if (q35_params.config.draft_subset.empty()) {
             q35_params.config.draft_subset = resolve_default_subset(/*allow_empty=*/true);
@@ -1311,7 +1311,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             return nullptr;
         }
         fnfl_load_params q35m_params = params;
-        if (q35m_params.config.draft_subset == "none") {
+        if (params.config.spec_d == 0 || q35m_params.config.draft_subset == "none") {
             q35m_params.config.draft_subset.clear();
         } else if (q35m_params.config.draft_subset.empty()) {
             q35m_params.config.draft_subset = resolve_default_subset(/*allow_empty=*/true);
@@ -1829,12 +1829,17 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
 
 // Chinook: the autoconfig's adjustments on a copy (explicit flags win), then the engine for the GGUF's arch
 fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta, std::string & err) {
+    if (params.config.split_layer != 0 && !params.lora_adapters.empty()) {
+        err = "FNFL: --lora and --lora-scaled cannot be used with --fnfl-split-layer because the follower does not load adapters";
+        return nullptr;
+    }
     fnfl_load_params p = params;
     if (!chinook_autoconfig(p, err)) {
         return nullptr;
     }
     fnfl_engine * e = fnfl_load_impl(p, meta, err);
     if (e != nullptr) {
+        meta.full_vocab_sampling = e->standalone();
         // the context_over_budget check's numbers (each engine's loader fills its meta)
         e->n_ctx_slot = meta.n_ctx_slot > 0 ? meta.n_ctx_slot : !e->standalone() ? e->rt.config().n_ctx_slot : 0;
         e->n_slots    = std::max(1, meta.n_slots);

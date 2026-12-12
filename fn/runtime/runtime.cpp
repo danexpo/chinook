@@ -202,27 +202,6 @@ int32_t lookup_min_props() {
     return g_lookup_props.load(std::memory_order_relaxed);
 }
 
-int32_t lookup_propose(const std::vector<int32_t> & tok, int32_t m, int32_t max_n, int32_t * prop) {
-    const int64_t L = static_cast<int64_t>(tok.size());
-    if (m < 1 || max_n < 1 || L < m + 1) {
-        return 0;
-    }
-    const int32_t * key = tok.data() + (L - m);
-    // the most recent earlier occurrence: start positions i < L - m, scanned backwards
-    for (int64_t i = L - m - 1; i >= 0; --i) {
-        if (tok[static_cast<size_t>(i)] != key[0] || std::memcmp(tok.data() + i, key, sizeof(int32_t) * m) != 0) {
-            continue;
-        }
-        const int64_t from = i + m; // the tokens that followed it (from < L)
-        const int32_t n = static_cast<int32_t>(std::min<int64_t>(max_n, L - from));
-        for (int32_t k = 0; k < n; ++k) {
-            prop[k] = tok[static_cast<size_t>(from + k)];
-        }
-        return n;
-    }
-    return 0;
-}
-
 #ifdef FNFL_PASCAL
 // Pascal 48 KiB smem cap: Qwen4 gate_up fits B <= 6 (45.4-47.4 KiB), so DFlash2/lookup cap at d = 5.
 constexpr int32_t max_spec_d_eff = 5;
@@ -245,7 +224,7 @@ bool step_propose(target & t, int32_t budget, int32_t d_max, std::chrono::steady
     const bool greedy = !(so.temp > 0.0f);
     if (m > 0 && after_draft == nullptr && (greedy || (so.top_k >= 1 && so.top_k <= fn::samp::max_k))) {
         int32_t prop[max_spec_d];
-        const int32_t n = lookup_propose(t.slot().tok, m, std::min(lookup_cap, budget - 1), prop);
+        const int32_t n = t.lookup_propose(m, std::min(lookup_cap, budget - 1), prop);
         if (n >= std::min(lookup_min_props(), budget - 1)) {
             for (int32_t j = 0; j < n && !greedy; ++j) {
                 if (!write_point_q(t, j, prop[j], err)) {
@@ -1238,10 +1217,7 @@ run_status engine::step_enter(int32_t slot, const int32_t * out, int32_t & b) {
     }
     b = budget(x);
     if (b < 1) {
-        if (!x.steps.empty()) {
-            return failed(run_status::bad_request, "step: no token budget left (max_tokens or the context)");
-        }
-        b = 1; // a request's first step (the bootstrap) always returns its token
+        return failed(run_status::bad_request, "step: no token budget left (max_tokens or the context)");
     }
     b = think_budget(x, b);
     if (m_->pool != nullptr && int64_t(x.t->slot().tok.size()) + step_cells > x.cells) {
@@ -1741,9 +1717,7 @@ int32_t engine::split_budget(int32_t slot) const {
         return -1;
     }
     const slot_rt & x = s_[size_t(slot)];
-    const int32_t   b = budget(x);
-    // a request's first step (the bootstrap) always returns its token; GLFL16: the reasoning budget's limit
-    return think_budget(x, b < 1 && x.steps.empty() ? 1 : b);
+    return think_budget(x, budget(x));
 }
 
 run_status engine::state_adopt(int32_t slot, const void * blob, int64_t bytes,

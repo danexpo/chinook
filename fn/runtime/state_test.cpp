@@ -33,15 +33,16 @@ namespace x = fn::xchg;
 using fn::runtime::ledger;
 using fn::runtime::slot_versions;
 
-constexpr int32_t D = 2560;                 // the HC row (GDN input K; PLE input)
-constexpr int32_t GC = fn::gdn::n_channel;  // 5,120
-constexpr int32_t GV = fn::gdn::n_value;    // 3,072
-constexpr int32_t GH = fn::gdn::n_head;     // 24
-constexpr int32_t PF = fn::ple::n_own;      // 1,280
-constexpr int32_t PCH = fn::ple::n_channel; // 5,120
-constexpr int32_t IK = fn::qsa::head_dim;   // 128
-constexpr int32_t cap = 1024;               // the index's cells
-constexpr int32_t max_rows = rd::max_rows; // SP2: 5
+constexpr int32_t D = fn::n_embd;
+constexpr int32_t GC = fn::gdn::n_channel;
+constexpr int32_t GV = fn::gdn::n_value;
+constexpr int32_t GH = fn::gdn::n_head;
+constexpr int32_t PF = fn::ple::n_own;
+constexpr int32_t PCH = fn::ple::n_channel;
+constexpr int32_t IK = fn::qsa::head_dim;
+constexpr int32_t cap = 2048; // The eight-row sweep alone commits 1060 tokens before the error cases.
+constexpr int32_t max_rows = rd::max_rows;
+constexpr uint32_t all_steps = (1u << (rd::gdn_max_steps + 1)) - 1;
 constexpr int64_t sv = fn::gdn::state_version_floats;
 constexpr int64_t hv = fn::gdn::hist_version_floats;
 constexpr int64_t pv = fn::ple::hist_version_floats;
@@ -143,8 +144,7 @@ struct card {
     }
 };
 
-// the staging layout of one round's inputs (floats; R = max_rows, SP2: 5): x [R][2560], codes [R][2560] bytes and
-// scales [R][80][2] (as floats' storage), e [R][2560], hres [R][4][1280], hpost [R][4], hx [R][1280], ik [R][128]
+// Stage all rows in float units, including the packed activation codes.
 constexpr size_t R_ = size_t(max_rows);
 constexpr size_t st_x = 0, st_codes = st_x + R_ * D, st_scales = st_codes + R_ * D / 4,
                  st_e = st_scales + R_ * (D / 32) * 2, st_hres = st_e + R_ * D, st_hpost = st_hres + R_ * 4 * PF,
@@ -849,7 +849,7 @@ struct tally {
     int32_t j_seen[max_rows + 1][max_rows + 1][max_rows + 1] = {}; // [B][k][j]
     uint32_t slots = 1;           // bit s: the committed slot was s
     uint32_t orient = 1;          // ME11: bit bank + 2 set of the committed GDN selector
-    int32_t gdn_steps_seen = 1;   // ME11: bit k: a check ran with k live records
+    uint32_t gdn_steps_seen = 1;   // ME11: bit k: a check ran with k live records
     int32_t errors_ok = 0, errors_bad = 0, healthy_committed = 0;
     bool control_detected = false, control_run = false, summary_case = false;
 };
@@ -1161,8 +1161,8 @@ int fnfl_state_test(int argc, char ** argv, bool kv_q8) {
                      : "NO",
            slots, rd::n_version);
     printf("state-test: GDN selector (ME11): bank and set orientations committed %d (of the 2 a target round's flip "
-           "reaches), live record counts seen 0..5: %s\n",
-           __builtin_popcount(t.orient), t.gdn_steps_seen == 63 ? "all" : san ? "some (san)" : "NOT ALL");
+           "reaches), live record counts seen 0..%d: %s\n",
+           __builtin_popcount(t.orient), rd::gdn_max_steps, t.gdn_steps_seen == all_steps ? "all" : san ? "some (san)" : "NOT ALL");
     printf("state-test: injected errors: %d with both cards back at cur_pre, %d not; a clear card had committed before "
            "the restore in %d of them\n",
            t.errors_ok, t.errors_bad, t.healthy_committed);
@@ -1172,7 +1172,7 @@ int fnfl_state_test(int argc, char ** argv, bool kv_q8) {
     printf("state-test: %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     const bool pass = t.mismatches == 0 && t.row_mismatches == 0 && t.checks > 0 && covered &&
                       (san || slots == rd::n_version) && t.errors_bad == 0 && t.errors_ok > 0 &&
-                      (san || (t.gdn_steps_seen == 63 && __builtin_popcount(t.orient) >= 2)) &&
+                      (san || (t.gdn_steps_seen == all_steps && __builtin_popcount(t.orient) >= 2)) &&
                       t.healthy_committed > 0 && t.summary_case &&
                       (!t.control_run || t.control_detected) && (san || t.control_run);
     printf("state-test: %s\n", pass ? "PASS" : "FAIL");
