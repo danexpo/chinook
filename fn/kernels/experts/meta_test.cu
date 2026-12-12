@@ -28,8 +28,8 @@ template <int B> int run(FILE * dump, int iters, unsigned seed) {
     std::vector<int32_t> ids(size_t(iters) * n);
     for (int it = 0; it < iters; ++it) {
         const int mode = it % 4; // pool sizes: tiny (dups everywhere), small, full, with a bad ID
-        const int pool = mode == 0 ? K + 2 : mode == 1 ? 2 * K + 5 : 256;
-        std::vector<int> all(256); for (int i = 0; i < 256; ++i) all[i] = i;
+        const int pool = std::min(fn::n_expert, mode == 0 ? K + 2 : mode == 1 ? 2 * K + 5 : fn::n_expert);
+        std::vector<int> all(fn::n_expert); for (int i = 0; i < fn::n_expert; ++i) all[i] = i;
         std::shuffle(all.begin(), all.end(), rng);
         std::vector<int> P(all.begin(), all.begin() + pool);
         for (int b = 0; b < B; ++b) {
@@ -52,7 +52,7 @@ template <int B> int run(FILE * dump, int iters, unsigned seed) {
         std::vector<int> e, u_of(n), mask, firstpos;
         bool bad = false;
         for (int p = 0; p < n; ++p) {
-            bad |= v[p] < 0 || v[p] >= 256;
+            bad |= v[p] < 0 || v[p] >= fn::n_expert;
             int u = -1;
             for (int q = 0; q < int(e.size()); ++q) if (e[q] == v[p]) { u = q; break; }
             if (u < 0) { u = int(e.size()); e.push_back(v[p]); mask.push_back(0); firstpos.push_back(p); }
@@ -82,9 +82,9 @@ int main(int argc, char ** argv) {
     int fails = 0;
     fails += run<1>(dump, 4000, 11); fails += run<2>(dump, 4000, 12); fails += run<3>(dump, 4000, 13);
     fails += run<4>(dump, 4000, 14); fails += run<5>(dump, 4000, 15);
-#if FNFL_QWEN4_TOPK <= 8
-    fails += run<6>(dump, 4000, 16); fails += run<7>(dump, 4000, 17); fails += run<8>(dump, 4000, 18);
-#endif
+    if constexpr (max_rows >= 8) {
+        fails += run<6>(dump, 4000, 16); fails += run<7>(dump, 4000, 17); fails += run<8>(dump, 4000, 18);
+    }
     if (dump) fclose(dump);
     printf(fails ? "FAIL\n" : "ALL PASS\n");
     return fails;

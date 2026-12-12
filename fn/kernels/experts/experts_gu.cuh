@@ -1854,9 +1854,9 @@ bool gate_up_pair_u(fmt f, dfmt fg, dfmt fu, int32_t rows, const gate_up_pair_ar
 // would hold more ranks than a warp's lanes, so gate_up_lanes_b refuses them
 static_assert(gu_list_ok<4, n_sm / 2>() && gu_list_ok<4, n_sm_lanes3 / 3>(), "a lane's units over 15 or 10 blocks: one warp");
 #else
-// A test-time top-k above 8 (FNFL_QWEN4_TOPK): 4 lanes hold more ranks than a warp's lanes; launch_gate_up_lanes refuses
-// them as Pascal's do (the caller launches each lane alone)
-static_assert(fn::n_expert_used > 8 || (gu_list_ok<5, n_sm_lanes3 / 3>() && gu_list_ok<5, n_sm / 4>()),
+// A test-time top-k above trained (FNFL_QWEN4_TOPK): 4 lanes hold more ranks than a warp's lanes; launch_gate_up_lanes
+// refuses them as Pascal's do (the caller launches each lane alone)
+static_assert(fn::n_expert_used > fn::n_expert_used_train || (gu_list_ok<5, n_sm_lanes3 / 3>() && gu_list_ok<5, n_sm / 4>()),
               "a lane's units over 24 or 18-20 blocks: one warp");
 #endif
 
@@ -1878,8 +1878,8 @@ bool launch_gate_up_lanes(const gate_up_lanes_args & a, cudaStream_t st) {
     }
 #else
     constexpr int32_t smem = gu_u_smem_bytes<B, FAM, NB>();
-    if constexpr (fn::n_expert_used > 8 && (!gu_list_ok<cap_of(B), NB>() || smem > 96 * 1024)) {
-        return false; // test-time top-k above 8: more ranks a block than a warp's lanes; the caller runs lanes alone
+    if constexpr (fn::n_expert_used > fn::n_expert_used_train && (!gu_list_ok<cap_of(B), NB>() || smem > 96 * 1024)) {
+        return false; // test-time top-k above trained: more ranks a block than a warp's lanes; the caller runs lanes alone
     } else {
     static_assert(gu_list_ok<cap_of(B), NB>(), "a lane's units over NB blocks: one warp");
     static_assert(smem <= 96 * 1024, "one block's shared memory");

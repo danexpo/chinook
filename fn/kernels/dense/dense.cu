@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cstdio>
 #include <cstring>
@@ -17,15 +18,15 @@
 namespace fn::dense {
 
 namespace {
-int32_t g_route_norm_k = 0; // Eq. 4 (dense.h)
+std::atomic<int32_t> g_route_norm_k{0}; // Eq. 4 (dense.h)
 }
 
 void set_route_norm_k(int32_t norm_k) {
-    g_route_norm_k = norm_k > 0 && norm_k < route_used ? norm_k : 0;
+    g_route_norm_k.store(norm_k > 0 && norm_k < route_used ? norm_k : 0, std::memory_order_relaxed);
 }
 
 int32_t route_norm_k() {
-    return g_route_norm_k;
+    return g_route_norm_k.load(std::memory_order_relaxed);
 }
 
 namespace detail {

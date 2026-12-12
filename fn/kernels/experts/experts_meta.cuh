@@ -51,7 +51,7 @@ template <int C> constexpr bool meta_view_ok() {
 static_assert(meta_words_c<5> * 16 <= meta_bytes && meta_bytes % 16 == 0, "the meta region holds the struct");
 static_assert(meta_view_ok<4>() && meta_view_ok<5>(), "experts.h's host view of the region");
 #else
-static_assert(meta_words_c<8> * 16 <= meta_bytes && meta_bytes % 16 == 0, "the meta region holds the struct");
+static_assert(meta_words_c<max_rows> * 16 <= meta_bytes && meta_bytes % 16 == 0, "the meta region holds the struct");
 static_assert(meta_view_ok<4>() && meta_view_ok<5>() && meta_view_ok<6>() && meta_view_ok<7>() && meta_view_ok<8>(), "experts.h's host view of the region");
 #endif
 
@@ -99,6 +99,11 @@ template <int B, typename ID> __device__ __forceinline__ void build_meta_2(const
     if (lane + 32 < max_slots) {
         m.mask[lane + 32] = 0;
     }
+    if constexpr (max_slots > 64) {
+        if (lane + 64 < max_slots) {
+            m.mask[lane + 64] = 0;
+        }
+    }
     __syncwarp();
     if (first0) {
         m.e[r0] = v0;
@@ -135,6 +140,11 @@ template <int B, typename ID> __device__ __forceinline__ void build_meta_2(const
         m.slot_base[lane + 32] = tot0 + s1 - c1;
     }
     const int32_t tot1 = __shfl_sync(full, s1, 31);
+    if constexpr (max_slots > 64) {
+        if (lane + 64 < max_slots) {
+            m.slot_base[lane + 64] = tot0 + tot1;
+        }
+    }
     if (lane == 0) {
         m.n_u = __popc(f0) + __popc(f1);
         m.n_slots = tot0 + tot1;
@@ -243,6 +253,11 @@ template <int B, typename ID> __device__ __forceinline__ void build_meta_3(const
     }
     const int32_t tot0 = __shfl_sync(full, s0, 31);
     const int32_t tot1 = __shfl_sync(full, s1, 31);
+    if constexpr (max_slots > 64) {
+        if (lane + 64 < max_slots) {
+            m.slot_base[lane + 64] = tot0 + tot1;
+        }
+    }
     const int32_t tot2 = __shfl_sync(full, s2, 31);
     m.slot_base[lane] = s0 - c0;
     m.slot_base[lane + 32] = tot0 + s1 - c1;
@@ -267,7 +282,11 @@ template <int B, typename ID> __device__ __forceinline__ void build_meta_of(cons
     } else {
         // B above max_rows (instantiated, never launched: the launchers refuse rows > max_rows)
         static_assert(B > max_rows, "build_meta_of: more than 96 routed entries at a launchable B");
+#ifdef FNFL_HIP
+        __builtin_trap();
+#else
         __trap();
+#endif
     }
 }
 

@@ -10,10 +10,10 @@ if (FNFL_MODEL STREQUAL "qwen4")
     # Test-time routed top-k (e.g. 16 on the k=8 checkpoint); pair a value above 8 with --fnfl-route-norm-k 8
     # ("Watch Your Norms" Eq. 4). Compile time: the router epilogue, expert kernels and X-ROUTE are sized by it.
     set(FNFL_QWEN4_TOPK "8" CACHE STRING "FNFL qwen4: routed experts a token (checkpoint: 8)")
-    if (NOT FNFL_QWEN4_TOPK MATCHES "^[0-9]+$" OR FNFL_QWEN4_TOPK LESS 1 OR FNFL_QWEN4_TOPK GREATER 32)
-        message(FATAL_ERROR "FNFL_QWEN4_TOPK must be 1..32, got: ${FNFL_QWEN4_TOPK}")
+    if (NOT FNFL_QWEN4_TOPK MATCHES "^([1-9]|1[0-6])$")
+        message(FATAL_ERROR "FNFL_QWEN4_TOPK must be 1..16 (down's 5-row dn_smem fits Volta's 96 KiB up to 16), got: ${FNFL_QWEN4_TOPK}")
     endif()
-    if (FNFL_QWEN4_TOPK GREATER 8 AND (FNFL_HIP OR FNFL_PASCAL OR FNFL_TURING OR NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "70"))
+    if (FNFL_QWEN4_TOPK GREATER 8 AND (FNFL_HIP OR FNFL_PASCAL OR FNFL_TURING OR NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^70(-real|-virtual)?$"))
         message(FATAL_ERROR "FNFL_QWEN4_TOPK above 8 is experimental and Volta-only (CMAKE_CUDA_ARCHITECTURES=70: "
                             "96 KiB shared memory a block for down's 5-row routing capacity)")
     endif()

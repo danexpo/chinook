@@ -18,7 +18,7 @@
 
 namespace fn::runtime::split {
 
-constexpr int32_t max_misses = fn::n_expert_used > 8 ? 128 : 64; // experts::max_slots: a window's distinct experts at most (128: test-time top-k above 8)
+constexpr int32_t max_misses = fn::n_expert_used > fn::n_expert_used_train ? 128 : 64; // experts::max_slots: a window's distinct experts at most (128: extended test-time top-k)
 
 // misses: the window's nonresident distinct experts' indices, in route (first-appearance) order, nm of them; mask[u]:
 // expert u's row mask (bit b, row b). to_gpu[i] (i < nm) set to 1 for the n_gpu chosen, 0 for the rest. n_gpu is

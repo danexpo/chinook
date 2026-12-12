@@ -1,6 +1,7 @@
 #include "fn/model/pass.h"
 
 #include "fn/kernels/embed/embed.h"
+#include "fn/kernels/experts/experts.h"
 #include "fn/kernels/gdn/gdn.h"
 #include "fn/kernels/hc/hc.h"
 #include "fn/kernels/head/head.h"
@@ -401,7 +402,7 @@ bool head_pair_part(pass_card * const p[2], int32_t rows, const use_counters u[2
 }
 
 bool check_options(const pass_options & o, int32_t rows, std::string & err) {
-    if (rows < 1 || rows > layer_max_rows || o.layer_lo < 0 || o.layer_hi >= fn::n_layer || o.layer_lo > o.layer_hi ||
+    if (rows < 1 || rows > std::min(layer_max_rows, fn::experts::max_rows) || o.layer_lo < 0 || o.layer_hi >= fn::n_layer || o.layer_lo > o.layer_hi ||
         o.n_records < 0 || o.n_records > pass_max_records ||
         (o.n_records > 0 && (o.records[0] == nullptr || o.records[1] == nullptr))) {
         return fail(err, "pass: rows or options out of range");

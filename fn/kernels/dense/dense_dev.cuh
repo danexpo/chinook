@@ -495,7 +495,8 @@ __device__ __forceinline__ void route_epilogue(const float * logits, const float
     if (lane < route_used) {
         ids[w * route_used + lane] = ia;
         wts[w * route_used + lane] = pa * rcp_normal(fmaxf(ws, route_floor)); // in [route_floor, 10]: p <= 1
-    } else if (lane == 31) {
+    }
+    if (lane == 31) {
         sg[w] = 1.0f / (1.0f + expf(-g));
     }
 }

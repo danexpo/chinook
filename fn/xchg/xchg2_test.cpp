@@ -16,6 +16,7 @@ namespace x = fn::xchg;
 
 constexpr int32_t D = 2560;
 constexpr int32_t F = 1280;
+constexpr int32_t NU = fn::n_expert_used;
 constexpr int32_t R = x::max_rows; // SP2: the rows a test buffer holds (5)
 constexpr int32_t max_body = x::max_rows * x::select_row_words;
 constexpr uint32_t untouched = 0xcdcdcdcdu; // the receive buffers' fill: words past the body must keep it
@@ -66,9 +67,9 @@ bool alloc(card_bufs & b, int32_t dev) {
     return ok_cuda(cudaSetDevice(dev), "device") && ok_cuda(cudaMalloc(&b.partial, int64_t{R} * D * 4), "partial") &&
            ok_cuda(cudaMalloc(&b.out, int64_t{R} * F * 4), "out") &&
            ok_cuda(cudaMalloc(&b.ids_full, int64_t{R} * 512 * 4), "ids_full") &&
-           ok_cuda(cudaMalloc(&b.wts, int64_t{R} * 10 * 4), "wts") &&
+           ok_cuda(cudaMalloc(&b.wts, int64_t{R} * NU * 4), "wts") &&
            ok_cuda(cudaMalloc(&b.sg, int64_t{R} * 4), "sg") &&
-           ok_cuda(cudaMalloc(&b.ids, int64_t{R} * 10 * 4), "ids") &&
+           ok_cuda(cudaMalloc(&b.ids, int64_t{R} * NU * 4), "ids") &&
            ok_cuda(cudaMalloc(&b.body, int64_t(max_body) * 4), "body") &&
            ok_cuda(cudaMalloc(&b.offsets, 32), "offsets") &&
            ok_cuda(cudaMalloc(&b.body_in, int64_t(max_body) * 4), "body_in") &&
@@ -121,8 +122,8 @@ int fnfl_xchg2_test(int32_t dev0, int32_t dev1, int32_t rounds) {
     }
     int64_t words = 0, bad = 0;
     std::vector<float> part[2], out(int64_t{R} * F);
-    std::vector<int32_t> ids_full(int64_t{R} * 512), ids(int64_t{R} * 10), offs(8), got_offs(8);
-    std::vector<float> wts(R * 10), sg(R), got_w(R * 10), got_sg(R);
+    std::vector<int32_t> ids_full(int64_t{R} * 512), ids(int64_t{R} * NU), offs(8), got_offs(8);
+    std::vector<float> wts(int64_t{R} * NU), sg(R), got_w(int64_t{R} * NU), got_sg(R);
     std::vector<uint32_t> body, got_body(max_body);
     int64_t uses_half = 0, uses_route = 0, uses_select = 0;
     for (uint32_t k = 0; ok && k < uint32_t(rounds); ++k) {
@@ -139,8 +140,8 @@ int fnfl_xchg2_test(int32_t dev0, int32_t dev1, int32_t rounds) {
                 for (int32_t j = 0; j < 512; ++j) {
                     ids_full[b * 512 + j] = int32_t(hash(k, uint32_t(b), uint32_t(j)) % 512u);
                 }
-                for (int32_t j = 0; j < 10; ++j) {
-                    wts[b * 10 + j] = partial_word(owner, k + 100u, b * 10 + j);
+                for (int32_t j = 0; j < NU; ++j) {
+                    wts[b * NU + j] = partial_word(owner, k + 100u, b * NU + j);
                 }
                 sg[b] = partial_word(owner, k + 200u, b);
             }
@@ -179,7 +180,7 @@ int fnfl_xchg2_test(int32_t dev0, int32_t dev1, int32_t rounds) {
                     ok =
                         ok_cuda(cudaMemcpy(q.ids_full, ids_full.data(), size_t(B) * 512 * 4, cudaMemcpyHostToDevice),
                                 "h2d") &&
-                        ok_cuda(cudaMemcpy(q.wts, wts.data(), size_t(B) * 40, cudaMemcpyHostToDevice), "h2d") &&
+                        ok_cuda(cudaMemcpy(q.wts, wts.data(), size_t(B) * NU * 4, cudaMemcpyHostToDevice), "h2d") &&
                         ok_cuda(cudaMemcpy(q.sg, sg.data(), size_t(B) * 4, cudaMemcpyHostToDevice), "h2d") &&
                         ok_cuda(cudaMemcpy(q.body, body.data(), size_t(n_body) * 4, cudaMemcpyHostToDevice), "h2d") &&
                         ok_cuda(cudaMemcpy(q.offsets, offs.data(), size_t(B + 1) * 4, cudaMemcpyHostToDevice), "h2d") &&
@@ -230,10 +231,10 @@ int fnfl_xchg2_test(int32_t dev0, int32_t dev1, int32_t rounds) {
                 }
             }
             if (ok) {
-                std::vector<int32_t> got_ids(R * 10), own_ids(R * 10);
+                std::vector<int32_t> got_ids(int64_t{R} * NU), own_ids(int64_t{R} * NU);
                 cudaSetDevice(dev[peer]);
-                ok = ok_cuda(cudaMemcpy(got_ids.data(), cb[peer].ids, size_t(B) * 40, cudaMemcpyDeviceToHost), "d2h") &&
-                     ok_cuda(cudaMemcpy(got_w.data(), cb[peer].wts, size_t(B) * 40, cudaMemcpyDeviceToHost), "d2h") &&
+                ok = ok_cuda(cudaMemcpy(got_ids.data(), cb[peer].ids, size_t(B) * NU * 4, cudaMemcpyDeviceToHost), "d2h") &&
+                     ok_cuda(cudaMemcpy(got_w.data(), cb[peer].wts, size_t(B) * NU * 4, cudaMemcpyDeviceToHost), "d2h") &&
                      ok_cuda(cudaMemcpy(got_sg.data(), cb[peer].sg, size_t(B) * 4, cudaMemcpyDeviceToHost), "d2h") &&
                      ok_cuda(
                          cudaMemcpy(got_body.data(), cb[peer].body_in, int64_t(max_body) * 4, cudaMemcpyDeviceToHost),
@@ -241,12 +242,12 @@ int fnfl_xchg2_test(int32_t dev0, int32_t dev1, int32_t rounds) {
                      ok_cuda(cudaMemcpy(got_offs.data(), cb[peer].offsets_in, 32, cudaMemcpyDeviceToHost), "d2h");
                 cudaSetDevice(dev[owner]);
                 ok = ok &&
-                     ok_cuda(cudaMemcpy(own_ids.data(), cb[owner].ids, size_t(B) * 40, cudaMemcpyDeviceToHost), "d2h");
+                     ok_cuda(cudaMemcpy(own_ids.data(), cb[owner].ids, size_t(B) * NU * 4, cudaMemcpyDeviceToHost), "d2h");
                 for (int32_t b = 0; b < B; ++b) {
-                    for (int32_t j = 0; j < 10; ++j) {
-                        bad += got_ids[b * 10 + j] != ids_full[b * 512 + j];
-                        bad += own_ids[b * 10 + j] != ids_full[b * 512 + j];
-                        bad += same_f32(got_w[b * 10 + j], wts[b * 10 + j]) ? 0 : 1;
+                    for (int32_t j = 0; j < NU; ++j) {
+                        bad += got_ids[b * NU + j] != ids_full[b * 512 + j];
+                        bad += own_ids[b * NU + j] != ids_full[b * 512 + j];
+                        bad += same_f32(got_w[b * NU + j], wts[b * NU + j]) ? 0 : 1;
                         words += 3;
                     }
                     bad += same_f32(got_sg[b], sg[b]) ? 0 : 1;

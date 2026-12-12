@@ -3,6 +3,7 @@
 #include "fn/kernels/act/act.h"
 #include "fn/kernels/dense/dense.h"
 #include "fn/kernels/draft/draft.h"
+#include "fn/kernels/experts/experts.h"
 #include "fn/kernels/gdn/gdn.h"
 #include "fn/kernels/hc/hc.h"
 #include "fn/kernels/head/head.h"
@@ -748,7 +749,7 @@ bool target::set_expert_map(int32_t map, std::string & err) {
 #if (defined(FNFL_HIP) || defined(FNFL_SMEM_64K)) && defined(FNFL_MODEL_FN)
         const int32_t cap_b = 3;
 #else
-        const int32_t cap_b = dflash2_on() ? max_b : fn::xchg::joint_max_rows;
+        const int32_t cap_b = std::min(dflash2_on() ? max_b : fn::xchg::joint_max_rows, fn::experts::max_rows);
 #endif
         for (int32_t b = 4; b <= cap_b && ok; ++b) {
             for (int32_t c = 0; c < 2 && ok; ++c) {
@@ -775,7 +776,7 @@ bool target::capture_variant(int32_t v, std::string & err) {
     // 64 KiB shared-memory targets (RDNA2-4 LDS / Turing sm_75) verified on B = 1..3 (spec_d 1..2) for Flash-Next.
     const int32_t cap_b = 3;
 #else
-    const int32_t cap_b = dflash2_on() ? max_b : fn::xchg::joint_max_rows;
+    const int32_t cap_b = std::min(dflash2_on() ? max_b : fn::xchg::joint_max_rows, fn::experts::max_rows);
 #endif
     for (int32_t b = 1; b <= cap_b; ++b) {
         for (int32_t c = 0; c < 2; ++c) {
@@ -1401,7 +1402,7 @@ bool target::round_stage(int32_t kind, int32_t rows, bool upload_e, bool timed, 
     const int64_t n_before = l_.n;
     const int32_t  cells    = this->cells();
     upload_e = upload_e && m_->win.ple();  // TTTS1: the PLE rows are the front's (a back stage gathers none)
-    if (rows < 1 || rows > max_b || n_before + rows > cells) {
+    if (rows < 1 || rows > std::min(max_b, fn::experts::max_rows) || n_before + rows > cells) {
         return fail(err, "round refused before launch: B " + std::to_string(rows) + " at N " +
                              std::to_string(n_before) + " beyond " + std::to_string(cells) + " cells (FC-RD1)");
     }

@@ -71,6 +71,9 @@ void expert_cache::release() {
 
 bool expert_cache::init(model::model & m, const expert_cache_options & o, std::string & err) {
     const cache::device_guard keep;
+    if (fn::experts::max_slots > 64) {
+        return fail(err, "expert cache requires at most 64 routing slots (down_args::ext_slots is 64 bits)");
+    }
     if (!m.expert_cache || (m.single && m.device[0] != m.device[1]) || (!m.single && m.device[0] == m.device[1])) {
         return fail(err, "needs a load with the routed experts left to the cache (one device, or two)");
     }

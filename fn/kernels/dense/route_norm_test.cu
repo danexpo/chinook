@@ -1,23 +1,19 @@
 // Standalone check of the router epilogue (route_epilogue) for --fnfl-route-norm-k / FNFL_QWEN4_TOPK.
-// nvcc -std=c++17 -arch=sm_70 -I<repo> -DFNFL_MODEL_QWEN4=1 -DFNFL_QWEN4_TOPK=K [-DPATCHED] route_norm_test.cu
+// nvcc -std=c++17 -arch=sm_70 -I<repo> -DFNFL_MODEL_QWEN4=1 -DFNFL_QWEN4_TOPK=K fn/kernels/dense/route_norm_test.cu
 #include "fn/kernels/dense/dense_dev.cuh"
-#include <vector>
-#include <random>
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <numeric>
+#include <random>
+#include <vector>
 namespace fn::dense {
 __global__ void k_route(const float * logits, const float * gate, int32_t * ids, float * wts, float * sg, int32_t rows,
                         int32_t norm_k) {
     extern __shared__ __align__(16) uint8_t sm[];
     const int32_t b0 = blockIdx.x * 4;
-#ifdef PATCHED
     route_epilogue<route_experts>(logits + b0 * route_experts, gate + b0, ids + b0 * route_used, wts + b0 * route_used,
                                   sg + b0, sm, 4, norm_k);
-#else
-    (void) norm_k;
-    route_epilogue<route_experts>(logits + b0 * route_experts, gate + b0, ids + b0 * route_used, wts + b0 * route_used,
-                                  sg + b0, sm, 4);
-#endif
 }
 }
 using namespace fn::dense;
@@ -45,7 +41,7 @@ int main(int argc, char ** argv) {
     cudaMemcpy(id.data(), di, id.size() * 4, cudaMemcpyDeviceToHost);
     if (out) { FILE * f = fopen(out, "wb"); fwrite(id.data(), 4, id.size(), f); fwrite(w.data(), 4, w.size(), f); fclose(f); }
     const int32_t nk = (norm_k > 0 && norm_k < K) ? norm_k : K;
-    double worst = 0, worst_sum = 0, mean_alpha = 0; int32_t bad_ids = 0;
+    double worst = 0, worst_sum = 0, mean_alpha = 0, mean_routed_sum = 0; int32_t bad_ids = 0, non_finite = 0;
     for (int32_t b = 0; b < N; ++b) {
         const float * l = &lg[size_t(b) * E];
         double mx = *std::max_element(l, l + E), s = 0; std::vector<double> p(E);
@@ -57,17 +53,22 @@ int main(int argc, char ** argv) {
         std::vector<int32_t> want(o.begin(), o.begin() + K), got(&id[size_t(b) * K], &id[size_t(b) * K] + K);
         std::sort(want.begin(), want.end()); std::sort(got.begin(), got.end());
         if (want != got) { ++bad_ids; continue; }
-        double s8 = 0;
+        double s8 = 0, s_all = 0;
         for (int j = 0; j < K; ++j) {
+            const float wj = w[size_t(b) * K + j];
+            if (!std::isfinite(wj)) { ++non_finite; continue; }
             const double ref = p[id[size_t(b) * K + j]] / std::max(mk, 6.103515625e-5);
-            worst = std::max(worst, std::fabs(w[size_t(b) * K + j] - ref) / ref);
-            if (j < nk) s8 += w[size_t(b) * K + j];
+            worst = std::max(worst, std::fabs(wj - ref) / ref);
+            if (j < nk) s8 += wj;
+            s_all += wj;
         }
         worst_sum = std::max(worst_sum, std::fabs(s8 - 1.0));
         mean_alpha += mr / mk;
+        mean_routed_sum += s_all;
     }
-    printf("route_used=%d norm_k=%d (effective %d): rows %d, id-set mismatches %d, worst weight rel err %.3e, "
+    printf("route_used=%d norm_k=%d (effective %d): rows %d, id-set mismatches %d, non-finite %d, worst weight rel err %.3e, "
            "|sum(top-%d w)-1| worst %.3e, mean alpha=mass_r/mass_k %.4f, mean routed sum %.4f\n",
-           K, norm_k, nk, N, bad_ids, worst, nk, worst_sum, mean_alpha / N, mean_alpha / N);
-    return (bad_ids == 0 && worst < 1e-5) ? 0 : 1;
+           K, norm_k, nk, N, bad_ids, non_finite, worst, nk, worst_sum, mean_alpha / N, mean_routed_sum / N);
+    cudaFree(dl); cudaFree(dg); cudaFree(dw); cudaFree(ds); cudaFree(di);
+    return (bad_ids == 0 && non_finite == 0 && worst < 1e-5 && worst_sum < 1e-5) ? 0 : 1;
 }
