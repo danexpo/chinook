@@ -357,7 +357,7 @@ __device__ __forceinline__ int32_t route_narrow(const float * e, float2 * cand, 
 // ptxas could not prove the warps converged either. FMU2: the joint kernel calls it per block of n_warps rows.
 template <int32_t RE = route_experts>
 __device__ __forceinline__ void route_epilogue(const float * logits, const float * gate, int32_t * ids, float * wts,
-                                               float * sg, uint8_t * sm, int32_t rows) {
+                                               float * sg, uint8_t * sm, int32_t rows, int32_t norm_k = 0) {
     const int32_t lane = lane_id(), w = static_cast<int32_t>(threadIdx.x >> 5);
     if (w >= rows) {
         return;
@@ -485,10 +485,12 @@ __device__ __forceinline__ void route_epilogue(const float * logits, const float
         }
     }
     // lanes 0 .. 9 hold the 10 in order; the weights' sum in rank order
+    // Eq. 4 (dense.h, norm_k in 1 .. route_used - 1): the sum over the top norm_k alone, the same order's prefix
     float ws = 0.0f;
 #pragma unroll
     for (int32_t r = 0; r < route_used; ++r) {
-        ws += __shfl_sync(0xffffffffu, pa, r);
+        const float pr = __shfl_sync(0xffffffffu, pa, r);
+        ws += (norm_k <= 0 || r < norm_k) ? pr : 0.0f;
     }
     if (lane < route_used) {
         ids[w * route_used + lane] = ia;
@@ -971,14 +973,14 @@ __device__ __forceinline__ void product_body(const launch_desc & L, const stage_
             if constexpr (route_experts_draft != route_experts) {
                 if (L.mats[L.route_logits].m == route_experts_draft) {
                     route_epilogue<route_experts_draft>(L.mats[L.route_logits].out, L.mats[L.route_gate].out, L.ids,
-                                                        L.wts, L.sg, sm + L.smem_route, B);
+                                                        L.wts, L.sg, sm + L.smem_route, B, L.route_norm_k);
                 } else {
                     route_epilogue<route_experts>(L.mats[L.route_logits].out, L.mats[L.route_gate].out, L.ids, L.wts,
-                                                  L.sg, sm + L.smem_route, B);
+                                                  L.sg, sm + L.smem_route, B, L.route_norm_k);
                 }
             } else {
                 route_epilogue<route_experts>(L.mats[L.route_logits].out, L.mats[L.route_gate].out, L.ids, L.wts, L.sg,
-                                              sm + L.smem_route, B);
+                                              sm + L.smem_route, B, L.route_norm_k);
             }
         }
     }
@@ -2074,14 +2076,14 @@ __device__ __forceinline__ void joint_body(const joint_desc & J, const stage_ste
 #pragma unroll 1
                 for (int32_t b0 = 0; b0 < R; b0 += n_warps) {
                     route_epilogue(L.mats[L.route_logits].out + b0 * route_experts, L.mats[L.route_gate].out + b0,
-                                   L.ids + b0 * route_used, L.wts + b0 * route_used, L.sg + b0, sm, R - b0);
+                                   L.ids + b0 * route_used, L.wts + b0 * route_used, L.sg + b0, sm, R - b0, L.route_norm_k);
                     __syncwarp();
                 }
             } else {  // FMS13: a lane's LR memory rows at a time
 #pragma unroll 1
                 for (int32_t b0 = 0; b0 < lane_rows * U; b0 += lane_rows) {
                     route_epilogue(L.mats[L.route_logits].out + b0 * route_experts, L.mats[L.route_gate].out + b0,
-                                   L.ids + b0 * route_used, L.wts + b0 * route_used, L.sg + b0, sm, LR);
+                                   L.ids + b0 * route_used, L.wts + b0 * route_used, L.sg + b0, sm, LR, L.route_norm_k);
                     __syncwarp();
                 }
             }
@@ -2267,14 +2269,14 @@ __global__ void __launch_bounds__(n_threads, 1) router_tc_kernel(const FNFL_GRID
 #pragma unroll 1
             for (int32_t b0 = 0; b0 < R; b0 += n_warps) {
                 route_epilogue(lm.out + b0 * route_experts, gm.out + b0, L.ids + b0 * route_used,
-                               L.wts + b0 * route_used, L.sg + b0, sm, R - b0);
+                               L.wts + b0 * route_used, L.sg + b0, sm, R - b0, L.route_norm_k);
                 __syncwarp();
             }
         } else {  // FMS13: a lane's LR memory rows at a time
 #pragma unroll 1
             for (int32_t b0 = 0; b0 < lane_rows * U; b0 += lane_rows) {
                 route_epilogue(lm.out + b0 * route_experts, gm.out + b0, L.ids + b0 * route_used,
-                               L.wts + b0 * route_used, L.sg + b0, sm, LR);
+                               L.wts + b0 * route_used, L.sg + b0, sm, LR, L.route_norm_k);
                 __syncwarp();
             }
         }

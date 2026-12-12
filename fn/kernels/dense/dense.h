@@ -95,6 +95,13 @@ constexpr int32_t route_experts = fn::n_expert;             // the target router
 constexpr int32_t route_experts_draft = fn::n_expert_draft; // the draft router's logits a row
 constexpr int32_t route_used = fn::n_expert_used;           // experts selected a row
 
+// "Watch Your Norms" Eq. 4 (token_alpha, arXiv:2612.13386): with norm_k in 1 .. route_used - 1 the router's top
+// route_used weights are p_i / sum(top norm_k p), i.e. renorm(top-r) * (mass_r / mass_k): the routed sum's norm as at
+// the trained top-k when route_used (the test-time r) differs. 0 (default), or >= route_used: the plain p_i / sum(top
+// route_used p), bitwise as before. Process-wide; set it before the first launch (launches capture it, graphs too).
+void set_route_norm_k(int32_t norm_k);
+int32_t route_norm_k();
+
 // GGUF bytes of one row of k weights, 0 for a format or k the kernel does not take
 int64_t row_bytes(fmt f, int32_t k);
 

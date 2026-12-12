@@ -218,6 +218,11 @@ bool fnfl_settings(const fnfl_config & c, fn::settings::values & v, std::string 
         }
     }
     const bool cached = (c.single_card >= 0 && c.single_resident != 1) || c.cached_tp;
+    if (cached && fn::n_expert_used > 8) { // the expert cache's CPU slot mask (experts.h down_args::ext_slots) is 64 bits
+        err = "a test-time routed top-k above 8 (-DFNFL_QWEN4_TOPK) needs a resident mode (--fnfl-single-resident on, "
+              "or resident TP): the expert cache's CPU slot mask holds 64 routed slots";
+        return false;
+    }
     if (!cached && v.any(1)) {
         err = c.single_card >= 0 && c.single_resident == 1
                   ? "an expert cache setting cannot be used with --fnfl-single-resident on (no expert cache); "
@@ -1561,6 +1566,15 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     if (const char * e = std::getenv("FNFL_JOINT_ROUTER_TC"); e != nullptr && e[0] == '0') {
         c.joint_router_tc = false;
         fprintf(stderr, "FNFL: joint router on the lone (bitwise) launch (FNFL_JOINT_ROUTER_TC=0)\n");
+    }
+    fn::dense::set_route_norm_k(params.config.route_norm_k);
+    if (fn::dense::route_norm_k() > 0) {
+        fprintf(stderr, "FNFL: routed top-k %d (trained %d); --fnfl-route-norm-k %d: Eq. 4 token_alpha, weights p_i / "
+                        "sum(top-%d p)\n", fn::dense::route_used, fn::n_expert_used_train, fn::dense::route_norm_k(),
+                fn::dense::route_norm_k());
+    } else {
+        fprintf(stderr, "FNFL: routed top-k %d (trained %d)%s\n", fn::dense::route_used, fn::n_expert_used_train,
+                params.config.route_norm_k > 0 ? "; --fnfl-route-norm-k at or above the routed top-k: off" : "");
     }
     if (params.config.deterministic) {
         c.joint_router_tc = false;

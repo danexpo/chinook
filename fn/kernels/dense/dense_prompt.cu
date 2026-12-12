@@ -982,8 +982,10 @@ __global__ void pd_glu_kernel(int32_t       rows,
 }
 
 // a warp a row: lane l holds experts l + 32 i; ten rounds of the warp's best (p descending, then the lower ID)
+// norm_k (dense.h route_norm_k, Eq. 4): in 1 .. route_used - 1, the weights over the first norm_k picks' sum, as
+// route_epilogue's; 0: over all route_used, bitwise as before
 __global__ void pd_route_kernel(int32_t rows, const float * logits, const float * gate_logit, int32_t * ids,
-                                float * wts, float * sg, int32_t gate_ld) {
+                                float * wts, float * sg, int32_t gate_ld, int32_t norm_k) {
     const int32_t w    = static_cast<int32_t>((int64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5);
     const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
     if (w >= rows) {
@@ -1045,7 +1047,7 @@ __global__ void pd_route_kernel(int32_t rows, const float * logits, const float 
             mine_p = bp;
             mine_i = bi;
         }
-        tot += bp;
+        tot += (norm_k <= 0 || k < norm_k) ? bp : 0.0f;
 #pragma unroll
         for (int32_t i = 0; i < per; ++i) {
             if (lane + 32 * i == bi) {
@@ -1879,7 +1881,7 @@ bool pd_route(int32_t rows, const float * logits, const float * gate_logit, int3
         return reject("pd_route: shapes or pointers");
     }
     pd_route_kernel<<<static_cast<uint32_t>((int64_t(rows) * 32 + 255) / 256), 256, 0,
-                      static_cast<cudaStream_t>(stream)>>>(rows, logits, gate_logit, ids, wts, sg, gate_ld);
+                      static_cast<cudaStream_t>(stream)>>>(rows, logits, gate_logit, ids, wts, sg, gate_ld, route_norm_k());
     return cudaPeekAtLastError() == cudaSuccess;
 }
 

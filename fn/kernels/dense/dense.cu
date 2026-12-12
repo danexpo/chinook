@@ -16,6 +16,18 @@
 
 namespace fn::dense {
 
+namespace {
+int32_t g_route_norm_k = 0; // Eq. 4 (dense.h)
+}
+
+void set_route_norm_k(int32_t norm_k) {
+    g_route_norm_k = norm_k > 0 && norm_k < route_used ? norm_k : 0;
+}
+
+int32_t route_norm_k() {
+    return g_route_norm_k;
+}
+
 namespace detail {
 
 bool reject(const char * why, int32_t i) {
@@ -184,6 +196,7 @@ bool describe(int32_t rows, const product_args & a, launch_desc & L) {
         L.ids = a.route.ids;
         L.wts = a.route.wts;
         L.sg = a.route.sg;
+        L.route_norm_k = route_norm_k();
         need_work = true;
     }
     int32_t any_wide = 0; // a BF16 or F32 matrix: F32 activations

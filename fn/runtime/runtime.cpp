@@ -1,6 +1,7 @@
 #include "fn/runtime/runtime.h"
 #include "fn/runtime/state_blob.h"
 
+#include "fn/kernels/experts/experts.h"
 #include "fn/model/kv_pool.h"
 #include "fn/model/model.h"
 #include "fn/runtime/nvtx.h"
@@ -227,7 +228,9 @@ int32_t lookup_propose(const std::vector<int32_t> & tok, int32_t m, int32_t max_
 // Pascal 48 KiB smem cap: Qwen4 gate_up fits B <= 6 (45.4-47.4 KiB), so DFlash2/lookup cap at d = 5.
 constexpr int32_t max_spec_d_eff = 5;
 #else
-constexpr int32_t max_spec_d_eff = max_spec_d;
+// a test-time top-k above 8 (FNFL_QWEN4_TOPK): the experts' routing capacity caps a verification at
+// fn::experts::max_rows (5) rows, so DFlash2 / lookup drafts at d = 4
+constexpr int32_t max_spec_d_eff = fn::n_expert_used > 8 ? std::min(max_spec_d, fn::experts::max_rows - 1) : max_spec_d;
 #endif
 // Hybrid DFlash2+MTP mode: MTP arm cap (Qwen4 Dec-7 MTP wins through d=3 on V100; Flash-Next stays at d=2).
 constexpr int32_t hybrid_mtp_max_d = (fn::n_layer == 40) ? 3 : 2;

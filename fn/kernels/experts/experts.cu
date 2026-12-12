@@ -1040,6 +1040,9 @@ template <bool X, fmt F, fmt FS, int B> bool launch_down_x(const down_args & a, 
     down_kernel_vb<X, F, FS, B, depth, nt><<<n_sm, nt, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
 #else
+    if constexpr (fn::n_expert_used > 8 && smem > 96 * 1024) {
+        return false; // test-time top-k above 8: past 96 KiB a block at this capacity (max_rows caps decode at 5)
+    } else {
     static_assert(smem <= 96 * 1024, "one block's shared memory");
     static std::atomic<uint32_t> attr_done{0u};
     constexpr int32_t            nt = dn_codec<F>::threads;
@@ -1049,6 +1052,7 @@ template <bool X, fmt F, fmt FS, int B> bool launch_down_x(const down_args & a, 
     }
     down_kernel<X, F, FS, B, depth, nt><<<n_sm, nt, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
+    }
 #endif
 }
 
@@ -1791,6 +1795,11 @@ bool gate_up_lanes_supported(fmt                        f,
         return false;
     }
 #endif
+    // a test-time top-k above 8 (FNFL_QWEN4_TOPK): 4 lanes hold more ranks a block than a warp's lanes
+    // (launch_gate_up_lanes refuses them); report it before any lane is prepared so layer.cpp runs per-lane gate_up
+    if (fn::n_expert_used > 8 && lanes > 3) {
+        return false;
+    }
     for (int32_t k = 0; k < lanes; ++k) {
         gate_up_args p;
         const gate_up_args & y = a.s[k];

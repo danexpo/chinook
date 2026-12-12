@@ -1169,6 +1169,7 @@ private:
         lp.config.adaptive_d_explicit = params_base.fnfl.adaptive_d_explicit;
         lp.config.n_parallel_auto     = params_base.fnfl.n_parallel_auto;
         lp.config.deterministic       = params_base.fnfl.deterministic;
+        lp.config.route_norm_k        = params_base.fnfl.route_norm_k;
         lp.config.adaptive_window   = params_base.fnfl.adaptive_window;
         lp.config.adaptive_cooldown = params_base.fnfl.adaptive_cooldown;
         lp.config.adaptive_margin   = params_base.fnfl.adaptive_margin;

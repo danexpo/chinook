@@ -4692,6 +4692,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params) { params.fnfl.deterministic = true; }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--fnfl-route-norm-k"}, "N",
+        "FNFL: test-time MoE top-k norm calibration (Watch Your Norms Eq. 4, token_alpha, arXiv:2612.13386): scale "
+        "the routed top-r weights by mass(top-r) / mass(top-N), i.e. w_i = p_i / sum(top-N p), with r the build's "
+        "routed top-k (-DFNFL_QWEN4_TOPK) and N the checkpoint's trained top-k (8 for Qwen4-35B-A3B). Applies to the "
+        "target and the MTP draft routers; the shared expert is untouched. 0 or N >= r: off (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 32) {
+                throw std::invalid_argument("--fnfl-route-norm-k is 0..32");
+            }
+            params.fnfl.route_norm_k = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--fnfl-adaptive-window"}, "N",
         "FNFL (J12): adaptive controller accept-rate / per-position EMA time constant in speculative steps "
         "(8..512; default: 64)",

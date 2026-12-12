@@ -58,8 +58,7 @@ static_assert(meta_view_ok<4>() && meta_view_ok<5>() && meta_view_ok<6>() && met
 // Warp 0 builds the meta of n_expert_used * B IDs (at most 64 entries, two a lane); id(i) reads ID i. First-appearance
 // order: entry p is the first of its ID when no entry q < p has it; u is the rank among firsts. __match_any_sync finds
 // equal IDs. m is in shared memory (its masks are built by atomicOr).
-template <int B, typename ID> __device__ __forceinline__ void build_meta_of(const ID & id, meta_of<B> & m,
-                                                                            int32_t n_ex_lim = fn::n_expert) {
+template <int B, typename ID> __device__ __forceinline__ void build_meta_2(const ID & id, meta_of<B> & m, int32_t n_ex_lim) {
     constexpr int32_t max_slots = meta_of<B>::slots; // the capacity's (SP2), so B <= 4 keep their code
     constexpr int32_t n = fn::n_expert_used * B;
     const uint32_t full = 0xffffffffu;
@@ -143,7 +142,138 @@ template <int B, typename ID> __device__ __forceinline__ void build_meta_of(cons
     }
 }
 
+
+// The three-band form (entries lane, lane + 32, lane + 64; at most 96): a test-time top-k above 8 (FNFL_QWEN4_TOPK)
+// routes n_expert_used * B > 64 entries (k 16 at B = 5: 80). As build_meta_2, with band 2 matched against bands 0
+// and 1 (cross2: the band-0 lane, or 32 + the band-1 lane, of the first equal entry) and ranked after both.
+template <int B, typename ID> __device__ __forceinline__ void build_meta_3(const ID & id, meta_of<B> & m, int32_t n_ex_lim) {
+    constexpr int32_t max_slots = meta_of<B>::slots;
+    constexpr int32_t n = fn::n_expert_used * B;
+    static_assert(n > 64 && n <= 96 && max_slots <= 96, "build_meta_3: 65 .. 96 entries");
+    const uint32_t full = 0xffffffffu;
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+    const uint32_t lt = (1u << lane) - 1u;
+    const int32_t v0 = id(lane); // n > 64: bands 0 and 1 are full
+    const int32_t v1 = id(lane + 32);
+    const int32_t v2 = lane + 64 < n ? id(lane + 64) : -65 - lane;
+    const bool bad0 = v0 < 0 || v0 >= n_ex_lim;
+    const bool bad1 = v1 < 0 || v1 >= n_ex_lim;
+    const bool bad2 = lane + 64 < n && (v2 < 0 || v2 >= n_ex_lim);
+    const uint32_t bad = __ballot_sync(full, bad0 || bad1 || bad2);
+    const uint32_t mm0 = fnfl_match_any_sync(full, v0);
+    const uint32_t mm1 = fnfl_match_any_sync(full, v1);
+    const uint32_t mm2 = fnfl_match_any_sync(full, v2);
+    const bool first0 = (mm0 & lt) == 0;
+    bool first1 = (mm1 & lt) == 0;
+    bool first2 = lane + 64 < n && (mm2 & lt) == 0;
+    int32_t cross1 = -1; // entry 32 + lane equals entry cross1 < 32
+#pragma unroll
+    for (int32_t l = 0; l < 32; ++l) {
+        const int32_t x = __shfl_sync(full, v1, l);
+        const uint32_t hit = __ballot_sync(full, v0 == x);
+        if (lane == l && hit != 0) {
+            first1 = false;
+            cross1 = __ffs(hit) - 1;
+        }
+    }
+    int32_t cross2 = -1; // entry 64 + lane equals entry cross2 < 64 (band 0 first)
+#pragma unroll
+    for (int32_t l = 0; l < n - 64; ++l) {
+        const int32_t x = __shfl_sync(full, v2, l);
+        const uint32_t hit0 = __ballot_sync(full, v0 == x);
+        const uint32_t hit1 = __ballot_sync(full, v1 == x);
+        if (lane == l && (hit0 | hit1) != 0) {
+            first2 = false;
+            cross2 = hit0 != 0 ? __ffs(hit0) - 1 : 32 + __ffs(hit1) - 1;
+        }
+    }
+    const uint32_t f0 = __ballot_sync(full, first0);
+    const uint32_t f1 = __ballot_sync(full, first1);
+    const uint32_t f2 = __ballot_sync(full, first2);
+    const int32_t r0 = __popc(f0 & lt);
+    const int32_t r1 = __popc(f0) + __popc(f1 & lt);
+    const int32_t r2 = __popc(f0) + __popc(f1) + __popc(f2 & lt);
+    const int32_t u0 = __shfl_sync(full, r0, __ffs(mm0) - 1);
+    const int32_t u1a = __shfl_sync(full, r0, cross1 < 0 ? 0 : cross1);
+    const int32_t u1b = __shfl_sync(full, r1, __ffs(mm1) - 1);
+    const int32_t u1 = cross1 >= 0 ? u1a : u1b;
+    // band 1's first equal entry is band 1's lowest such lane, a first of the launch unless it matched band 0
+    const int32_t u2a = __shfl_sync(full, r0, cross2 >= 0 && cross2 < 32 ? cross2 : 0);
+    const int32_t u2b = __shfl_sync(full, u1, cross2 >= 32 ? cross2 - 32 : 0);
+    const int32_t u2c = __shfl_sync(full, r2, __ffs(mm2) - 1);
+    const int32_t u2 = cross2 < 0 ? u2c : cross2 < 32 ? u2a : u2b;
+    m.mask[lane] = 0;
+    m.mask[lane + 32] = 0;
+    if (lane + 64 < max_slots) {
+        m.mask[lane + 64] = 0;
+    }
+    __syncwarp();
+    if (first0) {
+        m.e[r0] = v0;
+    }
+    if (first1) {
+        m.e[r1] = v1;
+    }
+    if (first2) {
+        m.e[r2] = v2;
+    }
+    m.u_of[lane] = u0;
+    atomicOr(&m.mask[u0], 1u << (lane / fn::n_expert_used));
+    m.u_of[lane + 32] = u1;
+    atomicOr(&m.mask[u1], 1u << ((lane + 32) / fn::n_expert_used));
+    if (lane + 64 < n) {
+        m.u_of[lane + 64] = u2;
+        atomicOr(&m.mask[u2], 1u << ((lane + 64) / fn::n_expert_used));
+    }
+    __syncwarp();
+    const int32_t c0 = __popc(m.mask[lane]);
+    const int32_t c1 = __popc(m.mask[lane + 32]);
+    const int32_t c2 = lane + 64 < max_slots ? __popc(m.mask[lane + 64]) : 0;
+    int32_t s0 = c0, s1 = c1, s2 = c2; // inclusive scans
+#pragma unroll
+    for (int32_t off = 1; off < 32; off <<= 1) {
+        const int32_t t0 = __shfl_up_sync(full, s0, off);
+        const int32_t t1 = __shfl_up_sync(full, s1, off);
+        const int32_t t2 = __shfl_up_sync(full, s2, off);
+        if (lane >= off) {
+            s0 += t0;
+            s1 += t1;
+            s2 += t2;
+        }
+    }
+    const int32_t tot0 = __shfl_sync(full, s0, 31);
+    const int32_t tot1 = __shfl_sync(full, s1, 31);
+    const int32_t tot2 = __shfl_sync(full, s2, 31);
+    m.slot_base[lane] = s0 - c0;
+    m.slot_base[lane + 32] = tot0 + s1 - c1;
+    if (lane + 64 < max_slots) {
+        m.slot_base[lane + 64] = tot0 + tot1 + s2 - c2;
+    }
+    if (lane == 0) {
+        m.n_u = __popc(f0) + __popc(f1) + __popc(f2);
+        m.n_slots = tot0 + tot1 + tot2;
+        m.bad = bad != 0 ? 1u : 0u;
+    }
+}
+
+// Warp 0 builds the meta of n_expert_used * B IDs: two a lane up to 64 entries (build_meta_2, the stock path, its code
+// unchanged), three a lane up to 96 (build_meta_3: a test-time top-k above 8)
+template <int B, typename ID> __device__ __forceinline__ void build_meta_of(const ID & id, meta_of<B> & m,
+                                                                            int32_t n_ex_lim = fn::n_expert) {
+    if constexpr (fn::n_expert_used * B <= 64) {
+        build_meta_2<B>(id, m, n_ex_lim);
+    } else if constexpr (fn::n_expert_used * B <= 96) {
+        build_meta_3<B>(id, m, n_ex_lim);
+    } else {
+        // B above max_rows (instantiated, never launched: the launchers refuse rows > max_rows)
+        static_assert(B > max_rows, "build_meta_of: more than 96 routed entries at a launchable B");
+        __trap();
+    }
+}
+
 static_assert(sizeof(meta) == meta_order, "the order follows the struct (experts.h)");
+static_assert(fn::n_expert_used * max_rows <= 96, "build_meta_of / build_order / block_units: at most 96 routed entries "
+                                                  "(three a lane); a top-k above 8 caps max_rows (experts.h)");
 
 // SP2: the classes at capacity C: C routed classes (class a < C: a unit of a + 1 active rows) and the shared class C,
 // so capacity 4 has experts.h's five (shared at 4) and capacity 5 six; a class's weight is cw.w[a] for a < 4, the
@@ -173,8 +303,13 @@ __device__ __forceinline__ void build_order(const meta_c<C> & m, const class_tab
     const int32_t n_u = m.n_u;
     const int32_t c0 = lane < n_u ? __popc(m.mask[lane]) - 1 : -1;
     const int32_t c1 = lane + 32 < n_u ? __popc(m.mask[lane + 32]) - 1 : -1;
+    constexpr bool band2 = meta_c<C>::slots > 64; // a test-time top-k above 8: experts lane + 64 too
+    int32_t c2 = -1;
+    if constexpr (band2) {
+        c2 = lane + 64 < n_u ? __popc(m.mask[lane + 64]) - 1 : -1;
+    }
     int32_t size[n_classes]; // units of each class
-    int32_t r0 = 0, r1 = 0;  // the experts' ranks in their classes
+    int32_t r0 = 0, r1 = 0, r2 = 0;  // the experts' ranks in their classes
 #pragma unroll
     for (int32_t c = 0; c < n_classes - 1; ++c) {
         const uint32_t b0 = __ballot_sync(full, c0 == c);
@@ -182,6 +317,11 @@ __device__ __forceinline__ void build_order(const meta_c<C> & m, const class_tab
         size[c] = unit_groups * (__popc(b0) + __popc(b1));
         r0 = c0 == c ? __popc(b0 & lt) : r0;
         r1 = c1 == c ? __popc(b0) + __popc(b1 & lt) : r1;
+        if constexpr (band2) {
+            const uint32_t b2 = __ballot_sync(full, c2 == c);
+            size[c] += unit_groups * __popc(b2);
+            r2 = c2 == c ? __popc(b0) + __popc(b1) + __popc(b2 & lt) : r2;
+        }
     }
     size[n_classes - 1] = unit_groups;
     int32_t start[n_classes];
@@ -193,11 +333,14 @@ __device__ __forceinline__ void build_order(const meta_c<C> & m, const class_tab
             start[a] += b != a && class_before<C>(cw, b, a) ? size[b] : 0;
         }
     }
-    int32_t s0 = 0, s1 = 0; // class starts of the lane's experts (dynamic indexing would put start in local memory)
+    int32_t s0 = 0, s1 = 0, s2 = 0; // class starts of the lane's experts (dynamic indexing would put start in local memory)
 #pragma unroll
     for (int32_t c = 0; c < n_classes - 1; ++c) {
         s0 = c0 == c ? start[c] : s0;
         s1 = c1 == c ? start[c] : s1;
+        if constexpr (band2) {
+            s2 = c2 == c ? start[c] : s2;
+        }
     }
     if (c0 >= 0) {
 #pragma unroll
@@ -209,6 +352,14 @@ __device__ __forceinline__ void build_order(const meta_c<C> & m, const class_tab
 #pragma unroll
         for (int32_t g = 0; g < unit_groups; ++g) {
             order[s1 + unit_groups * r1 + g] = static_cast<uint16_t>(unit_groups * (lane + 32) + g);
+        }
+    }
+    if constexpr (band2) {
+        if (c2 >= 0) {
+#pragma unroll
+            for (int32_t g = 0; g < unit_groups; ++g) {
+                order[s2 + unit_groups * r2 + g] = static_cast<uint16_t>(unit_groups * (lane + 64) + g);
+            }
         }
     }
     if (lane < unit_groups) {

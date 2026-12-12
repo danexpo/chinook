@@ -87,6 +87,8 @@ __device__ __forceinline__ void block_units(const meta_c<C> & m, const class_tab
     const uint32_t lt = (1u << lane) - 1u;
     const int32_t n_u = m.n_u;
     int32_t c0, c1, n_run = 0;
+    constexpr bool band2 = meta_c<C>::slots > 64; // a test-time top-k above 8: experts lane + 64 too
+    int32_t c2 = -1;
     if constexpr (X) {
         // ME1 (gate_up_args::skip): an expert whose table entry is null takes no class, so no rank; skip 2 leaves out
         // the shared class too
@@ -95,12 +97,20 @@ __device__ __forceinline__ void block_units(const meta_c<C> & m, const class_tab
         c0 = run0 ? __popc(m.mask[lane]) - 1 : -1;
         c1 = run1 ? __popc(m.mask[lane + 32]) - 1 : -1;
         n_run = __popc(__ballot_sync(full, run0)) + __popc(__ballot_sync(full, run1));
+        if constexpr (band2) {
+            const bool run2 = lane + 64 < n_u && (skip == 0 || wt[m.e[lane + 64]] != nullptr);
+            c2 = run2 ? __popc(m.mask[lane + 64]) - 1 : -1;
+            n_run += __popc(__ballot_sync(full, run2));
+        }
     } else {
         c0 = lane < n_u ? __popc(m.mask[lane]) - 1 : -1;
         c1 = lane + 32 < n_u ? __popc(m.mask[lane + 32]) - 1 : -1;
+        if constexpr (band2) {
+            c2 = lane + 64 < n_u ? __popc(m.mask[lane + 64]) - 1 : -1;
+        }
     }
     int32_t size[n_classes]; // units of each class
-    int32_t r0 = 0, r1 = 0;  // the experts' ranks in their classes
+    int32_t r0 = 0, r1 = 0, r2 = 0;  // the experts' ranks in their classes
 #pragma unroll
     for (int32_t c = 0; c < n_classes - 1; ++c) {
         const uint32_t b0 = __ballot_sync(full, c0 == c);
@@ -108,6 +118,11 @@ __device__ __forceinline__ void block_units(const meta_c<C> & m, const class_tab
         size[c] = unit_groups * (__popc(b0) + __popc(b1));
         r0 = c0 == c ? __popc(b0 & lt) : r0;
         r1 = c1 == c ? __popc(b0) + __popc(b1 & lt) : r1;
+        if constexpr (band2) {
+            const uint32_t b2 = __ballot_sync(full, c2 == c);
+            size[c] += unit_groups * __popc(b2);
+            r2 = c2 == c ? __popc(b0) + __popc(b1) + __popc(b2 & lt) : r2;
+        }
     }
     size[n_classes - 1] = X && skip == 2 ? 0 : unit_groups;
     int32_t start[n_classes];
@@ -119,13 +134,17 @@ __device__ __forceinline__ void block_units(const meta_c<C> & m, const class_tab
             start[a] += b != a && class_before<C>(cw, b, a) ? size[b] : 0;
         }
     }
-    int32_t s0 = 0, s1 = 0; // class starts of the lane's experts
+    int32_t s0 = 0, s1 = 0, s2 = 0; // class starts of the lane's experts
 #pragma unroll
     for (int32_t c = 0; c < n_classes - 1; ++c) {
         s0 = c0 == c ? start[c] : s0;
         s1 = c1 == c ? start[c] : s1;
+        if constexpr (band2) {
+            s2 = c2 == c ? start[c] : s2;
+        }
     }
     const int32_t q0 = s0 + unit_groups * r0, q1 = s1 + unit_groups * r1; // the rank of each expert's unit g = 0
+    const int32_t q2 = s2 + unit_groups * r2;
     const int32_t sh = start[n_classes - 1];
     const int32_t n_ranks = X ? unit_groups * n_run + size[n_classes - 1] : unit_groups * (n_u + 1);
     uint32_t t = 0xffffu; // lane k: the unit at the block's rank k
@@ -134,9 +153,18 @@ __device__ __forceinline__ void block_units(const meta_c<C> & m, const class_tab
         const int32_t r = k * NB + ((k & 1) != 0 ? NB - 1 - first : first);
         const uint32_t h0 = __ballot_sync(full, c0 >= 0 && r >= q0 && r < q0 + unit_groups);
         const uint32_t h1 = __ballot_sync(full, c1 >= 0 && r >= q1 && r < q1 + unit_groups);
-        const int32_t src = h0 != 0 ? __ffs(h0) - 1 : __ffs(h1) - 1;
-        const int32_t q = __shfl_sync(full, h0 != 0 ? q0 : q1, src < 0 ? 0 : src);
-        const uint32_t u = static_cast<uint32_t>(src + (h0 != 0 ? 0 : 32));
+        int32_t src, q;
+        uint32_t u;
+        if constexpr (band2) {
+            const uint32_t h2 = __ballot_sync(full, c2 >= 0 && r >= q2 && r < q2 + unit_groups);
+            src = h0 != 0 ? __ffs(h0) - 1 : h1 != 0 ? __ffs(h1) - 1 : __ffs(h2) - 1;
+            q = __shfl_sync(full, h0 != 0 ? q0 : h1 != 0 ? q1 : q2, src < 0 ? 0 : src);
+            u = static_cast<uint32_t>(src + (h0 != 0 ? 0 : h1 != 0 ? 32 : 64));
+        } else {
+            src = h0 != 0 ? __ffs(h0) - 1 : __ffs(h1) - 1;
+            q = __shfl_sync(full, h0 != 0 ? q0 : q1, src < 0 ? 0 : src);
+            u = static_cast<uint32_t>(src + (h0 != 0 ? 0 : 32));
+        }
         const uint32_t tk = r >= n_ranks                      ? 0xffffu
                             : r >= sh && r < sh + (X ? size[n_classes - 1] : unit_groups)
                                 ? static_cast<uint32_t>(order_shared + r - sh)
@@ -1826,7 +1854,10 @@ bool gate_up_pair_u(fmt f, dfmt fg, dfmt fu, int32_t rows, const gate_up_pair_ar
 // would hold more ranks than a warp's lanes, so gate_up_lanes_b refuses them
 static_assert(gu_list_ok<4, n_sm / 2>() && gu_list_ok<4, n_sm_lanes3 / 3>(), "a lane's units over 15 or 10 blocks: one warp");
 #else
-static_assert(gu_list_ok<5, n_sm_lanes3 / 3>() && gu_list_ok<5, n_sm / 4>(), "a lane's units over 24 or 18-20 blocks: one warp");
+// A test-time top-k above 8 (FNFL_QWEN4_TOPK): 4 lanes hold more ranks than a warp's lanes; launch_gate_up_lanes refuses
+// them as Pascal's do (the caller launches each lane alone)
+static_assert(fn::n_expert_used > 8 || (gu_list_ok<5, n_sm_lanes3 / 3>() && gu_list_ok<5, n_sm / 4>()),
+              "a lane's units over 24 or 18-20 blocks: one warp");
 #endif
 
 template <typename FAM, int B, int NB, int NGRID = n_sm>
@@ -1846,8 +1877,11 @@ bool launch_gate_up_lanes(const gate_up_lanes_args & a, cudaStream_t st) {
         return cudaPeekAtLastError() == cudaSuccess;
     }
 #else
-    static_assert(gu_list_ok<cap_of(B), NB>(), "a lane's units over NB blocks: one warp");
     constexpr int32_t smem = gu_u_smem_bytes<B, FAM, NB>();
+    if constexpr (fn::n_expert_used > 8 && (!gu_list_ok<cap_of(B), NB>() || smem > 96 * 1024)) {
+        return false; // test-time top-k above 8: more ranks a block than a warp's lanes; the caller runs lanes alone
+    } else {
+    static_assert(gu_list_ok<cap_of(B), NB>(), "a lane's units over NB blocks: one warp");
     static_assert(smem <= 96 * 1024, "one block's shared memory");
 #ifdef FNFL_HIP
     if constexpr (smem > 64 * 1024) {
@@ -1861,6 +1895,7 @@ bool launch_gate_up_lanes(const gate_up_lanes_args & a, cudaStream_t st) {
     }
     gate_up_kernel_u_lanes<FAM, B, gu_depth, NB, NGRID><<<NGRID, gu_threads, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
+    }
 #endif
 }
 

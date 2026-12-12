@@ -7,7 +7,18 @@ option(FNFL_PASCAL "FNFL: Pascal (sm_61) 30-SM / 48 KiB shared-memory mode (auto
 option(FNFL_TURING "FNFL: Turing (sm_75) 64 KiB shared-memory mode (auto-ON when CMAKE_CUDA_ARCHITECTURES includes 75)" OFF)
 set(FNFL_MODEL "qwen4" CACHE STRING "FNFL target model: qwen4 (default), flash_next (512-expert IQ3_XXS), flash_next_coder (256-expert IQ1_M)")
 if (FNFL_MODEL STREQUAL "qwen4")
-    set(FNFL_MODEL_DEFS FNFL_MODEL_QWEN4=1)
+    # Test-time routed top-k (e.g. 16 on the k=8 checkpoint); pair a value above 8 with --fnfl-route-norm-k 8
+    # ("Watch Your Norms" Eq. 4). Compile time: the router epilogue, expert kernels and X-ROUTE are sized by it.
+    set(FNFL_QWEN4_TOPK "8" CACHE STRING "FNFL qwen4: routed experts a token (checkpoint: 8)")
+    if (NOT FNFL_QWEN4_TOPK MATCHES "^[0-9]+$" OR FNFL_QWEN4_TOPK LESS 1 OR FNFL_QWEN4_TOPK GREATER 32)
+        message(FATAL_ERROR "FNFL_QWEN4_TOPK must be 1..32, got: ${FNFL_QWEN4_TOPK}")
+    endif()
+    if (FNFL_QWEN4_TOPK GREATER 8 AND (FNFL_HIP OR FNFL_PASCAL OR FNFL_TURING OR NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "70"))
+        message(FATAL_ERROR "FNFL_QWEN4_TOPK above 8 is experimental and Volta-only (CMAKE_CUDA_ARCHITECTURES=70: "
+                            "96 KiB shared memory a block for down's 5-row routing capacity)")
+    endif()
+    set(FNFL_MODEL_DEFS FNFL_MODEL_QWEN4=1 FNFL_QWEN4_TOPK=${FNFL_QWEN4_TOPK})
+    message(STATUS "FNFL qwen4 routed top-k: ${FNFL_QWEN4_TOPK}")
     set(FNFL_PLACEMENT_SRC model/placement.cpp)
 elseif (FNFL_MODEL STREQUAL "flash_next")
     set(FNFL_MODEL_DEFS FNFL_MODEL_FLASH_NEXT=1 FNFL_MODEL_FN=1)
