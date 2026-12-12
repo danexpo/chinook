@@ -86,6 +86,7 @@ These need no model and no GPU:
 
 ```sh
 build-fnfl/bin/fnfl-splice-test
+build-fnfl/bin/fnfl-host-decode-test
 build-fnfl/bin/fnfl-drive sampler-ref
 build-fnfl/bin/fnfl-drive grid-test ggml/src/ggml-common.h
 build-fnfl/bin/fnfl-drive synth-check
@@ -94,6 +95,10 @@ build-fnfl/bin/fnfl-drive synth-check
 Each exits 0 when its checks pass. `grid-test` compares the engine's quantization grid tables with ggml's. Give it this tree's header, which is identical to the pinned one; without an argument it looks for a path on the development machine.
 
 With the two cards, the driver's kernel tests, such as `act-test`, `hc-test` and `dp-test`, check single kernels against CPU references on synthetic data.
+
+To check reuse after a cache-only request and the last available context position, start a fresh standalone server with `-np 1 -c 1024 --fnfl-check-state`. Run `python3 fn/tools/check-server-budgets.py --port 8080 --ctx 1024 --full-vocab`. Omit `--full-vocab` on the core engine.
+
+For DFlash2 checkpoint parity, run `CHINOOK_DFLASH2_Q8=0 build-fnfl/bin/fnfl-dflash2-test /path/to/draft`. The CPU reference uses FP16 projection inputs. Wide drafters default to Q8, which adds quantization error that this reference does not model.
 
 `fnfl-drive model-dry` runs the whole model's plumbing with zero weights, including the CUDA graphs, the card-to-card exchanges and the speculative rounds. It reads the model files for their layout but copies no weights to the cards. With real weights, start the server and send one request ([server.md](server.md)).
 

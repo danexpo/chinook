@@ -1676,7 +1676,7 @@ private:
     std::string fnfl_refused(const task_params & p) const {
         const common_params_sampling & s = p.sampling;
         std::vector<std::string> v;
-        if (s.temp > 0.0f && (s.top_k <= 0 || s.top_k > 256)) {
+        if (!model_meta.full_vocab_sampling && s.temp > 0.0f && (s.top_k <= 0 || s.top_k > 256)) {
             v.push_back("top_k " + std::to_string(s.top_k) + " (at temperature > 0 FNFL serves top-k 1 .. 256: the "
                         "full-vocabulary pick is not built)");
         }
@@ -2678,9 +2678,21 @@ private:
             send_partial_response(slot, {}, true);
         }
 
+        finish_prompt(slot);
+    }
+
+    void finish_prompt(server_slot & slot) {
         slot.stats.n_gen = 0;
         slot.sampled     = LLAMA_TOKEN_NULL;
-        slot.state       = SLOT_STATE_GENERATING;
+        if (slot.n_predict_max == 0) {
+            // Cache-only requests retain the finished prompt and never enter decode.
+            slot.stop = STOP_TYPE_LIMIT;
+            slot.print_timings();
+            send_final_response(slot);
+            slot.release();
+            return;
+        }
+        slot.state = SLOT_STATE_GENERATING;
     }
 
     // one engine step of a generating slot: 1-5 accepted tokens (SP2)
@@ -3440,9 +3452,7 @@ private:
         if (slot.task->params.stream && slot.task->params.return_progress) {
             send_partial_response(slot, {}, true);
         }
-        slot.stats.n_gen = 0;
-        slot.sampled     = LLAMA_TOKEN_NULL;
-        slot.state       = SLOT_STATE_GENERATING;
+        finish_prompt(slot);
     }
 
     // BG1: the client left during the read: the slot keeps the prompt's tokens the engine kept

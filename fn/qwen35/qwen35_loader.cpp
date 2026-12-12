@@ -355,6 +355,7 @@ bool load_weights(const std::string & model_path,
                   int32_t n_cards,
                   const int32_t * devices,
                   int32_t n_ctx,
+                  bool load_mtp,
                   bool host_embd_req,
                   hparams & hp,
                   host_embd_table & host_embd,
@@ -516,6 +517,12 @@ bool load_weights(const std::string & model_path,
         }
     }
 
+    // Check if MTP block blk.<n_layer> is actually present
+    const std::string mtp_eh_name = "blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight";
+    const bool file_mtp = (hp.n_nextn > 0) && (tmap.find(mtp_eh_name) != tmap.end());
+    if (!file_mtp) hp.n_nextn = 0;
+    const bool has_mtp = load_mtp && file_mtp;
+
     // Optional load-time LoRA adapters (validated eagerly before any GPU allocation; merged streaming per slice)
     fnfl_lora_set loras;
     timespec lora_ts0{};
@@ -534,7 +541,12 @@ bool load_weights(const std::string & model_path,
                 return false;
             }
         }
+        const std::string mtp_pfx = "blk." + std::to_string(hp.n_layer) + ".";
         for (const std::string & tname : loras.target_names()) {
+            if (!has_mtp && tname.rfind(mtp_pfx, 0) == 0) {
+                err = "qwen35: LoRA targets MTP draft tensor '" + tname + "' while MTP drafting is disabled";
+                return false;
+            }
             if (tmap.find(tname) == tmap.end()) {
                 err = "qwen35: LoRA adapter targets missing tensor '" + tname + "'";
                 return false;
@@ -649,11 +661,6 @@ bool load_weights(const std::string & model_path,
         }
     }
 
-    // Check if MTP block blk.<n_layer> is actually present
-    const std::string mtp_eh_name = "blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight";
-    const bool has_mtp = (hp.n_nextn > 0) && (tmap.find(mtp_eh_name) != tmap.end());
-    if (!has_mtp) hp.n_nextn = 0;
-
     const tensor_loc * tl_out = embd_tied ? tl_embd : &tmap["output.weight"];
     if (!expect(tl_out, hp.n_embd, hp.n_vocab, false)) return false;
     const tensor_loc * tl_onorm = nullptr;
@@ -663,7 +670,7 @@ bool load_weights(const std::string & model_path,
 
     // Optional draft subset IDs
     std::vector<int32_t> subset_ids;
-    if (has_mtp && !draft_subset_path.empty()) {
+    if (!draft_subset_path.empty()) {
         std::ifstream ifs(draft_subset_path);
         int32_t id = 0;
         while (ifs >> id) {
@@ -1080,8 +1087,8 @@ bool load_weights(const std::string & model_path,
         if (!alloc(cc.x_buf,     mr * D, "x_buf") ||
             !alloc(cc.x_norm,    mr * D, "x_norm") ||
             !alloc(cc.h_nextn,   vb * D, "h_nextn") ||
-            !alloc(cc.mtp_x,     vb * D, "mtp_x") ||
-            !alloc(cc.mtp_eh,    mr * 2 * D, "mtp_eh") ||
+            (has_mtp && !alloc(cc.mtp_x,     vb * D, "mtp_x")) ||
+            (has_mtp && !alloc(cc.mtp_eh,    mr * 2 * D, "mtp_eh")) ||
             !alloc(cc.q_full,    mr * n_head_card * 2 * hp.head_dim, "q_full") ||
             !alloc(cc.q_buf,     mr * n_head_card * hp.head_dim, "q_buf") ||
             !alloc(cc.gate_buf,  mr * n_head_card * hp.head_dim, "gate_buf") ||
@@ -1103,7 +1110,7 @@ bool load_weights(const std::string & model_path,
             !alloc(cc.d_tokens,      vb, "d_tokens") ||
             !alloc(cc.d_prefill_tok, mr + 1, "d_prefill_tok") ||
             !alloc(cc.d_pos,         1, "d_pos") ||
-            !alloc(cc.d_mtp_pos,   1, "d_mtp_pos") ||
+            (has_mtp && !alloc(cc.d_mtp_pos,   1, "d_mtp_pos")) ||
             !alloc(cc.d_n_accept,  1, "d_n_accept") ||
             !alloc(cc.d_argmax_id, vb, "d_argmax_id") ||
             !alloc(cc.d_argmax_v,  vb, "d_argmax_v")) {

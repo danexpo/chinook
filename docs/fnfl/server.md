@@ -61,7 +61,7 @@ To stop the server, send it SIGTERM. Both cards should then return to 0 MiB.
 ### Launch sampling
 
 - `--temp T` (default 1.0), `--top-k K` (default 20), `--top-p P` (default 0.95) and `--min-p P` (default 0.05) set the sampling a request gets when it does not choose its own. The defaults are the model's recommended settings.
-- At a temperature above 0, top-k must be from 1 to 256.
+- At a temperature above 0, the core engine requires top-k from 1 to 256. Standalone engines support larger values and use the full vocabulary when top-k is 0.
 
 ### FNFL settings
 
@@ -140,6 +140,7 @@ The server stops at load with a message for:
 - `--embedding` or `--rerank`
 - `--mmproj` with any projector other than the model's own `mmproj-BF16.gguf`, or `--mmproj-url`
 - `--lora-init-without-apply` (Chinook merges `--lora` / `--lora-scaled` adapters at load time)
+- `--lora` or `--lora-scaled` with `--fnfl-split-layer` (the follower cannot load adapters)
 
 ### Accepted but without effect
 
@@ -238,23 +239,23 @@ Measured speeds are in the [README](../../README.md#which-setup-for-your-cards).
 A request can set:
 
 - `temperature`
-- `top_k` (1 to 256 at a temperature above 0)
+- `top_k` (the 1 to 256 limit applies to the core engine at a temperature above 0)
 - `top_p`
 - `min_p`
 - `seed`
-- `max_tokens` (or `n_predict`)
+- `max_tokens` (or `n_predict`). On `/completion`, zero processes the prompt and returns no generated tokens. Set `cache_prompt` to reuse the prefix.
+- `repeat_last_n`, `repeat_penalty`, `frequency_penalty` and `presence_penalty`
+- `ignore_eos`
 - `stop`
 
 Anything it leaves out comes from the launch settings.
 
-- **Temperature 0** is greedy decoding, and it is deterministic.
-- **At a temperature above 0** the same request with the same seed gives the same tokens.
+- **Temperature 0** selects the highest logit after penalties.
+- **For reproducible tests**, keep the seed and cached prefix the same. Reusing a prefix can change the prefill batch size and the resulting logits.
 - **Speculative decoding does not change what is sampled.** Each drafted token is accepted or rejected with the exact rule that keeps the output distributed as the target model's own (see [engine.md](engine.md#a-decode-step)).
 
 The request is refused with `not supported by FNFL: ...`, naming each field, if it asks for any of these:
 
-- repeat, frequency or presence penalties
-- `ignore_eos`
 - `logit_bias`
 - `n_probs` or `logprobs`
 - DRY, XTC, `typical_p`, `top_n_sigma`, mirostat, dynamic temperature or `adaptive_target`
@@ -471,7 +472,7 @@ MMPROJ=/path/to/mmproj-BF16.gguf fn/tools/fnfl-serve.sh start --split
 - **The load fails while reserving memory.** Another process holds memory on one of the cards, or `-c` is too large for it. Check `nvidia-smi`.
 - **The load fails when it enables peer access, or the first request fails in a card-to-card exchange.** The two cards cannot reach each other directly. Check `nvidia-smi topo -p2p r`. On AMD boards, boot with `iommu=pt`.
 - **The first replies are slower than later ones.** With the lazy table, the first requests read per-layer-embedding pages from disk. Either let the page cache warm up or use `--fnfl-ple-table full`.
-- **A request is refused with `not supported by FNFL`.** Remove the named field. Many clients send `presence_penalty`, `frequency_penalty` or `logprobs` only when they are configured to.
+- **A request is refused with `not supported by FNFL`.** Remove the named field or adjust its value to the supported range.
 - **A request is refused with `grammar and JSON-schema constrained output are not supported by FNFL`.** The client asked for structured output. Turn off its structured-output or JSON mode.
 
 - **`llama-server` dies at exec with `libgomp.so.1: cannot open shared object file`.** The host vision encoder links the imported ggml CPU archive, which is static but built with OpenMP. Install `libgomp1` in the runtime image.

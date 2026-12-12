@@ -153,14 +153,31 @@ struct st_reader {
     }
 };
 
-static void cpu_matmul(const std::vector<float> & W_mk, const std::vector<float> & X_nk,
+static void round_fp16(std::vector<float> & values);
+
+static void cpu_matmul(const std::vector<float> & W_mk, std::vector<float> X_nk,
                        std::vector<float> & Y_nm, int M, int N, int K) {
+    // Each GPU projection reads half inputs. Keep the original FP32 residuals intact.
+    round_fp16(X_nk);
     Y_nm.assign(static_cast<size_t>(N) * M, 0.0f);
     for (int n = 0; n < N; ++n) {
         const float * xn = X_nk.data() + static_cast<size_t>(n) * K;
         float * yn = Y_nm.data() + static_cast<size_t>(n) * M;
         for (int m = 0; m < M; ++m) {
             const float * wm = W_mk.data() + static_cast<size_t>(m) * K;
+            if (N <= 8 && K % 8 == 0) {
+                // Match the projection kernel's FP32 accumulation and warp reduction order.
+                float lanes[32] = {};
+                for (int k = 0; k < K; k += 8) {
+                    float & lane = lanes[(k / 8) % 32];
+                    for (int i = 0; i < 8; ++i) lane += wm[k + i] * xn[k + i];
+                }
+                for (int step = 16; step > 0; step /= 2) {
+                    for (int j = 0; j < step; ++j) lanes[j] += lanes[j + step];
+                }
+                yn[m] = lanes[0];
+                continue;
+            }
             double acc = 0.0;
             for (int k = 0; k < K; ++k) acc += static_cast<double>(wm[k]) * static_cast<double>(xn[k]);
             yn[m] = static_cast<float>(acc);
@@ -264,7 +281,10 @@ static uint16_t f32_to_f16(float f) {
     const uint32_t sign = (x >> 16) & 0x8000u;
     int32_t exp = static_cast<int32_t>((x >> 23) & 0xff) - 127 + 15;
     uint32_t man = x & 0x7fffffu;
-    if (exp <= 0) return static_cast<uint16_t>(sign); // tiny values -> 0 (test data is O(1))
+    if (exp <= 0) {
+        const float subnormal = std::nearbyint(std::ldexp(std::fabs(f), 24));
+        return static_cast<uint16_t>(sign | static_cast<uint32_t>(subnormal));
+    }
     if (exp >= 31) return static_cast<uint16_t>(sign | 0x7c00u);
     uint32_t h = sign | (static_cast<uint32_t>(exp) << 10) | (man >> 13);
     const uint32_t rem = man & 0x1fffu;
@@ -292,6 +312,10 @@ static float f16_to_f32(uint16_t h) {
     float f = 0.0f;
     std::memcpy(&f, &x, 4);
     return f;
+}
+
+static void round_fp16(std::vector<float> & values) {
+    for (float & v : values) v = f16_to_f32(f32_to_f16(v));
 }
 
 // Synthetic long-context keys with locality, like real KV: k = 0.5 bias + 0.6 topic(segment) + 0.35 smooth drift
@@ -1040,7 +1064,7 @@ static int run_engine_far_ab() {
     return all_ok ? 0 : 1;
 }
 
-// The checkpoint parity + microbenchmark test (needs a Qwen4 DFlash2 draft checkpoint directory).
+// Checkpoint parity and microbenchmark for DFlash2 draft checkpoints.
 static int run_model_test(const std::string & model_dir) {
 
     fn::dflash2::engine eng;
@@ -1060,6 +1084,8 @@ static int run_model_test(const std::string & model_dir) {
     const int D      = cfg.hidden_size;
     const int FFN    = cfg.intermediate;
     const int NQ     = cfg.n_q_heads;
+    const int QD     = NQ * cfg.head_dim;
+    const int conv_rows = 2 * cfg.conv_kernel * (D / cfg.conv_group);
     const int NKV    = cfg.n_kv_heads;
     const int NT     = static_cast<int>(cfg.tap_layers.size());
     const int R      = cfg.selector_rank;
@@ -1134,10 +1160,13 @@ static int run_model_test(const std::string & model_dir) {
         cpu_matmul(k_w, ctx_h, K_ctx, NKV * 128, N_ctx, D);
         cpu_head_norm_rope(K_ctx, kn, N_ctx, NKV, 0, cfg.rms_eps, cfg.rope_theta);
         cpu_matmul(v_w, ctx_h, V_ctx, NKV * 128, N_ctx, D);
+        // The context KV ring stores half values. The current block stays in FP32.
+        round_fp16(K_ctx);
+        round_fp16(V_ctx);
 
         std::vector<float> xn, adyn, xc, Q, K, V, ao, o_proj_out, oc;
         cpu_rmsnorm(h, st.read_f32(pfx + "input_layernorm.weight"), xn, B, D, cfg.rms_eps);
-        cpu_matmul(st.read_f32(pfx + "attention_conv.kernel_projection.weight"), xn, adyn, 512, B, D);
+        cpu_matmul(st.read_f32(pfx + "attention_conv.kernel_projection.weight"), xn, adyn, conv_rows, B, D);
         auto abase = st.read_f32(pfx + "attention_conv.base_kernel");
         cpu_conv(xn, adyn, abase, xc, B, D, cfg.conv_group, 0);
 
@@ -1147,7 +1176,7 @@ static int run_model_test(const std::string & model_dir) {
         cpu_head_norm_rope(Q, st.read_f32(pfx + "self_attn.q_norm.weight"), B, NQ, N_ctx, cfg.rms_eps, cfg.rope_theta);
         cpu_head_norm_rope(K, kn, B, NKV, N_ctx, cfg.rms_eps, cfg.rope_theta);
 
-        ao.assign(static_cast<size_t>(B) * D, 0.0f);
+        ao.assign(static_cast<size_t>(B) * QD, 0.0f);
         const float scale = 1.0f / std::sqrt(128.0f);
         const int gqa = NQ / NKV;
         for (int bi = 0; bi < B; ++bi) {
@@ -1181,13 +1210,13 @@ static int run_model_test(const std::string & model_dir) {
                 }
             }
         }
-        cpu_matmul(st.read_f32(pfx + "self_attn.o_proj.weight"), ao, o_proj_out, D, B, D);
+        cpu_matmul(st.read_f32(pfx + "self_attn.o_proj.weight"), ao, o_proj_out, D, B, QD);
         cpu_conv(o_proj_out, adyn, abase, oc, B, D, cfg.conv_group, 1);
         for (size_t i = 0; i < h.size(); ++i) h[i] += oc[i];
 
         std::vector<float> pn, mdyn, mc, gate, up, act, dp, mc2;
         cpu_rmsnorm(h, st.read_f32(pfx + "post_attention_layernorm.weight"), pn, B, D, cfg.rms_eps);
-        cpu_matmul(st.read_f32(pfx + "mlp_conv.kernel_projection.weight"), pn, mdyn, 512, B, D);
+        cpu_matmul(st.read_f32(pfx + "mlp_conv.kernel_projection.weight"), pn, mdyn, conv_rows, B, D);
         auto mbase = st.read_f32(pfx + "mlp_conv.base_kernel");
         cpu_conv(pn, mdyn, mbase, mc, B, D, cfg.conv_group, 0);
         cpu_matmul(st.read_f32(pfx + "mlp.gate_proj.weight"), mc, gate, FFN, B, D);

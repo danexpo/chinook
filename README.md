@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/Models-Qwen4_%7C_Gemma_4_%7C_Qwen3.5--3.8_%7C_Inkling--2_%7C_GLM--4_%7C_Ling--3.2-283140?style=flat-square&labelColor=171C25" alt="Supported Models">
   <img src="https://img.shields.io/badge/Parity-100%25_Greedy_Exact-283140?style=flat-square&labelColor=171C25" alt="100% Greedy Parity">
   <a href="https://github.com/danexpo/chinook/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/danexpo/chinook/ci.yml?branch=main&style=flat-square&label=CI&labelColor=171C25" alt="CI Status"></a>
-  <a href="https://github.com/danexpo/chinook/releases/tag/v0.10.0"><img src="https://img.shields.io/badge/Release-v0.10.0-283140?style=flat-square&labelColor=171C25" alt="Release v0.10.0"></a>
+  <a href="https://github.com/danexpo/chinook/releases/tag/v0.11.0"><img src="https://img.shields.io/badge/Release-v0.11.0-283140?style=flat-square&labelColor=171C25" alt="Release v0.11.0"></a>
   <img src="https://img.shields.io/badge/License-MIT-283140?style=flat-square&labelColor=171C25" alt="MIT License">
 </p>
 
@@ -244,20 +244,22 @@ CHINOOK_EXPLAIN=1 ./build-chinook-*/bin/llama-server -m /path/to/model.gguf
 ./tools/build-ggml-cpu.sh
 
 # 2. Configure and build for RDNA2 (gfx1030)
+# FNFL_MODEL also accepts flash_next_coder and flash_next.
 # ROCM_PATH / -DCMAKE_HIP_FLAGS prevent Clang from mis-detecting /opt/rocm/lib/lib on Arch/ROCm 7.2+
 ROCM_PATH=/opt/rocm HIP_PATH=/opt/rocm PATH="/opt/rocm/bin:$PATH" \
 cmake -S . -B build-chinook-hip \
   -DCMAKE_BUILD_TYPE=Release \
   -DFNFL_HIP=ON \
-  -DFNFL_MODEL=qwen4 \ # or flash_next_coder | flash_next
+  -DFNFL_MODEL=qwen4 \
   -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
   -DCMAKE_HIP_FLAGS="--rocm-path=/opt/rocm -L/opt/rocm/lib" \
   -DLLAMA_BUILD_UI=OFF \
   -DLLAMA_USE_PREBUILT_UI=OFF \
   -DFNFL_GGML_DIR="$(pwd)/build-fnflggml"
 
-cmake --build build-chinook-hip --target llama-server fnfl-adaptive-test fnfl-safety -j "$(nproc)"
+cmake --build build-chinook-hip --target llama-server fnfl-adaptive-test fnfl-host-decode-test fnfl-safety -j "$(nproc)"
 ./build-chinook-hip/bin/fnfl-adaptive-test
+./build-chinook-hip/bin/fnfl-host-decode-test
 ./build-chinook-hip/bin/fnfl-safety state-blob-test
 
 # Launch Qwen4-35B-A3B (includes mandatory HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0 and --fnfl-pc-evict-only)
@@ -309,9 +311,10 @@ cmake -S . -B build-fnfl-dev -G Ninja \
   -DLLAMA_USE_PREBUILT_UI=OFF \
   -DFNFL_GGML_DIR="$(pwd)/build-fnflggml"
 
-ninja -C build-fnfl-dev -j "$(nproc)" llama-server fnfl-safety fnfl-adaptive-test
+ninja -C build-fnfl-dev -j "$(nproc)" llama-server fnfl-safety fnfl-adaptive-test fnfl-host-decode-test
 ./build-fnfl-dev/bin/fnfl-safety state-blob-test
 ./build-fnfl-dev/bin/fnfl-adaptive-test
+./build-fnfl-dev/bin/fnfl-host-decode-test
 
 # Launch Qwen4-35B-A3B (UD-Q8_K_XL + MTP Q8_0 + CPU vision, defaults to SPEC_D=3)
 MODEL_DIR=/path/to/qwen4-35b-a3b-q8 ./fnfl-qwen4-run.sh

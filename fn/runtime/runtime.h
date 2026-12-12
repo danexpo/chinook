@@ -116,9 +116,6 @@ bool step_rest(target & t, int32_t budget, const std::vector<int32_t> & eog, std
 void set_lookup(int32_t min_match, int32_t min_props = 4);
 int32_t lookup_min_match();
 int32_t lookup_min_props();
-// the lookup proposals for the context tok (ending with the pending token): the tokens after the most recent earlier
-// occurrence of its last m tokens, at most max_n of them, into prop; returns their count (0: no match)
-int32_t lookup_propose(const std::vector<int32_t> & tok, int32_t m, int32_t max_n, int32_t * prop);
 // lookup: --fnfl-lookup may replace the draft step (off in the joint rounds, whose lanes share one draft depth)
 bool step_propose(target & t, int32_t budget, int32_t d, std::chrono::steady_clock::time_point t0, step_info & s,
                   std::string & err, const after_draft_fn * after_draft = nullptr, bool lookup = true, bool allow_trunc = true,

@@ -305,13 +305,22 @@ struct verify_case {
     int32_t qkind = 0; // 0: q = p, 1: a different q, 2: q = 1.5 p (the residual empty)
 };
 
+std::string acceptance_counts(const int32_t (&counts)[max_rows]) {
+    std::string result;
+    for (int32_t i = 0; i < max_rows; ++i) {
+        if (i) result += "/";
+        result += std::to_string(counts[i]);
+    }
+    return result;
+}
+
 void accept_step(tester & T, const verify_case & vc, const std::vector<std::vector<float>> & rows,
                  const std::vector<std::vector<float>> & qrows, int32_t N) {
     if (!wanted(vc.name)) {
         return;
     }
     const auto tc0 = std::chrono::steady_clock::now();
-    const int32_t d = max_drafts; // SP2: four drafts, five rows
+    const int32_t d = max_drafts;
     std::string err;
     std::vector<ref_dist> p(static_cast<size_t>(d + 1)), qd(static_cast<size_t>(d));
     bool ok = T.set_options(vc.o, T.ledger) && T.put_logits(rows);
@@ -577,8 +586,8 @@ void accept_step(tester & T, const verify_case & vc, const std::vector<std::vect
     }
     char what[512];
     snprintf(what, sizeof(what),
-             "%s: %d rounds, a = 0/1/2/3/4: %d/%d/%d/%d/%d;%s; mismatches %d (listed %d), cards differ %d (%.1f s)",
-             vc.name.c_str(), N, by_a[0], by_a[1], by_a[2], by_a[3], by_a[4], pvs.c_str(), mism, listed, differ,
+             "%s: %d rounds, a = 0..%d: %s;%s; mismatches %d (listed %d), cards differ %d (%.1f s)",
+             vc.name.c_str(), N, d, acceptance_counts(by_a).c_str(), pvs.c_str(), mism, listed, differ,
              std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count());
     const bool greedy = vc.o.temp <= 0.0f;
     // coverage (all accepted for q = p; a rejection at each row otherwise) needs more rounds than san's few
@@ -698,10 +707,10 @@ void accept_penalties(tester & T, const std::vector<std::vector<float>> & rows, 
     ok = ok && T.errs(e) && e[0] == 0 && e[1] == 0;
     char what[400];
     snprintf(what, sizeof(what),
-             "%s: %d rounds, a = 0/1/2/3/4: %d/%d/%d/%d/%d; same-uniform mismatches %d (listed %d), "
+             "%s: %d rounds, a = 0..%d: %s; same-uniform mismatches %d (listed %d), "
              "cards differ %d",
-             name.c_str(), N, by_a[0], by_a[1], by_a[2], by_a[3], by_a[4], mism, listed, differ);
-    expect(ok && mism == listed && differ == 0 && by_a[1] + by_a[2] + by_a[3] + by_a[4] > 0, what);
+             name.c_str(), N, d, acceptance_counts(by_a).c_str(), mism, listed, differ);
+    expect(ok && mism == listed && differ == 0 && by_a[0] < N, what);
 }
 
 // ---- the decision hash (step 4) ----
@@ -1196,10 +1205,11 @@ int fnfl_samp_test(int dev0, int dev1, const char * mode, const char * recorded,
         }
         // step 3: the accept step
         {
-            // SP2: five rows, four drafts
-            const std::vector<std::vector<float>> rows = {gauss_row(11, 2.5f, 20), gauss_row(12, 2.5f, 20),
-                                                          gauss_row(13, 2.5f, 20), gauss_row(14, 2.5f, 20),
-                                                          gauss_row(15, 2.5f, 20)};
+            // Each draft has a target row, followed by one bonus row.
+            std::vector<std::vector<float>> rows;
+            for (int32_t t = 0; t <= max_drafts; ++t) {
+                rows.push_back(gauss_row(11 + t, 2.5f, 20));
+            }
             // q's rows: p's rows perturbed (each logit plus noise of 0.7), so drafts are rejected at every row
             std::vector<std::vector<float>> qrows(static_cast<size_t>(max_drafts));
             for (int32_t t = 0; t < max_drafts; ++t) {

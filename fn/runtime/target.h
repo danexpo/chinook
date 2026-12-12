@@ -27,6 +27,7 @@
 #include "fn/dflash2/dflash2.h"
 #include "fn/model/pass.h"
 #include "fn/runtime/image_rows.h"
+#include "fn/runtime/ngram_lookup.h"
 #include "fn/runtime/ple_host.h"
 #include "fn/runtime/versions.h"
 #include "fn/vision/image.h"
@@ -178,6 +179,9 @@ class target {
     // pending token) is dropped and the outputs count as prompt. The device state is unchanged.
     bool keep_processed(std::string & err);
     const ledger & slot() const { return l_; }
+    int32_t lookup_propose(int32_t width, int32_t limit, int32_t * out) {
+        return lookup_.propose(l_.tok, width, limit, out);
+    }
 
     // MUP1 piece 5: the slot's rotary position offset. Every rotary site reads position = cell + offset: the target's
     // and the draft's round descriptors (pos, pos_off), the prompt path's attention, index and draft catch-up (the
@@ -557,6 +561,7 @@ class target {
     bool own_streams_ = true;            // MU1: false when the engine's streams are used
     ple_params ple_;
     ledger l_;
+    ngram_lookup lookup_;
     slot_versions v_;
     model::use_counters own_u_[2];     // eager mode's exchange counters
     model::use_counters * u_ = own_u_; // MU1: the engine's when shared (target_options::eager_uses)

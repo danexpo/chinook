@@ -300,6 +300,11 @@ fnfl_target_flags(fnfl-link)
 target_link_libraries(fnfl-link PUBLIC PkgConfig::UCX Threads::Threads)
 add_dependencies(fnfl-link fnfl-check-includes)
 
+# CPU regression tests for standalone sampling, penalty history and lookup drafting.
+add_executable(fnfl-host-decode-test EXCLUDE_FROM_ALL runtime/host_decode_test.cpp)
+target_compile_features(fnfl-host-decode-test PRIVATE cxx_std_17)
+target_include_directories(fnfl-host-decode-test PRIVATE "${CMAKE_SOURCE_DIR}")
+
 # TTTSBS: the host safety build (no CUDA, no card), outside the default build: the split's buffer lifetimes on the
 # failure paths (safety-test), the link-test's host-buffer mode and pipe-test, with the lifetime ledger and the link's
 # test hooks compiled in (FNFL_LIFETIME, FNFL_TEST_HOOKS; never in serving). FNFL_SANITIZE on its own build directory:
