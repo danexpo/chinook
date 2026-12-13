@@ -85,6 +85,7 @@ struct fnfl_target_args {
     bool evict_ple = false; // generate (PL1): the PLE table evicted before the run (page_cache.h), its counts printed
     // PN1: --ple-table, the loaded table's residency (refused with evict_ple in full: a pinned table stays resident)
     fn::runtime::ple_residency ple_table = fn::runtime::ple_residency::lazy;
+    std::string ple_gguf; // optional standalone GGUF overriding per_layer_token_embd.weight (--ple-gguf)
     bool dry_paths = false; // generate (PL1): check every input and output path, print the plan and exit, no load
     // DR1 Stage C (fn/runtime/target.h draft_options): --draft-attention's value, required by draft-test and
     // draft-bench (a missing value is an error); model-dry runs the draft rounds when it is given

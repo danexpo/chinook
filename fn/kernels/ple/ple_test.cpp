@@ -248,15 +248,26 @@ bool host_checks(const rt::ple_params & p, const files & f, const uint8_t * tabl
             r.row_bad++;
             continue;
         }
+        std::vector<uint8_t> raw(size_t(p.row_bytes));
         for (int32_t j = 0; j < 64; ++j) {
-            uint8_t raw[rt::ple_row_bytes];
             float want[rt::ple_head_dim];
-            if (!read_at(f.dirs[d].path, t->offset + uint64_t(idx[j]) * rt::ple_row_bytes, raw, sizeof(raw))) {
+            if (!read_at(f.dirs[d].path, t->offset + uint64_t(idx[j]) * uint64_t(p.row_bytes), raw.data(),
+                         raw.size())) {
                 r.row_bad++;
                 continue;
             }
-            for (int32_t b = 0; b < rt::ple_head_dim / 32; ++b) {
-                fn::quant::decode_block(fn::quant::wfmt::iq4_nl, raw + int64_t{18} * b, want + int64_t{32} * b);
+            if (p.wfmt == fn::quant::wfmt::bf16) {
+                for (int32_t col = 0; col < rt::ple_head_dim; ++col) {
+                    const uint16_t h = static_cast<uint16_t>(raw[size_t(col) * 2] | (raw[size_t(col) * 2 + 1] << 8));
+                    const uint32_t u = static_cast<uint32_t>(h) << 16;
+                    std::memcpy(&want[col], &u, sizeof(u));
+                }
+            } else {
+                const fn::quant::wfmt_info & wi = fn::quant::info(p.wfmt);
+                for (int32_t b = 0; b < rt::ple_head_dim / wi.block_values; ++b) {
+                    fn::quant::decode_block(p.wfmt, raw.data() + int64_t(wi.block_bytes) * b,
+                                            want + int64_t(wi.block_values) * b);
+                }
             }
             r.rows++;
             r.row_bad += std::memcmp(want, e.data() + int64_t(j / 16) * D + int64_t(j % 16) * rt::ple_head_dim,

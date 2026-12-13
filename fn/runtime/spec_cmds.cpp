@@ -602,6 +602,7 @@ int fnfl_spec_on(const fnfl_target_args & a, md::model * loaded) {
     {
         rt::target_options orf;
         orf.model_path = a.model_path;
+        orf.ple_gguf   = a.ple_gguf;
         orf.sample = true;
         orf.sampling.temp = 1.0f;
         orf.sampling.top_k = 0;
@@ -615,6 +616,7 @@ int fnfl_spec_on(const fnfl_target_args & a, md::model * loaded) {
     // ---- T = 0: the target with the sampler's greedy path ----
     rt::target_options oa;
     oa.model_path = a.model_path;
+    oa.ple_gguf   = a.ple_gguf;
     oa.timeout_s = dry ? 30.0 : 60.0;
     oa.sample = true;
     oa.sampling.temp = 0.0f;
@@ -2112,6 +2114,7 @@ int fnfl_spec_run(const fnfl_target_args & a) {
     }
     rt::engine_config c;
     c.model_path = a.model_path;
+    c.ple_gguf   = a.ple_gguf;
     c.n_ctx_slot = cells;
     c.draft = dopt;
     c.eog = a.eog.empty() ? std::vector<int32_t>{eos_tokenizer} : a.eog;
@@ -2712,6 +2715,7 @@ int fnfl_spec_ab(const fnfl_target_args & a) {
     }
     rt::engine_config c;
     c.model_path = a.model_path;
+    c.ple_gguf   = a.ple_gguf;
     c.n_ctx_slot = cells;
     c.draft = dopt;
     c.eog = a.eog.empty() ? std::vector<int32_t>{eos_tokenizer} : a.eog;

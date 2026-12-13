@@ -206,6 +206,7 @@ bool make_engine(const fnfl_target_args &   a,
     }
     rt::engine_config c;
     c.model_path = a.model_path;
+    c.ple_gguf   = a.ple_gguf;
     c.n_ctx_slot = cells;
     c.draft = dopt;
     c.eog = {248046};
@@ -505,6 +506,7 @@ bool make_engine_split(const fnfl_target_args &   a,
     }
     rt::engine_config c;
     c.model_path = a.model_path;
+    c.ple_gguf   = a.ple_gguf;
     c.n_ctx_slot = cells;
     c.draft      = dopt;
     c.eog        = { 248046 };
@@ -1185,6 +1187,7 @@ int fnfl_joint_kl(const fnfl_target_args & a) {
         fn::loader::load_params lp;
         lp.model_path = a.model_path;
         lp.draft_path = a.draft_path;
+        lp.ple_gguf   = a.ple_gguf;
         lp.ple_table = a.ple_table;
         lp.n_slots = lanes;
         fn::loader::run_load_report lr;

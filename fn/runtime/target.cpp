@@ -19,6 +19,7 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <immintrin.h>
+#include <strings.h>
 #include <sys/prctl.h>
 #include <time.h>
 
@@ -258,11 +259,27 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
         }
         o_.pass.n_records = nt;
     }
-    if (!read_ple_params(o.model_path, ple_, err)) {
+    if (!o.ple_gguf.empty() && !m.ple_source_path.empty() && o.ple_gguf != m.ple_source_path) {
+        return fail(err, "PLE table path mismatch between model load ('" + m.ple_source_path +
+                             "') and target options ('" + o.ple_gguf + "')");
+    }
+    const std::string & ple_src = !o.ple_gguf.empty() ? o.ple_gguf : m.ple_source_path;
+    if (!read_ple_params(o.model_path, ple_, err, ple_src)) {
         return false;
     }
     if (m.ple_table == nullptr) {
         return fail(err, "the PLE table is not mapped");
+    }
+    const uint64_t expected_ple_bytes = uint64_t(ple_.table_rows) * uint64_t(ple_.row_bytes);
+    if (m.ple_bytes != expected_ple_bytes) {
+        return fail(err, "PLE table size mismatch: mapped " + std::to_string(m.ple_bytes) +
+                             " bytes, expected " + std::to_string(expected_ple_bytes) + " bytes");
+    }
+    const int32_t t_ple = model::model::find("per_layer_token_embd.weight");
+    if (t_ple >= 0 && m.ple_owned.data() == nullptr &&
+        strcasecmp(fn::quant::info(ple_.wfmt).name, m.tp(t_ple).format) != 0) {
+        return fail(err, std::string("PLE table format mismatch: mapped ") + m.tp(t_ple).format +
+                             ", read_ple_params resolved " + fn::quant::info(ple_.wfmt).name);
     }
     if (!check_draft_options(o.draft, err) || !model::pack_dense_all(m, err)) {
         return false;

@@ -1005,6 +1005,7 @@ int dry_mode(const fnfl_target_args & a, const std::vector<int32_t> & pool, verd
     {
         rt::target_options o;
         o.model_path = a.model_path;
+        o.ple_gguf   = a.ple_gguf;
         o.eager = eager;
         o.sample = true;
         o.sampling.temp = 0.0f;
@@ -1221,6 +1222,7 @@ int dry_mode(const fnfl_target_args & a, const std::vector<int32_t> & pool, verd
         }
         rt::engine_config c;
         c.model_path = a.model_path;
+        c.ple_gguf   = a.ple_gguf;
         c.n_ctx_slot = cells;
         c.draft = dopt;
         c.eog = {eos_tokenizer};
@@ -1360,6 +1362,7 @@ int dry_mode(const fnfl_target_args & a, const std::vector<int32_t> & pool, verd
         if (fit) {
             rt::engine_config c;
             c.model_path = a.model_path;
+            c.ple_gguf   = a.ple_gguf;
             c.n_ctx_slot = big;
             c.draft = dopt;
             c.eog = {eos_tokenizer};
@@ -1793,6 +1796,7 @@ bool deep_stage(std::unique_ptr<md::model> m,
         a.run_settings.empty() ? fnfl_target_args::run_setting() : a.run_settings.front();
     rt::engine_config c;
     c.model_path = a.model_path;
+    c.ple_gguf   = a.ple_gguf;
     c.n_ctx_slot = a.n_cells;
     c.draft = dopt;
     c.eog = {eos_tokenizer};
@@ -1931,6 +1935,7 @@ int model_mode(const fnfl_target_args & a, const std::vector<int32_t> & pool, ve
     {
         rt::target_options o;
         o.model_path    = a.model_path;
+        o.ple_gguf      = a.ple_gguf;
         o.sample        = true;
         o.sampling.temp = 0.0f;
         o.draft = dopt;
@@ -3048,6 +3053,7 @@ int vcheck_mode(const fnfl_target_args & a, verdicts & v) {
     {
         rt::target_options o;
         o.model_path    = a.model_path;
+        o.ple_gguf      = a.ple_gguf;
         o.sample        = true;
         o.sampling.temp = 0.0f;
         o.draft = dopt;

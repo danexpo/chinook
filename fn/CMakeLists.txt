@@ -350,6 +350,16 @@ target_link_libraries(fnfl-lora-test PRIVATE fnfl-borrowed ggml-base)
 target_include_directories(fnfl-lora-test SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include)
 add_dependencies(fnfl-lora-test fnfl-check-includes)
 
+# Native in-place BF16 PLE decode/gather/prefetch and --fnfl-ple-gguf validation CPU-only unit test
+add_executable(fnfl-ple-host-test EXCLUDE_FROM_ALL
+    runtime/ple_host_test.cpp
+    runtime/ple_host.cpp
+    runtime/ple_host.h
+)
+fnfl_target_flags(fnfl-ple-host-test)
+target_link_libraries(fnfl-ple-host-test PRIVATE fnfl-quant fnfl-borrowed fnfl-kernels-embed fnfl-gpu-rt Threads::Threads)
+add_dependencies(fnfl-ple-host-test fnfl-check-includes)
+
 add_executable(fnfl-safety EXCLUDE_FROM_ALL
     tools/fnfl_safety.cpp
     xchg/life.cpp

@@ -141,7 +141,7 @@ Each card reserves everything at load, sized for the `-c` context, and allocates
   - the exchange rings
 - **Free:** at 198,720 cells, 2.41 GiB is left free per card; at 262,144, 1.47 GiB.
 
-The host keeps the two model files memory-mapped. After the load, only the PLE table is read, 16 small rows per token. `--fnfl-ple-table full` pins it in RAM; `lazy` relies on the page cache and prefetch hints.
+The host keeps the model files memory-mapped. After the load, only the PLE table (`per_layer_token_embd.weight`, optionally overridden with `--fnfl-ple-gguf`) is read, 16 small rows per token (`Q8_0`, `IQ4_NL`, `Q5_0`, `Q5_1`, or native `BF16` in place, zero VRAM impact; ~38.15 GiB page cache for Qwen4-35B-A3B BF16 PLE). `--fnfl-ple-table full` pins it in RAM; `lazy` (default) relies on the page cache, per-round prefetch hints, and the optional background `--fnfl-ple-warm` reader (which only `mlock`s when `MemAvailable >= table + 16 GiB`).
 
 ## Numerics
 

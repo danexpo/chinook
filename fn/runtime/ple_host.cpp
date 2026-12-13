@@ -59,9 +59,38 @@ bool read_scalar(const std::string & path, const char * key, int64_t want, int64
     return true;
 }
 
+bool check_override_scalar(const std::string & ple_gguf, const char * key, int64_t expected, std::string & err) {
+    const std::string full = std::string(arch_prefix) + key;
+    if (!fnfl_gguf_has_key(ple_gguf, full)) {
+        return true;
+    }
+    const int64_t got = fnfl_gguf_read_int(ple_gguf, full);
+    if (got != expected) {
+        err = "--fnfl-ple-gguf '" + ple_gguf + "': " + full + " is " + std::to_string(got) +
+              ", expected " + std::to_string(expected) + " to match the loaded model";
+        return false;
+    }
+    return true;
+}
+
+bool check_override_array(const std::string & ple_gguf, const char * key, const std::vector<int64_t> & expected,
+                          std::string & err) {
+    const std::string full = std::string(arch_prefix) + key;
+    if (!fnfl_gguf_has_key(ple_gguf, full)) {
+        return true;
+    }
+    std::vector<int64_t> got;
+    if (!fnfl_gguf_read_ints(ple_gguf, full, got) || got != expected) {
+        err = "--fnfl-ple-gguf '" + ple_gguf + "': " + full + " does not match the loaded model";
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
-bool read_ple_params(const std::string & first_shard, ple_params & p, std::string & err) {
+bool read_ple_params(const std::string & first_shard, ple_params & p, std::string & err,
+                     const std::string & ple_gguf) {
     p = ple_params();
     std::vector<int64_t> layers, mult, offset, vocab;
     int64_t ngram = 0, heads = 0, kern = 0, eos = 0, image = 0;
@@ -84,9 +113,11 @@ bool read_ple_params(const std::string & first_shard, ple_params & p, std::strin
         err = "ple.image_token_id " + std::to_string(image) + " is missing or outside the vocabulary";
         return false;
     }
-    // the table's shape, from whichever shard holds it
+    // the table's shape, from --fnfl-ple-gguf or whichever model shard holds it
     std::vector<std::string> paths;
-    if (!fnfl_gguf_shard_paths(first_shard, paths, err)) {
+    if (!ple_gguf.empty()) {
+        paths.push_back(ple_gguf);
+    } else if (!fnfl_gguf_shard_paths(first_shard, paths, err)) {
         return false;
     }
     for (const std::string & path : paths) {
@@ -96,8 +127,12 @@ bool read_ple_params(const std::string & first_shard, ple_params & p, std::strin
         }
         for (const fnfl_gguf_tensor & t : dir.tensors) {
             if (t.name == "per_layer_token_embd.weight") {
+                if (p.table_rows > 0) {
+                    err = "per_layer_token_embd.weight appears twice";
+                    return false;
+                }
                 fn::quant::wfmt wf = fn::quant::wfmt::q8_0;
-                int32_t rb = 0, file_rb = 0;
+                int32_t rb = 0;
                 if (t.type_name == "q8_0") {
                     wf = fn::quant::wfmt::q8_0;
                     rb = ple_head_dim / 32 * 34;
@@ -111,15 +146,14 @@ bool read_ple_params(const std::string & first_shard, ple_params & p, std::strin
                     wf = q50 ? fn::quant::wfmt::q5_0 : fn::quant::wfmt::q5_1;
                     rb = ple_head_dim / 32 * (q50 ? 22 : 24);
                 } else if (t.type_name == "bf16") {
-                    // GSQ-RCO ngram-BF16.gguf: held as Q8_0 rows in the loader's owned host table (model::ple_owned)
-                    wf = fn::quant::wfmt::q8_0;
-                    rb = ple_head_dim / 32 * 34;
-                    file_rb = ple_head_dim * 2;
+                    // Native in-place BF16 PLE table: read directly from the file mapping and widened per row on host
+                    wf = fn::quant::wfmt::bf16;
+                    rb = ple_head_dim * 2;
                 }
-                if (rb == 0 || t.ne[0] != ple_head_dim || t.ne[2] != 1 ||
-                    t.bytes != uint64_t(t.ne[1]) * uint64_t(file_rb > 0 ? file_rb : rb)) {
+                if (rb == 0 || t.ne[0] != ple_head_dim || t.ne[1] <= 0 || t.ne[1] > INT32_MAX ||
+                    t.ne[2] != 1 || t.ne[3] != 1 || t.bytes != uint64_t(t.ne[1]) * uint64_t(rb)) {
                     err = "per_layer_token_embd.weight is not Q8_0, IQ4_NL, Q5_0, Q5_1 or BF16 with " +
-                          std::to_string(ple_head_dim) + " values a row";
+                          std::to_string(ple_head_dim) + " values a row and 1.." + std::to_string(INT32_MAX) + " rows";
                     return false;
                 }
                 p.wfmt = wf;
@@ -129,8 +163,32 @@ bool read_ple_params(const std::string & first_shard, ple_params & p, std::strin
         }
     }
     if (p.table_rows == 0) {
-        err = "per_layer_token_embd.weight is in no shard";
+        err = ple_gguf.empty()
+                  ? std::string("per_layer_token_embd.weight is in no shard")
+                  : ("per_layer_token_embd.weight is not in --fnfl-ple-gguf '" + ple_gguf + "'");
         return false;
+    }
+    // Validate optional metadata in a standalone --fnfl-ple-gguf override (shard-2 files may carry only split.* keys)
+    if (!ple_gguf.empty()) {
+        if (fnfl_gguf_has_key(ple_gguf, "general.architecture")) {
+            std::string arch;
+            if (!fnfl_gguf_read_string(ple_gguf, "general.architecture", arch) || arch != fn::arch) {
+                err = "--fnfl-ple-gguf '" + ple_gguf + "': general.architecture is '" + arch + "', expected '" +
+                      fn::arch + "'";
+                return false;
+            }
+        }
+        if (!check_override_array(ple_gguf, "layers", layers, err) ||
+            !check_override_scalar(ple_gguf, "ngram_size", ngram, err) ||
+            !check_override_scalar(ple_gguf, "heads_per_ngram", heads, err) ||
+            !check_override_scalar(ple_gguf, "conv_kernel", kern, err) ||
+            !check_override_scalar(ple_gguf, "eos_token_id", eos, err) ||
+            !check_override_scalar(ple_gguf, "image_token_id", image, err) ||
+            !check_override_array(ple_gguf, "layer_multipliers", mult, err) ||
+            !check_override_array(ple_gguf, "head_offsets", offset, err) ||
+            !check_override_array(ple_gguf, "head_vocab_sizes", vocab, err)) {
+            return false;
+        }
     }
     p.eos = static_cast<int32_t>(eos);
     p.image = static_cast<int32_t>(image);
@@ -469,7 +527,7 @@ bool ple_prefetch(const ple_params & p, const uint8_t * table, const int32_t * i
                   std::string & err) {
     n_ranges = 0;
     if (table == nullptr || idx == nullptr || rows < 1 || rows > ple_max_rows) {
-        err = "PLE prefetch: null pointer or rows outside 1..5";
+        err = "PLE prefetch: null pointer or rows outside 1.." + std::to_string(ple_max_rows);
         return false;
     }
     // reason: the table's address against the pinned range (PN1: pinned pages need no hint)

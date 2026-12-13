@@ -251,6 +251,7 @@ class model {
     // the PLE table (host): in its mapping, or ple_owned's bytes
     const uint8_t * ple_table = nullptr;
     uint64_t ple_bytes = 0;
+    std::string ple_source_path; // file path that supplied per_layer_token_embd.weight (model shard or --fnfl-ple-gguf)
     // PN1: its pin (fn/runtime/ple_host.h ple_pin) when the residency is full, null when lazy. Held type-erased because
     // fn/model sits below fn/runtime; declared after files, so it unregisters before the mapping is unmapped.
     std::shared_ptr<void> ple_pin;

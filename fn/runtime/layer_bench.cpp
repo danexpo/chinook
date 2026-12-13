@@ -56,6 +56,7 @@ int fnfl_layer_bench(const fnfl_layer_test_args & a) {
     fn::loader::load_params lp;
     lp.model_path = a.model_path;
     lp.draft_path = a.draft_path;
+    lp.ple_gguf   = a.ple_gguf;
     lp.ple_table = a.ple_table;
     auto m = std::make_unique<fn::model::model>();
     fn::loader::run_load_report lr;

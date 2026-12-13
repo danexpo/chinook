@@ -1,19 +1,20 @@
 #pragma once
 
 // The PLE n-gram gather on the host (E1; FC-PLE1): each round row's 16 hashed rows of per_layer_token_embd, read from
-// the mapped table, decoded to F32 by fn/quant's IQ4_NL decoder (C1b) and laid out head-major as the 2,560-value input
-// e that both cards' PLE layers read. Pinned source (66e11c3): qwen4exp.cpp llm_graph_input_ple::set_input (lines
-// 1899-1964), the hash and the window rule, and build_inp_ple (2022-2041), the head-major layout; the table and keys
-// as qwen4exp.cpp's loader reads them (lines 97-155). The hash is adapted from set_input (integer, exact).
+// the mapped table, decoded to F32 by fn/quant's row decoder (Q8_0, IQ4_NL, Q5_0, Q5_1, or native BF16) and laid out
+// head-major as the ple_input-value input e that both cards' PLE layers read. Pinned source (66e11c3): qwen4exp.cpp
+// llm_graph_input_ple::set_input (lines 1899-1964), the hash and the window rule, and build_inp_ple (2022-2041), the
+// head-major layout; the table and keys as qwen4exp.cpp's loader reads them (lines 97-155). The hash is adapted from
+// set_input (integer, exact).
 //
 // Window rule: row t at position N_before + t has predecessors one and two back, from the round's own earlier rows
 // (accepted tokens and proposals alike) or the slot's ledger. A missing predecessor (before position 0), or any
 // predecessor at or before an EOS (ple.eos_token_id), reads as EOS; the row's own token is never cut. An image position
 // carries ple.image_token_id in the ledger and is hashed as that ID (the pinned KV cells store it, ext.tok).
 //
-// Residency of the 28.8 GB table is the operator's setting (PN1 Amendment 1, 2026-10-15: lazy by default, the plain
-// mapping and PL1's hints, as before PN1; ple_residency::full pins the whole table at load). A page fault costs time,
-// not correctness.
+// Residency of the host PLE table (~10.7-38.2 GiB on Qwen4-35B-A3B depending on format) is the operator's setting (PN1
+// Amendment 1, 2026-10-15: lazy by default, the plain mapping and PL1's hints, as before PN1; ple_residency::full pins
+// the whole table at load). A page fault costs time, not correctness.
 // The output buffer is the round's upload slot: the caller refills it only after the round completes (FC-PLE1, FC-RD2).
 
 #include "fn/model/shapes.h"
@@ -30,7 +31,7 @@ constexpr int32_t ple_ngram = 3;
 constexpr int32_t ple_heads_per_ngram = 8;
 constexpr int32_t ple_heads = (ple_ngram - 1) * ple_heads_per_ngram; // 16
 constexpr int32_t ple_head_dim = fn::n_embd / ple_heads;             // n_embd_per_layer (160 FN, 128 Qwen4)
-constexpr int32_t ple_row_bytes = ple_head_dim / 32 * 34;            // Q8_0 row bytes (default; IQ4_NL sets row_bytes at open)
+constexpr int32_t ple_row_bytes = ple_head_dim / 32 * 34;            // Q8_0 row bytes (default; actual format sets row_bytes at open)
 constexpr int32_t ple_input = ple_heads * ple_head_dim;              // D
 constexpr int32_t ple_conv_kernel = 4;
 constexpr int32_t ple_layer = 1;
@@ -49,10 +50,13 @@ struct ple_params {
 };
 
 // Reads the ple.* keys and the table's shape from the model's GGUF files (first shard; the table may be in any
-// shard) and checks them against FNFL's constants: layers [1], ngram 3, 8 heads an n-gram, conv kernel 4, EOS
-// 248,044, 16 offsets and vocabularies whose rows lie inside the table, the table IQ4_NL with 160 values a row.
-// False, with err set, on any difference.
-bool read_ple_params(const std::string & first_shard, ple_params & p, std::string & err);
+// shard, or in ple_gguf when given) and checks them against FNFL's constants: layers [1], ngram 3, 8 heads an n-gram,
+// conv kernel 4, EOS 248,044, 16 offsets and vocabularies whose rows lie inside the table, and a supported PLE format
+// (Q8_0, IQ4_NL, Q5_0, Q5_1 or BF16) with ple_head_dim values a row. When ple_gguf is non-empty, any ple.* or
+// general.architecture keys present in ple_gguf are validated against the loaded model. False, with err set, on any
+// difference.
+bool read_ple_params(const std::string & first_shard, ple_params & p, std::string & err,
+                     const std::string & ple_gguf = std::string());
 
 // PN1: the table's residency (--fnfl-ple-table, fnfl-drive --ple-table). lazy (the default, Amendment 1): the plain
 // mapping, nothing pinned, PL1's hints before each gather. full: populated and pinned at load by ple_pin.

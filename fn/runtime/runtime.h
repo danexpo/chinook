@@ -135,6 +135,7 @@ void step_caught(const std::vector<int32_t> & eog, const round_result & r, std::
 // with its checks recorded, unless the review keeps them as documented debug options
 struct engine_config {
     std::string model_path;     // the first target shard (target_options::model_path)
+    std::string ple_gguf;       // optional standalone GGUF overriding per_layer_token_embd.weight
     int32_t n_ctx_slot = 0;     // the slot's cells
     draft_options draft;        // on, dense, the subset file
     std::vector<int32_t> eog;   // the end-of-generation IDs (the vocabulary's set, then --fnfl-test-eog's)

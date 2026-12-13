@@ -57,6 +57,7 @@ struct draft_options {
 
 struct target_options {
     std::string model_path; // the first target shard (read_ple_params)
+    std::string ple_gguf;   // optional standalone GGUF overriding per_layer_token_embd.weight (read_ple_params)
     bool eager = false;     // both cards' passes enqueued in phases each round (no graphs)
     // ME3: init captures no graphs; the caller captures them (target::capture) once the expert service's buffers
     // exist (the cache's init, before its pool), so the graphs come out of the device's account before the pool

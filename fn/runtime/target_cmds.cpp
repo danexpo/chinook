@@ -169,6 +169,7 @@ bool load(const fnfl_target_args & a, int32_t n_cells, md::model & m, const char
     fn::loader::load_params lp;
     lp.model_path = a.model_path;
     lp.draft_path = a.draft_path;
+    lp.ple_gguf   = a.ple_gguf;
     lp.ple_table = a.ple_table;
     if (a.single_card >= 0) { // ME1: both logical cards on one device, the routed experts left to the expert cache
         lp.device[0] = lp.device[1] = a.single_card;
@@ -213,6 +214,7 @@ bool load_dry(const fnfl_target_args & a, int32_t n_cells, md::model & m) {
     fn::loader::load_params lp;
     lp.model_path = a.model_path;
     lp.draft_path = a.draft_path;
+    lp.ple_gguf   = a.ple_gguf;
     if (a.single_card >= 0) { // ME1, as load
         lp.device[0] = lp.device[1] = a.single_card;
     }
@@ -671,6 +673,7 @@ bool bf16_then_q8(const fnfl_target_args & a, md::model & m, const std::vector<i
     {
         rt::target_options o;
         o.model_path = a.model_path;
+        o.ple_gguf   = a.ple_gguf;
         o.timeout_s = 60.0;
         rt::target t;
         std::string err;
@@ -789,6 +792,7 @@ int fnfl_model_test(const fnfl_target_args & a) {
     }
     rt::target_options o;
     o.model_path = a.model_path;
+    o.ple_gguf   = a.ple_gguf;
     o.eager = !full;
     o.timeout_s = full ? 60.0 : 1800.0;
     if (a.mode == "race") {
@@ -1256,6 +1260,7 @@ namespace {
 int model_dry_sample(const fnfl_target_args & a, md::model & m, const std::vector<int32_t> & ids) {
     rt::target_options o;
     o.model_path = a.model_path;
+    o.ple_gguf   = a.ple_gguf;
     o.timeout_s = 30.0;
     o.sample = true;
     o.sampling = a.sampling; // TK1: the command line's --temp, --top-k, --top-p and --min-p
@@ -1364,6 +1369,7 @@ int fnfl_model_dry(const fnfl_target_args & a) {
     }
     rt::target_options o;
     o.model_path = a.model_path;
+    o.ple_gguf   = a.ple_gguf;
     o.eager = eager;
     o.timeout_s = eager ? 1800.0 : 30.0;
     o.graph_nodes = eager ? std::string() : a.out_dir; // SR1: each captured graph's node list
@@ -1510,6 +1516,7 @@ int fnfl_model_bench(const fnfl_target_args & a) {
     }
     rt::target_options o;
     o.model_path = a.model_path;
+    o.ple_gguf   = a.ple_gguf;
     rt::target t;
     std::string err;
     if (!t.init(*m, o, err)) {
@@ -1681,8 +1688,18 @@ int fnfl_generate(const fnfl_target_args & a) {
         std::string err;
         bool ok = out_ok && fnfl_gguf_shard_paths(a.model_path, shards, err) && readable(a.draft_path);
         for (const std::string & sh : shards) {
-            ok = ok && readable(sh);
-            printf("generate: dry-paths: shard %s %s\n", sh.c_str(), readable(sh) ? "readable" : "NOT READABLE");
+            const bool rd = readable(sh);
+            if (!rd && !a.ple_gguf.empty() && &sh != &shards.front()) {
+                printf("generate: dry-paths: shard %s omitted (--ple-gguf set)\n", sh.c_str());
+                continue;
+            }
+            ok = ok && rd;
+            printf("generate: dry-paths: shard %s %s\n", sh.c_str(), rd ? "readable" : "NOT READABLE");
+        }
+        if (!a.ple_gguf.empty()) {
+            const bool prd = readable(a.ple_gguf);
+            ok = ok && prd;
+            printf("generate: dry-paths: --ple-gguf %s %s\n", a.ple_gguf.c_str(), prd ? "readable" : "NOT READABLE");
         }
         printf("generate: dry-paths: prompt %s readable (%zu tokens); draft %s %s; out %s %s\n", a.ids.c_str(),
                prompt.size(), a.draft_path.c_str(), readable(a.draft_path) ? "readable" : "NOT READABLE",
@@ -1697,6 +1714,7 @@ int fnfl_generate(const fnfl_target_args & a) {
     }
     rt::target_options o;
     o.model_path = a.model_path;
+    o.ple_gguf   = a.ple_gguf;
     o.sample = a.sample;
     o.sampling = a.sampling;
     rt::target t;

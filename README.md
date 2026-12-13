@@ -212,6 +212,7 @@ flowchart LR
 
 ### Qwen4-35B-A3B Core, Speculation & Multi-Slot Features
 - **Full 40-layer Qwen4 architecture:** `n_layer=40`, `D=2048`, `route_used=8`, `n_qsa=10`, `n_gdn=30`, PLE/engram, and MTP layer 40 (`UD-Q8_K_XL` and `UD-Q4_K_XL`).
+- **Native in-place BF16 PLE & `--fnfl-ple-gguf` override:** Keeps `per_layer_token_embd.weight` mapped directly in native `BF16` (no load-time `Q8_0` conversion or ~20 GiB anonymous heap copy, 0 VRAM impact; ~38.15 GiB host page cache on Qwen4-35B-A3B with `--fnfl-ple-table lazy` and `--fnfl-ple-warm on|off`), and supports pairing any `qwen4exp` GGUF quant with a standalone PLE shard of matching table shape via `--fnfl-ple-gguf <path>`.
 - **Pooled-KV Prompt State Cache (`--fnfl-pc` / `--fnfl-pc-evict-only`):** Snapshots evicted slots (`≥ 1024` tokens) to host RAM with 0 ms/turn steady-state overhead and ~123 ms warm restore on re-entry.
 - **Adaptive MTP + EV-tau + Lookup (`--fnfl-adaptive-d 1`, `--fnfl-mtp-tau ev`, `--fnfl-lookup 6`):** Per-step expected-throughput gating plus zero-cost n-gram lookup drafting.
 - **Native CUDA DFlash2 & Hybrid Dual-Drafter (`--fnfl-dflash2`, `--fnfl-dflash2-retrieve 32`, `--fnfl-hybrid`):** `B ≤ 8` (`d ≤ 7`) single-slot verify, 32K int8 far-KV passage retrieval, and online per-request bandit routing between MTP and DFlash2 on V100.

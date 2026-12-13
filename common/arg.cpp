@@ -4196,6 +4196,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.fnfl.ple_table = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-ple-gguf"}, "FNAME",
+        "FNFL: load per_layer_token_embd.weight from a standalone GGUF shard (for example a BF16 PLE shard) instead "
+        "of the model's own shards, validating any present ple.* metadata and tensor shape against the loaded model",
+        [](common_params & params, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("--fnfl-ple-gguf requires a file path");
+            }
+            params.fnfl.ple_gguf = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     // FNFL (STALL): the lazy PLE table read in on a background thread once loaded
     add_opt(common_arg(
         {"--fnfl-ple-warm"}, "on|off",

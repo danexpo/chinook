@@ -566,8 +566,19 @@ bool decode_row(wfmt f, const void * src, float * dst, int64_t n) {
     if (src == nullptr || dst == nullptr || row_bytes(f, n) == 0) {
         return false;
     }
-    const wfmt_info & t = info(f);
     const uint8_t * b = static_cast<const uint8_t *>(src);
+    if (f == wfmt::bf16) {
+        for (int64_t i = 0; i < n; ++i) {
+            const uint32_t u = static_cast<uint32_t>(u16_at(b + i * 2)) << 16;
+            std::memcpy(dst + i, &u, sizeof(u));
+        }
+        return true;
+    }
+    if (f == wfmt::f32) {
+        std::memcpy(dst, b, static_cast<size_t>(n) * sizeof(float));
+        return true;
+    }
+    const wfmt_info & t = info(f);
     for (int64_t i = 0; i < n / t.block_values; ++i) {
         decode_block(f, b + i * t.block_bytes, dst + i * t.block_values);
     }

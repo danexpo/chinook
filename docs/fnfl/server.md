@@ -79,10 +79,12 @@ To stop the server, send it SIGTERM. Both cards should then return to 0 MiB.
   - `sparse` reads only the 512 blocks the target's own sparse-attention indexer picked, which is much cheaper at depth.
   - The development machine serves with `sparse`, together with `--fnfl-spec-d 2`, and `fnfl-serve.sh` starts with both by default.
 - **`--fnfl-kv-format q8|bf16`** (default `q8` on the two-card engine): the KV cache's format. `q8` is int8 with an FP16 scale every 64 values and passed the engine's KL bounds; `bf16` is the 16-bit cache. The expert-cache configurations use `bf16` and refuse `q8`.
-- **`--fnfl-ple-table lazy|full`** (default `lazy`): what happens to the model's 26.9 GiB per-layer-embedding table.
-  - `lazy` leaves it memory-mapped and hints the pages each step will read, so the first requests may fault some in from disk.
-  - `full` reads the whole table into RAM at startup and pins it there. That makes startup longer and needs about 27 GiB of free host memory.
-  - Either way the results are the same; only timing differs.
+- **`--fnfl-ple-table lazy|full`** (default `lazy`): what happens to the model's host-resident per-layer-embedding (`per_layer_token_embd.weight`) table.
+  - Table size depends on format and model: for Qwen4-35B-A3B (`[128, 160003584]`), `IQ4_NL` is ~10.73 GiB, `Q8_0` is ~20.27 GiB, and native `BF16` is ~38.15 GiB; for Flash-Next (`[160, 320001536]`), `IQ4_NL` is ~26.82 GiB and `BF16` is ~95.37 GiB. All supported formats (`Q8_0`, `IQ4_NL`, `Q5_0`, `Q5_1`, `BF16`) stay memory-mapped in place with zero VRAM overhead and no load-time format conversion.
+  - `lazy` leaves the table file-backed in the OS page cache and issues `WILLNEED` hints for the rows each step reads. By default, `--fnfl-ple-warm on` reads the table into the page cache on a background thread right after load (the server starts immediately) and `mlock`s it only when `MemAvailable >= table_size + 16 GiB` (for Qwen4 BF16 PLE, roughly 54+ GiB available host RAM); pass `--fnfl-ple-warm off` to skip the background warm on tighter hosts.
+  - `full` populates and pins the whole table at startup (`cudaHostRegister`), which adds startup time and requires enough free host RAM for the full table (for example ~38.15 GiB for Qwen4 BF16 PLE).
+  - Either way the gathered rows are bit-identical; only paging latency differs.
+- **`--fnfl-ple-gguf PATH`**: load `per_layer_token_embd.weight` from a standalone GGUF file (such as an Unsloth BF16 PLE shard) instead of the model's own shards, without renaming or symlinking shard 2. Any `general.architecture` or `qwen4exp.ple.*` metadata keys present in the override file and the tensor shape (`ne[0]`, row count bounds) are validated against the loaded model. When running a two-machine split (`--fnfl-split-layer`), pass the same file via `--ple-gguf PATH` on the follower (`fnfl-drive stage`) so the X-HELLO file hash matches on both boxes.
 
 ### Vision on the host CPU
 
@@ -353,7 +355,7 @@ FNFL request: ended eog; steps 8098 (bootstrap 1, speculative 8097, generate 0);
   - At 198,720 cells, 2.41 GiB is left free on each card.
   - At 262,144 cells, 1.47 GiB is left free.
   - The [engine description](engine.md#memory) lists the parts.
-- **The host** memory-maps the two model files, 75.8 GB. After the load, only the per-layer-embedding table (26.9 GiB) is still read. Its pages stay in the page cache while memory allows, or permanently with `--fnfl-ple-table full`. The server process itself uses well under 1 GiB of anonymous memory.
+- **The host** memory-maps the model shards (and `--fnfl-ple-gguf` if set). After the load, only the per-layer-embedding table is still read (`Q8_0`, `IQ4_NL`, `Q5_0`, `Q5_1`, or native `BF16`, all mapped in place: ~26.8 GiB for Flash-Next `IQ4_NL`, ~10.7 GiB for Qwen4 `IQ4_NL`, ~20.3 GiB for Qwen4 `Q8_0`, or ~38.15 GiB for Qwen4 `BF16`). Its pages stay in the page cache while memory allows (`--fnfl-ple-table lazy` with optional background `--fnfl-ple-warm on|off`), or pinned at startup with `--fnfl-ple-table full`. The server process itself uses well under 1 GiB of anonymous memory.
 
 ## Two machines: the production launch
 

@@ -282,9 +282,9 @@ fi
 run ${envp[@]+"${envp[@]}"} "${cfg[@]}"
 
 # ---------------------------------------------------------------------------------------------------------------
-step "Step 4/6: Building llama-server, fnfl-adaptive-test, fnfl-host-decode-test, fnfl-lora-test, fnfl-safety"
+step "Step 4/6: Building llama-server, fnfl-adaptive-test, fnfl-host-decode-test, fnfl-lora-test, fnfl-ple-host-test, fnfl-safety"
 
-run ${envp[@]+"${envp[@]}"} cmake --build "$BUILD_DIR" --target llama-server fnfl-adaptive-test fnfl-host-decode-test fnfl-lora-test fnfl-safety -j "$JOBS"
+run ${envp[@]+"${envp[@]}"} cmake --build "$BUILD_DIR" --target llama-server fnfl-adaptive-test fnfl-host-decode-test fnfl-lora-test fnfl-ple-host-test fnfl-safety -j "$JOBS"
 
 # ---------------------------------------------------------------------------------------------------------------
 step "Step 5/6: Self-tests"
@@ -295,6 +295,7 @@ else
     run "$BUILD_DIR/bin/fnfl-adaptive-test"
     run "$BUILD_DIR/bin/fnfl-host-decode-test"
     run "$BUILD_DIR/bin/fnfl-lora-test"
+    run "$BUILD_DIR/bin/fnfl-ple-host-test"
     run "$BUILD_DIR/bin/fnfl-safety" state-blob-test
 fi
 
