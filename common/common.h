@@ -505,6 +505,8 @@ struct common_params_fnfl {
     bool                 prompt_cache = false;
     bool                 prompt_cache_evict_only = false; // PC1: snapshot only on slot eviction, skip per-turn release dumps
     int32_t              prompt_cache_min_tokens = 0;     // PC1: skip dumping prompts shorter than N tokens (0: no floor)
+    std::string          prompt_cache_dir;                // --fnfl-pc-dir / CHINOOK_PC_DIR: same-host NVMe cartridge directory (empty: off)
+    int32_t              prompt_cache_disk_gb = 16;       // --fnfl-pc-disk-gb / CHINOOK_PC_DISK_GB: NVMe quota in GiB (0: unlimited)
     bool                 adaptive_d          = false; // J12: adaptive spec_d (0|1): --fnfl-adaptive-d
     bool                 adaptive_d_explicit = false; // --fnfl-adaptive-d given: autoconfig keeps explicit choice
     bool                 n_parallel_auto     = false; // true when -np was auto (-1) and defaulted in server.cpp

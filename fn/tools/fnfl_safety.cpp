@@ -6,6 +6,7 @@
 //   fnfl-safety pipe-test                  the two-group pipeline core (fn/runtime/pipe.h), as fnfl-drive's
 //   fnfl-safety state-blob-test            P1's state blob wire format and checks (fn/runtime/state_blob.h)
 
+#include "fn/runtime/cartridge_store.h"
 #include "fn/runtime/pipe.h"
 #include "fn/runtime/state_blob.h"
 #include "fn/runtime/safety_test.h"
@@ -29,6 +30,12 @@ int main(int argc, char ** argv) {
     if (argc >= 2 && strcmp(argv[1], "state-blob-test") == 0) {
         std::string report;
         const bool  ok = fn::runtime::ctx_blob_self_test(report);
+        fputs(report.c_str(), stdout);
+        return ok ? 0 : 1;
+    }
+    if (argc >= 2 && strcmp(argv[1], "cartridge-store-test") == 0) {
+        std::string report;
+        const bool  ok = fn::runtime::cartridge_store_self_test(report);
         fputs(report.c_str(), stdout);
         return ok ? 0 : 1;
     }
@@ -61,7 +68,7 @@ int main(int argc, char ** argv) {
         }
     }
     fprintf(stderr,
-            "usage: fnfl-safety safety-test [all|CASES] | pipe-test | state-blob-test | link-test leader|follower [--addr IP] "
+            "usage: fnfl-safety safety-test [all|CASES] | pipe-test | state-blob-test | cartridge-store-test | link-test leader|follower [--addr IP] "
             "[--port P] [--timeout S] [--cases LIST] [--stream N >= 1000]\n");
     return 2;
 }

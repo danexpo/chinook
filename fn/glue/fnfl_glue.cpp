@@ -5,7 +5,9 @@
 #include "fn/borrowed/gguf_tensors.h"
 #include "fn/fnfl.h"
 #include "fn/kernels/qsa/qsa.h"
+#include "fn/loader/loader.h"
 #include "fn/loader/run_load.h"
+#include "fn/loader/sha256.h"
 #include "fn/kernels/dense/dense_prompt.h"
 #include "fn/kernels/experts/experts.h"
 #include "fn/kernels/hc/hc.h"
@@ -22,12 +24,14 @@
 #include "fn/glm4moe/glm4moe.h"
 #include "fn/bailingmoe3/bailingmoe3.h"
 #include "fn/inkling2/inkling2.h"
+#include "fn/runtime/cartridge_store.h"
 #include "fn/runtime/expert_cache.h"
 #include "fn/runtime/mem_admission.h"
 #include "fn/runtime/nvtx.h"
 #include "fn/runtime/ple_host.h"
 #include "fn/runtime/runtime.h"
 #include "fn/runtime/stage.h"
+#include "fn/runtime/state_blob.h"
 #include "fn/vision/image.h"
 #include "fn/xchg/link.h"
 #include "fn/xchg/slow.h"
@@ -36,16 +40,24 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#include <sys/stat.h>
 
 #include "fn/kernels/common/arch_caps.h"
 
@@ -83,6 +95,155 @@ std::string resolve_default_subset(bool allow_empty) {
         }
     }
     return allow_empty ? std::string() : std::string(default_subset);
+}
+
+void hash_sampled_bytes(fn::loader::sha256 & h, const uint8_t * data, uint64_t size) {
+    h.update(&size, sizeof(size));
+    if (data == nullptr || size == 0) {
+        return;
+    }
+    constexpr uint64_t kFullMax = 2ull << 20;
+    if (size <= kFullMax) {
+        h.update(data, size_t(size));
+        return;
+    }
+    constexpr uint64_t kEdge   = 1ull << 20;
+    constexpr uint64_t kSlice  = 4096;
+    constexpr int32_t  kSlices = 64;
+    h.update(data, size_t(kEdge));
+    const uint64_t mid_lo = kEdge;
+    const uint64_t mid_hi = size - kEdge;
+    if (mid_hi > mid_lo + kSlice) {
+        const uint64_t span = mid_hi - mid_lo - kSlice;
+        for (int32_t i = 0; i < kSlices; ++i) {
+            const uint64_t off = mid_lo + (span * uint64_t(i)) / uint64_t(kSlices - 1);
+            h.update(data + off, size_t(kSlice));
+        }
+    }
+    h.update(data + (size - kEdge), size_t(kEdge));
+}
+
+void compute_engine_state_fp(fn::model::model & m, const fn::runtime::engine_config & c,
+                             const fnfl_load_params & params, uint8_t out[fn::runtime::ctx_fp_bytes]) {
+    fn::loader::sha256 h;
+    const auto tag = [&](const char * s) { h.update(s, std::strlen(s) + 1); };
+    tag("chinook-state-fp-v2");
+    const uint32_t blob_ver = fn::runtime::ctx_blob_version;
+    h.update(&blob_ver, sizeof(blob_ver));
+    tag(fn::arch);
+    const int64_t shapes[] = {
+        fn::n_layer, fn::n_embd, fn::n_head, fn::n_head_kv,
+        fn::n_expert, fn::n_expert_used, fn::n_hc, fn::n_ctx_train,
+    };
+    h.update(shapes, sizeof(shapes));
+
+    // Build and backend identity
+    const char * commit = fnfl_build_commit();
+    tag(commit != nullptr ? commit : "unknown");
+#ifdef FNFL_HIP
+    tag("hip");
+#else
+    tag("cuda");
+#endif
+    for (int32_t card = 0; card < 2; ++card) {
+        h.update(&m.device[card], sizeof(m.device[card]));
+        cudaDeviceProp prop{};
+        if (m.device[card] >= 0 && cudaGetDeviceProperties(&prop, m.device[card]) == cudaSuccess) {
+            tag(prop.name);
+            h.update(&prop.major, sizeof(prop.major));
+            h.update(&prop.minor, sizeof(prop.minor));
+            h.update(&prop.multiProcessorCount, sizeof(prop.multiProcessorCount));
+#ifdef FNFL_HIP
+            tag(prop.gcnArchName);
+#endif
+        }
+    }
+
+    // Model source metadata + file content samples + merged LoRA tensors
+    const std::string src_fp = fn::loader::source_fingerprint(m);
+    h.update(src_fp.data(), src_fp.size());
+    const uint64_t n_files = m.files.size();
+    h.update(&n_files, sizeof(n_files));
+    for (const auto & f : m.files) {
+        if (f) {
+            hash_sampled_bytes(h, f->data(), f->size());
+        }
+    }
+    const uint64_t n_lora_owned = m.lora_owned.size();
+    h.update(&n_lora_owned, sizeof(n_lora_owned));
+    for (const auto & buf : m.lora_owned) {
+        if (buf) {
+            hash_sampled_bytes(h, buf->data(), buf->size());
+        }
+    }
+    if (m.ple_owned.data() != nullptr && m.ple_owned.size() > 0) {
+        hash_sampled_bytes(h, m.ple_owned.data(), m.ple_owned.size());
+    }
+
+    // Runtime state and numerical execution configuration (hash fields individually; never hash struct padding)
+    h.update(&m.n_cells, sizeof(m.n_cells));
+    const uint8_t flags[] = {
+        uint8_t(m.kv_q8 ? 1 : 0),
+        uint8_t(m.qsa_cert ? 1 : 0),
+        uint8_t(m.skip_draft ? 1 : 0),
+        uint8_t(m.single ? 1 : 0),
+        uint8_t(m.expert_cache ? 1 : 0),
+        uint8_t(m.kv_host ? 1 : 0),
+        uint8_t(m.win.head ? 1 : 0),
+        uint8_t(m.pool != nullptr ? 1 : 0),
+        uint8_t(c.draft.on ? 1 : 0),
+        uint8_t(c.hybrid ? 1 : 0),
+        uint8_t(params.config.deterministic ? 1 : 0),
+    };
+    h.update(flags, sizeof(flags));
+    h.update(&m.kv_window, sizeof(m.kv_window));
+    h.update(&m.win.lo, sizeof(m.win.lo));
+    h.update(&m.win.hi, sizeof(m.win.hi));
+    tag(m.ple_source_path.c_str());
+    h.update(&m.ple_bytes, sizeof(m.ple_bytes));
+    tag(m.draft_expert_format != nullptr ? m.draft_expert_format : "");
+    tag(c.draft.attention.c_str());
+    tag(c.draft.subset.c_str());
+    if (c.draft.on && !c.draft.subset.empty()) {
+        struct stat ssb {};
+        if (::stat(c.draft.subset.c_str(), &ssb) == 0) {
+            const int64_t sid[3] = {int64_t(ssb.st_size), int64_t(ssb.st_mtim.tv_sec), int64_t(ssb.st_mtim.tv_nsec)};
+            h.update(sid, sizeof(sid));
+        }
+    }
+    tag(c.dflash2_path.c_str());
+    tag(params.config.kv_format.c_str());
+    h.update(&params.config.route_norm_k, sizeof(params.config.route_norm_k));
+    const uint64_t n_settings = params.config.settings.size();
+    h.update(&n_settings, sizeof(n_settings));
+    for (const auto & kv : params.config.settings) {
+        tag(kv.first.c_str());
+        tag(kv.second.c_str());
+    }
+
+    // Canonical state class/part layout capacities for slot 0
+    {
+        const fn::model::slot_scope bind(m, 0);
+        for (const char * cname : fn::runtime::ctx_class_names()) {
+            const fn::model::reserved_class * rc = m.state_class(cname);
+            const uint8_t present = rc != nullptr ? 1 : 0;
+            h.update(&present, sizeof(present));
+            if (rc != nullptr) {
+                const uint64_t np = rc->plan.parts.size();
+                h.update(&np, sizeof(np));
+                for (const auto & pt : rc->plan.parts) {
+                    tag(pt.name.c_str());
+                    h.update(pt.bytes, sizeof(pt.bytes));
+                }
+            }
+        }
+    }
+
+    const fn::loader::digest dig = h.finish();
+    std::memcpy(out, dig.data(), fn::runtime::ctx_fp_bytes);
+    if (!fn::runtime::ctx_fp_nonzero(out)) {
+        out[0] = 1;
+    }
 }
 
 } // namespace
@@ -1867,6 +2028,13 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         err = "engine: " + err;
         return nullptr;
     }
+    {
+        uint8_t fp[fn::runtime::ctx_fp_bytes] = {};
+        compute_engine_state_fp(e->rt.test_model(), c, params, fp);
+        e->rt.set_state_fingerprint(fp);
+        fprintf(stderr, "FNFL: state blob fingerprint %s (v%u)\n",
+                fn::runtime::ctx_fp_hex(fp, 8).c_str(), fn::runtime::ctx_blob_version);
+    }
     if (split_k != 0) {
         // TTTS1: X-HELLO with the follower (connecting while it loads), the buffers mapped, the crossing on the
         // prefiller, the leader and its pipeline
@@ -2278,6 +2446,460 @@ fnfl_status fnfl_state_adopt(fnfl_engine * engine, int32_t slot, const void * sr
         err = engine->rt.error();
     }
     return st;
+}
+
+bool fnfl_state_adoptable(fnfl_engine * engine, int32_t slot) {
+    if (engine == nullptr || engine->standalone() || engine->split != nullptr) {
+        return false;
+    }
+    return engine->rt.state_adoptable(slot);
+}
+
+bool fnfl_state_fingerprint(fnfl_engine * engine, uint8_t out[32], uint64_t * out_u64) {
+    if (engine == nullptr || engine->standalone() || engine->split != nullptr) {
+        return false;
+    }
+    uint8_t tmp[fn::runtime::ctx_fp_bytes] = {};
+    if (!engine->rt.state_fingerprint(tmp)) {
+        return false;
+    }
+    if (out != nullptr) {
+        std::memcpy(out, tmp, fn::runtime::ctx_fp_bytes);
+    }
+    if (out_u64 != nullptr) {
+        *out_u64 = fn::runtime::ctx_fp_u64(tmp);
+    }
+    return true;
+}
+
+uint64_t fnfl_prompt_key(const int32_t * tokens, int64_t n_tokens) {
+    if (tokens == nullptr || n_tokens <= 0) {
+        return 0;
+    }
+    return fn::runtime::token_key(tokens, n_tokens);
+}
+
+struct fnfl_pc_store {
+    struct write_job {
+        uint64_t                                    prefix_hash = 0;
+        int64_t                                     n_tokens    = 0;
+        std::shared_ptr<const std::vector<uint8_t>> blob;
+    };
+    struct verified_id {
+        fn::runtime::cart_key key;
+        int64_t               created_ns = 0;
+        bool operator==(const verified_id & o) const { return key == o.key && created_ns == o.created_ns; }
+    };
+
+    static constexpr size_t   kMaxQueueItems = 2;
+    static constexpr uint64_t kMaxQueueBytes = 4ull << 30;
+    static constexpr size_t   kMaxVerified   = 256;
+
+    fn::runtime::cartridge_store store;
+    uint64_t                     model_fp = 0;
+    mutable std::mutex           mu;
+    std::condition_variable      cv;
+    std::deque<write_job>        queue;
+    uint64_t                     queued_bytes    = 0;
+    uint64_t                     in_flight_bytes = 0;
+    bool                         has_in_flight   = false;
+    fn::runtime::cart_key        in_flight_key{};
+    std::deque<verified_id>      verified; // already XXH64-verified in this process lifetime (while flock is held)
+    bool                         stopping = false;
+    int64_t                      n_write_dropped = 0;
+    int64_t                      n_write_errors  = 0;
+    std::thread                  writer;
+
+    bool is_verified_locked(const fn::runtime::cart_key & k, int64_t created_ns) const {
+        const verified_id id{k, created_ns};
+        return std::find(verified.begin(), verified.end(), id) != verified.end();
+    }
+
+    void mark_verified_locked(const fn::runtime::cart_key & k, int64_t created_ns) {
+        const verified_id id{k, created_ns};
+        if (std::find(verified.begin(), verified.end(), id) != verified.end()) {
+            return;
+        }
+        verified.push_back(id);
+        while (verified.size() > kMaxVerified) {
+            verified.pop_front();
+        }
+    }
+
+    void writer_loop() {
+        for (;;) {
+            write_job             job;
+            fn::runtime::cart_key key{};
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&]() { return stopping || !queue.empty(); });
+                if (queue.empty()) {
+                    return; // stopping && queue drained
+                }
+                job = std::move(queue.front());
+                queue.pop_front();
+                const uint64_t jbytes = uint64_t(job.blob->size());
+                queued_bytes -= jbytes;
+                key = fn::runtime::cart_key{model_fp, job.prefix_hash, job.n_tokens};
+                if (store.contains(key)) {
+                    store.touch_key(key);
+                    continue;
+                }
+                has_in_flight   = true;
+                in_flight_key   = key;
+                in_flight_bytes = jbytes;
+            }
+            // Write temp file, hash, and fsync outside the index lock so adopt_best() never stalls on disk I/O.
+            fn::runtime::cart_staged staged;
+            std::string              werr;
+            const bool               prep_ok = store.prepare_put(
+                key, job.blob->data(), int64_t(job.blob->size()), staged, werr);
+            std::vector<std::string> victims;
+            std::string              committed_path;
+            int64_t                  atime_ns  = 0;
+            bool                     commit_ok = false;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                has_in_flight   = false;
+                in_flight_bytes = 0;
+                if (prep_ok) {
+                    const int64_t created_ns = staged.created_ns;
+                    commit_ok = store.commit_put_locked(staged, victims, committed_path, atime_ns, werr);
+                    if (commit_ok) {
+                        mark_verified_locked(key, created_ns);
+                    } else {
+                        ++n_write_errors;
+                        fprintf(stderr, "fnfl-pc-disk: commit failed for %lld tokens (%s)\n",
+                                (long long) key.n_tokens, werr.c_str());
+                    }
+                } else {
+                    ++n_write_errors;
+                    fprintf(stderr, "fnfl-pc-disk: write failed for %lld tokens (%s)\n",
+                            (long long) key.n_tokens, werr.c_str());
+                }
+            }
+            // Unlink evicted multi-GB victims, fsync directory, and stamp atime outside the index lock.
+            if (commit_ok) {
+                store.finish_put(victims, committed_path, atime_ns);
+            }
+        }
+    }
+};
+
+fnfl_pc_store * fnfl_pc_store_open(const char * dir, uint64_t quota_bytes, uint64_t model_fp,
+                                   bool durable, std::string & err) {
+    if (dir == nullptr || dir[0] == '\0' || model_fp == 0) {
+        err = "fnfl-pc-disk: empty directory or unset model fingerprint";
+        return nullptr;
+    }
+    auto s = std::make_unique<fnfl_pc_store>();
+    s->model_fp = model_fp;
+    fn::runtime::cartridge_store_cfg cfg;
+    cfg.dir            = dir;
+    cfg.quota_bytes    = quota_bytes;
+    cfg.durable        = durable;
+    cfg.require_fsb1   = true;
+    cfg.exclusive_lock = true;
+    if (!s->store.init(cfg, err)) {
+        return nullptr;
+    }
+    try {
+        s->writer = std::thread([raw = s.get()]() { raw->writer_loop(); });
+    } catch (const std::exception & ex) {
+        s->store.close();
+        err = std::string("fnfl-pc-disk: failed to start writer thread: ") + ex.what();
+        return nullptr;
+    }
+    return s.release();
+}
+
+void fnfl_pc_store_close(fnfl_pc_store * store) {
+    if (store == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(store->mu);
+        store->stopping = true;
+    }
+    store->cv.notify_all();
+    if (store->writer.joinable()) {
+        store->writer.join();
+    }
+    store->store.close();
+    delete store;
+}
+
+bool fnfl_pc_store_would_accept(fnfl_pc_store * store, uint64_t prefix_hash, int64_t n_tokens,
+                                int64_t blob_bytes, std::string & err) {
+    err.clear();
+    if (store == nullptr || n_tokens <= 0 || blob_bytes <= 0) {
+        err = "fnfl-pc-disk: bad arguments";
+        return false;
+    }
+    const fn::runtime::cart_key key{store->model_fp, prefix_hash, n_tokens};
+    std::lock_guard<std::mutex> lk(store->mu);
+    if (store->stopping) {
+        err = "fnfl-pc-disk: store closing";
+        return false;
+    }
+    const uint64_t quota  = store->store.cfg().quota_bytes;
+    const uint64_t fbytes = uint64_t(fn::runtime::cart_payload_off) + uint64_t(blob_bytes);
+    if (quota != 0 && fbytes > quota) {
+        err = "fnfl-pc-disk: blob exceeds disk quota";
+        return false;
+    }
+    if (store->store.contains(key)) {
+        store->store.touch_key(key);
+        err = "already persisted";
+        return false; // no GPU dump needed
+    }
+    if (store->has_in_flight && store->in_flight_key == key) {
+        err = "already in flight";
+        return false;
+    }
+    for (const auto & q : store->queue) {
+        if (q.prefix_hash == prefix_hash && q.n_tokens == n_tokens) {
+            err = "already queued";
+            return false;
+        }
+    }
+    const uint64_t pending = store->queued_bytes + store->in_flight_bytes;
+    if (store->queue.size() >= fnfl_pc_store::kMaxQueueItems ||
+        (pending > 0 && pending + uint64_t(blob_bytes) > fnfl_pc_store::kMaxQueueBytes)) {
+        ++store->n_write_dropped;
+        err = "fnfl-pc-disk: async write queue full";
+        return false;
+    }
+    return true;
+}
+
+bool fnfl_pc_store_put_async(fnfl_pc_store * store, uint64_t prefix_hash, int64_t n_tokens,
+                             std::shared_ptr<const std::vector<uint8_t>> blob, std::string & err) {
+    if (store == nullptr || !blob || blob->empty() || n_tokens <= 0) {
+        err = "fnfl-pc-disk: bad put arguments";
+        return false;
+    }
+    // Validate that the FSB1 header agrees with the disk key before persisting.
+    {
+        fn::runtime::ctx_blob_head             bh;
+        std::vector<fn::runtime::ctx_blob_sec> bs;
+        std::string                            berr;
+        if (!fn::runtime::ctx_blob_read(blob->data(), int64_t(blob->size()), bh, bs, berr)) {
+            err = "fnfl-pc-disk: invalid FSB1 blob (" + berr + ")";
+            return false;
+        }
+        if (bh.n != n_tokens || bh.key != prefix_hash) {
+            err = "fnfl-pc-disk: blob header (n=" + std::to_string(bh.n) + ") disagrees with key (n=" +
+                  std::to_string(n_tokens) + ")";
+            return false;
+        }
+    }
+    const fn::runtime::cart_key key{store->model_fp, prefix_hash, n_tokens};
+    std::lock_guard<std::mutex> lk(store->mu);
+    if (store->stopping) {
+        err = "fnfl-pc-disk: store closing";
+        return false;
+    }
+    const uint64_t quota  = store->store.cfg().quota_bytes;
+    const uint64_t fbytes = uint64_t(fn::runtime::cart_payload_off) + uint64_t(blob->size());
+    if (quota != 0 && fbytes > quota) {
+        err = "fnfl-pc-disk: blob exceeds disk quota";
+        return false;
+    }
+    if (store->store.contains(key)) {
+        store->store.touch_key(key);
+        return true; // already persisted; LRU refreshed with zero disk write
+    }
+    if (store->has_in_flight && store->in_flight_key == key) {
+        return true;
+    }
+    for (const auto & q : store->queue) {
+        if (q.prefix_hash == prefix_hash && q.n_tokens == n_tokens) {
+            return true;
+        }
+    }
+    const uint64_t pending = store->queued_bytes + store->in_flight_bytes;
+    if (store->queue.size() >= fnfl_pc_store::kMaxQueueItems ||
+        (pending > 0 && pending + uint64_t(blob->size()) > fnfl_pc_store::kMaxQueueBytes)) {
+        ++store->n_write_dropped;
+        err = "fnfl-pc-disk: async write queue full";
+        return false;
+    }
+    store->queued_bytes += uint64_t(blob->size());
+    store->queue.push_back(fnfl_pc_store::write_job{prefix_hash, n_tokens, std::move(blob)});
+    store->cv.notify_one();
+    return true;
+}
+
+int64_t fnfl_pc_store_adopt_best(fnfl_pc_store * store, fnfl_engine * engine, int32_t slot,
+                                 const int32_t * task_tokens, int64_t n_task_tokens,
+                                 int64_t min_n_tokens, int64_t max_n_tokens,
+                                 int64_t & out_bytes, double & out_verify_ms,
+                                 double & out_adopt_ms, std::string & err) {
+    out_bytes     = 0;
+    out_verify_ms = 0.0;
+    out_adopt_ms  = 0.0;
+    err.clear();
+    if (store == nullptr || engine == nullptr || task_tokens == nullptr || n_task_tokens <= 1) {
+        return -1;
+    }
+    const int64_t cap_n = std::min(n_task_tokens - 1, max_n_tokens);
+    if (cap_n <= min_n_tokens) {
+        return -1;
+    }
+    // Cheap idle preflight BEFORE touching disk or hashing multi-GB payloads on the task thread.
+    if (!fnfl_state_adoptable(engine, slot)) {
+        return -1;
+    }
+
+    // Collect distinct candidate token lengths stored for this model_fp under the index lock.
+    std::vector<int64_t> lengths;
+    {
+        std::lock_guard<std::mutex> lk(store->mu);
+        for (const auto & e : store->store.entries()) {
+            if (e.key.model_fp == store->model_fp && e.key.n_tokens > min_n_tokens && e.key.n_tokens <= cap_n) {
+                lengths.push_back(e.key.n_tokens);
+            }
+        }
+    }
+    if (lengths.empty()) {
+        return 0;
+    }
+    std::sort(lengths.begin(), lengths.end());
+    lengths.erase(std::unique(lengths.begin(), lengths.end()), lengths.end());
+
+    // Single linear FNV-1a pass over task_tokens[0..lengths.back()) matching fn::runtime::token_key().
+    std::vector<std::pair<int64_t, uint64_t>> candidates;
+    candidates.reserve(lengths.size());
+    uint64_t h = 0xcbf29ce484222325ull;
+    int64_t  i = 0;
+    for (const int64_t target_n : lengths) {
+        for (; i < target_n; ++i) {
+            const uint32_t v = static_cast<uint32_t>(task_tokens[i]);
+            for (int32_t b = 0; b < 4; ++b) {
+                h = (h ^ ((v >> (8 * b)) & 0xffu)) * 0x100000001b3ull;
+            }
+        }
+        candidates.emplace_back(target_n, h);
+    }
+
+    // Filter to keys actually present, deepest first.
+    std::vector<fn::runtime::cart_key> hits;
+    {
+        std::lock_guard<std::mutex> lk(store->mu);
+        for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+            const fn::runtime::cart_key k{store->model_fp, it->second, it->first};
+            if (store->store.contains(k)) {
+                hits.push_back(k);
+            }
+        }
+        if (hits.empty()) {
+            store->store.record_miss();
+            return 0;
+        }
+    }
+
+    uint8_t engine_fp[fn::runtime::ctx_fp_bytes] = {};
+    const bool have_fp = fnfl_state_fingerprint(engine, engine_fp, nullptr);
+
+    using clk = std::chrono::steady_clock;
+    for (const fn::runtime::cart_key & k : hits) {
+        fn::runtime::mapped_cartridge mapped;
+        std::string                   oerr;
+        bool                          already_verified = false;
+        {
+            std::lock_guard<std::mutex> lk(store->mu);
+            if (!store->store.open_mapped(k, mapped, oerr)) {
+                err = oerr;
+                continue;
+            }
+            already_verified = store->is_verified_locked(k, mapped.head().created_ns);
+        }
+        const int64_t created_ns = mapped.head().created_ns;
+
+        // Cheap FSB1 header, 256-bit engine_fp, and 128-bit prefix checks BEFORE hashing the full payload.
+        fn::runtime::ctx_blob_head             bh;
+        std::vector<fn::runtime::ctx_blob_sec> bs;
+        std::string                            berr;
+        if (!mapped.blob(bh, bs, berr) || fn::runtime::ctx_blob_extent(bh, bs) > mapped.size() ||
+            bh.n != k.n_tokens || bh.key != k.prefix_hash ||
+            (have_fp && std::memcmp(bh.engine_fp, engine_fp, fn::runtime::ctx_fp_bytes) != 0)) {
+            mapped.reset();
+            std::lock_guard<std::mutex> lk(store->mu);
+            store->store.quarantine_entry(k, created_ns, /*adjust_hit_to_miss=*/true);
+            err = !berr.empty() ? berr
+                  : (bh.n != k.n_tokens || bh.key != k.prefix_hash)
+                        ? "fnfl-pc-disk: FSB1 header disagrees with cartridge key"
+                        : "fnfl-pc-disk: 256-bit engine fingerprint mismatch";
+            fprintf(stderr, "fnfl-pc-disk: quarantined incompatible cartridge at %lld tokens (%s)\n",
+                    (long long) k.n_tokens, err.c_str());
+            continue;
+        }
+        const uint64_t pfx_xxh = fn::runtime::xxh64(task_tokens, size_t(k.n_tokens) * sizeof(int32_t));
+        if (bh.tok_xxh64 != pfx_xxh) {
+            // Different prompt colliding on 64-bit FNV-1a: valid cartridge for another prompt, do not quarantine.
+            mapped.reset();
+            continue;
+        }
+
+        if (!already_verified) {
+            const auto  t_v0 = clk::now();
+            std::string verr;
+            const bool  vok = store->store.verify_mapped(mapped, verr);
+            out_verify_ms   = std::chrono::duration<double, std::milli>(clk::now() - t_v0).count();
+            if (!vok) {
+                mapped.reset();
+                std::lock_guard<std::mutex> lk(store->mu);
+                store->store.quarantine_entry(k, created_ns, /*adjust_hit_to_miss=*/true);
+                err = verr;
+                fprintf(stderr, "fnfl-pc-disk: quarantined corrupt cartridge at %lld tokens (%s)\n",
+                        (long long) k.n_tokens, verr.c_str());
+                continue;
+            }
+            std::lock_guard<std::mutex> lk(store->mu);
+            store->mark_verified_locked(k, created_ns);
+        } else {
+            out_verify_ms = 0.0;
+        }
+
+        const auto        t_a0 = clk::now();
+        std::string       aerr;
+        const fnfl_status st = fnfl_state_adopt(engine, slot, mapped.data(), mapped.size(),
+                                                task_tokens, k.n_tokens, aerr);
+        out_adopt_ms = std::chrono::duration<double, std::milli>(clk::now() - t_a0).count();
+        if (st == FNFL_OK) {
+            out_bytes = mapped.size();
+            return k.n_tokens;
+        }
+        err = aerr;
+        // Stop on the first engine-level adopt refusal (busy, NO_CONTEXT, or geometry error) so we never
+        // burn seconds hashing shallower candidates on the server task thread.
+        fprintf(stderr, "fnfl-pc-disk: adopt stopped at %lld tokens (%s); falling back\n",
+                (long long) k.n_tokens, aerr.c_str());
+        return -1;
+    }
+    return 0;
+}
+
+bool fnfl_pc_store_stats_get(const fnfl_pc_store * store, fnfl_pc_store_stats & out) {
+    out = fnfl_pc_store_stats{};
+    if (store == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(store->mu);
+    const auto & st     = store->store.stats();
+    out.entries         = int64_t(store->store.entries().size());
+    out.used_bytes      = store->store.used_bytes();
+    out.quota_bytes     = store->store.cfg().quota_bytes;
+    out.n_put           = st.n_put;
+    out.n_hit           = st.n_hit;
+    out.n_miss          = st.n_miss;
+    out.n_evicted       = st.n_evicted;
+    out.n_quarantined   = st.n_quarantined;
+    out.n_tmp_removed   = st.n_tmp_removed;
+    out.n_write_dropped = store->n_write_dropped;
+    out.n_write_errors  = store->n_write_errors;
+    return true;
 }
 
 fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & result) {

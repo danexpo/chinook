@@ -25,6 +25,7 @@
 // header sum, truncated or extended, payload sum, not an FSB1 blob, a name that disagrees with its key) is
 // quarantined: deleted and counted, never served.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -79,7 +80,17 @@ struct cart_entry {
     int64_t     payload_bytes = 0;
     int64_t     size_bytes    = 0;  // the file's bytes (header region + payload)
     int64_t     last_used_ns  = 0;  // atime, CLOCK_REALTIME
+    int64_t     created_ns    = 0;  // header created_ns, to avoid quarantining a concurrently replaced entry
     std::string path;
+};
+
+// A staged temp file written and fsync'd outside the store's index lock, ready for commit_put().
+struct cart_staged {
+    cart_key    key;
+    std::string tmp_path;
+    int64_t     payload_bytes = 0;
+    uint64_t    file_bytes    = 0;
+    int64_t     created_ns    = 0;
 };
 
 // a read-only view of one cartridge: the whole file mapped, data() the FSB1 blob. Move-only; unmaps at destruction.
@@ -108,10 +119,11 @@ private:
 };
 
 struct cartridge_store_cfg {
-    std::string dir;                    // created if missing (one level)
-    uint64_t    quota_bytes  = 0;       // 0: unlimited
-    bool        durable      = true;    // fsync the temp file and the directory around rename(2)
-    bool        require_fsb1 = true;    // put() and open() refuse a payload ctx_blob_read() refuses
+    std::string dir;                    // created if missing (one level, mode 0700)
+    uint64_t    quota_bytes    = 0;     // 0: unlimited
+    bool        durable        = true;  // fsync the temp file and the directory around rename(2)
+    bool        require_fsb1   = true;  // put() and open() refuse a payload ctx_blob_read() refuses
+    bool        exclusive_lock = false; // acquire non-blocking flock(LOCK_EX) on <dir>/.lock for process ownership
 };
 
 struct cartridge_stats {
@@ -121,8 +133,14 @@ struct cartridge_stats {
 
 class cartridge_store {
 public:
+    cartridge_store() = default;
+    ~cartridge_store();
+    cartridge_store(const cartridge_store &) = delete;
+    cartridge_store & operator=(const cartridge_store &) = delete;
+
     // open the directory and scan() it
     bool init(const cartridge_store_cfg & cfg, std::string & err);
+    void close();
 
     // rebuild the index from the directory: delete stale temp files, validate every header (magic, version, head_sum,
     // file length, name against key), quarantine the bad, then evict down to the quota. Payloads are not read.
@@ -132,9 +150,28 @@ public:
     // payload is one FSB1 blob of bytes length. Refuses a payload larger than the quota.
     bool put(const cart_key & key, const void * payload, int64_t bytes, std::string & err);
 
+    // split put() for non-blocking background writers: prepare_put() validates, hashes, writes, and fsyncs the temp
+    // file without mutating idx_/used_; commit_put() picks eviction victims, renames into place, and updates the
+    // index; finish_put() unlinks evicted victims, fsyncs the directory, and touches atime outside the lock.
+    bool prepare_put(const cart_key & key, const void * payload, int64_t bytes, cart_staged & out, std::string & err);
+    bool commit_put(cart_staged & staged, std::string & err);
+    bool commit_put_locked(cart_staged & staged, std::vector<std::string> & victims_out, std::string & path_out,
+                           int64_t & atime_ns_out, std::string & err);
+    void finish_put(const std::vector<std::string> & victims, const std::string & committed_path, int64_t atime_ns) const;
+
     // map a cartridge. verify: XXH64 over the payload against payload_sum (reads every page; the restore benchmark's
     // cost). A failed check quarantines the file. Updates last_used.
     bool open(const cart_key & key, mapped_cartridge & out, bool verify, std::string & err);
+
+    // split open() so payload verification can run outside the index lock: open_mapped() mmaps + checks the header
+    // and touches atime; verify_mapped() checks payload XXH64 + FSB1; quarantine_entry() drops+unlinks if still current.
+    bool open_mapped(const cart_key & key, mapped_cartridge & out, std::string & err);
+    bool verify_mapped(const mapped_cartridge & m, std::string & err) const;
+    bool quarantine_entry(const cart_key & key, int64_t expected_created_ns, bool adjust_hit_to_miss = false);
+    void record_miss() { ++st_.n_miss; }
+
+    // refresh LRU atime on an already-present entry without rewriting it
+    bool touch_key(const cart_key & key);
 
     // the longest cached prefix: candidates are (n_tokens, prefix_hash) pairs for prefixes of one prompt; returns the
     // index of the largest n_tokens present for model_fp, or -1
@@ -160,9 +197,13 @@ private:
     cartridge_store_cfg     cfg_;
     std::vector<cart_entry> idx_;
     uint64_t                used_ = 0;
-    uint64_t                tmp_seq_ = 0;
+    std::atomic<uint64_t>   tmp_seq_{0};
+    int                     lock_fd_ = -1;
     cartridge_stats         st_;
 };
+
+// Host-only self-test for cartridge_store (exclusive_lock, split put/open, quarantine, LRU): fnfl-safety
+bool cartridge_store_self_test(std::string & report);
 
 // header checks shared by scan() and open(): magic, version, head_bytes, payload_off, head_sum, and file_bytes ==
 // payload_off + payload_bytes

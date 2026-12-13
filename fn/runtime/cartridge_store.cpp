@@ -12,6 +12,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -181,8 +182,8 @@ bool parse_name(const char * name, cart_key & k) {
 // read-only open that leaves atime alone (the store sets it itself): a strictatime mount would otherwise stamp every
 // scanned header "used" and flatten the LRU order. O_NOATIME needs the file's owner; fall back without it.
 int open_ro(const std::string & path) {
-    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOATIME);
-    if (fd < 0 && errno == EPERM) fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NOATIME);
+    if (fd < 0 && errno == EPERM) fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     return fd;
 }
 
@@ -236,6 +237,15 @@ bool mapped_cartridge::blob(ctx_blob_head & head, std::vector<ctx_blob_sec> & se
 
 // ---- cartridge_store ----
 
+cartridge_store::~cartridge_store() { close(); }
+
+void cartridge_store::close() {
+    if (lock_fd_ >= 0) {
+        ::close(lock_fd_);
+        lock_fd_ = -1;
+    }
+}
+
 std::string cartridge_store::path_for(const cart_key & key) const {
     char name[80];
     std::snprintf(name, sizeof name, "%016" PRIx64 "-%016" PRIx64 "-%" PRId64 ".fnc", key.model_fp, key.prefix_hash,
@@ -244,6 +254,7 @@ std::string cartridge_store::path_for(const cart_key & key) const {
 }
 
 bool cartridge_store::init(const cartridge_store_cfg & cfg, std::string & err) {
+    close();
     cfg_ = cfg;
     while (cfg_.dir.size() > 1 && cfg_.dir.back() == '/') cfg_.dir.pop_back();
     if (cfg_.dir.empty()) {
@@ -254,7 +265,43 @@ bool cartridge_store::init(const cartridge_store_cfg & cfg, std::string & err) {
         err = "cartridge store: mkdir " + cfg_.dir + ": " + std::strerror(errno);
         return false;
     }
-    return scan(err);
+    struct stat dsb {};
+    if (cfg_.exclusive_lock) {
+        if (::lstat(cfg_.dir.c_str(), &dsb) != 0 || !S_ISDIR(dsb.st_mode)) {
+            err = "cartridge store: not a real directory (symlinks refused): " + cfg_.dir;
+            return false;
+        }
+        if (dsb.st_uid != ::geteuid()) {
+            err = "cartridge store: directory not owned by current user: " + cfg_.dir;
+            return false;
+        }
+        if ((dsb.st_mode & 0022) != 0) {
+            err = "cartridge store: directory must not be group- or world-writable (use chmod 0700): " + cfg_.dir;
+            return false;
+        }
+        const std::string lpath = cfg_.dir + "/.lock";
+        const int lfd = ::open(lpath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (lfd < 0) {
+            err = "cartridge store: open lock " + lpath + ": " + std::strerror(errno);
+            return false;
+        }
+        if (::flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+            const int saved = errno;
+            ::close(lfd);
+            err = "cartridge store: directory already locked by another process (" + lpath + "): " +
+                  std::strerror(saved);
+            return false;
+        }
+        lock_fd_ = lfd;
+    } else if (::stat(cfg_.dir.c_str(), &dsb) != 0 || !S_ISDIR(dsb.st_mode)) {
+        err = "cartridge store: not a directory: " + cfg_.dir;
+        return false;
+    }
+    if (!scan(err)) {
+        close();
+        return false;
+    }
+    return true;
 }
 
 int32_t cartridge_store::find(const cart_key & key) const {
@@ -336,6 +383,7 @@ bool cartridge_store::scan(std::string & err) {
         e.payload_bytes = h.payload_bytes;
         e.size_bytes = sb.st_size;
         e.last_used_ns = int64_t(sb.st_atim.tv_sec) * 1000000000 + sb.st_atim.tv_nsec;
+        e.created_ns = h.created_ns;
         e.path = path;
         used_ += uint64_t(e.size_bytes);
         idx_.push_back(std::move(e));
@@ -364,7 +412,9 @@ bool cartridge_store::erase(const cart_key & key) {
     return true;
 }
 
-bool cartridge_store::put(const cart_key & key, const void * payload, int64_t bytes, std::string & err) {
+bool cartridge_store::prepare_put(const cart_key & key, const void * payload, int64_t bytes, cart_staged & out,
+                                  std::string & err) {
+    out = cart_staged{};
     if (bytes < 0 || (bytes > 0 && payload == nullptr) || key.n_tokens < 0) {
         err = "cartridge: bad put arguments";
         return false;
@@ -386,28 +436,11 @@ bool cartridge_store::put(const cart_key & key, const void * payload, int64_t by
             return false;
         }
     }
-    // replacing a key: its old bytes leave the quota before eviction picks victims
-    const int32_t old = find(key);
-    cart_entry    prev;
-    const bool    had_prev = old >= 0;
-    if (had_prev) {
-        prev = idx_[size_t(old)];
-        drop(size_t(old), false);  // rename(2) replaces the file itself
-    }
-    auto restore_prev = [&]() {
-        if (had_prev) {
-            // no rename happened: the old file is untouched (it left the index, so eviction never unlinked it)
-            used_ += uint64_t(prev.size_bytes);
-            idx_.push_back(std::move(prev));
-        }
-    };
-    evict_to(file_bytes);
-
-    const std::string tmp = cfg_.dir + "/.tmp-" + std::to_string(::getpid()) + "-" + std::to_string(tmp_seq_++);
+    const uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed);
+    const std::string tmp = cfg_.dir + "/.tmp-" + std::to_string(::getpid()) + "-" + std::to_string(seq);
     const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) {
         err = "cartridge: create " + tmp + ": " + std::strerror(errno);
-        restore_prev();
         return false;
     }
     cart_head h;
@@ -427,33 +460,137 @@ bool cartridge_store::put(const cart_key & key, const void * payload, int64_t by
         ok = ::pwrite(fd, region, sizeof region, 0) == ssize_t(sizeof region);
     }
     if (ok && cfg_.durable) ok = ::fsync(fd) == 0;
-    int saved = ok ? 0 : errno;
+    const int saved = ok ? 0 : errno;
     ::close(fd);
-    const std::string path = path_for(key);
-    if (ok) {
-        ok = ::rename(tmp.c_str(), path.c_str()) == 0;
-        if (!ok) saved = errno;
-    }
     if (!ok) {
         err = "cartridge: write " + tmp + ": " + std::strerror(saved);
         ::unlink(tmp.c_str());
-        restore_prev();
         return false;
     }
-    if (cfg_.durable) fsync_dir(cfg_.dir);
-    cart_entry e;
-    e.key = key;
-    e.payload_bytes = bytes;
-    e.size_bytes = int64_t(file_bytes);
-    e.path = path;
-    used_ += file_bytes;
-    idx_.push_back(std::move(e));
-    touch(idx_.back());
-    ++st_.n_put;
+    out.key = key;
+    out.tmp_path = tmp;
+    out.payload_bytes = bytes;
+    out.file_bytes = file_bytes;
+    out.created_ns = h.created_ns;
     return true;
 }
 
-bool cartridge_store::open(const cart_key & key, mapped_cartridge & out, bool verify, std::string & err) {
+bool cartridge_store::commit_put_locked(cart_staged & staged, std::vector<std::string> & victims_out,
+                                        std::string & path_out, int64_t & atime_ns_out, std::string & err) {
+    victims_out.clear();
+    path_out.clear();
+    atime_ns_out = 0;
+    if (staged.tmp_path.empty()) {
+        err = "cartridge: empty staged file";
+        return false;
+    }
+    // replacing a key: its old bytes leave the quota before eviction picks victims
+    const int32_t old = find(staged.key);
+    cart_entry    prev;
+    const bool    had_prev = old >= 0;
+    if (had_prev) {
+        prev = idx_[size_t(old)];
+        drop(size_t(old), false);  // rename(2) replaces the file itself
+    }
+    auto restore_prev = [&]() {
+        if (had_prev) {
+            used_ += uint64_t(prev.size_bytes);
+            idx_.push_back(std::move(prev));
+        }
+    };
+    // Pick eviction victims from idx_ without unlinking yet (unlink runs outside lock in finish_put).
+    std::vector<cart_entry> evicted_entries;
+    if (cfg_.quota_bytes != 0) {
+        while (!idx_.empty() && used_ + staged.file_bytes > cfg_.quota_bytes) {
+            size_t lru = 0;
+            for (size_t i = 1; i < idx_.size(); ++i) {
+                if (idx_[i].last_used_ns < idx_[lru].last_used_ns) lru = i;
+            }
+            evicted_entries.push_back(idx_[lru]);
+            used_ -= uint64_t(idx_[lru].size_bytes);
+            idx_.erase(idx_.begin() + ptrdiff_t(lru));
+        }
+    }
+
+    const std::string path = path_for(staged.key);
+    if (::rename(staged.tmp_path.c_str(), path.c_str()) != 0) {
+        const int saved = errno;
+        err = "cartridge: rename " + staged.tmp_path + ": " + std::strerror(saved);
+        ::unlink(staged.tmp_path.c_str());
+        staged.tmp_path.clear();
+        for (auto & ev : evicted_entries) {
+            used_ += uint64_t(ev.size_bytes);
+            idx_.push_back(std::move(ev));
+        }
+        restore_prev();
+        return false;
+    }
+    staged.tmp_path.clear();
+    for (const auto & ev : evicted_entries) {
+        ++st_.n_evicted;
+        st_.bytes_evicted += ev.size_bytes;
+        victims_out.push_back(ev.path);
+    }
+    cart_entry e;
+    e.key = staged.key;
+    e.payload_bytes = staged.payload_bytes;
+    e.size_bytes = int64_t(staged.file_bytes);
+    e.created_ns = staged.created_ns;
+    e.last_used_ns = now_ns();
+    e.path = path;
+    used_ += staged.file_bytes;
+    idx_.push_back(std::move(e));
+    ++st_.n_put;
+    path_out = path;
+    atime_ns_out = idx_.back().last_used_ns;
+    return true;
+}
+
+void cartridge_store::finish_put(const std::vector<std::string> & victims, const std::string & committed_path,
+                                 int64_t atime_ns) const {
+    for (const std::string & v : victims) {
+        ::unlink(v.c_str());
+    }
+    if (cfg_.durable) {
+        fsync_dir(cfg_.dir);
+    }
+    if (!committed_path.empty() && atime_ns > 0) {
+        timespec ts[2];
+        ts[0].tv_sec = atime_ns / 1000000000;
+        ts[0].tv_nsec = atime_ns % 1000000000;
+        ts[1].tv_sec = 0;
+        ts[1].tv_nsec = UTIME_OMIT;
+        ::utimensat(AT_FDCWD, committed_path.c_str(), ts, 0);
+    }
+}
+
+bool cartridge_store::commit_put(cart_staged & staged, std::string & err) {
+    std::vector<std::string> victims;
+    std::string              path;
+    int64_t                  atime_ns = 0;
+    if (!commit_put_locked(staged, victims, path, atime_ns, err)) {
+        return false;
+    }
+    finish_put(victims, path, atime_ns);
+    return true;
+}
+
+bool cartridge_store::put(const cart_key & key, const void * payload, int64_t bytes, std::string & err) {
+    cart_staged staged;
+    if (!prepare_put(key, payload, bytes, staged, err)) {
+        return false;
+    }
+    return commit_put(staged, err);
+}
+
+bool cartridge_store::touch_key(const cart_key & key) {
+    const int32_t i = find(key);
+    if (i < 0) return false;
+    touch(idx_[size_t(i)]);
+    return true;
+}
+
+bool cartridge_store::open_mapped(const cart_key & key, mapped_cartridge & out, std::string & err) {
     out.reset();
     const int32_t i = find(key);
     if (i < 0) {
@@ -494,16 +631,6 @@ bool cartridge_store::open(const cart_key & key, mapped_cartridge & out, bool ve
             why = "cartridge: key mismatch";
             ok = false;
         }
-        if (ok && verify && xxh64(out.data(), size_t(out.size())) != out.head_.payload_sum) {
-            why = "cartridge: payload checksum";
-            ok = false;
-        }
-        if (ok && cfg_.require_fsb1) {
-            ctx_blob_head bh;
-            std::vector<ctx_blob_sec> bs;
-            ok = out.blob(bh, bs, why) && ctx_blob_extent(bh, bs) <= out.size();
-            if (ok == false && why.empty()) why = "cartridge: blob extends past the payload";
-        }
     }
     if (!ok) {
         out.reset();
@@ -520,6 +647,71 @@ bool cartridge_store::open(const cart_key & key, mapped_cartridge & out, bool ve
     return true;
 }
 
+bool cartridge_store::verify_mapped(const mapped_cartridge & m, std::string & err) const {
+    if (!m.valid()) {
+        err = "cartridge: not mapped";
+        return false;
+    }
+    if (xxh64(m.data(), size_t(m.size())) != m.head().payload_sum) {
+        err = "cartridge: payload checksum";
+        return false;
+    }
+    if (cfg_.require_fsb1) {
+        ctx_blob_head bh;
+        std::vector<ctx_blob_sec> bs;
+        if (!m.blob(bh, bs, err)) {
+            return false;
+        }
+        if (ctx_blob_extent(bh, bs) > m.size()) {
+            err = "cartridge: blob extends past the payload";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool cartridge_store::quarantine_entry(const cart_key & key, int64_t expected_created_ns, bool adjust_hit_to_miss) {
+    if (adjust_hit_to_miss) {
+        if (st_.n_hit > 0) --st_.n_hit;
+        ++st_.n_miss;
+    }
+    const int32_t i = find(key);
+    if (i < 0) return false;
+    if (expected_created_ns != 0 && idx_[size_t(i)].created_ns != expected_created_ns) {
+        return false; // replaced by a newer write since open_mapped()
+    }
+    const std::string path = idx_[size_t(i)].path;
+    drop(size_t(i), false);
+    quarantine(path);
+    return true;
+}
+
+bool cartridge_store::open(const cart_key & key, mapped_cartridge & out, bool verify, std::string & err) {
+    if (!open_mapped(key, out, err)) {
+        return false;
+    }
+    std::string why;
+    bool ok = true;
+    if (verify) {
+        ok = verify_mapped(out, why);
+    } else if (cfg_.require_fsb1) {
+        ctx_blob_head bh;
+        std::vector<ctx_blob_sec> bs;
+        ok = out.blob(bh, bs, why) && ctx_blob_extent(bh, bs) <= out.size();
+        if (!ok && why.empty()) why = "cartridge: blob extends past the payload";
+    }
+    if (!ok) {
+        const int64_t created_ns = out.head().created_ns;
+        const std::string path = path_for(key);
+        out.reset();
+        std::fprintf(stderr, "cartridge store: quarantine %s: %s\n", path.c_str(), why.c_str());
+        err = why;
+        quarantine_entry(key, created_ns, /*adjust_hit_to_miss=*/true);
+        return false;
+    }
+    return true;
+}
+
 int32_t cartridge_store::best_prefix(uint64_t model_fp,
                                      const std::vector<std::pair<int64_t, uint64_t>> & candidates) const {
     int32_t best = -1;
@@ -530,6 +722,152 @@ int32_t cartridge_store::best_prefix(uint64_t model_fp,
         }
     }
     return best;
+}
+
+bool cartridge_store_self_test(std::string & report) {
+    int32_t    failed = 0;
+    const auto line   = [&](const char * name, bool ok, const std::string & detail = "") {
+        report += std::string("cartridge-store-test: ") + name + ": " + (ok ? "PASS" : "FAIL") +
+                  (detail.empty() ? "" : " (" + detail + ")") + "\n";
+        fputs(report.c_str(), stdout);
+        fflush(stdout);
+        report.clear();
+        failed += ok ? 0 : 1;
+    };
+
+    const std::string dir = "/tmp/chinook-cart-self-test-" + std::to_string(::getpid());
+    auto cleanup = [&]() {
+        DIR * d = ::opendir(dir.c_str());
+        if (d) {
+            while (dirent * de = ::readdir(d)) {
+                if (std::strcmp(de->d_name, ".") != 0 && std::strcmp(de->d_name, "..") != 0) {
+                    ::unlink((dir + "/" + de->d_name).c_str());
+                }
+            }
+            ::closedir(d);
+            ::rmdir(dir.c_str());
+        }
+    };
+    cleanup();
+
+    auto make_blob = [](uint64_t seed, int64_t n_tok, const uint8_t fp[ctx_fp_bytes]) {
+        std::vector<ctx_blob_sec> secs(1);
+        const int64_t off = int64_t(ctx_blob_align(ctx_blob_table_bytes(1)));
+        secs[0] = ctx_blob_sec{ctx_cls_state, 0, 0, 128, 128, off};
+        std::vector<uint8_t> b(size_t(off + 128), 0);
+        for (size_t i = size_t(off); i < b.size(); ++i) {
+            b[i] = uint8_t((seed + i * 31) & 0xffu);
+        }
+        ctx_blob_head h;
+        h.fmt         = int32_t(ctx_kv_fmt::resident_q8);
+        h.cells       = 4096;
+        h.n           = n_tok;
+        h.key         = seed;
+        h.tok_xxh64   = seed ^ 0xa5a5a5a5a5a5a5a5ull;
+        h.state_bytes = 128;
+        std::memcpy(h.engine_fp, fp, ctx_fp_bytes);
+        ctx_blob_write(b.data(), h, secs);
+        return b;
+    };
+
+    uint8_t fp[ctx_fp_bytes] = {};
+    for (size_t i = 0; i < ctx_fp_bytes; ++i) fp[i] = uint8_t(0x40 + i);
+    const uint64_t fp64 = ctx_fp_u64(fp);
+    std::string err;
+
+    // 1. exclusive_lock prevents second process/instance from opening same dir simultaneously, releases on close()
+    {
+        cartridge_store s1, s2;
+        cartridge_store_cfg cfg;
+        cfg.dir            = dir;
+        cfg.quota_bytes    = 1 << 20;
+        cfg.durable        = false;
+        cfg.exclusive_lock = true;
+        const bool ok1 = s1.init(cfg, err);
+        std::string err2;
+        const bool blocked = !s2.init(cfg, err2);
+        s1.close();
+        const bool ok2 = s2.init(cfg, err2);
+        line("exclusive_lock blocks concurrent open and releases on close", ok1 && blocked && ok2,
+             (ok1 && blocked && ok2) ? "" : err2);
+    }
+
+    // 1b. exclusive_lock refuses group/world-writable directory permissions
+    if (::geteuid() != 0) {
+        cartridge_store s_perm;
+        cartridge_store_cfg cfg;
+        cfg.dir            = dir;
+        cfg.quota_bytes    = 1 << 20;
+        cfg.durable        = false;
+        cfg.exclusive_lock = true;
+        (void)::chmod(dir.c_str(), 0777);
+        std::string perr;
+        const bool refused = !s_perm.init(cfg, perr);
+        (void)::chmod(dir.c_str(), 0700);
+        line("exclusive_lock refuses group/world-writable directory", refused, refused ? "" : "accepted 0777 dir");
+    }
+
+    // 2. split prepare_put / commit_put + split open_mapped / verify_mapped + reload across restart
+    {
+        cartridge_store s;
+        cartridge_store_cfg cfg;
+        cfg.dir            = dir;
+        cfg.quota_bytes    = 1 << 20;
+        cfg.durable        = false;
+        cfg.exclusive_lock = true;
+        bool ok = s.init(cfg, err);
+        const auto b1 = make_blob(0x1111, 1024, fp);
+        const auto b2 = make_blob(0x2222, 2048, fp);
+        const cart_key k1{fp64, 0x1111, 1024}, k2{fp64, 0x2222, 2048};
+        cart_staged st1, st2;
+        ok = ok && s.prepare_put(k1, b1.data(), int64_t(b1.size()), st1, err) && s.commit_put(st1, err);
+        ok = ok && s.prepare_put(k2, b2.data(), int64_t(b2.size()), st2, err) && s.commit_put(st2, err);
+        ok = ok && s.touch_key(k1);
+        s.close();
+
+        cartridge_store s_reloaded;
+        ok = ok && s_reloaded.init(cfg, err) && s_reloaded.entries().size() == 2;
+        mapped_cartridge m;
+        ctx_blob_head bh;
+        std::vector<ctx_blob_sec> bs;
+        ok = ok && s_reloaded.open_mapped(k2, m, err) && s_reloaded.verify_mapped(m, err) && m.blob(bh, bs, err) &&
+             std::memcmp(bh.engine_fp, fp, ctx_fp_bytes) == 0 && bh.tok_xxh64 == (0x2222ull ^ 0xa5a5a5a5a5a5a5a5ull);
+        line("split put/open + reload preserves v2 fingerprint and tok_xxh64", ok, err);
+    }
+
+    // 3. corruption quarantined without touching concurrently replaced entry
+    {
+        cartridge_store s;
+        cartridge_store_cfg cfg;
+        cfg.dir            = dir;
+        cfg.quota_bytes    = 1 << 20;
+        cfg.durable        = false;
+        cfg.exclusive_lock = true;
+        bool ok = s.init(cfg, err);
+        const cart_key k1{fp64, 0x1111, 1024};
+        mapped_cartridge m;
+        ok = ok && s.open_mapped(k1, m, err);
+        const int64_t old_created = m.head().created_ns;
+        // corrupt file on disk and verify open() quarantines it
+        const std::string p = s.path_for(k1);
+        const int fd = ::open(p.c_str(), O_RDWR);
+        uint8_t byte = 0;
+        if (fd >= 0 && ::pread(fd, &byte, 1, cart_payload_off + 16) == 1) {
+            byte ^= 0xff;
+            (void)!::pwrite(fd, &byte, 1, cart_payload_off + 16);
+        }
+        if (fd >= 0) ::close(fd);
+        // stale created_ns must not quarantine a different generation
+        const bool wrong_gen = !s.quarantine_entry(k1, old_created + 1);
+        mapped_cartridge m2;
+        const bool rej = !s.open(k1, m2, true, err) && !s.contains(k1) && s.stats().n_quarantined >= 1;
+        line("corruption quarantined; stale generation guard protects replacements", ok && wrong_gen && rej, err);
+    }
+
+    cleanup();
+    report += std::string("cartridge-store-test: ") + (failed ? "FAIL " : "PASS ") + std::to_string(failed) +
+              " failure(s)\n";
+    return failed == 0;
 }
 
 }  // namespace fn::runtime

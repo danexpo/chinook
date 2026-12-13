@@ -1709,6 +1709,42 @@ std::string server_task_result_metrics::to_metrics() {
                    << "llamacpp:fnfl_adaptive_changes_total " << metrics.fnfl_adaptive_changes << "\n";
     }
 
+    // Metadata-only prompt-cache & admission observability counters (printed as exact uint64 integers)
+    if (metrics.fnfl_pc.n_admissions > 0 || metrics.fnfl_pc.disk_active || metrics.fnfl_pc.n_dumps > 0) {
+        const auto & pc = metrics.fnfl_pc;
+        auto add_u64 = [&prometheus](const char * type, const char * name, const char * help, uint64_t val) {
+            prometheus << "# HELP llamacpp:" << name << " " << help << "\n"
+                       << "# TYPE llamacpp:" << name << " " << type << "\n"
+                       << "llamacpp:" << name << " " << val << "\n";
+        };
+        add_u64("counter", "fnfl_pc_admissions_total",                    "Total FNFL prompt admissions observed",                                         pc.n_admissions);
+        add_u64("counter", "fnfl_pc_token_lcp_tokens_total",              "Cumulative slot token-level LCP at admission",                                pc.token_lcp_tokens);
+        add_u64("counter", "fnfl_pc_restored_checkpoint_tokens_total",    "Cumulative actual restored checkpoint tokens reported by the engine",         pc.restored_ckpt_tokens);
+        add_u64("counter", "fnfl_pc_processed_tokens_total",              "Cumulative prompt tokens processed by the engine after restore",              pc.processed_tokens);
+        add_u64("counter", "fnfl_pc_ram_skipped_eligible_total",          "Eligible RAM cache blobs skipped because size <= slot token LCP",             pc.ram_skipped_eligible);
+        add_u64("counter", "fnfl_pc_ram_skipped_above_ckpt_total",        "Admissions where a skipped RAM blob exceeded the actual restored checkpoint", pc.ram_skipped_above_ckpt);
+        add_u64("counter", "fnfl_pc_ram_skipped_above_ckpt_tokens_total", "Cumulative tokens by which skipped RAM blobs exceeded actual restored ckpt",  pc.ram_skipped_above_ckpt_tokens);
+        add_u64("counter", "fnfl_pc_ram_adopts_total",                    "Total RAM prompt-cache blob adoptions",                                       pc.ram_adopts);
+        add_u64("counter", "fnfl_pc_ram_adopt_tokens_total",              "Total prompt tokens adopted from RAM cache blobs",                            pc.ram_adopt_tokens);
+        add_u64("counter", "fnfl_pc_ram_upload_bytes_total",              "Total bytes uploaded to GPU from RAM cache blobs",                            pc.ram_upload_bytes);
+        add_u64("counter", "fnfl_pc_disk_adopts_total",                   "Total NVMe cartridge adoptions",                                              pc.disk_adopts);
+        add_u64("counter", "fnfl_pc_disk_adopt_tokens_total",             "Total prompt tokens adopted from NVMe cartridges",                            pc.disk_adopt_tokens);
+        add_u64("counter", "fnfl_pc_disk_upload_bytes_total",             "Total bytes uploaded to GPU from NVMe cartridges",                            pc.disk_upload_bytes);
+        add_u64("counter", "fnfl_pc_disk_misses_total",                   "Total NVMe cartridge lookup misses",                                          pc.disk_misses);
+        add_u64("counter", "fnfl_pc_dumps_total",                         "Total prompt-cache state blob dumps",                                         pc.n_dumps);
+        add_u64("counter", "fnfl_pc_dump_bytes_total",                    "Total state blob bytes dumped from GPU",                                      pc.dump_bytes);
+        if (pc.disk_active) {
+            add_u64("counter", "fnfl_pc_disk_puts_total",          "Total NVMe cartridges committed to disk",                       pc.disk_puts);
+            add_u64("counter", "fnfl_pc_disk_evictions_total",     "Total NVMe cartridges evicted by LRU quota",                    pc.disk_evictions);
+            add_u64("counter", "fnfl_pc_disk_quarantined_total",   "Total corrupt or incompatible NVMe cartridges quarantined",     pc.disk_quarantined);
+            add_u64("counter", "fnfl_pc_disk_write_dropped_total", "Total async NVMe writes dropped due to bounded queue full",     pc.disk_write_dropped);
+            add_u64("counter", "fnfl_pc_disk_write_errors_total",  "Total async NVMe write or commit errors",                       pc.disk_write_errors);
+            add_u64("gauge",   "fnfl_pc_disk_entries",             "Current NVMe cartridges indexed in --fnfl-pc-dir",              pc.disk_entries);
+            add_u64("gauge",   "fnfl_pc_disk_used_bytes",          "Current NVMe bytes used in --fnfl-pc-dir",                      pc.disk_used_bytes);
+            add_u64("gauge",   "fnfl_pc_disk_quota_bytes",         "Configured NVMe byte quota for --fnfl-pc-dir (0 = unlimited)",  pc.disk_quota_bytes);
+        }
+    }
+
     return prometheus.str();
 }
 

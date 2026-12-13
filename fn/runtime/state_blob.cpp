@@ -7,6 +7,43 @@
 
 namespace fn::runtime {
 
+bool ctx_fp_nonzero(const uint8_t fp[ctx_fp_bytes]) {
+    if (fp == nullptr) {
+        return false;
+    }
+    uint8_t acc = 0;
+    for (size_t i = 0; i < ctx_fp_bytes; ++i) {
+        acc |= fp[i];
+    }
+    return acc != 0;
+}
+
+uint64_t ctx_fp_u64(const uint8_t fp[ctx_fp_bytes]) {
+    if (fp == nullptr) {
+        return 0;
+    }
+    uint64_t v = 0;
+    for (size_t i = 0; i < 8; ++i) {
+        v = (v << 8) | uint64_t(fp[i]);
+    }
+    return v;
+}
+
+std::string ctx_fp_hex(const uint8_t fp[ctx_fp_bytes], size_t n_bytes) {
+    if (fp == nullptr) {
+        return std::string(n_bytes * 2, '0');
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    const size_t n = std::min(n_bytes, ctx_fp_bytes);
+    std::string out;
+    out.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        out.push_back(kHex[fp[i] >> 4]);
+        out.push_back(kHex[fp[i] & 0x0f]);
+    }
+    return out;
+}
+
 const std::vector<const char *> & ctx_class_names() {
     // verbatim from fn/model/state.cpp's reservations, the order target::clear_slot's list walks
     // (target.cpp:966-970, minus "draft round (DR1)": rewind zeroes it deliberately, so it never
@@ -217,7 +254,20 @@ int64_t ctx_blob_extent(const ctx_blob_head & head, const std::vector<ctx_blob_s
 
 bool ctx_blob_adopt_check(const ctx_blob_head & head, const std::vector<ctx_blob_sec> & secs,
                           const std::vector<const model::buffer_class *> & classes, int64_t cells, ctx_kv_fmt fmt,
-                          int64_t state_bytes, std::string & err) {
+                          int64_t state_bytes, const uint8_t expected_fp[ctx_fp_bytes], std::string & err) {
+    if (!ctx_fp_nonzero(expected_fp)) {
+        err = "state blob: engine identity fingerprint is unset";
+        return false;
+    }
+    if (!ctx_fp_nonzero(head.engine_fp)) {
+        err = "state blob: missing identity fingerprint";
+        return false;
+    }
+    if (std::memcmp(head.engine_fp, expected_fp, ctx_fp_bytes) != 0) {
+        err = "state blob: engine identity fingerprint mismatch (blob " + ctx_fp_hex(head.engine_fp, 8) +
+              ", engine " + ctx_fp_hex(expected_fp, 8) + ")";
+        return false;
+    }
     if (ctx_kv_fmt(head.fmt) != fmt) {
         err = "state blob: format-bound (dump fmt " + std::to_string(head.fmt) + ", engine " +
               std::to_string(int32_t(fmt)) + ")";
@@ -383,48 +433,72 @@ bool ctx_blob_self_test(std::string & report) {
 
         // adopt round trip against the same engine
         std::vector<uint8_t> blob(size_t(total + 8192), 0);
+        uint8_t fp_a[ctx_fp_bytes] = {};
+        uint8_t fp_b[ctx_fp_bytes] = {};
+        uint8_t fp_zero[ctx_fp_bytes] = {};
+        for (size_t i = 0; i < ctx_fp_bytes; ++i) {
+            fp_a[i] = uint8_t(0x11 + i);
+            fp_b[i] = uint8_t(0x11 + i);
+        }
+        fp_b[ctx_fp_bytes - 1] ^= 0x01; // 1-bit flip in the last byte
         ctx_blob_head        h;
         h.cells = 4;
         h.n     = 2;
         h.draft_n = 3;
         h.index_n = 1;
         h.key   = 0xabcd;
+        h.tok_xxh64 = 0x123456789abcdef0ull;
         h.fmt   = int32_t(ctx_kv_fmt::resident_q8);
         h.state_bytes = stb;
         h.cur   = 2;
         h.gdn_steps   = 1;
+        std::memcpy(h.engine_fp, fp_a, ctx_fp_bytes);
         ctx_blob_write(blob.data(), h, secs);
         ctx_blob_head  h2;
         std::vector<ctx_blob_sec> s2;
         const bool rt = ctx_blob_read(blob.data(), total, h2, s2, err) && h2.n == 2 && h2.draft_n == 3 &&
-                        h2.key == 0xabcd && s2.size() == secs.size() &&
+                        h2.key == 0xabcd && h2.tok_xxh64 == 0x123456789abcdef0ull &&
+                        std::memcmp(h2.engine_fp, fp_a, ctx_fp_bytes) == 0 && s2.size() == secs.size() &&
                         std::memcmp(s2.data(), secs.data(), sizeof(ctx_blob_sec) * s2.size()) == 0;
-        const bool ac = ctx_blob_adopt_check(h2, s2, cls, 4, ctx_kv_fmt::resident_q8, stb, err);
-        const bool fmt_no = !ctx_blob_adopt_check(h2, s2, cls, 4, ctx_kv_fmt::resident_bf16, stb, err);
-        const bool cap_no = !ctx_blob_adopt_check(h2, s2, cls, 6, ctx_kv_fmt::resident_q8, stb, err);
+        const bool ac = ctx_blob_adopt_check(h2, s2, cls, 4, ctx_kv_fmt::resident_q8, stb, fp_a, err);
+        const bool fp_flip_no = !ctx_blob_adopt_check(h2, s2, cls, 4, ctx_kv_fmt::resident_q8, stb, fp_b, err);
+        const bool fp_zero_exp_no = !ctx_blob_adopt_check(h2, s2, cls, 4, ctx_kv_fmt::resident_q8, stb, fp_zero, err);
+        ctx_blob_head h2_zfp = h2;
+        std::memset(h2_zfp.engine_fp, 0, ctx_fp_bytes);
+        const bool fp_zero_blob_no = !ctx_blob_adopt_check(h2_zfp, s2, cls, 4, ctx_kv_fmt::resident_q8, stb, fp_a, err);
+        const bool fmt_no = !ctx_blob_adopt_check(h2, s2, cls, 4, ctx_kv_fmt::resident_bf16, stb, fp_a, err);
+        const bool cap_no = !ctx_blob_adopt_check(h2, s2, cls, 6, ctx_kv_fmt::resident_q8, stb, fp_a, err);
         model::buffer_class kv6{"target KV (K0)", "", {}};
         kv6.parts.push_back(model::part{"L0 K", {6 * 256, 0}});
         kv6.parts.push_back(model::part{"L0 summaries", {40, 0}});
         std::vector<const model::buffer_class *> cls6 = cls;
         cls6[0] = &kv6;
-        const bool cap2 = !ctx_blob_adopt_check(h2, s2, cls6, 4, ctx_kv_fmt::resident_q8, stb, err);
+        const bool cap2 = !ctx_blob_adopt_check(h2, s2, cls6, 4, ctx_kv_fmt::resident_q8, stb, fp_a, err);
         // the draft's presence must match both ways
         std::vector<const model::buffer_class *> nodraft = cls;
         nodraft[5] = nullptr;
-        const bool draft_no = !ctx_blob_adopt_check(h2, s2, nodraft, 4, ctx_kv_fmt::resident_q8, stb, err);
+        const bool draft_no = !ctx_blob_adopt_check(h2, s2, nodraft, 4, ctx_kv_fmt::resident_q8, stb, fp_a, err);
         std::vector<uint8_t> b2(size_t(4096), 0); // a cold blob (draft_n 0: no draft sections) into a draft engine
         ctx_blob_head h3;
         h3.cells = 4;
         h3.n     = 2;
         h3.fmt   = int32_t(ctx_kv_fmt::resident_q8);
         h3.state_bytes = stb;
+        std::memcpy(h3.engine_fp, fp_a, ctx_fp_bytes);
         std::vector<ctx_blob_sec> s3;
         int64_t t3 = 0;
         const bool cold = ctx_blob_plan(s3, t3, cls, 4, ctx_rows{2, 0, 0}, stb, err);
         ctx_blob_write(b2.data(), h3, s3);
-        const bool draft_missing = !ctx_blob_adopt_check(h3, s3, cls, 4, ctx_kv_fmt::resident_q8, stb, err);
-        line("round trip; adopt accepts; fmt/cells/cap/no-draft refuse",
-             rt && ac && fmt_no && cap_no && cap2 && draft_no && cold && draft_missing, err);
+        const bool draft_missing = !ctx_blob_adopt_check(h3, s3, cls, 4, ctx_kv_fmt::resident_q8, stb, fp_a, err);
+        // v1 blob header must be refused by v2 reader
+        std::vector<uint8_t> bv1 = blob;
+        ctx_blob_head hv1 = h;
+        hv1.version = 1;
+        ctx_blob_write(bv1.data(), hv1, secs);
+        const bool v1_no = !ctx_blob_read(bv1.data(), total, h2, s2, err);
+        line("round trip; adopt accepts; fp/v1/fmt/cells/cap/no-draft refuse",
+             rt && ac && fp_flip_no && fp_zero_exp_no && fp_zero_blob_no && v1_no &&
+             fmt_no && cap_no && cap2 && draft_no && cold && draft_missing, err);
 
         // refuse a row part whose bytes do not divide into cells, and the row bounds
         model::buffer_class odd{"target KV (K0)", "", {}};
