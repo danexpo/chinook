@@ -499,6 +499,7 @@ int fnfl_rollback_mu1(const fnfl_target_args & a_in) {
         fn::loader::load_params lp;
         lp.model_path = a.model_path;
         lp.draft_path = a.draft_path;
+        lp.ple_gguf   = a.ple_gguf;
         lp.ple_table = a.ple_table;
         lp.n_slots    = a.split_role == 1 ? 8 : 4;  // MUP2: section 9's fifth slot on the split
         lp.kv_q8      = a.kv_q8;
@@ -527,6 +528,7 @@ int fnfl_rollback_mu1(const fnfl_target_args & a_in) {
     }
     rt::engine_config c;
     c.model_path = a.model_path;
+    c.ple_gguf   = a.ple_gguf;
     c.n_ctx_slot = cells;
     c.draft = dopt;
     c.eog = {248046};

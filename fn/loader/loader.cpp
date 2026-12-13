@@ -1446,11 +1446,13 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     m.placed_card_bytes[1] = model::weight_card_bytes[1];
     const std::string draft_prefix = "blk." + std::to_string(fn::n_layer) + ".";
     const bool has_ple_override = !p.ple_gguf.empty();
+    std::vector<std::string> skipped_missing;
     for (const std::string & path : paths) {
         const bool draft_file = has_separate_draft && (&path == &paths.back());
         if (has_ple_override && !draft_file && &path != &paths.front()) {
             struct stat st = {};
             if (stat(path.c_str(), &st) != 0 && errno == ENOENT) {
+                skipped_missing.push_back(path);
                 continue; // allow omitted PLE-only shard when --fnfl-ple-gguf supplies per_layer_token_embd.weight
             }
         }
@@ -1516,11 +1518,12 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
             s.row_bytes      = tp.ne[0] / g.block_elems * g.block_bytes;
             s.file_type      = g.type_name;
             if (tp.lay == layout::host) {
-                m.ple_table = f->data() + g.offset;
-                m.ple_bytes = g.bytes;
+                m.ple_table       = f->data() + g.offset;
+                m.ple_bytes       = g.bytes;
+                m.ple_source_path = f->path();
             }
         }
-        if (used_from_file) {
+        if (!has_ple_override || used_from_file) {
             m.files.push_back(std::move(f));
         }
     }
@@ -1574,6 +1577,7 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
             s.file_type          = g.type_name;
             m.ple_table          = f->data() + g.offset;
             m.ple_bytes          = g.bytes;
+            m.ple_source_path    = f->path();
             found_ple            = true;
         }
         if (!found_ple) {
@@ -1610,6 +1614,16 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
         }
         if (!seen[t2]) {
             err = std::string("placed tensor '") + model::tensors[t2].name + "' is in no file";
+            if (!skipped_missing.empty()) {
+                err += " (missing shard";
+                if (skipped_missing.size() > 1) err += "s";
+                err += ": ";
+                for (size_t i = 0; i < skipped_missing.size(); ++i) {
+                    if (i > 0) err += ", ";
+                    err += "'" + skipped_missing[i] + "'";
+                }
+                err += "; --fnfl-ple-gguf only replaces per_layer_token_embd.weight)";
+            }
             return false;
         }
         if (!check_shapes(m, t2, err)) {

@@ -1165,6 +1165,16 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         add_need((backing + (1 << 20) - 1) >> 20, "expert cache backing (pinned)");
         add_need((native + (1 << 20) - 1) >> 20, "expert native pages (held)");
     }
+    // PN1: --fnfl-ple-table full pins the entire host PLE table in RAM via cudaHostRegister (up to ~38.15 GiB for Qwen4 BF16)
+    if (core && c.ple_table == "full") {
+        fn::runtime::ple_params pp;
+        if (!fn::runtime::read_ple_params(p.model_path, pp, err, c.ple_gguf)) {
+            err = "PLE: " + err;
+            return false;
+        }
+        const int64_t ple_bytes = pp.table_rows * int64_t(pp.row_bytes);
+        add_need((ple_bytes + (1 << 20) - 1) >> 20, "--fnfl-ple-table full (pinned PLE)");
+    }
     {
         std::string amsg;
         if (!adm::check_host_budget_with(host_avail, host_need, host_what.c_str(), amsg)) {

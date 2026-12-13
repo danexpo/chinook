@@ -1008,6 +1008,7 @@ bool part_b(const fnfl_target_args & a,
     }
     rt::engine_config c;
     c.model_path = a.model_path;
+    c.ple_gguf   = a.ple_gguf;
     c.n_ctx_slot = cells;
     c.draft = dopt;
     c.eog = {248046};
@@ -1317,6 +1318,7 @@ bool part_c(int32_t dev, bool eager) {
     }
     rt::engine_config c;
     c.model_path = aa.model_path;
+    c.ple_gguf   = aa.ple_gguf;
     c.n_ctx_slot = cells;
     c.draft = dopt;
     c.eog = {248046};

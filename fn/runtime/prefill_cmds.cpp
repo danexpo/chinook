@@ -1935,6 +1935,7 @@ int model_mode(const fnfl_target_args & a, const std::vector<int32_t> & pool, ve
     {
         rt::target_options o;
         o.model_path    = a.model_path;
+        o.ple_gguf      = a.ple_gguf;
         o.sample        = true;
         o.sampling.temp = 0.0f;
         o.draft = dopt;
@@ -3052,6 +3053,7 @@ int vcheck_mode(const fnfl_target_args & a, verdicts & v) {
     {
         rt::target_options o;
         o.model_path    = a.model_path;
+        o.ple_gguf      = a.ple_gguf;
         o.sample        = true;
         o.sampling.temp = 0.0f;
         o.draft = dopt;

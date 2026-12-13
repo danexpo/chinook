@@ -606,6 +606,7 @@ int fnfl_draft_test(const fnfl_target_args & a) {
     std::string err;
     rt::target_options o;
     o.model_path = a.model_path;
+    o.ple_gguf   = a.ple_gguf;
     if (!fnfl_draft_settings(a, true, "draft-test", o.draft) || !read_ids(a.ids, ids) ||
         !md::read_draft_subset(o.draft.subset, subset, err)) {
         if (!err.empty()) {
@@ -792,6 +793,7 @@ int fnfl_draft_bench(const fnfl_target_args & a) {
     const int32_t deepest = 196608;
     rt::target_options o;
     o.model_path = a.model_path;
+    o.ple_gguf   = a.ple_gguf;
     if (!fnfl_draft_settings(a, true, "draft-bench", o.draft) || !read_ids(a.ids, ids) || ids.size() < 4096) {
         return 2;
     }

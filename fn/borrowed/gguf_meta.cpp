@@ -104,11 +104,17 @@ bool fnfl_gguf_read_meta(const std::string & path, fnfl_gguf_meta & meta, std::s
     const int64_t ftype = get_int(ctx, "general.file_type");
     meta.format_name = ftype >= 0 ? llama_ftype_name((llama_ftype)ftype) : "unknown";
 
-    const bool use_ple_override = !ple_gguf.empty() && meta.arch == "qwen4exp";
+    if (!ple_gguf.empty() && meta.arch != "qwen4exp") {
+        err = "FNFL: --fnfl-ple-gguf is only supported on qwen4exp models (this model arch is " + meta.arch + ")";
+        return false;
+    }
+    const bool use_ple_override = !ple_gguf.empty();
     add_tensors(ctx, meta, use_ple_override);
 
     const int64_t n_split = get_int(ctx, "split.count");
+    const int64_t split_tensors_count = get_int(ctx, "split.tensors.count");
     meta.n_shards = n_split > 1 ? (int32_t)n_split : 1;
+    std::vector<std::string> skipped_missing;
     if (meta.n_shards > 1) {
         std::vector<char> prefix(path.size() + 1);
         if (llama_split_prefix(prefix.data(), prefix.size(), path.c_str(), 0, meta.n_shards) <= 0) {
@@ -121,6 +127,7 @@ bool fnfl_gguf_read_meta(const std::string & path, fnfl_gguf_meta & meta, std::s
             if (use_ple_override) {
                 std::error_code ec;
                 if (!std::filesystem::exists(shard.data(), ec)) {
+                    skipped_missing.emplace_back(shard.data());
                     continue; // allow omitted PLE-only shard when --fnfl-ple-gguf supplies per_layer_token_embd.weight
                 }
             }
@@ -154,6 +161,18 @@ bool fnfl_gguf_read_meta(const std::string & path, fnfl_gguf_meta & meta, std::s
         }
         if (!found_ple) {
             err = "--fnfl-ple-gguf '" + ple_gguf + "' does not contain per_layer_token_embd.weight";
+            return false;
+        }
+        if (!skipped_missing.empty() && split_tensors_count > 0 && meta.n_tensors != split_tensors_count) {
+            err = "missing model shard";
+            if (skipped_missing.size() > 1) err += "s";
+            err += ": ";
+            for (size_t i = 0; i < skipped_missing.size(); ++i) {
+                if (i > 0) err += ", ";
+                err += "'" + skipped_missing[i] + "'";
+            }
+            err += " (--fnfl-ple-gguf only replaces per_layer_token_embd.weight; expected " +
+                   std::to_string(split_tensors_count) + " tensors, found " + std::to_string(meta.n_tensors) + ")";
             return false;
         }
     }

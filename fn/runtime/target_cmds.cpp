@@ -1688,8 +1688,18 @@ int fnfl_generate(const fnfl_target_args & a) {
         std::string err;
         bool ok = out_ok && fnfl_gguf_shard_paths(a.model_path, shards, err) && readable(a.draft_path);
         for (const std::string & sh : shards) {
-            ok = ok && readable(sh);
-            printf("generate: dry-paths: shard %s %s\n", sh.c_str(), readable(sh) ? "readable" : "NOT READABLE");
+            const bool rd = readable(sh);
+            if (!rd && !a.ple_gguf.empty() && &sh != &shards.front()) {
+                printf("generate: dry-paths: shard %s omitted (--ple-gguf set)\n", sh.c_str());
+                continue;
+            }
+            ok = ok && rd;
+            printf("generate: dry-paths: shard %s %s\n", sh.c_str(), rd ? "readable" : "NOT READABLE");
+        }
+        if (!a.ple_gguf.empty()) {
+            const bool prd = readable(a.ple_gguf);
+            ok = ok && prd;
+            printf("generate: dry-paths: --ple-gguf %s %s\n", a.ple_gguf.c_str(), prd ? "readable" : "NOT READABLE");
         }
         printf("generate: dry-paths: prompt %s readable (%zu tokens); draft %s %s; out %s %s\n", a.ids.c_str(),
                prompt.size(), a.draft_path.c_str(), readable(a.draft_path) ? "readable" : "NOT READABLE",

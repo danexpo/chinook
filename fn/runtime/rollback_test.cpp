@@ -418,6 +418,7 @@ int fnfl_rollback_test(const fnfl_target_args & a) {
         fn::loader::load_params lp;
         lp.model_path = a.model_path;
         lp.draft_path = a.draft_path;
+        lp.ple_gguf   = a.ple_gguf;
         lp.ple_table = a.ple_table;
         fn::loader::run_load_report lr;
         std::string err;
@@ -432,6 +433,7 @@ int fnfl_rollback_test(const fnfl_target_args & a) {
     }
     rt::target_options o;
     o.model_path = a.model_path;
+    o.ple_gguf   = a.ple_gguf;
     o.graph_nodes = a.out_dir; // the real pass's captured graphs: one node list a card a B
     rt::target t;
     std::string err;

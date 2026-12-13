@@ -127,6 +127,10 @@ bool read_ple_params(const std::string & first_shard, ple_params & p, std::strin
         }
         for (const fnfl_gguf_tensor & t : dir.tensors) {
             if (t.name == "per_layer_token_embd.weight") {
+                if (p.table_rows > 0) {
+                    err = "per_layer_token_embd.weight appears twice";
+                    return false;
+                }
                 fn::quant::wfmt wf = fn::quant::wfmt::q8_0;
                 int32_t rb = 0;
                 if (t.type_name == "q8_0") {
@@ -146,10 +150,10 @@ bool read_ple_params(const std::string & first_shard, ple_params & p, std::strin
                     wf = fn::quant::wfmt::bf16;
                     rb = ple_head_dim * 2;
                 }
-                if (rb == 0 || t.ne[0] != ple_head_dim || t.ne[2] != 1 || t.ne[3] != 1 ||
-                    t.bytes != uint64_t(t.ne[1]) * uint64_t(rb)) {
+                if (rb == 0 || t.ne[0] != ple_head_dim || t.ne[1] <= 0 || t.ne[1] > INT32_MAX ||
+                    t.ne[2] != 1 || t.ne[3] != 1 || t.bytes != uint64_t(t.ne[1]) * uint64_t(rb)) {
                     err = "per_layer_token_embd.weight is not Q8_0, IQ4_NL, Q5_0, Q5_1 or BF16 with " +
-                          std::to_string(ple_head_dim) + " values a row";
+                          std::to_string(ple_head_dim) + " values a row and 1.." + std::to_string(INT32_MAX) + " rows";
                     return false;
                 }
                 p.wfmt = wf;
@@ -523,7 +527,7 @@ bool ple_prefetch(const ple_params & p, const uint8_t * table, const int32_t * i
                   std::string & err) {
     n_ranges = 0;
     if (table == nullptr || idx == nullptr || rows < 1 || rows > ple_max_rows) {
-        err = "PLE prefetch: null pointer or rows outside 1..5";
+        err = "PLE prefetch: null pointer or rows outside 1.." + std::to_string(ple_max_rows);
         return false;
     }
     // reason: the table's address against the pinned range (PN1: pinned pages need no hint)

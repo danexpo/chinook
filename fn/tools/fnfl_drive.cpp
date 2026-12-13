@@ -186,6 +186,8 @@
 //        --ple-table lazy|full, anywhere after the command (PN1): the PLE table's residency in every model load;
 //            lazy (default, PN1 Amendment 1): the plain mapping and PL1's hints; full: read into RAM and pinned at
 //            the load; generate --evict-ple needs lazy
+//        --ple-gguf PATH (alias --fnfl-ple-gguf PATH), anywhere after the command: override per_layer_token_embd.weight
+//            from a standalone GGUF file (such as a BF16 PLE shard) on model loads
 
 #include "fn/fnfl.h"
 #include "fn/kernels/act/act_test.h"
@@ -1317,6 +1319,7 @@ int main(int argc, char ** argv) {
         }
         fnfl_layer_test_args a;
         a.ple_table = ple_table;
+        a.ple_gguf  = ple_gguf;
         a.ref_decode = argv[2];
         a.ref_prompt = argv[3];
         a.out_dir = argv[4];

@@ -48,6 +48,7 @@ struct fnfl_layer_test_args {
     int32_t n_cells = 198720; // R1's capacity
     bool san = false;
     fn::runtime::ple_residency ple_table = fn::runtime::ple_residency::lazy; // PN1: --ple-table
+    std::string ple_gguf; // optional standalone GGUF overriding per_layer_token_embd.weight (--ple-gguf)
 };
 
 // the exit status of a tool stopped by a piece FNFL has not built (0 PASS, 1 failed, 2 usage)

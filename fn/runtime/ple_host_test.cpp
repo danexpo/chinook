@@ -224,10 +224,23 @@ bool test_decode_row_bf16_exhaustive() {
     CHECK(!fn::quant::decode_row(fn::quant::wfmt::bf16, nullptr, row_out.data(), dim), "null src accepted");
     CHECK(!fn::quant::decode_row(fn::quant::wfmt::bf16, raw.data(), nullptr, dim), "null dst accepted");
     CHECK(!fn::quant::decode_row(fn::quant::wfmt::bf16, raw.data(), row_out.data(), 0), "n=0 accepted");
+
+    // F32 fast path (aligned and unaligned, including special values)
+    const uint32_t f32_bits[8] = {
+        0x00000000u, 0x80000000u, 0x3f800000u, 0xbf800000u,
+        0x00000001u, 0x7f800000u, 0xff800000u, 0x7fc01234u,
+    };
+    std::vector<uint8_t> f32_raw(sizeof(f32_bits) + 3, 0xcc);
+    std::memcpy(f32_raw.data() + 1, f32_bits, sizeof(f32_bits));
+    float f32_out[8] = {};
+    CHECK(fn::quant::decode_row(fn::quant::wfmt::f32, f32_raw.data() + 1, f32_out, 8),
+          "unaligned decode_row(f32, 8) failed");
+    CHECK(std::memcmp(f32_out, f32_bits, sizeof(f32_bits)) == 0, "decode_row(f32) bit mismatch");
     return true;
 }
 
 bool test_ple_gather_and_prefetch_bf16() {
+    namespace fs = std::filesystem;
     namespace rt = fn::runtime;
     constexpr int32_t n_rows = 256;
     constexpr int32_t dim    = rt::ple_head_dim;
@@ -240,7 +253,20 @@ bool test_ple_gather_and_prefetch_bf16() {
     p.table_rows = n_rows;
 
     // Back the table with a real temporary file mapping so ple_prefetch(posix_madvise) exercises the real mmap path
-    const std::string tmp = "/tmp/fnfl_ple_bf16_test_" + std::to_string(getpid()) + ".bin";
+    const fs::path tmp = fs::temp_directory_path() / ("fnfl_ple_bf16_test_" + std::to_string(getpid()) + ".bin");
+    struct map_guard {
+        fs::path path;
+        void *   ptr = MAP_FAILED;
+        size_t   len = 0;
+        ~map_guard() {
+            if (ptr != MAP_FAILED && ptr != nullptr) {
+                munmap(ptr, len);
+            }
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    } mg{tmp, MAP_FAILED, table_bytes};
+
     std::vector<uint8_t> table_buf(table_bytes);
     for (int32_t r = 0; r < n_rows; ++r) {
         for (int32_t c = 0; c < dim; ++c) {
@@ -256,10 +282,10 @@ bool test_ple_gather_and_prefetch_bf16() {
     }
     int fd = open(tmp.c_str(), O_RDONLY);
     CHECK(fd >= 0, "open temp BF16 table failed");
-    void * mapped = mmap(nullptr, table_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    mg.ptr = mmap(nullptr, table_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
-    CHECK(mapped != MAP_FAILED, "mmap temp BF16 table failed");
-    const uint8_t * table = static_cast<const uint8_t *>(mapped);
+    CHECK(mg.ptr != MAP_FAILED, "mmap temp BF16 table failed");
+    const uint8_t * table = static_cast<const uint8_t *>(mg.ptr);
 
     // Test gather + prefetch across rows = 1..ple_max_rows
     for (int32_t B = 1; B <= rt::ple_max_rows; ++B) {
@@ -295,9 +321,6 @@ bool test_ple_gather_and_prefetch_bf16() {
     int32_t nr = 0;
     std::string perr;
     CHECK(!rt::ple_prefetch(p, table, bad_idx.data(), 1, nr, perr), "ple_prefetch accepted OOB row");
-
-    munmap(mapped, table_bytes);
-    std::filesystem::remove(tmp);
     return true;
 }
 
@@ -374,6 +397,7 @@ bool test_read_ple_params_and_override() {
         auto kvs1 = make_ple_kvs(rows_per_head);
         kvs1.push_back(gguf_w::kv_u32("split.no", 0));
         kvs1.push_back(gguf_w::kv_u32("split.count", 2));
+        kvs1.push_back(gguf_w::kv_u32("split.tensors.count", 2));
         gguf_w::tensor dummy;
         dummy.name      = "blk.0.attn_norm.weight";
         dummy.ne        = {32};
@@ -527,6 +551,82 @@ bool test_read_ple_params_and_override() {
         std::string err;
         CHECK(!rt::read_ple_params(shard1, pp, err, (dir / "does-not-exist.gguf").string()),
               "nonexistent override accepted");
+    }
+
+    // 4h. Mismatched scalar ple.* metadata (eos_token_id)
+    {
+        const std::string bad_eos = (dir / "bad-eos.gguf").string();
+        auto kvs = make_ple_kvs(rows_per_head);
+        for (auto & item : kvs) {
+            if (item.key == "qwen4exp.ple.eos_token_id") {
+                item.int_val += 1;
+            }
+        }
+        CHECK(gguf_w::write_file(bad_eos, kvs, {make_ple_tensor(gguf_w::k_ggml_bf16, dim, total_rows)}),
+              "write bad-eos failed");
+        rt::ple_params pp;
+        std::string err;
+        CHECK(!rt::read_ple_params(shard1, pp, err, bad_eos), "mismatched eos_token_id accepted");
+        CHECK(err.find("eos_token_id") != std::string::npos, "error did not name eos_token_id");
+    }
+
+    // 4i. Missing weight shard caught early via split.tensors.count in fnfl_gguf_read_meta
+    {
+        const std::string shard3_1 = (dir / "split3-00001-of-00003.gguf").string();
+        auto kvs = make_ple_kvs(rows_per_head);
+        kvs.push_back(gguf_w::kv_u32("split.no", 0));
+        kvs.push_back(gguf_w::kv_u32("split.count", 3));
+        kvs.push_back(gguf_w::kv_u32("split.tensors.count", 5)); // shard 2 (missing) would hold 3 weights
+        gguf_w::tensor dummy;
+        dummy.name      = "blk.0.attn_norm.weight";
+        dummy.ne        = {32};
+        dummy.ggml_type = gguf_w::k_ggml_f32;
+        dummy.data.assign(32 * 4, 0);
+        CHECK(gguf_w::write_file(shard3_1, kvs, {dummy}), "write split3 shard 1 failed");
+        fnfl_gguf_meta meta;
+        std::string err;
+        CHECK(!fnfl_gguf_read_meta(shard3_1, meta, err, ple_bf16),
+              "read_meta accepted missing non-PLE weight shard");
+        CHECK(err.find("missing model shard") != std::string::npos,
+              "error did not report missing model shard");
+    }
+
+    // 4j. Non-qwen4exp model with --fnfl-ple-gguf fails with clear arch error even if shard 2 is missing
+    {
+        const std::string q35_1 = (dir / "q35-00001-of-00002.gguf").string();
+        std::vector<gguf_w::kv> kvs = {
+            gguf_w::kv_str("general.architecture", "qwen35"),
+            gguf_w::kv_u32("split.no", 0),
+            gguf_w::kv_u32("split.count", 2),
+        };
+        gguf_w::tensor dummy;
+        dummy.name      = "blk.0.attn_norm.weight";
+        dummy.ne        = {32};
+        dummy.ggml_type = gguf_w::k_ggml_f32;
+        dummy.data.assign(32 * 4, 0);
+        CHECK(gguf_w::write_file(q35_1, kvs, {dummy}), "write q35 shard 1 failed");
+        fnfl_gguf_meta meta;
+        std::string err;
+        CHECK(!fnfl_gguf_read_meta(q35_1, meta, err, ple_bf16), "read_meta accepted --fnfl-ple-gguf on qwen35");
+        CHECK(err.find("only supported on qwen4exp") != std::string::npos,
+              "error did not report qwen4exp-only support");
+    }
+
+    // 4k. Override GGUF carrying extra tensors alongside per_layer_token_embd.weight succeeds
+    {
+        const std::string multi_ple = (dir / "multi-tensor-ple.gguf").string();
+        gguf_w::tensor extra;
+        extra.name      = "blk.0.attn_norm.weight";
+        extra.ne        = {32};
+        extra.ggml_type = gguf_w::k_ggml_f32;
+        extra.data.assign(32 * 4, 0);
+        CHECK(gguf_w::write_file(multi_ple, {}, {extra, make_ple_tensor(gguf_w::k_ggml_bf16, dim, total_rows)}),
+              "write multi-tensor-ple failed");
+        rt::ple_params pp;
+        std::string err;
+        CHECK(rt::read_ple_params(shard1, pp, err, multi_ple),
+              ("multi-tensor override read_ple_params failed: " + err).c_str());
+        CHECK(pp.wfmt == fn::quant::wfmt::bf16, "multi-tensor override wfmt should be bf16");
     }
 
     return true;
