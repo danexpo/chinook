@@ -649,8 +649,9 @@ json oaicompat_chat_params_parse(json &                     body, /* openai api 
             std::string type = json_value(p, "type", std::string());
             if (type == "image_url" && opt.allow_image && out_files != nullptr) {
                 // VIS1 Stage B: the reference server's form: the bytes kept, the part a media marker
-                if (out_files->size() >= size_t(max_request_images)) {
-                    throw std::invalid_argument("too many images: at most " + std::to_string(max_request_images) +
+                const int32_t img_limit = opt.max_images > 0 ? opt.max_images : max_request_images;
+                if (out_files->size() >= size_t(img_limit)) {
+                    throw std::invalid_argument("too many images: at most " + std::to_string(img_limit) +
                                                 " a request");
                 }
                 json image_url = json_value(p, "image_url", json::object());

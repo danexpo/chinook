@@ -4492,6 +4492,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-max-images"}, "N",
+        "FNFL: maximum number of images accepted in a single chat request, 1..1024 (default: 16). "
+        "Values above 16 also raise the HTTP payload limit up to the 512 MiB auto cap unless "
+        "--fnfl-max-image-body-mb is set",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("--fnfl-max-images is 1..1024");
+            }
+            params.fnfl.max_images = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("CHINOOK_MAX_IMAGES"));
+    add_opt(common_arg(
+        {"--fnfl-max-image-body-mb"}, "MB",
+        "FNFL: HTTP request body size limit in MiB for vision requests, 0..4096 (default: 0 = auto, "
+        "scaled from --fnfl-max-images and capped at 512 MiB)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 4096) {
+                throw std::invalid_argument("--fnfl-max-image-body-mb is 0..4096");
+            }
+            params.fnfl.max_image_body_mb = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("CHINOOK_MAX_IMAGE_BODY_MB"));
     // FNFL (SP2): the proposal count and the draft attention switch
     add_opt(common_arg(
         {"--fnfl-spec-d"}, "N",
