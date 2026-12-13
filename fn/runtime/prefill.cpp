@@ -3,6 +3,7 @@
 #include "fn/kernels/ple/ple.h"
 #include "fn/model/pass.h"
 #include "fn/model/state.h"
+#include "fn/runtime/cartridge_store.h"
 #include "fn/runtime/state_blob.h"
 #include "fn/xchg/slow.h"
 
@@ -312,6 +313,49 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
     if (x != nullptr && x->helper_cpus() != nullptr) {
         helper_cpus_ = *x->helper_cpus();
     }
+    // Seed a deterministic non-zero fallback identity fingerprint from model/state config; fnfl_glue overrides
+    // this with the full SHA-256 fingerprint (GGUF content samples, LoRA, build commit, GPU arch, state config).
+    {
+        for (int32_t lane = 0; lane < 4; ++lane) {
+            xxh64_state hs;
+            xxh64_reset(hs, 0x4653423200000000ull + uint64_t(lane));
+            const char * backend =
+#ifdef FNFL_HIP
+                "hip";
+#else
+                "cuda";
+#endif
+            xxh64_update(hs, backend, std::strlen(backend) + 1);
+            xxh64_update(hs, &m.n_cells, sizeof(m.n_cells));
+            xxh64_update(hs, &m.kv_q8, sizeof(m.kv_q8));
+            xxh64_update(hs, &m.qsa_cert, sizeof(m.qsa_cert));
+            xxh64_update(hs, &m.skip_draft, sizeof(m.skip_draft));
+            xxh64_update(hs, &m.single, sizeof(m.single));
+            xxh64_update(hs, &m.expert_cache, sizeof(m.expert_cache));
+            xxh64_update(hs, &m.win.lo, sizeof(m.win.lo));
+            xxh64_update(hs, &m.win.hi, sizeof(m.win.hi));
+            const uint8_t win_head = m.win.head ? 1 : 0;
+            xxh64_update(hs, &win_head, sizeof(win_head));
+            xxh64_update(hs, &ck_bytes_, sizeof(ck_bytes_));
+            for (const auto & f : m.files) {
+                if (f) {
+                    xxh64_update(hs, f->path().c_str(), f->path().size() + 1);
+                    const uint64_t sz = f->size();
+                    xxh64_update(hs, &sz, sizeof(sz));
+                }
+            }
+            for (const auto & ls : m.lora_stamps) {
+                xxh64_update(hs, ls.path.c_str(), ls.path.size() + 1);
+                xxh64_update(hs, &ls.scale, sizeof(ls.scale));
+                xxh64_update(hs, &ls.size, sizeof(ls.size));
+            }
+            const uint64_t d = xxh64_digest(hs);
+            std::memcpy(state_fp_ + size_t(lane) * 8, &d, 8);
+        }
+        if (!ctx_fp_nonzero(state_fp_)) {
+            state_fp_[0] = 1;
+        }
+    }
     // HR1 (PR E): one device's single-resident chunk (FNFL_SINGLE_CHUNK), the arena carved for it
     const int32_t rows = model::one_card_prompt_rows(m.single && !m.expert_cache);
     max_chunk_rows_    = rows;
@@ -321,6 +365,14 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
         return pp_->init(m, pc, dc, err, "prefill arena (PB1)", rows, rows / 2);
     }
     return pp_->init(m, pc, dc, err);
+}
+
+void prefiller::set_state_fingerprint(const uint8_t fp[32]) {
+    if (fp != nullptr) {
+        std::memcpy(state_fp_, fp, ctx_fp_bytes);
+    } else {
+        std::memset(state_fp_, 0, ctx_fp_bytes);
+    }
 }
 
 bool prefiller::set_options(int32_t short_read, int32_t chunk_rows, std::string & err) {
@@ -2352,17 +2404,22 @@ bool prefiller::state_dump(target & t, uint8_t * dst, int64_t bytes, std::string
         return false;
     }
     const ledger & l = t.slot();
+    if (!ctx_fp_nonzero(state_fp_)) {
+        return fail(err, "state dump: engine identity fingerprint is unset");
+    }
     ctx_blob_head  h;
     h.fmt         = m_->kv_q8 ? int32_t(ctx_kv_fmt::resident_q8) : int32_t(ctx_kv_fmt::resident_bf16);
     h.cells       = m_->n_cells;
     h.n           = rows.n;
     h.key         = t.prompt_key(l.tok.data(), rows.n);
+    h.tok_xxh64   = xxh64(l.tok.data(), size_t(rows.n) * sizeof(int32_t));
     h.draft_n     = rows.draft_n;
     h.index_n     = rows.index_n;
     h.prompt_len  = int64_t(l.tok.size());
     h.cur         = l.cur;
     h.gdn_steps   = fn::round::gdn_steps(l.gdn);
     h.state_bytes = ck_bytes_;
+    std::memcpy(h.engine_fp, state_fp_, ctx_fp_bytes);
     ctx_blob_write(dst, h, secs);
     const model::slot_scope bind(*m_, t.slot_index()); // classes beside the slot, as clear_slot binds
     for (int32_t c = 0; c < 2; ++c) {
@@ -2416,7 +2473,7 @@ bool prefiller::state_adopt(target & t, const uint8_t * blob, int64_t bytes, con
         return false;
     }
     const ctx_kv_fmt fmt = m_->kv_q8 ? ctx_kv_fmt::resident_q8 : ctx_kv_fmt::resident_bf16;
-    if (!ctx_blob_adopt_check(h, secs, cls, m_->n_cells, fmt, ck_bytes_, err)) {
+    if (!ctx_blob_adopt_check(h, secs, cls, m_->n_cells, fmt, ck_bytes_, state_fp_, err)) {
         return false;
     }
     if (h.gdn_steps < 0 || h.gdn_steps > fn::round::gdn_max_steps) {
@@ -2431,10 +2488,15 @@ bool prefiller::state_adopt(target & t, const uint8_t * blob, int64_t bytes, con
         return fail(err, "state adopt: " + std::to_string(tokens.size()) + " prefix tokens for a blob of " +
                              std::to_string(h.n));
     }
-    const uint64_t pfx_key = image_rows{}.key(tokens.data(), h.n); // v1 blobs are text-only; ignore stale prior-slot images
+    const uint64_t pfx_key = image_rows{}.key(tokens.data(), h.n); // v1/v2 blobs are text-only; ignore stale prior-slot images
     if (pfx_key != h.key) {
         return fail(err, "state adopt: the prefix's key " + std::to_string(pfx_key) +
                              " is not the blob's " + std::to_string(h.key) + " at " + std::to_string(h.n));
+    }
+    const uint64_t pfx_xxh = xxh64(tokens.data(), size_t(h.n) * sizeof(int32_t));
+    if (pfx_xxh != h.tok_xxh64) {
+        return fail(err, "state adopt: the prefix's xxh64 " + std::to_string(pfx_xxh) +
+                             " is not the blob's " + std::to_string(h.tok_xxh64) + " at " + std::to_string(h.n));
     }
     const int32_t owner = t.slot_index();
     // the adopt owns the replacement: book and slot go empty first, so any later failure is only a

@@ -492,6 +492,36 @@ struct server_metrics {
     uint64_t fnfl_adaptive_d_hist[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     uint64_t fnfl_adaptive_changes   = 0;
 
+    // Metadata-only prompt-cache & admission observability (zero prompt text or token IDs)
+    struct fnfl_pc_metrics_t {
+        uint64_t n_admissions                  = 0;
+        uint64_t token_lcp_tokens              = 0;
+        uint64_t restored_ckpt_tokens          = 0;
+        uint64_t processed_tokens              = 0;
+        uint64_t ram_skipped_eligible          = 0; // eligible RAM blobs skipped solely due to e.size() <= n_slot_held
+        uint64_t ram_skipped_above_ckpt        = 0; // admissions where a skipped RAM blob was strictly > actual restored ckpt
+        uint64_t ram_skipped_above_ckpt_tokens = 0; // sum of (best_skipped_ram - restored_ckpt) for those admissions
+        uint64_t ram_adopts                    = 0;
+        uint64_t ram_adopt_tokens              = 0;
+        uint64_t ram_upload_bytes              = 0;
+        uint64_t disk_adopts                   = 0;
+        uint64_t disk_adopt_tokens             = 0;
+        uint64_t disk_upload_bytes             = 0;
+        uint64_t disk_misses                   = 0;
+        uint64_t n_dumps                       = 0;
+        uint64_t dump_bytes                    = 0;
+        // Live snapshot from fnfl_pc_store (populated on /metrics when --fnfl-pc-dir is active)
+        bool     disk_active                   = false;
+        uint64_t disk_entries                  = 0;
+        uint64_t disk_used_bytes               = 0;
+        uint64_t disk_quota_bytes              = 0;
+        uint64_t disk_puts                     = 0;
+        uint64_t disk_evictions                = 0;
+        uint64_t disk_quarantined              = 0;
+        uint64_t disk_write_dropped            = 0;
+        uint64_t disk_write_errors             = 0;
+    } fnfl_pc;
+
     void init() {
         t_start = ggml_time_us();
     }

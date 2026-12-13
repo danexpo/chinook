@@ -1814,6 +1814,27 @@ run_status engine::state_adopt(int32_t slot, const void * blob, int64_t bytes,
     return run_status::ok;
 }
 
+void engine::set_state_fingerprint(const uint8_t fp[32]) {
+    if (pf_ != nullptr) {
+        pf_->set_state_fingerprint(fp);
+    }
+}
+
+bool engine::state_adoptable(int32_t slot) const {
+    if (!slot_ok(slot) || pf_ == nullptr) {
+        return false;
+    }
+    return !s_[size_t(slot)].job.live && !pf_->busy();
+}
+
+bool engine::state_fingerprint(uint8_t out[32]) const {
+    if (pf_ == nullptr || out == nullptr || !ctx_fp_nonzero(pf_->state_fingerprint())) {
+        return false;
+    }
+    std::memcpy(out, pf_->state_fingerprint(), ctx_fp_bytes);
+    return true;
+}
+
 run_status engine::truncate(int32_t slot, int32_t n_keep) {
     if (!slot_ok(slot) || n_keep < 0) {
         return failed(run_status::bad_request, "truncate: slot " + std::to_string(slot));

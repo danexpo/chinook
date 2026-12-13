@@ -594,7 +594,13 @@ class prefiller {
     // `n_reuse > held` (w161-micro, run 20261120-124217).
     bool    state_adopt(target & t, const uint8_t * blob, int64_t bytes, const std::vector<int32_t> & tokens,
                         int64_t & n_adopted, std::string & err);
+    // 256-bit engine identity fingerprint stamped into ctx_blob_head::engine_fp and checked on adopt.
+    void            set_state_fingerprint(const uint8_t fp[32]);
+    const uint8_t * state_fingerprint() const { return state_fp_; }
+    bool            busy() const { return busy_[0] >= 0 || busy_[1] >= 0; }
 
+  private:
+    uint8_t state_fp_[32] = {};
 };
 
 } // namespace fn::runtime

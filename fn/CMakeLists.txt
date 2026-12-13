@@ -263,6 +263,8 @@ add_library(fnfl-runtime STATIC
     runtime/pace_test.cpp
     runtime/pipe.cpp
     runtime/pipe.h
+    runtime/cartridge_store.cpp
+    runtime/cartridge_store.h
     runtime/state_blob.cpp
     runtime/state_blob.h)
 fnfl_target_flags(fnfl-runtime)
@@ -371,6 +373,8 @@ add_executable(fnfl-safety EXCLUDE_FROM_ALL
     runtime/pipe.cpp
     runtime/safety_test.cpp
     runtime/safety_test.h
+    runtime/cartridge_store.cpp
+    runtime/cartridge_store.h
     runtime/stage_wire.cpp
     runtime/state_blob.cpp
     runtime/state_blob.h)

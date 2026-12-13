@@ -584,3 +584,49 @@ int64_t     fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & e
 fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int64_t bytes, std::string & err);
 fnfl_status fnfl_state_adopt(fnfl_engine * engine, int32_t slot, const void * src, int64_t bytes,
                              const int32_t * pfx, int64_t n_pfx, std::string & err);
+
+// 256-bit engine identity fingerprint (model content/metadata, LoRA adapters, build commit, backend/GPU arch,
+// and state geometry) stamped into FSB1 v2 blobs and used to scope same-host NVMe cartridges. Returns false
+// for split or non-FSB1 standalone engines.
+bool     fnfl_state_adoptable(fnfl_engine * engine, int32_t slot);
+bool     fnfl_state_fingerprint(fnfl_engine * engine, uint8_t out[32], uint64_t * out_u64 = nullptr);
+uint64_t fnfl_prompt_key(const int32_t * tokens, int64_t n_tokens);
+
+// Opt-in same-host persistent NVMe cartridge store for --fnfl-pc-dir (wraps fn/runtime/cartridge_store.h).
+// All file I/O runs with atomic temp-file writes, XXH64 verification, exclusive directory locking, and a
+// bounded async background writer so dumps do not stall request latency.
+struct fnfl_pc_store;
+
+struct fnfl_pc_store_stats {
+    int64_t  entries         = 0;
+    uint64_t used_bytes      = 0;
+    uint64_t quota_bytes     = 0;
+    int64_t  n_put           = 0;
+    int64_t  n_hit           = 0;
+    int64_t  n_miss          = 0;
+    int64_t  n_evicted       = 0;
+    int64_t  n_quarantined   = 0;
+    int64_t  n_tmp_removed   = 0;
+    int64_t  n_write_dropped = 0;
+    int64_t  n_write_errors  = 0;
+};
+
+fnfl_pc_store * fnfl_pc_store_open(const char * dir, uint64_t quota_bytes, uint64_t model_fp,
+                                   bool durable, std::string & err);
+void            fnfl_pc_store_close(fnfl_pc_store * store);
+// Cheap preflight before dumping a GPU blob when RAM cache won't retain it: checks quota, deduplicates
+// already-stored/in-flight/queued keys (touching LRU if already on disk), and enforces bounded queue limits.
+bool            fnfl_pc_store_would_accept(fnfl_pc_store * store, uint64_t prefix_hash, int64_t n_tokens,
+                                           int64_t blob_bytes, std::string & err);
+bool            fnfl_pc_store_put_async(fnfl_pc_store * store, uint64_t prefix_hash, int64_t n_tokens,
+                                        std::shared_ptr<const std::vector<uint8_t>> blob, std::string & err);
+// Find the deepest verified cartridge on disk strictly longer than min_n_tokens and at most max_n_tokens
+// (always a strict prefix < n_task_tokens matching task_tokens[0..n)), verify its header + XXH64 + engine_fp,
+// and adopt it into slot. Returns > 0 (adopted n_tokens) on hit, 0 on miss, or -1 if skipped (engine busy
+// or transient adopt refusal such as FNFL_NO_CONTEXT).
+int64_t         fnfl_pc_store_adopt_best(fnfl_pc_store * store, fnfl_engine * engine, int32_t slot,
+                                         const int32_t * task_tokens, int64_t n_task_tokens,
+                                         int64_t min_n_tokens, int64_t max_n_tokens,
+                                         int64_t & out_bytes, double & out_verify_ms,
+                                         double & out_adopt_ms, std::string & err);
+bool            fnfl_pc_store_stats_get(const fnfl_pc_store * store, fnfl_pc_store_stats & out);

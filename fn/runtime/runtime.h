@@ -377,6 +377,9 @@ class engine {
     // refused at prefill's `n_reuse > held` guard (w161-micro, run 20261120-124217). tokens: the rows
     // the blob stands for, verified against the blob's key before the slot is touched.
     run_status state_adopt(int32_t slot, const void * blob, int64_t bytes, const std::vector<int32_t> & tokens);
+    bool       state_adoptable(int32_t slot) const;
+    void       set_state_fingerprint(const uint8_t fp[32]);
+    bool       state_fingerprint(uint8_t out[32]) const;
     // TTTS1: the split's truncate agreement. in_place: the slot's state matches its ledger (the cut kept it; false:
     // the next prefill restores a checkpoint or re-prefills). to_restore: an in-place slot restores at the next
     // prefill instead (its other box could not keep it), holding the same tokens

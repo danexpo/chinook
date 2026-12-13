@@ -26,9 +26,10 @@
 namespace fn::runtime {
 
 constexpr uint32_t ctx_blob_magic   = 0x31425346u;  // 'FSB1' little-endian
-constexpr uint32_t ctx_blob_version = 1;
-constexpr int32_t  ctx_cls_state    = -1; // the checkpoint's bytes, not a reserved class
+constexpr uint32_t ctx_blob_version = 2;            // v2: carries 256-bit engine_fp and 64-bit tok_xxh64
+constexpr int32_t  ctx_cls_state    = -1;           // the checkpoint's bytes, not a reserved class
 constexpr int32_t  ctx_sec_align    = 64;
+constexpr size_t   ctx_fp_bytes     = 32;           // SHA-256 identity digest width
 
 // the resident KV format at dump; adopt requires equality (a blob is format-bound)
 enum class ctx_kv_fmt : int32_t { unknown = 0, resident_bf16 = 1, resident_q8 = 2, host_tier = 3 };
@@ -39,7 +40,7 @@ struct ctx_blob_head {
     int32_t  pad_ = 0;
     int64_t  cells = 0;           // a slot's capacity at dump (state_params::n_cells)
     int64_t  n = 0;               // processed rows dumped: 1 .. cells
-    uint64_t key = 0;             // the slot's prompt_key over the n tokens (the book entry's key)
+    uint64_t key = 0;             // the slot's prompt_key (FNV-1a) over the n tokens
     int64_t  draft_n = 0, index_n = 0;
     int64_t  prompt_len = 0;      // the ledger's prompt_len (guard only)
     uint32_t cur = 0;             // the ledger's committed slot (SR1)
@@ -47,8 +48,15 @@ struct ctx_blob_head {
     int64_t  state_bytes = 0;     // model::checkpoint_bytes at dump (a state section, a card)
     int32_t  n_secs = 0;
     int32_t  pad2_ = 0;
+    uint64_t tok_xxh64 = 0;       // independent XXH64 over tok[0..n) (128-bit prefix check with key)
+    uint8_t  engine_fp[ctx_fp_bytes] = {}; // SHA-256 identity: model/weights/adapters/build/backend/state config
     // the n_secs ctx_blob_sec follow the header; payload from ctx_payload_off
 };
+static_assert(sizeof(ctx_blob_head) <= 256, "ctx_blob_head must fit in the 256-byte header region");
+
+bool        ctx_fp_nonzero(const uint8_t fp[ctx_fp_bytes]);
+uint64_t    ctx_fp_u64(const uint8_t fp[ctx_fp_bytes]);
+std::string ctx_fp_hex(const uint8_t fp[ctx_fp_bytes], size_t n_bytes = 8);
 
 struct ctx_blob_sec {
     int32_t cls = 0;   // index into the canonical class order, or ctx_cls_state
@@ -102,12 +110,13 @@ inline uint64_t ctx_blob_align(int64_t v) { return (uint64_t(v) + (ctx_sec_align
 // bytes past the container, and a container carries no slack past its blob.
 int64_t ctx_blob_extent(const ctx_blob_head & head, const std::vector<ctx_blob_sec> & secs);
 
-// adopt-side refusal without touching the slot: the blob's cells/fmt/state_bytes equal this engine's,
-// every section's (cls, part, card) exists in this engine's plans with cap equal to the blob's, and
-// n is inside this engine's cells. classes/cells/fmt/state_bytes are the adopting engine's.
+// adopt-side refusal without touching the slot: the blob's engine_fp matches expected_fp (non-zero),
+// cells/fmt/state_bytes equal this engine's, every section's (cls, part, card) exists in this engine's
+// plans with cap equal to the blob's, and n is inside this engine's cells.
 bool ctx_blob_adopt_check(const ctx_blob_head & head, const std::vector<ctx_blob_sec> & secs,
                           const std::vector<const model::buffer_class *> & classes, int64_t cells,
-                          ctx_kv_fmt fmt, int64_t state_bytes, std::string & err);
+                          ctx_kv_fmt fmt, int64_t state_bytes, const uint8_t expected_fp[ctx_fp_bytes],
+                          std::string & err);
 
 // P1a host checks (no CUDA): fnfl-safety state-blob-test
 bool ctx_blob_self_test(std::string & report);

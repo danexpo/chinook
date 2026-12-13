@@ -4896,6 +4896,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--fnfl-pc-dir"}, "DIR",
+        "FNFL PC1: persist same-host prompt-cache state blobs across restarts in DIR via NVMe cartridge_store "
+        "(implies --fnfl-pc; dir must be user-owned and not group/world-writable; blobs are scoped by a 256-bit "
+        "model/adapter/build/config fingerprint; fsync durability on by default, set CHINOOK_PC_DISK_SYNC=0 to disable; "
+        "pair with --fnfl-pc-evict-only to reduce write churn on multi-turn chats; default off)",
+        [](common_params & params, const std::string & value) {
+            if (!value.empty()) {
+                params.fnfl.prompt_cache     = true;
+                params.fnfl.prompt_cache_dir = value;
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("CHINOOK_PC_DIR"));
+    add_opt(common_arg(
+        {"--fnfl-pc-disk-gb"}, "GB",
+        "FNFL PC1: disk quota in GiB for --fnfl-pc-dir LRU eviction (0..4096; 0: unlimited; default: 16)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 4096) {
+                throw std::invalid_argument("--fnfl-pc-disk-gb is 0 .. 4096");
+            }
+            params.fnfl.prompt_cache_disk_gb = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("CHINOOK_PC_DISK_GB"));
+    add_opt(common_arg(
         {"--fnfl-test-eog"}, "ID",
         "FNFL TEST (SV1): add token ID to the end-of-generation set (repeatable)",
         [](common_params & params, int value) { params.fnfl.test_eog.push_back(value); }
