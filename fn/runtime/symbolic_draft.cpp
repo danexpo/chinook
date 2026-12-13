@@ -108,31 +108,6 @@ std::vector<std::string> split_lines_strip_cr(const std::string & text) {
     return out;
 }
 
-// Like split_lines_strip_cr, but treats '\n' as a separator so a trailing '\n'
-// (from an already-completed blank line whose own terminator was sliced off) produces a trailing "".
-std::vector<std::string> split_completed_lines_strip_cr(const std::string & text) {
-    std::vector<std::string> out;
-    size_t pos = 0;
-    while (true) {
-        const size_t nl = text.find('\n', pos);
-        if (nl == std::string::npos) {
-            std::string line = text.substr(pos);
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            out.push_back(std::move(line));
-            break;
-        }
-        std::string line = text.substr(pos, nl - pos);
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-        out.push_back(std::move(line));
-        pos = nl + 1;
-    }
-    return out;
-}
-
 const std::unordered_set<std::string> & keywords_for(symbolic_lang lang) {
     static const std::unordered_set<std::string> k_py = {
         "False", "None", "True", "and", "as", "assert", "async", "await", "break",
@@ -1466,14 +1441,24 @@ void symbolic_drafter::reset() {
     reset_turn_state();
 }
 
-void symbolic_drafter::reset_turn_state() {
+void symbolic_drafter::reset_incremental_scan() {
     synced_out_toks_ = 0;
     committed_text_.clear();
+    parsed_line_pos_ = 0;
+    fence_count_ = 0;
+    has_fence_ = false;
+    fence_open_ = false;
+    active_code_start_ = 0;
+    completed_lines_.clear();
     cached_code_start_ = static_cast<size_t>(-1);
     cached_completed_count_ = static_cast<size_t>(-1);
     cached_block_idx_ = -1;
     dead_blocks_.clear();
     cached_state_ = refactor_state();
+}
+
+void symbolic_drafter::reset_turn_state() {
+    reset_incremental_scan();
     consecutive_misses_ = 0;
     recent_prop_[0] = recent_prop_[1] = recent_prop_[2] = 0;
     recent_acc_[0] = recent_acc_[1] = recent_acc_[2] = 0;
@@ -1531,13 +1516,7 @@ void symbolic_drafter::on_truncate(size_t total_tokens) {
     const size_t new_out = total_tokens - prompt_len_;
     if (new_out < synced_out_toks_) {
         // Re-sync cleanly from the ledger on the next propose call (keep stats/disengaged state for the turn).
-        synced_out_toks_ = 0;
-        committed_text_.clear();
-        cached_code_start_ = static_cast<size_t>(-1);
-        cached_completed_count_ = static_cast<size_t>(-1);
-        cached_block_idx_ = -1;
-        dead_blocks_.clear();
-        cached_state_ = refactor_state();
+        reset_incremental_scan();
     }
 }
 
@@ -2171,83 +2150,64 @@ int32_t symbolic_drafter::propose_impl(const int32_t * out_toks, size_t n_out_to
         return 0;
     }
 
-    // Incrementally sync committed output text
+    // Incrementally sync committed output text and parse newly completed lines once (O(1) amortized/token)
     if (n_out_toks < synced_out_toks_) {
-        synced_out_toks_ = 0;
-        committed_text_.clear();
-        cached_code_start_ = static_cast<size_t>(-1);
-        cached_completed_count_ = static_cast<size_t>(-1);
-        cached_block_idx_ = -1;
-        dead_blocks_.clear();
+        reset_incremental_scan();
     }
     for (size_t i = synced_out_toks_; i < n_out_toks; ++i) {
         committed_text_ += decode_token_cached(out_toks[i]);
     }
     synced_out_toks_ = n_out_toks;
 
-    // Locate the active code region in committed_text_.
-    // If fenced (```lang\n...), skip any preceding <think>...</think> or intro prose and find the active open fence.
-    bool has_fence = false;
-    size_t code_start = 0;
-    {
-        size_t fence_count = 0;
-        size_t last_open_after_nl = std::string::npos;
-        size_t pos = 0;
-        while (pos < committed_text_.size()) {
-            const size_t f = committed_text_.find("```", pos);
-            if (f == std::string::npos) {
-                break;
-            }
-            const bool at_line_start = (f == 0 || committed_text_[f - 1] == '\n');
-            if (!at_line_start) {
-                pos = f + 3;
-                continue;
-            }
-            ++fence_count;
-            const size_t nl = committed_text_.find('\n', f + 3);
-            if (fence_count % 2 == 1) {
-                if (nl == std::string::npos) {
-                    // Opening fence header not finished yet
-                    return 0;
-                }
-                last_open_after_nl = nl + 1;
+    while (parsed_line_pos_ < committed_text_.size()) {
+        const size_t nl = committed_text_.find('\n', parsed_line_pos_);
+        if (nl == std::string::npos) {
+            break;
+        }
+        size_t line_end = nl;
+        if (line_end > parsed_line_pos_ && committed_text_[line_end - 1] == '\r') {
+            --line_end;
+        }
+        const size_t line_len = line_end - parsed_line_pos_;
+        if (line_len >= 3 && committed_text_.compare(parsed_line_pos_, 3, "```") == 0) {
+            ++fence_count_;
+            has_fence_ = true;
+            if (fence_count_ % 2 == 1) {
+                fence_open_ = true;
+                active_code_start_ = nl + 1;
+                completed_lines_.clear();
             } else {
-                // Closing fence reached
-                last_open_after_nl = std::string::npos;
+                fence_open_ = false;
+                active_code_start_ = std::string::npos;
+                completed_lines_.clear();
             }
-            pos = (nl == std::string::npos) ? committed_text_.size() : nl + 1;
+        } else if (!has_fence_ || fence_open_) {
+            completed_lines_.push_back(committed_text_.substr(parsed_line_pos_, line_len));
         }
-        if (fence_count > 0) {
-            if (last_open_after_nl == std::string::npos) {
-                // Most recent code block is already closed!
-                return 0;
-            }
-            has_fence = true;
-            code_start = last_open_after_nl;
-        }
+        parsed_line_pos_ = nl + 1;
     }
 
-    // Must have at least one completed line inside the code region
-    const size_t last_nl = committed_text_.rfind('\n');
-    if (last_nl == std::string::npos || last_nl < code_start) {
+    // Check if the current partial line starts a fence (``` without trailing newline yet)
+    const size_t rem_len = committed_text_.size() - parsed_line_pos_;
+    if (rem_len >= 3 && committed_text_.compare(parsed_line_pos_, 3, "```") == 0) {
+        return 0;
+    }
+    if (has_fence_ && !fence_open_) {
+        return 0;
+    }
+    if (completed_lines_.size() < 2) {
         return 0;
     }
 
     // Unfenced output guard: never trigger if output begins with markdown/prose lines
-    if (!has_fence) {
-        const size_t first_nl = committed_text_.find('\n');
-        const std::string first_line = committed_text_.substr(0, first_nl);
-        if (is_prose_prefix(first_line)) {
-            return 0;
-        }
-    }
-
-    const std::string completed_block = committed_text_.substr(code_start, last_nl - code_start);
-    const std::string partial_line = committed_text_.substr(last_nl + 1);
-    const auto completed_lines = split_completed_lines_strip_cr(completed_block);
-    if (completed_lines.size() < 2) {
+    if (!has_fence_ && is_prose_prefix(completed_lines_[0])) {
         return 0;
     }
+
+    const bool has_fence = has_fence_;
+    const size_t code_start = active_code_start_;
+    const std::string partial_line = committed_text_.substr(parsed_line_pos_);
+    const auto & completed_lines = completed_lines_;
 
     // Recompute alignment only when a new completed line arrives (or code_start changes)
     if (cached_code_start_ != code_start || cached_completed_count_ != completed_lines.size()) {

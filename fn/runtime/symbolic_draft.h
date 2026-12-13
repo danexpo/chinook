@@ -159,6 +159,7 @@ class symbolic_drafter {
     std::string decode_slice(const int32_t * ids, size_t n);
     void index_prompt_text(const std::string & prompt_text);
     void reset_turn_state();
+    void reset_incremental_scan();
     void disengage(const std::string & reason);
 
     refactor_state infer_state(const symbolic_source_block & blk,
@@ -176,9 +177,15 @@ class symbolic_drafter {
     size_t prompt_len_ = 0;
     std::vector<symbolic_source_block> blocks_;
 
-    // Incremental output tracking for current turn
+    // Incremental output tracking for current turn (O(1) amortized line & fence scan per token)
     size_t synced_out_toks_ = 0;
     std::string committed_text_;
+    size_t parsed_line_pos_ = 0;
+    size_t fence_count_ = 0;
+    bool has_fence_ = false;
+    bool fence_open_ = false;
+    size_t active_code_start_ = 0;
+    std::vector<std::string> completed_lines_;
 
     // Cached alignment state keyed by (code_start_pos, completed_line_count)
     size_t cached_code_start_ = static_cast<size_t>(-1);

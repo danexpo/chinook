@@ -2441,7 +2441,7 @@ bool target::draft_catchup(int32_t rows, round_result & r, std::string & err) {
         return true;
     }
     // Split 6..8 rows into two MTP catchup rounds (4 + (rows-4)); target hidden carry holds all round_rows=8 rows.
-    if (rows > fn::round::max_rows || first < batch_start_ || first + rows > l_.n) {
+    if (!o_.draft.on || rows > fn::round::max_rows || first < 0 || first < batch_start_ || first + rows > l_.n) {
         return fail(err, "draft catch-up refused: rows " + std::to_string(rows) + " out of range");
     }
     if (carry_save_n_ < 0 && !save_carry(err)) {
@@ -2449,6 +2449,9 @@ bool target::draft_catchup(int32_t rows, round_result & r, std::string & err) {
     }
     int32_t done = 0;
     while (done < rows) {
+        if (done > 0 && !save_carry(err)) {
+            return false;
+        }
         const int32_t chunk = std::min(4, rows - done);
         const int64_t cur_first = first + done;
         if (!draft_round(catchup_kind, chunk, cur_first, static_cast<int32_t>(cur_first - batch_start_), r, err)) {
