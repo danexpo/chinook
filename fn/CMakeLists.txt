@@ -1217,3 +1217,22 @@ fnfl_target_flags(fnfl-cartridge-test)
 target_compile_options(fnfl-cartridge-test PRIVATE ${FNFL_GPU_STRICT_FLAGS})
 target_link_libraries(fnfl-cartridge-test PRIVATE fnfl-gpu-rt)
 add_dependencies(fnfl-cartridge-test fnfl-check-includes)
+
+# Feature #13: CPU-only verification test for SYM_INT8 + Seeded 16-Subset Certified Exact QSA Rejection
+add_executable(fnfl-qsa-cert-cpu-test EXCLUDE_FROM_ALL
+    kernels/qsa/qsa_cert_cpu_test.cpp)
+fnfl_target_flags(fnfl-qsa-cert-cpu-test)
+target_link_libraries(fnfl-qsa-cert-cpu-test PRIVATE fnfl-model fnfl-kernels-qsa fnfl-gpu-rt)
+add_dependencies(fnfl-qsa-cert-cpu-test fnfl-check-includes)
+
+# Feature #13: standalone HIP/CUDA QSA benchmark binary (--cert, --dump-file, all, acceptance)
+add_executable(fnfl-qsa-bench EXCLUDE_FROM_ALL
+    kernels/qsa/qsa_bench.cpp
+    kernels/qsa/qsa_bench.h
+    kernels/qsa/qsa_bench_main.cpp)
+fnfl_target_flags(fnfl-qsa-bench)
+if (FNFL_HIP)
+    set_target_properties(fnfl-qsa-bench PROPERTIES LINKER_LANGUAGE CXX)
+endif()
+target_link_libraries(fnfl-qsa-bench PRIVATE fnfl-kernels-qsa fnfl-quant fnfl-gpu-rt)
+add_dependencies(fnfl-qsa-bench fnfl-check-includes)

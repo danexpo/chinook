@@ -170,6 +170,7 @@ struct layer_state {
     uint16_t * v_scale = nullptr;
     uint16_t * idx_keys = nullptr;   // [cells][128] BF16 (index owner)
     float * idx_summaries = nullptr; // tiled F32 (index owner)
+    void * idx_coarse = nullptr;     // Feature #13: tiled SYM_INT8 coarse summaries (index owner; null when cert OFF)
     int32_t n_cells = 0;
     int32_t kv_attn = -1; // a QSA layer's attention index (layer / 4: kv_tier.h); -1 on a GDN layer
 };
@@ -471,6 +472,7 @@ struct card_ctx {
     ex_bufs ex;
     uint8_t * qsa_ws = nullptr;
     int32_t qsa_ws_cells = fn::qsa::max_cells;
+    bool qsa_ws_cert = false; // Feature #13: qsa_ws carved with cert scratch
     uint8_t * qsa_io = nullptr;
     const uint8_t * grids = nullptr;
     void * dense_work = nullptr;

@@ -380,9 +380,409 @@ std::string mb(size_t bytes) {
     return buf;
 }
 
+// ---- Feature #13: Certified SYM_INT8 vs FP32 benchmark (synthetic 128K/196K/256K/1M + real QSD1 dump files) ----
+
+bool time_graph_fn(cudaStream_t st, int32_t units, const std::function<bool(int32_t)> & unit, uint32_t * err_dev,
+                   double & median_us, double & p90_us) {
+    cudaGraph_t graph = nullptr;
+    timed_graph tg;
+    if (!cuda_ok(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "cert begin capture")) {
+        return false;
+    }
+    bool ok = true;
+    for (int32_t i = 0; i < units && ok; ++i) {
+        ok = unit(i);
+    }
+    ok = cuda_ok(cudaStreamEndCapture(st, &graph), "cert end capture") && ok;
+    if (!ok) {
+        if (graph != nullptr) cudaGraphDestroy(graph);
+        return false;
+    }
+    ok = cuda_ok(cudaGraphInstantiate(&tg.exec, graph, 0), "cert instantiate");
+    cudaGraphDestroy(graph);
+    ok = ok && cuda_ok(cudaEventCreate(&tg.e0), "event") && cuda_ok(cudaEventCreate(&tg.e1), "event");
+    for (int32_t i = 0; i < n_warm && ok; ++i) {
+        ok = cuda_ok(cudaGraphLaunch(tg.exec, st), "cert warm") && cuda_ok(cudaStreamSynchronize(st), "cert warm sync");
+    }
+    std::vector<double> us;
+    us.reserve(n_timed);
+    for (int32_t i = 0; i < n_timed && ok; ++i) {
+        float ms = 0.0f;
+        ok = cuda_ok(cudaEventRecord(tg.e0, st), "record") && cuda_ok(cudaGraphLaunch(tg.exec, st), "replay") &&
+             cuda_ok(cudaEventRecord(tg.e1, st), "record") && cuda_ok(cudaEventSynchronize(tg.e1), "sync") &&
+             cuda_ok(cudaEventElapsedTime(&ms, tg.e0, tg.e1), "elapsed");
+        us.push_back(1000.0 * ms / units);
+    }
+    uint32_t err = 0;
+    ok = ok && cuda_ok(cudaMemcpy(&err, err_dev, 4, cudaMemcpyDeviceToHost), "cert error word");
+    if (!ok || err != 0) {
+        fprintf(stderr, "qa-bench(cert): device error word %u\n", err);
+        return false;
+    }
+    std::sort(us.begin(), us.end());
+    median_us = 0.5 * (us[n_timed / 2 - 1] + us[n_timed / 2]);
+    p90_us = us[(9 * n_timed + 9) / 10 - 1];
+    return true;
+}
+
+// Generate anisotropic clustered BF16 keys + queries matching real transformer key-cone geometry (from falsification #13)
+void make_aniso_clustered(int32_t depth, int32_t rows, uint32_t seed, std::vector<uint16_t> & keys,
+                          std::vector<float> & qv, std::vector<float> & k_norm, std::vector<float> & q_norm) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> norm01(0.0f, 1.0f);
+    k_norm.resize(HD);
+    q_norm.resize(HD);
+    for (int e = 0; e < HD; ++e) {
+        k_norm[e] = std::exp(0.35f * norm01(rng));
+        q_norm[e] = std::exp(0.35f * norm01(rng));
+    }
+    constexpr int N_TOPICS = 64;
+    std::vector<float> global_drift(HD);
+    for (int e = 0; e < HD; ++e) global_drift[e] = 0.45f * norm01(rng);
+    std::vector<std::vector<float>> topics(N_TOPICS, std::vector<float>(HD));
+    for (int c = 0; c < N_TOPICS; ++c) {
+        for (int e = 0; e < HD; ++e) {
+            topics[c][e] = (e >= 64 ? 0.95f : 0.45f) * norm01(rng);
+        }
+    }
+    std::vector<float> sink_vec(HD);
+    for (int e = 0; e < HD; ++e) sink_vec[e] = (e >= 64 ? 1.4f : 0.3f) * norm01(rng);
+
+    const int32_t n_kv = depth + rows;
+    const int32_t nb = (n_kv + R - 1) / R;
+    std::vector<int> blk_topic(static_cast<size_t>(nb), 0);
+    for (int32_t pos = 0; pos < nb;) {
+        const int topic = static_cast<int>(rng() % N_TOPICS);
+        const int32_t run_len = 32 + static_cast<int32_t>(rng() % 225);
+        for (int32_t j = 0; j < run_len && pos < nb; ++j, ++pos) {
+            blk_topic[static_cast<size_t>(pos)] = topic;
+        }
+    }
+    keys.resize(static_cast<size_t>(n_kv) * HD);
+    for (int32_t b = 0; b < nb; ++b) {
+        const std::vector<float> & tv = (b < 16) ? sink_vec : topics[static_cast<size_t>(blk_topic[static_cast<size_t>(b)])];
+        float jitter[HD];
+        for (int e = 0; e < HD; ++e) jitter[e] = 0.45f * norm01(rng);
+        for (int r = 0; r < R; ++r) {
+            const int32_t c = b * R + r;
+            if (c >= n_kv) break;
+            uint16_t * dst = &keys[static_cast<size_t>(c) * HD];
+            for (int e = 0; e < HD; ++e) {
+                dst[e] = fn::quant::f32_to_bf16(global_drift[e] + tv[e] + jitter[e] + 0.35f * norm01(rng));
+            }
+        }
+    }
+    qv.resize(static_cast<size_t>(rows) * q::n_idx_head * HD);
+    for (int32_t t = 0; t < rows; ++t) {
+        const int t1 = static_cast<int>(rng() % N_TOPICS);
+        const int t2 = (t1 + 1 + static_cast<int>(rng() % (N_TOPICS - 1))) % N_TOPICS;
+        float shared_q[HD];
+        for (int e = 0; e < HD; ++e) {
+            shared_q[e] = 0.25f * global_drift[e] + topics[t1][e] + 0.45f * topics[t2][e] + 0.25f * sink_vec[e] +
+                          0.20f * norm01(rng);
+        }
+        for (int h = 0; h < q::n_idx_head; ++h) {
+            float * dst = &qv[(static_cast<size_t>(t) * q::n_idx_head + h) * HD];
+            const int th = (h == 0) ? t1 : (h == 1 ? t2 : static_cast<int>(rng() % N_TOPICS));
+            for (int e = 0; e < HD; ++e) {
+                dst[e] = 0.65f * shared_q[e] + 0.55f * topics[th][e] + 0.45f * norm01(rng);
+            }
+        }
+    }
+}
+
+bool bench_cert_case(cudaStream_t st, const std::string & label, int32_t depth, int32_t rows, int32_t rope_off,
+                     const float * tiled_sums_d, const uint8_t * coarse_d, const float * q_d, const float * q_norm_d) {
+    const int32_t nb = (depth + rows) / R;
+    const size_t sum_b = q::summary_bytes(nb);
+    const size_t coarse_b = q::coarse_bytes(nb);
+    // Rotate enough copies to exceed RX 6900 XT's 128 MB Infinity Cache (~256 MB) while staying within 1.5 GiB
+    const size_t target_rot = size_t(256) << 20;
+    const size_t max_pool = size_t(1200) << 20;
+    const int32_t ns = static_cast<int32_t>(std::max<size_t>(
+        1, std::min<size_t>({(target_rot + sum_b - 1) / sum_b, max_pool / (sum_b + coarse_b), 32})));
+
+    const int32_t cap = std::min(q::max_cells, ((depth + rows + 127) / 128) * 128);
+    dev_buf<float> sum_pool(sum_b / 4 * static_cast<size_t>(ns));
+    dev_buf<uint8_t> coarse_pool(coarse_b * static_cast<size_t>(ns));
+    dev_buf<uint8_t> ws_mem(q::workspace_bytes(cap, true));
+    dev_buf<uint32_t> body_fp32(static_cast<size_t>(q::max_rows) * q::max_row_words);
+    dev_buf<uint32_t> body_cert(static_cast<size_t>(q::max_rows) * q::max_row_words);
+    dev_buf<int32_t> off_fp32(static_cast<size_t>(q::max_rows) + 1);
+    dev_buf<int32_t> off_cert(static_cast<size_t>(q::max_rows) + 1);
+    dev_buf<int32_t> depth_d(1), roff_d(1);
+    if (!sum_pool.p || !coarse_pool.p || !ws_mem.p || !body_fp32.p || !body_cert.p || !off_fp32.p || !off_cert.p ||
+        !depth_d.p || !roff_d.p) {
+        fprintf(stderr, "bench_cert_case(%s): alloc failed\n", label.c_str());
+        return false;
+    }
+    q::workspace ws = q::carve(ws_mem.p, cap, true);
+    bool ok = cuda_ok(cudaMemcpyAsync(depth_d.p, &depth, 4, cudaMemcpyHostToDevice, st), "depth") &&
+              cuda_ok(cudaMemcpyAsync(roff_d.p, &rope_off, 4, cudaMemcpyHostToDevice, st), "roff") &&
+              cuda_ok(cudaMemsetAsync(ws_mem.p, 0, q::workspace_bytes(cap, true), st), "ws");
+    for (int32_t s = 0; ok && s < ns; ++s) {
+        ok = cuda_ok(cudaMemcpyAsync(sum_pool.p + static_cast<size_t>(s) * (sum_b / 4), tiled_sums_d, sum_b,
+                                     cudaMemcpyDeviceToDevice, st),
+                     "rot sums") &&
+             cuda_ok(cudaMemcpyAsync(coarse_pool.p + static_cast<size_t>(s) * coarse_b, coarse_d, coarse_b,
+                                     cudaMemcpyDeviceToDevice, st),
+                     "rot coarse");
+    }
+    if (!ok || !cuda_ok(cudaStreamSynchronize(st), "rot sync")) {
+        return false;
+    }
+
+    // 1. Exactness verification BEFORE timing: assert 0 top-512 mismatches (bitwise identical body & offsets)!
+    const int32_t bw = q::body_words(depth, rows);
+    q::select_args sa_fp32 = {sum_pool.p, q_d, q_norm_d, depth_d.p, depth + rows, q::model_rope(), ws, body_fp32.p,
+                              off_fp32.p};
+    sa_fp32.rope_off = rope_off != 0 ? roff_d.p : nullptr;
+    q::select_args sa_cert = sa_fp32;
+    sa_cert.body = body_cert.p;
+    sa_cert.offsets = off_cert.p;
+    sa_cert.coarse = coarse_pool.p;
+    sa_cert.cert_min_blocks = q::top_blocks + 1;
+
+    std::vector<uint32_t> hb_fp32(bw), hb_cert(bw), hstats(static_cast<size_t>(rows) * q::n_stats);
+    std::vector<int32_t> ho_fp32(rows + 1), ho_cert(rows + 1);
+    uint32_t herr = 0;
+    if (!q::select(rows, sa_fp32, st)) {
+        fprintf(stderr, "bench_cert_case(%s): q::select(fp32) returned false\n", label.c_str());
+        return false;
+    }
+    if (!q::select(rows, sa_cert, st)) {
+        fprintf(stderr, "bench_cert_case(%s): q::select(cert) returned false\n", label.c_str());
+        return false;
+    }
+    ok = cuda_ok(cudaMemcpyAsync(hb_fp32.data(), body_fp32.p, static_cast<size_t>(bw) * 4, cudaMemcpyDeviceToHost, st),
+                 "dl fp32 body") &&
+         cuda_ok(cudaMemcpyAsync(hb_cert.data(), body_cert.p, static_cast<size_t>(bw) * 4, cudaMemcpyDeviceToHost, st),
+                 "dl cert body") &&
+         cuda_ok(cudaMemcpyAsync(ho_fp32.data(), off_fp32.p, static_cast<size_t>(rows + 1) * 4, cudaMemcpyDeviceToHost,
+                                 st),
+                 "dl fp32 off") &&
+         cuda_ok(cudaMemcpyAsync(ho_cert.data(), off_cert.p, static_cast<size_t>(rows + 1) * 4, cudaMemcpyDeviceToHost,
+                                 st),
+                 "dl cert off") &&
+         cuda_ok(cudaMemcpyAsync(hstats.data(), ws.stats, hstats.size() * 4, cudaMemcpyDeviceToHost, st), "dl stats") &&
+         cuda_ok(cudaMemcpyAsync(&herr, ws.error, 4, cudaMemcpyDeviceToHost, st), "dl err") &&
+         cuda_ok(cudaStreamSynchronize(st), "verify sync");
+    if (!ok) {
+        return false;
+    }
+    int32_t mismatches = 0;
+    for (int32_t i = 0; i < bw; ++i) {
+        if (hb_fp32[i] != hb_cert[i]) ++mismatches;
+    }
+    for (int32_t i = 0; i <= rows; ++i) {
+        if (ho_fp32[i] != ho_cert[i]) ++mismatches;
+    }
+    if (mismatches != 0 || herr != 0) {
+        fprintf(stderr, "qa-bench(cert): FAIL %s: %d mismatches, error word %u\n", label.c_str(), mismatches, herr);
+        return false;
+    }
+
+    double mean_surv = 0.0;
+    int32_t n_cert_rows = 0;
+    for (int32_t t = 0; t < rows; ++t) {
+        const uint32_t * x = &hstats[static_cast<size_t>(t) * q::n_stats];
+        if (x[3] == 2) {
+            mean_surv += static_cast<double>(x[0]);
+            ++n_cert_rows;
+        } else {
+            mean_surv += static_cast<double>(nb);
+        }
+    }
+    mean_surv /= rows;
+    const double rej_pct = 100.0 * (1.0 - mean_surv / std::max(1, nb));
+
+    // 2. Time FP32 baseline vs Certified SYM_INT8 in cold-rotated graphs
+    const int32_t units = (nb >= 200000) ? 16 : 32;
+    double fp32_med = 0.0, fp32_p90 = 0.0, cert_med = 0.0, cert_p90 = 0.0;
+    ok = time_graph_fn(
+             st, units,
+             [&](int32_t i) {
+                 q::select_args a = sa_fp32;
+                 a.summaries = sum_pool.p + static_cast<size_t>(i % ns) * (sum_b / 4);
+                 return q::select(rows, a, st);
+             },
+             ws.error, fp32_med, fp32_p90) &&
+         time_graph_fn(
+             st, units,
+             [&](int32_t i) {
+                 q::select_args a = sa_cert;
+                 a.summaries = sum_pool.p + static_cast<size_t>(i % ns) * (sum_b / 4);
+                 a.coarse = coarse_pool.p + static_cast<size_t>(i % ns) * coarse_b;
+                 return q::select(rows, a, st);
+             },
+             ws.error, cert_med, cert_p90);
+    if (!ok) {
+        return false;
+    }
+    const double speedup = cert_med > 0.0 ? fp32_med / cert_med : 0.0;
+    printf("{\"feature\": \"F13_QSA_CERT\", \"case\": \"%s\", \"depth\": %d, \"blocks\": %d, \"rows\": %d, "
+           "\"rot_sets\": %d, \"mismatches\": %d, \"cert_rows\": %d, \"mean_surv\": %.1f, \"rej_pct\": %.2f, "
+           "\"fp32_median_us\": %.3f, \"fp32_p90_us\": %.3f, \"cert_median_us\": %.3f, \"cert_p90_us\": %.3f, "
+           "\"speedup\": %.3f}\n",
+           label.c_str(), depth, nb, rows, ns, mismatches, n_cert_rows, mean_surv, rej_pct, fp32_med, fp32_p90,
+           cert_med, cert_p90, speedup);
+    fflush(stdout);
+    return true;
+}
+
+int run_cert_bench(int device, const char * dump_file) {
+    if (!cuda_ok(cudaSetDevice(device), "cudaSetDevice")) {
+        return 1;
+    }
+    cudaDeviceProp prop = {};
+    if (!cuda_ok(cudaGetDeviceProperties(&prop, device), "properties")) {
+        return 1;
+    }
+    printf("# qa-bench(cert): %s, sm_%d%d, %d SMs, start %s\n", prop.name, prop.major, prop.minor,
+           prop.multiProcessorCount, utc_now().c_str());
+    cudaStream_t st = nullptr;
+    if (!cuda_ok(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream")) {
+        return 1;
+    }
+    bool ok = true;
+
+    // Warm up clocks
+    {
+        dev_buf<uint8_t> scratch(size_t(64) << 20);
+        const auto t0 = std::chrono::steady_clock::now();
+        while (ok && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < warm_s) {
+            for (int32_t i = 0; i < 16 && ok; ++i) {
+                ok = cuda_ok(cudaMemsetAsync(scratch.p, i & 0xff, size_t(64) << 20, st), "warm");
+            }
+            ok = ok && cuda_ok(cudaStreamSynchronize(st), "warm sync");
+        }
+    }
+
+    if (dump_file != nullptr && dump_file[0] != '\0') {
+        FILE * f = fopen(dump_file, "rb");
+        if (f == nullptr) {
+            fprintf(stderr, "qa-bench(cert): cannot open dump file %s\n", dump_file);
+            cudaStreamDestroy(st);
+            return 1;
+        }
+        q::dump_header hdr = {};
+        if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != q::dump_magic || hdr.head_dim_val != HD ||
+            hdr.n_idx_head_val != q::n_idx_head || hdr.rows < 1 || hdr.rows > q::max_rows ||
+            hdr.n_blocks < 1 || hdr.n_blocks > q::max_blocks) {
+            fprintf(stderr, "qa-bench(cert): invalid QSD1 dump header in %s\n", dump_file);
+            fclose(f);
+            cudaStreamDestroy(st);
+            return 1;
+        }
+        const size_t s_elems = static_cast<size_t>(hdr.n_blocks) * HD;
+        const size_t q_elems = static_cast<size_t>(hdr.rows) * q::n_idx_head * HD;
+        std::vector<float> flat(s_elems), q_normed(q_elems), q_raw(q_elems), q_norm_h(HD);
+        const bool rd = fread(flat.data(), sizeof(float), s_elems, f) == s_elems &&
+                        fread(q_normed.data(), sizeof(float), q_elems, f) == q_elems &&
+                        fread(q_raw.data(), sizeof(float), q_elems, f) == q_elems &&
+                        fread(q_norm_h.data(), sizeof(float), HD, f) == HD;
+        fclose(f);
+        if (!rd) {
+            fprintf(stderr, "qa-bench(cert): truncated QSD1 dump file %s\n", dump_file);
+            cudaStreamDestroy(st);
+            return 1;
+        }
+        printf("# qa-bench(cert): loaded real dump %s (layer=%d, depth=%d, rows=%d, n_blocks=%d, rope_off=%d)\n",
+               dump_file, hdr.layer, hdr.depth, hdr.rows, hdr.n_blocks, hdr.rope_off);
+        // Re-tile contiguous summaries into Chinook's 32-block tiled layout
+        const size_t tiled_floats = q::summary_bytes(hdr.n_blocks) / sizeof(float);
+        std::vector<float> tiled(tiled_floats, 0.0f);
+        for (int32_t b = 0; b < hdr.n_blocks; ++b) {
+            const size_t tbase = static_cast<size_t>(b / q::tile_blocks) * q::tile_blocks * HD;
+            const size_t lb = static_cast<size_t>(b % q::tile_blocks);
+            const float * src = &flat[static_cast<size_t>(b) * HD];
+            for (int32_t e = 0; e < HD; ++e) {
+                tiled[tbase + static_cast<size_t>(e / 4) * q::tile_blocks * 4 + lb * 4 + static_cast<size_t>(e % 4)] =
+                    src[e];
+            }
+        }
+        dev_buf<float> sums_d(tiled_floats), q_d(q_elems), q_norm_d(HD);
+        dev_buf<uint8_t> coarse_d(q::coarse_bytes(hdr.n_blocks));
+        ok = ok && sums_d.p && q_d.p && q_norm_d.p && coarse_d.p &&
+             cuda_ok(cudaMemcpyAsync(sums_d.p, tiled.data(), tiled_floats * 4, cudaMemcpyHostToDevice, st), "sums") &&
+             cuda_ok(cudaMemcpyAsync(q_d.p, q_raw.data(), q_elems * 4, cudaMemcpyHostToDevice, st), "q_raw") &&
+             cuda_ok(cudaMemcpyAsync(q_norm_d.p, q_norm_h.data(), HD * 4, cudaMemcpyHostToDevice, st), "q_norm") &&
+             q::coarse_quantize(sums_d.p, coarse_d.p, 0, hdr.n_blocks, st) &&
+             cuda_ok(cudaStreamSynchronize(st), "dump upload");
+        if (ok) {
+            const std::string lbl = "dump_L" + std::to_string(hdr.layer) + "_d" + std::to_string(hdr.depth) + "_B" +
+                                    std::to_string(hdr.rows);
+            ok = bench_cert_case(st, lbl, hdr.depth, hdr.rows, hdr.rope_off, sums_d.p, coarse_d.p, q_d.p, q_norm_d.p);
+        }
+    } else {
+        // Synthetic 128K, 196K, 256K, 1M anisotropic clustered benchmarks (B = 1 and B = 3)
+        const std::vector<std::pair<const char *, int32_t>> ctxs = {
+            {"128K", 131072}, {"196K", 196608}, {"256K", 262144}, {"1M", 1048572}
+        };
+        for (const auto & [clbl, depth_raw] : ctxs) {
+            for (const int32_t rows : {1, 3}) {
+                const int32_t depth = std::min(depth_raw, q::max_cells - rows);
+                const int32_t nb = (depth + rows) / R;
+                std::vector<uint16_t> hkeys;
+                std::vector<float> hq, hkn, hqn;
+                make_aniso_clustered(depth, rows, static_cast<uint32_t>(depth ^ (rows * 1337)), hkeys, hq, hkn, hqn);
+                dev_buf<uint16_t> keys_d(hkeys.size());
+                dev_buf<float> sums_d(q::summary_bytes(nb) / 4), q_d(hq.size()), kn_d(HD), qn_d(HD);
+                dev_buf<uint8_t> coarse_d(q::coarse_bytes(nb));
+                const q::update_args ua = {keys_d.p, kn_d.p, sums_d.p, 0, nb, q::model_rope(), 0, nullptr, coarse_d.p};
+                ok = ok && keys_d.p && sums_d.p && q_d.p && kn_d.p && qn_d.p && coarse_d.p &&
+                     cuda_ok(cudaMemcpyAsync(keys_d.p, hkeys.data(), hkeys.size() * 2, cudaMemcpyHostToDevice, st), "k") &&
+                     cuda_ok(cudaMemcpyAsync(q_d.p, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice, st), "q") &&
+                     cuda_ok(cudaMemcpyAsync(kn_d.p, hkn.data(), HD * 4, cudaMemcpyHostToDevice, st), "kn") &&
+                     cuda_ok(cudaMemcpyAsync(qn_d.p, hqn.data(), HD * 4, cudaMemcpyHostToDevice, st), "qn") &&
+                     q::summary_update(ua, st) && cuda_ok(cudaStreamSynchronize(st), "prep");
+                if (ok) {
+                    const std::string lbl = std::string("aniso_") + clbl + "_B" + std::to_string(rows);
+                    ok = bench_cert_case(st, lbl, depth, rows, 0, sums_d.p, coarse_d.p, q_d.p, qn_d.p);
+                }
+            }
+        }
+        // Adversarial all_tied fallback verification + timing at 128K, B = 1
+        if (ok) {
+            const int32_t depth = 131072, rows = 1, nb = (depth + rows) / R;
+            std::mt19937 rng(7001);
+            std::uniform_real_distribution<float> u11(-1.0f, 1.0f), u01(0.5f, 1.5f);
+            std::vector<float> hkn(HD), hqn(HD), key1(HD, 0.0f), hq(q::n_idx_head * HD);
+            for (int e = 0; e < HD; ++e) {
+                hkn[e] = u01(rng);
+                hqn[e] = u01(rng);
+                key1[e] = e < 64 ? 0.0f : u11(rng);
+            }
+            for (size_t i = 0; i < hq.size(); ++i) hq[i] = key1[i % HD] + 0.3f * u11(rng);
+            std::vector<uint16_t> hkeys(static_cast<size_t>(depth + rows) * HD);
+            for (int32_t c = 0; c < depth + rows; ++c) {
+                for (int e = 0; e < HD; ++e) hkeys[static_cast<size_t>(c) * HD + e] = fn::quant::f32_to_bf16(key1[e]);
+            }
+            dev_buf<uint16_t> keys_d(hkeys.size());
+            dev_buf<float> sums_d(q::summary_bytes(nb) / 4), q_d(hq.size()), kn_d(HD), qn_d(HD);
+            dev_buf<uint8_t> coarse_d(q::coarse_bytes(nb));
+            const q::update_args ua = {keys_d.p, kn_d.p, sums_d.p, 0, nb, q::model_rope(), 0, nullptr, coarse_d.p};
+            ok = keys_d.p && sums_d.p && q_d.p && kn_d.p && qn_d.p && coarse_d.p &&
+                 cuda_ok(cudaMemcpyAsync(keys_d.p, hkeys.data(), hkeys.size() * 2, cudaMemcpyHostToDevice, st), "k") &&
+                 cuda_ok(cudaMemcpyAsync(q_d.p, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice, st), "q") &&
+                 cuda_ok(cudaMemcpyAsync(kn_d.p, hkn.data(), HD * 4, cudaMemcpyHostToDevice, st), "kn") &&
+                 cuda_ok(cudaMemcpyAsync(qn_d.p, hqn.data(), HD * 4, cudaMemcpyHostToDevice, st), "qn") &&
+                 q::summary_update(ua, st) && cuda_ok(cudaStreamSynchronize(st), "tied prep") &&
+                 bench_cert_case(st, "all_tied_128K_B1", depth, rows, 0, sums_d.p, coarse_d.p, q_d.p, qn_d.p);
+        }
+    }
+
+    cudaStreamDestroy(st);
+    printf("# qa-bench(cert): %s, end %s\n", ok ? "done" : "FAILED", utc_now().c_str());
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int fnfl_qsa_bench(int device, const char * mode, const char * fixture) {
+    if (mode != nullptr && (std::strcmp(mode, "cert") == 0 || std::strcmp(mode, "dump-file") == 0)) {
+        return run_cert_bench(device, fixture);
+    }
     const bool acceptance = mode != nullptr && std::strcmp(mode, "acceptance") == 0;
     const std::string dump_dir = mode != nullptr && std::strncmp(mode, "dump=", 5) == 0 ? std::string(mode + 5) : "";
     if (!cuda_ok(cudaSetDevice(device), "cudaSetDevice")) {

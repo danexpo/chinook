@@ -68,6 +68,8 @@ struct load_params {
     // KV8 (--fnfl-kv-format q8, resident TP on two devices): the target KV in the 8-bit format (state_params::kv_q8);
     // pool_cells (more than one slot): the KV pool's physical cells, at least a slot's (0: a slot's)
     bool kv_q8 = false;
+    // Feature #13 (--fnfl-qsa-cert / CHINOOK_QSA_CERT=1): allocate SYM_INT8 coarse summaries & cert QSA scratch
+    bool qsa_cert = false;
     int32_t pool_cells = 0;
     // TTTS1: this box's window (fn/model/state.h): the tensors outside it are not placed (model::win)
     model::window          win;

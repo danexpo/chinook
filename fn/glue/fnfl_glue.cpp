@@ -1689,6 +1689,13 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     lp.n_slots = params.n_parallel; // MU1
     lp.kv_window = sv.kv_window; // ME3: --fnfl-kv-window
     lp.kv_q8 = kv_q8;            // KV8
+    if (params.config.qsa_cert) {
+        fn::qsa::set_cert_enabled(true);
+    }
+    lp.qsa_cert = fn::qsa::cert_enabled(); // Feature #13: --fnfl-qsa-cert / CHINOOK_QSA_CERT=1
+    if (lp.qsa_cert) {
+        fprintf(stderr, "FNFL: --fnfl-qsa-cert on (SYM_INT8 + seeded 16-subset certified exact QSA rejection)\n");
+    }
     lp.pool_cells = pool_cells;
     lp.mmproj       = params.config.mmproj;  // VIS1 Stage B
     c.mmproj        = params.config.mmproj;

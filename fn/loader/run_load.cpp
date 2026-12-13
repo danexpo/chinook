@@ -173,8 +173,10 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
     model::state_params sp = sp_in;
     sp.n_slots = n_slots; // BG3: the checkpoint class holds a book a slot
     sp.expert_cache = m.expert_cache; // HR1: FNFL_SINGLE_CHUNK applies to single-card resident only
+    sp.qsa_cert = sp.qsa_cert || fn::qsa::cert_enabled();
     m.n_slots = n_slots;
     m.kv_q8 = sp.kv_q8;
+    m.qsa_cert = sp.qsa_cert;
     m.n_cells = sp.n_cells;
     if (!(sp.win.lo == m.win.lo && sp.win.hi == m.win.hi && sp.win.head == m.win.head)) {
         err = "reserve: the state's window is not the model's (TTTS1)";
@@ -372,6 +374,7 @@ bool load_for_run(const load_params & p, int32_t n_cells, model::model & m, run_
     sp.kv_window = m.kv_host ? m.kv_window : 0;
     sp.single = m.single;
     sp.kv_q8 = p.kv_q8;
+    sp.qsa_cert = p.qsa_cert || fn::qsa::cert_enabled();
     sp.win             = m.win;  // TTTS1
     file_state_params(m, sp);
     model::vision_params vp;     // VIS1 Stage B

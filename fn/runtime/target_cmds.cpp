@@ -552,6 +552,7 @@ bool fill_synthetic(md::model & m, rt::target & t, int32_t depth) {
             ua.first = 0;
             ua.count = fn::qsa::blocks_complete(depth + 4);
             ua.rope = fn::qsa::model_rope();
+            ua.coarse = pc.s[l].idx_coarse;
             if (!fn::qsa::summary_update(ua, t.stream(c))) {
                 fprintf(stderr, "model-bench: summary_update\n");
                 return false;

@@ -7,6 +7,7 @@
 #include "fn/kernels/gdn/gdn.h"
 #include "fn/kernels/hc/hc.h"
 #include "fn/kernels/head/head.h"
+#include "fn/kernels/qsa/qsa.h"
 #include "fn/kernels/round/version.h"
 #include "fn/model/kv_tier.h"
 #include "fn/model/layer.h"
@@ -1587,6 +1588,7 @@ bool target::round_collect(int32_t kind, int32_t rows, bool upload_e, bool timed
             return fail(err, "round " + std::to_string(rd) + ": the cards' greedy tokens differ");
         }
     }
+    fn::qsa::maybe_flush_dump();
     return true;
 }
 

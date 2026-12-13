@@ -4517,6 +4517,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "lookup and host-embd defaults); the CHINOOK_PLAN line still prints (also: CHINOOK_AUTOCONFIG=0)",
         [](common_params & params) { params.fnfl.no_autoconfig = true; }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-qsa-cert"},
+        "Chinook: enable SYM_INT8 + seeded 16-subset certified exact QSA block rejection (default: off; also CHINOOK_QSA_CERT=1)",
+        [](common_params & params) { params.fnfl.qsa_cert = true; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     // FNFL (MUP1 piece 3): small reads beside writers in one step
     add_opt(
         common_arg(

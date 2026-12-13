@@ -85,6 +85,21 @@ constexpr int32_t n_chunk = head_dim * 4 / 16; // 16-byte chunks of a summary (F
 constexpr int32_t n_rot = 64;                  // rope.dimension_count; the rest of a row passes through
 constexpr float rope_freq_base = 10000000.0f;
 
+// Feature #13: opt-in SYM_INT8 coarse summary layout for certified 16-subset exact QSA rejection.
+// Tiled in groups of 32 blocks (matching F32 summaries): 8 chunks of 32 x 16B (4,096 B of int8 codes) followed by
+// 32 x 4B packed (uint16_t scale_f16 | uint16_t eps_f16 << 16) metadata (128 B) = 4,224 B/tile = exact 132 B/block,
+// 128-byte aligned per tile and 16-byte aligned for every coalesced uint4 load (3.88x less VRAM traffic than F32).
+constexpr int32_t coarse_chunks = head_dim / 16; // 8 uint4 chunks (16 int8 elements each)
+constexpr int32_t coarse_meta_bytes = tile_blocks * 4;
+constexpr int32_t coarse_tile_bytes = coarse_chunks * tile_blocks * 16 + coarse_meta_bytes; // 4,224 B (33 * 128 B)
+#ifdef FNFL_HIP
+// RDNA2 Infinity Cache (128 MB) holds FP32 summaries up to ~64K tokens; engage certified SYM_INT8 at 96K tokens.
+constexpr int32_t cert_default_min_blocks = 24576;
+#else
+// 32,768 cells: minimum visible blocks to engage certified path on CUDA (e.g. V100 6 MB L2).
+constexpr int32_t cert_default_min_blocks = 8192;
+#endif
+
 // The rope of the indexer (IMROPE, sections 11, 11, 10, 0, all positions equal for text). theta_scale is
 // powf(freq_base, -2 / n_rot) on the host, as ggml-cuda computes it; freq_scale and attn_factor are 1 for this model.
 struct rope_params {
@@ -101,11 +116,18 @@ int32_t row_words(int32_t q);                              // the body of the ro
 int32_t body_offset(int32_t depth, int32_t t);             // row t's byte offset (t = B: the total bytes)
 int32_t body_words(int32_t depth, int32_t rows);           // the whole body, at most max_rows * max_row_words
 size_t summary_bytes(int32_t n_blocks);                    // whole tiles
+size_t coarse_bytes(int32_t n_blocks);                     // Feature #13: whole tiles of SYM_INT8 coarse summaries (132 B/block)
+
+// Feature #13: global opt-in flag for certified exact QSA (CHINOOK_QSA_CERT=1 or --fnfl-qsa-cert, default OFF)
+bool cert_enabled();
+void set_cert_enabled(bool on);
 
 // Which blocks hold a valid summary: blocks 0 .. n_valid - 1. A rollback marks blocks from first on stale; the runtime
 // then recomputes them with summary_update before they are scored again.
 struct summary_index {
     int32_t n_valid = 0;
+    void * coarse = nullptr;      // opt-in SYM_INT8 coarse summary storage (null / 0 bytes when cert is OFF)
+    int32_t coarse_blocks = 0;    // allocated capacity in blocks (0 when coarse is null)
 };
 void invalidate_from(summary_index & idx, int32_t first);
 // after summary_update(first, count) has been enqueued; first must be <= n_valid (no gap)
@@ -125,8 +147,14 @@ struct update_args {
     // its summary is roped at them (each rotation pair its IMROPE plane, fn/kernels/qsa/imrope.cuh) instead of at
     // 4b + rope_off; text planes are that position in every plane, so text's bits are unchanged (null: text)
     const int32_t * planes = nullptr;
+    // Feature #13: optional tiled SYM_INT8 coarse summary output written in the same launch (null: disabled)
+    void * coarse = nullptr;
 };
 bool summary_update(const update_args & a, void * stream);
+
+// Feature #13: quantizes existing tiled F32 summaries for blocks [first, first + count) into tiled SYM_INT8 coarse
+// summaries + ceiling-rounded eps_hat (for dump-file benchmarks and standalone tests).
+bool coarse_quantize(const float * summaries, void * coarse, int32_t first, int32_t count, void * stream);
 
 // The round form (QA2's raw index-key write with the pooling, TG1: the depth from the round descriptor, FC-RD1): one
 // launch, every round. One warp a new cell stores bf16(ik) (round to nearest even) at its cell; each block the round's
@@ -151,6 +179,8 @@ struct round_update_args {
     // MUP1 piece 5: optional device word (the round descriptor's pos_off), read on the device: the slot's rotary
     // position offset, block b roped at 4b + *rope_off (null: 0)
     const int32_t * rope_off = nullptr;
+    // Feature #13: optional tiled SYM_INT8 coarse summary output written in the same launch (null: disabled)
+    void * coarse = nullptr;
 };
 bool summary_update(const round_update_args & a, void * stream);
 // FMS2 (build item 2, the joint catch-up): the round form of lanes 2 .. 4 in one launch, lane u on a[u] with *rows[u]
@@ -172,12 +202,20 @@ struct workspace {
     uint32_t * stats = nullptr; // [max_rows][n_stats] each row's selection path in the last select() (tests and benches)
     int32_t stride_blocks = max_blocks;
     int32_t stride_tiles = max_blocks / tile_blocks;
+    // Feature #13: certified QSA scratch (allocated only when cert=true in workspace_bytes/carve; null when off)
+    uint16_t * cert_s_hi = nullptr;      // [max_rows][stride_blocks] top 16 bits of select_key(S_tilde)
+    uint32_t * cert_surv_ids = nullptr;  // [max_rows][stride_surv] surviving block IDs
+    uint32_t * cert_surv_keys = nullptr; // [max_rows][stride_surv] exact keys of surviving blocks
+    float * cert_q = nullptr;            // [max_rows][n_idx_head][head_dim] normed + roped queries
+    uint32_t * cert_surv_cnt = nullptr;  // [max_rows] survivor counts (debug/stats + Pass 3/4)
+    uint32_t * cert_fallback = nullptr;  // [max_rows] nonzero when row took exact FP32 fallback
+    int32_t stride_surv = 0;             // capacity of surv_ids/surv_keys per row
 };
-// stats: listed blocks counted, T1's bin (or -1), failing tiles, 16-bit counts used (1/0), T2's bin count, 9-bit
-// passes, the bin one warp finished (0 when a pass left one value), 1 when the row selected (more than 512 blocks)
+// stats: listed blocks counted, T1's bin (or -1), failing tiles, 16-bit counts used (1/0; 2 = certified QSA), T2's bin
+// count, 9-bit passes, the bin one warp finished (0 when a pass left one value), 1 when the row selected (>512 blocks)
 constexpr int32_t n_stats = 8;
-size_t workspace_bytes(int32_t cap_cells = max_cells);
-workspace carve(void * base, int32_t cap_cells = max_cells);
+size_t workspace_bytes(int32_t cap_cells = max_cells, bool cert = false);
+workspace carve(void * base, int32_t cap_cells = max_cells, bool cert = false);
 
 struct select_args {
     const float * summaries; // tiled F32: every block a row sees whole, (depth + B) / 4 of them, valid (the runtime's
@@ -209,6 +247,11 @@ struct select_args {
     // are always taken: bits at or past a row's n_vis are ignored. Cells and rotary positions never move, so evicting
     // blocks needs no rope or KV recompute. select_lanes takes each lane's own (a lane may have none).
     const uint32_t * tombstone_bits = nullptr;
+    // Feature #13: optional tiled SYM_INT8 coarse summaries (null: exact FP32 path). When non-null and ws.cert_s_hi is
+    // allocated, runs the 16-subset seeded certified exact rejection path whenever n_vis >= cert_min_blocks, with
+    // automatic exact FP32 fallback on adversarial high-survivor inputs (e.g. all_tied).
+    const void * coarse = nullptr;
+    int32_t cert_min_blocks = cert_default_min_blocks;
 };
 // the tombstone mask's words for a slot of max_cells cells (whole blocks, 32 a word)
 constexpr int32_t tomb_words(int32_t n_cells) {
@@ -248,5 +291,31 @@ score_grid grid_lanes(int32_t rows, int32_t depth, int32_t lanes, int32_t test_d
 // ---- test support: the device's fast-math results for arguments the CPU reference computed ----
 // op 0: rsqrtf(x); 1: x / y as -use_fast_math divides; 2: __powf(x, y); 3: __cosf(x); 4: __sinf(x). out[i] = op(x[i], y[i]).
 bool fast_math_oracle(int32_t op, const float * x, const float * y, float * out, int32_t n, void * stream);
+
+// ---- Feature #13: lightweight real-key QSD1 dump hook (CHINOOK_QSA_DUMP_PATH / CHINOOK_QSA_DUMP_LAYER) ----
+// Binary fixture layout:
+//   dump_header (32 B, magic 'QSD1' = 0x31445351)
+//   float summaries[n_blocks][128]   (contiguous untiled row-major FP32 summaries)
+//   float q_normed[rows][4][128]     (post-norm_rope FP32 queries)
+//   float q_raw[rows][4][128]        (pre-norm_rope FP32 queries)
+//   float q_norm[128]                (index_q_norm weights)
+constexpr uint32_t dump_magic = 0x31445351u; // 'QSD1'
+struct dump_header {
+    uint32_t magic = dump_magic;
+    int32_t layer = 0;
+    int32_t depth = 0;
+    int32_t rows = 0;
+    int32_t n_blocks = 0;
+    int32_t head_dim_val = head_dim;
+    int32_t n_idx_head_val = n_idx_head;
+    int32_t rope_off = 0;
+};
+bool dump_enabled();
+int32_t dump_target_layer();
+// Graph-capture safe device snapshot of layer's QSA query + depth + rope_off (enqueued in qsa_body when layer matches).
+bool dump_capture(int32_t layer, int32_t rows, const int32_t * depth, const int32_t * rope_off, const float * summaries,
+                  const float * q, const float * q_norm, rope_params rope, void * stream);
+// Host flush after a completed round (writes QSD1 file once when n_blocks >= min_blocks; no-op if disabled or done).
+void maybe_flush_dump();
 
 } // namespace fn::qsa

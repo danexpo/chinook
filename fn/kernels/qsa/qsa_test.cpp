@@ -502,6 +502,13 @@ struct run_out {
     // SP2: one row at depth D: select's q_ahead form at depth D - 1 (the query at D, the D / 4 whole blocks) against
     // the plain form's blocks at D, which see the same blocks when D % 4 != 3: -1 not run, 1 bitwise equal, 0 differ
     int32_t q_ahead_same = -1;
+    // Feature #13: SYM_INT8 + seeded 16-subset certified exact QSA outputs
+    std::vector<uint32_t> cert_body;
+    std::vector<int32_t> cert_offsets;
+    std::vector<uint32_t> cert_error;
+    std::vector<uint32_t> cert_stats;
+    int32_t cert_coarse_match = -1; // 1 when coarse_quantize matches fused summary_update epilogue bitwise
+    int32_t cert_q_ahead_same = -1;
 };
 
 struct device_case {
@@ -510,6 +517,7 @@ struct device_case {
     int32_t n_kv, nb;
     dev_buf<uint16_t> keys;
     dev_buf<float> summaries, qv, k_norm, q_norm;
+    dev_buf<uint8_t> coarse, coarse_ref;
     dev_buf<uint8_t> ws_mem;
     dev_buf<uint32_t> body; // exactly body_words: a write past the body is the sanitizer's to find
     dev_buf<int32_t> offsets;
@@ -527,22 +535,24 @@ struct device_case {
         qv(c.qv.size()),
         k_norm(HD),
         q_norm(HD),
-        ws_mem(q::workspace_bytes()),
+        coarse(std::max<size_t>(1, q::coarse_bytes(n_kv / R))),
+        coarse_ref(std::max<size_t>(1, q::coarse_bytes(n_kv / R))),
+        ws_mem(q::workspace_bytes(q::max_cells, true)),
         body(static_cast<size_t>(q::body_words(c.depth, c.rows))),
         offsets(static_cast<size_t>(c.rows) + 1),
         depth(1),
         off(1),
-        ws(q::carve(ws_mem.p)) {}
+        ws(q::carve(ws_mem.p, q::max_cells, true)) {}
 
     bool ready() const {
-        return keys.p && summaries.p && qv.p && k_norm.p && q_norm.p && ws_mem.p && body.p && offsets.p && depth.p &&
-               off.p;
+        return keys.p && summaries.p && qv.p && k_norm.p && q_norm.p && coarse.p && coarse_ref.p && ws_mem.p &&
+               body.p && offsets.p && depth.p && off.p;
     }
 
     bool upload() {
         return keys.put(cd.keys, st) && qv.put(cd.qv, st) && depth.put(std::vector<int32_t>{ cd.depth }, st) &&
                off.put(std::vector<int32_t>{ cd.off }, st) && k_norm.put(cd.k_norm, st) && q_norm.put(cd.q_norm, st) &&
-               cuda_ok(cudaMemsetAsync(ws_mem.p, 0, q::workspace_bytes(), st), "workspace") &&
+               cuda_ok(cudaMemsetAsync(ws_mem.p, 0, q::workspace_bytes(q::max_cells, true), st), "workspace") &&
                // the tiles' lists as a deeper earlier call would leave them: the largest key everywhere, so a select that
                // reads a list launch 1 did not write this time takes junk
                cuda_ok(cudaMemsetAsync(ws.best1, 0xff,
@@ -554,7 +564,9 @@ struct device_case {
                cuda_ok(cudaMemsetAsync(ws.lanes, 0x05,
                                        static_cast<size_t>(q::max_rows) * q::max_blocks / q::tile_blocks * 2, st),
                        "stale lists") &&
-               cuda_ok(cudaMemsetAsync(summaries.p, 0, summaries.n * 4, st), "summaries");
+               cuda_ok(cudaMemsetAsync(summaries.p, 0, summaries.n * 4, st), "summaries") &&
+               cuda_ok(cudaMemsetAsync(coarse.p, 0, coarse.n, st), "coarse") &&
+               cuda_ok(cudaMemsetAsync(coarse_ref.p, 0, coarse_ref.n, st), "coarse_ref");
     }
 
     // build every summary, rebuild the last three after a rollback, select; read everything back
@@ -562,19 +574,26 @@ struct device_case {
         bool ok = cuda_ok(cudaMemsetAsync(body.p, 0xab, body.n * 4, st), "clear") &&
                   cuda_ok(cudaMemsetAsync(offsets.p, 0xab, offsets.n * 4, st), "clear");
         q::summary_index idx;
+        idx.coarse = coarse.p;
+        idx.coarse_blocks = nb;
         if (ok && nb > 0) {
-            const q::update_args u = { keys.p, k_norm.p, summaries.p, 0, nb, q::model_rope(), cd.off };
+            const q::update_args u = { keys.p, k_norm.p, summaries.p, 0, nb, q::model_rope(), cd.off, nullptr,
+                                       coarse.p };
             ok = q::summary_update(u, st) && q::mark_updated(idx, 0, nb);
             if (ok && nb >= 3) {
                 // a rollback of the last three blocks: their summaries are stale until recomputed
                 q::invalidate_from(idx, nb - 3);
                 const size_t tile0 = static_cast<size_t>(nb - 3) / q::tile_blocks * q::tile_blocks;
+                const size_t c_tile0 = static_cast<size_t>(nb - 3) / q::tile_blocks * q::coarse_tile_bytes;
                 ok = idx.n_valid == nb - 3 &&
                      cuda_ok(cudaMemsetAsync(summaries.p + tile0 * HD, 0x7f, (summaries.n - tile0 * HD) * 4, st),
-                             "stale");
+                             "stale") &&
+                     cuda_ok(cudaMemsetAsync(coarse.p + c_tile0, 0x7f, coarse.n - c_tile0, st), "stale coarse");
                 // the round-sized updates: at most two blocks a launch
-                const q::update_args u1 = { keys.p, k_norm.p, summaries.p, nb - 3, 1, q::model_rope(), cd.off };
-                const q::update_args u2 = { keys.p, k_norm.p, summaries.p, nb - 2, 2, q::model_rope(), cd.off };
+                const q::update_args u1 = { keys.p, k_norm.p, summaries.p, nb - 3, 1, q::model_rope(), cd.off,
+                                            nullptr, coarse.p };
+                const q::update_args u2 = { keys.p, k_norm.p, summaries.p, nb - 2, 2, q::model_rope(), cd.off,
+                                            nullptr, coarse.p };
                 ok = ok && q::summary_update(u1, st) && q::mark_updated(idx, nb - 3, 1) && q::summary_update(u2, st) &&
                      q::mark_updated(idx, nb - 2, 2) && idx.n_valid == nb;
                 // the rollback cleared whole tiles: rebuild the rest of the first one
@@ -585,7 +604,9 @@ struct device_case {
                                                 static_cast<int32_t>(tile0),
                                                 nb - 3 - static_cast<int32_t>(tile0),
                                                 q::model_rope(),
-                                                cd.off };
+                                                cd.off,
+                                                nullptr,
+                                                coarse.p };
                     ok = q::summary_update(u3, st);
                 }
             }
@@ -599,6 +620,32 @@ struct device_case {
             fprintf(stderr, "qa-test: summaries %d do not cover the depth's %d blocks\n", idx.n_valid, n_kv / R);
             return false;
         }
+        // Verify standalone coarse_quantize matches fused summary_update epilogue bitwise on valid blocks
+        if (nb > 0) {
+            ok = cuda_ok(cudaMemsetAsync(coarse_ref.p, 0, coarse_ref.n, st), "clear coarse_ref") &&
+                 q::coarse_quantize(summaries.p, coarse_ref.p, 0, nb, st);
+            if (!ok) {
+                fprintf(stderr, "qa-test: coarse_quantize failed\n");
+                return false;
+            }
+            std::vector<uint8_t> hc1, hc2;
+            if (!coarse.get(hc1, q::coarse_bytes(nb), st) || !coarse_ref.get(hc2, q::coarse_bytes(nb), st)) {
+                return false;
+            }
+            // Compare all valid blocks' codes and meta words (ignore untouched tail blocks in the last partial tile)
+            bool cmatch = true;
+            for (int32_t b = 0; b < nb && cmatch; ++b) {
+                const size_t tb = static_cast<size_t>(b / q::tile_blocks) * q::coarse_tile_bytes;
+                const size_t lb = static_cast<size_t>(b % q::tile_blocks);
+                for (int32_t c = 0; c < q::coarse_chunks && cmatch; ++c) {
+                    const size_t off_b = tb + static_cast<size_t>(c) * q::tile_blocks * 16 + lb * 16;
+                    cmatch = std::memcmp(&hc1[off_b], &hc2[off_b], 16) == 0;
+                }
+                const size_t meta_off = tb + static_cast<size_t>(q::coarse_chunks) * q::tile_blocks * 16 + lb * 4;
+                cmatch = cmatch && std::memcmp(&hc1[meta_off], &hc2[meta_off], 4) == 0;
+            }
+            o.cert_coarse_match = cmatch ? 1 : 0;
+        }
         q::select_args sa = {
             summaries.p, qv.p, q_norm.p, depth.p, q::max_cells, q::model_rope(), ws, body.p, offsets.p
         };
@@ -610,6 +657,26 @@ struct device_case {
         if (!cuda_ok(cudaStreamSynchronize(st), "run") || !cuda_ok(cudaGetLastError(), "run") || !cuda_get(o)) {
             return false;
         }
+        // Feature #13: run certified SYM_INT8 16-subset exact QSA selector (min_blocks = 513 to cover all >512 cases)
+        q::select_args sc = sa;
+        sc.coarse = coarse.p;
+        sc.cert_min_blocks = q::top_blocks + 1;
+        ok = cuda_ok(cudaMemsetAsync(body.p, 0xcd, body.n * 4, st), "clear cert body") &&
+             cuda_ok(cudaMemsetAsync(offsets.p, 0xcd, offsets.n * 4, st), "clear cert off") &&
+             cuda_ok(cudaMemsetAsync(ws.error, 0, 4, st), "clear cert err") && q::select(cd.rows, sc, st) &&
+             cuda_ok(cudaStreamSynchronize(st), "cert run") && cuda_ok(cudaGetLastError(), "cert run") &&
+             body.get(o.cert_body, body.n, st) && offsets.get(o.cert_offsets, offsets.n, st);
+        o.cert_error.resize(1);
+        o.cert_stats.resize(static_cast<size_t>(q::max_rows) * q::n_stats);
+        ok = ok &&
+             cuda_ok(cudaMemcpyAsync(o.cert_error.data(), ws.error, 4, cudaMemcpyDeviceToHost, st), "cert err") &&
+             cuda_ok(cudaMemcpyAsync(o.cert_stats.data(), ws.stats, o.cert_stats.size() * 4, cudaMemcpyDeviceToHost,
+                                     st),
+                     "cert stats") &&
+             cuda_ok(cudaStreamSynchronize(st), "cert download sync");
+        if (!ok) {
+            return false;
+        }
         if (cd.rows != 1 || cd.depth < 1 || cd.depth % R == R - 1) {
             return true;
         }
@@ -617,23 +684,31 @@ struct device_case {
         // the plain row's own cell D is in its tail)
         q::select_args sq = sa;
         sq.q_ahead = 1;
-        std::vector<uint32_t> qbody;
-        std::vector<int32_t> qoff;
+        std::vector<uint32_t> qbody, cqbody;
+        std::vector<int32_t> qoff, cqoff;
         const uint32_t n0 = o.body.empty() ? 0u : o.body[0];
         ok = depth.put(std::vector<int32_t>{cd.depth - 1}, st) &&
              cuda_ok(cudaMemsetAsync(body.p, 0xab, body.n * 4, st), "clear") && q::select(1, sq, st) &&
              cuda_ok(cudaStreamSynchronize(st), "q_ahead") && body.get(qbody, body.n, st) &&
-             offsets.get(qoff, offsets.n, st) && depth.put(std::vector<int32_t>{cd.depth}, st) &&
-             cuda_ok(cudaStreamSynchronize(st), "q_ahead");
+             offsets.get(qoff, offsets.n, st);
+        q::select_args csq = sc;
+        csq.q_ahead = 1;
+        ok = ok && cuda_ok(cudaMemsetAsync(body.p, 0xcd, body.n * 4, st), "clear cert q_ahead") &&
+             q::select(1, csq, st) && cuda_ok(cudaStreamSynchronize(st), "cert q_ahead") &&
+             body.get(cqbody, body.n, st) && offsets.get(cqoff, offsets.n, st) &&
+             depth.put(std::vector<int32_t>{cd.depth}, st) && cuda_ok(cudaStreamSynchronize(st), "q_ahead");
         if (!ok) {
             fprintf(stderr, "qa-test: q_ahead select: %s\n", cudaGetErrorString(cudaGetLastError()));
             return false;
         }
         bool same = !qbody.empty() && qbody[0] == n0 && size_t(n0) + 2 <= qbody.size();
-        for (uint32_t j = 0; same && j < n0; ++j) {
-            same = qbody[2 + j] == o.body[2 + j];
+        bool csame = !cqbody.empty() && cqbody[0] == n0 && size_t(n0) + 2 <= cqbody.size();
+        for (uint32_t j = 0; (same || csame) && j < n0; ++j) {
+            if (same) same = qbody[2 + j] == o.body[2 + j];
+            if (csame) csame = cqbody[2 + j] == o.body[2 + j];
         }
         o.q_ahead_same = same ? 1 : 0;
+        o.cert_q_ahead_same = csame ? 1 : 0;
         return true;
     }
 
@@ -813,9 +888,22 @@ bool run_case(const case_data & cd, cudaStream_t st, const oracle & orc, checker
 
     ck.expect(o1.error[0] == 0, "device error word " + std::to_string(o1.error[0]));
 
+    // Feature #13: certified SYM_INT8 + seeded 16-subset exactness checks (0 top-512 mismatches!)
+    if (nb > 0) {
+        ck.expect(o1.cert_coarse_match == 1, "coarse_quantize vs fused summary_update epilogue");
+    }
+    const size_t d_cert_body = count_diff(o1.cert_body, body_ref);
+    ck.expect(d_cert_body == 0, "cert body vs CPU: " + std::to_string(d_cert_body) + " words differ");
+    ck.expect(o1.cert_offsets == off_ref, "cert offsets vs CPU");
+    ck.expect(o1.cert_error[0] == 0, "cert device error word " + std::to_string(o1.cert_error[0]));
+    if (o1.cert_q_ahead_same >= 0) {
+        ck.expect(o1.cert_q_ahead_same == 1 && o2.cert_q_ahead_same == 1, "cert q_ahead select's blocks (SP2)");
+    }
+
     // the second run, bitwise
     const bool same = count_diff(o1.summaries, o2.summaries) == 0 && o1.body == o2.body && o1.offsets == o2.offsets &&
-                      o1.keys == o2.keys && o2.error[0] == 0;
+                      o1.keys == o2.keys && o2.error[0] == 0 && o1.cert_body == o2.cert_body &&
+                      o1.cert_offsets == o2.cert_offsets && o2.cert_error[0] == 0;
     ck.expect(same, "second run not bitwise identical");
 
     // diagnostics, not pass lines: the blocks a row's selection moves when the summaries are stored as BF16 or as F16
@@ -944,6 +1032,23 @@ bool run_case(const case_data & cd, cudaStream_t st, const oracle & orc, checker
     }
     if (!path.empty()) {
         printf("    select path:%s\n", path.c_str());
+    }
+    std::string cpath;
+    for (int32_t t = 0; t < B; ++t) {
+        const uint32_t * x = &o1.cert_stats[static_cast<size_t>(t) * q::n_stats];
+        if (x[7] != 0) {
+            if (x[3] == 2) {
+                const double rej = x[1] > 0 ? 100.0 * (1.0 - static_cast<double>(x[0]) / x[1]) : 0.0;
+                char buf[96];
+                snprintf(buf, sizeof(buf), " r%d: cert surv %u/%u (rej %.2f%%);", t, x[0], x[1], rej);
+                cpath += buf;
+            } else {
+                cpath += " r" + std::to_string(t) + ": fallback FP32;";
+            }
+        }
+    }
+    if (!cpath.empty()) {
+        printf("    cert path:%s\n", cpath.c_str());
     }
     if (!cd.expect.empty()) {
         for (int32_t t = 0; t < B; ++t) {

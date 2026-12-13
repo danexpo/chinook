@@ -6,6 +6,7 @@
 #include "fn/model/shapes.h"
 #include "fn/xchg/xchg.h"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -13,6 +14,12 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
 
 namespace fn::qsa {
 namespace {
@@ -145,12 +152,94 @@ struct update_kargs {
     const int32_t * off;   // MUP1: the round form's rotary offset (device word; null: off0)
     int32_t off0;          // MUP1: the cache form's rotary offset
     const int32_t * planes; // VIS1: the cache form's blocks' first rows' planes [count][4] (null: cell + offset)
+    void * coarse;         // Feature #13: optional tiled SYM_INT8 coarse summary output (null: disabled)
 };
 
 // round to nearest even (finite keys), as the cache stores them
 __device__ __forceinline__ uint16_t bf16_rn(float f) {
     const uint32_t u = __float_as_uint(f);
     return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+// Smallest representable IEEE binary16 value >= x (for x >= 0; NaN / >65504 -> +Inf = 0x7c00 as safe upper bound).
+__device__ __forceinline__ uint16_t f32_to_f16_up_nonneg(float x) {
+    if (!(x > 0.0f)) {
+        return isnan(x) ? 0x7c00u : 0x0000u;
+    }
+    if (x > 65504.0f) {
+        return 0x7c00u;
+    }
+    uint16_t h = __half_as_ushort(__float2half_rn(x));
+    if (__half2float(__ushort_as_half(h)) < x && h < 0x7c00u) {
+        ++h;
+    }
+    return h;
+}
+
+// Feature #13: fused SYM_INT8 coarse summary quantization epilogue for one block b (one warp, lane holds elements
+// m * 32 + lane for m = 0..3). Writes 128 int8 codes into tiled chunk layout + packed (scale_f16, eps_f16) meta.
+__device__ __forceinline__ void write_coarse_warp(const float (&x)[4], void * coarse, int32_t b, int32_t lane) {
+    bool bad = !isfinite(x[0]) || !isfinite(x[1]) || !isfinite(x[2]) || !isfinite(x[3]);
+    bad = __any_sync(0xffffffffu, bad);
+    float amax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 32));
+    }
+    const uint16_t scale_f16 = bad ? 0x0000u : f32_to_f16_up_nonneg(amax * (1.0f / 127.0f) * 1.000002f);
+    const float s = __half2float(__ushort_as_half(scale_f16));
+    int32_t qm[4] = {0, 0, 0, 0};
+    float err_sq = 0.0f;
+    bool any_diff = false;
+    if (!bad && s > 0.0f && isfinite(s)) {
+        const float inv_s = 1.0f / s;
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            int32_t qi = __float2int_rn(x[m] * inv_s);
+            qi = max(-127, min(127, qi));
+            qm[m] = qi;
+            const float diff = __fmaf_rn(-s, static_cast<float>(qi), x[m]);
+            if (diff != 0.0f) {
+                any_diff = true;
+            }
+            err_sq = __fmaf_rn(diff, diff, err_sq);
+        }
+    } else if (!bad && amax > 0.0f) {
+        bad = true; // scale overflowed FP16 -> emit +Inf eps_hat so block is never rejected
+    }
+    any_diff = __any_sync(0xffffffffu, any_diff);
+    err_sq = warp_sum(err_sq);
+    // Conservative safety margin covering -use_fast_math sqrtf + 128-term FP32 sum rounding
+    const float eps_val = (bad || !isfinite(err_sq))
+                              ? INFINITY
+                              : (err_sq > 0.0f ? __fmaf_rn(sqrtf(err_sq), 1.0001f, 1e-6f * amax) : 0.0f);
+    uint16_t eps_f16 = f32_to_f16_up_nonneg(eps_val);
+    if (!bad && any_diff && eps_f16 == 0u) {
+        eps_f16 = 1u; // guard against FP32 err_sq underflow (< FLT_MIN): 2^-24 >> sqrt(128) * 1.1e-19
+    }
+
+    const int32_t tile = b / tile_blocks;
+    const int32_t lb = b % tile_blocks;
+    uint32_t * coarse_tile = reinterpret_cast<uint32_t *>(
+        static_cast<uint8_t *>(coarse) + static_cast<int64_t>(tile) * coarse_tile_bytes);
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qm[m])));
+        const uint32_t b1 = __shfl_xor_sync(0xffffffffu, b0, 1, 32);
+        const uint32_t b2 = __shfl_xor_sync(0xffffffffu, b0, 2, 32);
+        const uint32_t b3 = __shfl_xor_sync(0xffffffffu, b1, 2, 32);
+        if ((lane & 3) == 0) {
+            const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            const int32_t e = m * 32 + lane;
+            const int32_t chunk = e >> 4;               // 0 .. 7
+            const int32_t word_in_chunk = (e >> 2) & 3; // 0 .. 3
+            coarse_tile[chunk * (tile_blocks * 4) + lb * 4 + word_in_chunk] = packed;
+        }
+    }
+    if (lane == 0) {
+        coarse_tile[coarse_chunks * (tile_blocks * 4) + lb] =
+            static_cast<uint32_t>(scale_f16) | (static_cast<uint32_t>(eps_f16) << 16);
+    }
 }
 
 // One warp a block: the mean of its 4 cells' raw keys, norm and rope at position 4b, as qsa_pool_rope_f32 computes it
@@ -216,6 +305,28 @@ template <bool L> __device__ __forceinline__ void update_warp(const update_kargs
         const int e = m * 32 + lane;
         tile[(e / 4) * (tile_blocks * 4) + e % 4] = x[m];
     }
+    if (a.coarse != nullptr) {
+        write_coarse_warp(x, a.coarse, b, lane);
+    }
+}
+
+__global__ void __launch_bounds__(128) coarse_quantize_kernel(const float * summaries, void * coarse, int32_t first,
+                                                              int32_t count) {
+    const int lane = threadIdx.x & 31;
+    const int i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (i >= count) {
+        return;
+    }
+    const int b = first + i;
+    const float * tile =
+        summaries + static_cast<int64_t>(b / tile_blocks) * (n_chunk * tile_blocks * 4) + (b % tile_blocks) * 4;
+    float x[4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int e = m * 32 + lane;
+        x[m] = tile[(e / 4) * (tile_blocks * 4) + e % 4];
+    }
+    write_coarse_warp(x, coarse, b, lane);
 }
 
 __global__ void __launch_bounds__(128) summary_update_kernel(const update_kargs a) {
@@ -1144,6 +1255,1106 @@ select_lanes_tomb_kernel(const FNFL_GRID_CONSTANT select_lanes_kargs p, const FN
     select_row<true>(a, blockIdx.x, s, t.w[blockIdx.y]);
 }
 
+// ---- Feature #13: GPU SYM_INT8 + Seeded 16-Subset Certified Exact QSA Rejection ----
+
+static_assert(n_bins / 2 >= 4096, "4096-bin 32-bit histogram fits s.u.hist on every arch");
+static_assert(coarse_tile_bytes == 4224 && (coarse_tile_bytes % 128) == 0, "coarse tile is 128B aligned");
+
+constexpr int32_t coarse_tile_u4 = coarse_tile_bytes / 16; // 264 uint4s/tile
+constexpr int32_t coarse_meta_u4 = coarse_chunks * tile_blocks; // 256 uint4s -> byte offset 4096
+
+__device__ __forceinline__ void decode_i8x4(uint32_t w, float (&s)[4]) {
+#ifdef FNFL_HIP
+    s[0] = static_cast<float>(static_cast<int8_t>(w));
+    s[1] = static_cast<float>(static_cast<int8_t>(w >> 8));
+    s[2] = static_cast<float>(static_cast<int8_t>(w >> 16));
+    s[3] = static_cast<float>(static_cast<int8_t>(w >> 24));
+#else
+    const uint32_t b = w ^ 0x80808080u;
+    s[0] = __uint_as_float(__byte_perm(b, 0x4b000000u, 0x7650u)) - 8388736.0f;
+    s[1] = __uint_as_float(__byte_perm(b, 0x4b000000u, 0x7651u)) - 8388736.0f;
+    s[2] = __uint_as_float(__byte_perm(b, 0x4b000000u, 0x7652u)) - 8388736.0f;
+    s[3] = __uint_as_float(__byte_perm(b, 0x4b000000u, 0x7653u)) - 8388736.0f;
+#endif
+}
+
+__device__ __forceinline__ uint64_t warp_min_u64(uint64_t x) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint32_t lo = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(x), off, 32);
+        const uint32_t hi = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(x >> 32), off, 32);
+        const uint64_t y = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+        if (y < x) {
+            x = y;
+        }
+    }
+    return x;
+}
+
+// Parallel scan of 4,096 32-bit bins in descending order (bin 4095 down to 0) by 1,024 threads.
+__device__ void find_4096(const uint32_t * hist, const int rank, int * sw, int & out_bin, int & out_rank,
+                          int & out_cnt, int & out_total) {
+    const int tid = threadIdx.x;
+    const int lo = 4096 - 4 * (tid + 1);
+    const int h3 = static_cast<int>(hist[lo + 3]);
+    const int h2 = static_cast<int>(hist[lo + 2]);
+    const int h1 = static_cast<int>(hist[lo + 1]);
+    const int h0 = static_cast<int>(hist[lo + 0]);
+    const int sum = h3 + h2 + h1 + h0;
+    int total = 0;
+    int c = cta_scan(sum, &total, sw);
+    if (tid == 0) {
+        out_total = total;
+        if (total < rank) {
+            out_bin = -1;
+            out_rank = 0;
+            out_cnt = 0;
+        }
+    }
+    if (c < rank && rank <= c + sum) {
+        const int h[4] = {h3, h2, h1, h0};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (h[k] > 0 && c < rank && rank <= c + h[k]) {
+                out_bin = lo + (3 - k);
+                out_rank = rank - c;
+                out_cnt = h[k];
+            }
+            c += h[k];
+        }
+    }
+    __syncthreads();
+}
+
+struct cert_coarse_kargs {
+    const uint4 * coarse;
+    const float * q;
+    const float * q_norm;
+    rope_params rope;
+    float eps;
+    int32_t ncols;
+    const int32_t * depth;
+    int32_t max_cells;
+    int32_t cert_min_blocks;
+    uint32_t * u_keys;
+    uint16_t * s_hi;
+    uint32_t * tile_u_max; // reuses ws.best1 (untouched until Pass 3 fallback)
+    uint32_t * tile_s_max; // reuses ws.best2: (max_s_hi << 16) | best_lane
+    float * cert_q;
+    uint32_t * surv_cnt;
+    uint32_t * fallback;
+    int32_t stride_blocks;
+    int32_t stride_tiles;
+    uint32_t mz;
+    const int32_t * off;
+};
+
+constexpr int32_t cert_coarse_warps = 8;
+constexpr int32_t cert_coarse_threads = cert_coarse_warps * 32; // 256 threads/CTA
+
+// Pass 1: Query prep (norm_rope + 16-subset norms ||Q_M||_2) + SYM_INT8 coarse scan (132 B/block = 3.88x less VRAM
+// traffic than FP32). Writes U_16 select_key (4 B/block) into u_keys, top 16 bits of S_tilde select_key into s_hi,
+// and per-tile maxima into tile_u_max / tile_s_max so Pass 2 skips >92% of tiles.
+template <int B, int QA, bool TB>
+__global__ void __launch_bounds__(cert_coarse_threads, 1)
+cert_coarse_kernel(const cert_coarse_kargs a, const uint32_t * tomb) {
+    constexpr int NV = B * n_idx_head;
+    constexpr int LAG = B >= 3 ? 1 : 2;
+    __shared__ float4 qs[NV][head_dim / 4];
+    __shared__ float s_norm_qm[B][16];
+    __shared__ float s_q_norm_sum[B];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int depth = *a.depth;
+    const int n_vis_max = (depth + B) / ratio;
+    if (depth < 0 || depth > a.max_cells - B || n_vis_max <= top_blocks) {
+        return;
+    }
+    const bool do_fallback = n_vis_max < a.cert_min_blocks;
+    if (do_fallback && blockIdx.x != 0) {
+        return;
+    }
+    const int rope_off = a.off != nullptr ? *a.off : 0;
+
+    // Normalize + rotate queries (bitwise identical to score_body)
+    for (int v = warp; v < NV; v += cert_coarse_warps) {
+        float x[4];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            x[m] = a.q[v * head_dim + m * 32 + lane];
+        }
+        norm_rope(x, a.q_norm, a.eps, a.ncols, depth + v / n_idx_head + QA + rope_off, a.rope, lane);
+        float * row = reinterpret_cast<float *>(qs[v]);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            row[m * 32 + lane] = x[m];
+        }
+    }
+    __syncthreads();
+
+    // Block 0 saves normed+roped queries for Pass 2/3 and initializes per-row control flags
+    if (blockIdx.x == 0) {
+        float4 * dst_q = reinterpret_cast<float4 *>(a.cert_q);
+        const float4 * src_q = &qs[0][0];
+        for (int i = tid; i < NV * (head_dim / 4); i += cert_coarse_threads) {
+            dst_q[i] = src_q[i];
+        }
+        if (tid < B) {
+            a.fallback[tid] = do_fallback ? 1u : 0u;
+            a.surv_cnt[tid] = 0u;
+        }
+    }
+    if (do_fallback) {
+        return;
+    }
+
+    // Compute upper-rounded ||sum_{h in M} q_h||_2 for all 16 subsets M and q_norm_sum per row
+    for (int t = warp; t < B; t += cert_coarse_warps) {
+        float qh[4][4];
+        bool q_bad = false;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float * qp = reinterpret_cast<const float *>(qs[4 * t + h]);
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                qh[h][m] = qp[m * 32 + lane];
+                if (!isfinite(qh[h][m])) {
+                    q_bad = true;
+                }
+            }
+        }
+        q_bad = __any_sync(0xffffffffu, q_bad);
+        if (lane == 0) {
+            s_norm_qm[t][0] = 0.0f;
+        }
+        float qsum = 0.0f;
+#pragma unroll 1
+        for (int mask = 1; mask < 16; ++mask) {
+            float sq = 0.0f;
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                float acc = 0.0f;
+                if (mask & 1) acc += qh[0][m];
+                if (mask & 2) acc += qh[1][m];
+                if (mask & 4) acc += qh[2][m];
+                if (mask & 8) acc += qh[3][m];
+                sq = __fmaf_rn(acc, acc, sq);
+            }
+            sq = warp_sum(sq);
+            const float n2 = (q_bad || !isfinite(sq)) ? INFINITY : (sq > 0.0f ? __fmaf_rn(sqrtf(sq), 1.0001f, 1e-30f) : 0.0f);
+            if (lane == 0) {
+                s_norm_qm[t][mask] = n2;
+            }
+            if (mask == 1 || mask == 2 || mask == 4 || mask == 8) {
+                qsum += n2;
+            }
+        }
+        if (lane == 0) {
+            s_q_norm_sum[t] = (q_bad || !isfinite(qsum)) ? INFINITY : qsum * 1.0001f;
+        }
+    }
+    __syncthreads();
+
+#ifdef FNFL_HIP
+    const saddr_t qs_addr = reinterpret_cast<uintptr_t>(&qs[0][0]);
+#else
+    const saddr_t qs_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&qs[0][0]));
+#endif
+
+    const int n_tiles = (n_vis_max + tile_blocks - 1) / tile_blocks;
+    const int G = gridDim.x * cert_coarse_warps;
+    for (int tile = blockIdx.x * cert_coarse_warps + warp; tile < n_tiles; tile += G) {
+        const int b = tile * tile_blocks + lane;
+        const bool ok = b < n_vis_max;
+        const saddr_t qrow = qs_addr + order_after(static_cast<uint32_t>(tile), a.mz);
+        [[maybe_unused]] uint32_t tw = 0u;
+        if constexpr (TB) {
+            if (tomb != nullptr) {
+                tw = __ldg(tomb + tile);
+            }
+        }
+        const uint4 * tptr = a.coarse + static_cast<int64_t>(tile) * coarse_tile_u4;
+        const uint32_t * mptr = reinterpret_cast<const uint32_t *>(tptr + coarse_meta_u4);
+        const uint32_t meta = ok ? __ldcs(mptr + lane) : 0u;
+        uint4 cur_c = ok ? __ldcs(tptr + lane) : make_uint4(0u, 0u, 0u, 0u);
+
+        float acc[NV];
+#pragma unroll
+        for (int v = 0; v < NV; ++v) {
+            acc[v] = 0.0f;
+        }
+        uint32_t z = 0u;
+#pragma unroll 1
+        for (int c = 0; c < coarse_chunks; ++c) {
+            uint4 nxt_c = make_uint4(0u, 0u, 0u, 0u);
+            if (c + 1 < coarse_chunks) {
+                nxt_c = ok ? __ldcs(tptr + (c + 1) * tile_blocks + lane) : make_uint4(0u, 0u, 0u, 0u);
+            }
+            const uint32_t ws[4] = {cur_c.x, cur_c.y, cur_c.z, cur_c.w};
+            const saddr_t qbase = qrow + static_cast<uint32_t>(c * 64u);
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                float sv[4];
+                decode_i8x4(ws[g], sv);
+                const saddr_t qg = qbase + static_cast<uint32_t>(g * 16u);
+#pragma unroll
+                for (int v = 0; v < NV; ++v) {
+                    const uint32_t x = v < LAG ? z : __float_as_uint(acc[v - LAG]);
+                    const saddr_t qa = static_cast<saddr_t>(x & a.mz) | qg;
+                    acc[v] = dot4(sv, lds128(qa + static_cast<uint32_t>(v * head_dim * 4)), acc[v]);
+                }
+                z = __float_as_uint(acc[NV - 1]);
+            }
+            cur_c = nxt_c;
+        }
+
+        const float scale = __half2float(__ushort_as_half(static_cast<unsigned short>(meta & 0xffffu)));
+        const float eps = __half2float(__ushort_as_half(static_cast<unsigned short>(meta >> 16)));
+        const bool meta_ok = isfinite(scale) && isfinite(eps);
+        // sqrt(128) * 127 = 1436.84117f; round up slightly to 1436.8415f
+        const float knorm_ub = __fmaf_rn(1436.8415f, scale, eps);
+        const bool not_evicted = !TB || tomb == nullptr || ((tw >> lane) & 1u) == 0u;
+
+#pragma unroll 1
+        for (int t = 0; t < B; ++t) {
+            const int n_vis = (depth + t + 1) / ratio;
+            uint32_t uk = 0u;
+            uint16_t sh = 0u;
+            if (b < n_vis && not_evicted) {
+                const float d0 = scale * acc[4 * t + 0];
+                const float d1 = scale * acc[4 * t + 1];
+                const float d2 = scale * acc[4 * t + 2];
+                const float d3 = scale * acc[4 * t + 3];
+                const float s01 = d0 + d1;
+                const float s02 = d0 + d2;
+                const float s12 = d1 + d2;
+                const float s012 = s01 + d2;
+                const float * nqm = s_norm_qm[t];
+                float u = 0.0f;
+                u = fmaxf(u, fmaf(nqm[1], eps, d0));
+                u = fmaxf(u, fmaf(nqm[2], eps, d1));
+                u = fmaxf(u, fmaf(nqm[3], eps, s01));
+                u = fmaxf(u, fmaf(nqm[4], eps, d2));
+                u = fmaxf(u, fmaf(nqm[5], eps, s02));
+                u = fmaxf(u, fmaf(nqm[6], eps, s12));
+                u = fmaxf(u, fmaf(nqm[7], eps, s012));
+                u = fmaxf(u, fmaf(nqm[8], eps, d3));
+                u = fmaxf(u, fmaf(nqm[9], eps, d0 + d3));
+                u = fmaxf(u, fmaf(nqm[10], eps, d1 + d3));
+                u = fmaxf(u, fmaf(nqm[11], eps, s01 + d3));
+                u = fmaxf(u, fmaf(nqm[12], eps, d2 + d3));
+                u = fmaxf(u, fmaf(nqm[13], eps, s02 + d3));
+                u = fmaxf(u, fmaf(nqm[14], eps, s12 + d3));
+                u = fmaxf(u, fmaf(nqm[15], eps, s012 + d3));
+                const float qns = s_q_norm_sum[t];
+                const float fp_margin = (knorm_ub == 0.0f) ? 0.0f : fmaf(6.0e-5f * qns, knorm_ub, 1.0e-30f);
+                const float u_safe = (!meta_ok || !isfinite(qns) || !isfinite(fp_margin) || !isfinite(u))
+                                         ? INFINITY
+                                         : (u + fp_margin);
+                uk = select_key(u_safe);
+                const float stilde = ((relu(d0) + relu(d1)) + relu(d2)) + relu(d3);
+                sh = static_cast<uint16_t>(select_key(stilde) >> 16);
+            }
+            a.u_keys[static_cast<int64_t>(t) * a.stride_blocks + b] = uk;
+            a.s_hi[static_cast<int64_t>(t) * a.stride_blocks + b] = sh;
+            const uint32_t tu = warp_max_u32(uk);
+            const uint32_t sp = sh != 0u ? ((static_cast<uint32_t>(sh) << 16) | static_cast<uint32_t>(lane)) : 0u;
+            const uint32_t ts = warp_max_u32(sp);
+            if (lane == 0) {
+                a.tile_u_max[static_cast<int64_t>(t) * a.stride_tiles + tile] = tu;
+                a.tile_s_max[static_cast<int64_t>(t) * a.stride_tiles + tile] = ts;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ int sh_to_bin(uint16_t h) {
+    return h >= 0x8000u ? min(4095, static_cast<int>((h - 0x8000u) >> 3)) : 0;
+}
+
+struct cert_seed_kargs {
+    const uint4 * summaries;
+    const uint32_t * u_keys;
+    const uint16_t * s_hi;
+    const uint32_t * tile_u_max;
+    const uint32_t * tile_s_max;
+    const float * cert_q;
+    uint32_t * surv_ids;
+    uint32_t * surv_cnt;
+    uint32_t * fallback;
+    const int32_t * depth;
+    int32_t max_cells;
+    int32_t rows;
+    int32_t stride_blocks;
+    int32_t stride_tiles;
+    int32_t stride_surv;
+};
+
+struct cert_seed_smem {
+    uint32_t hist[4096];           // 16 KB: 12-bit histogram
+    float4 q_row[4][head_dim / 4]; // 2 KB: row's normed+roped queries
+    uint32_t seed_ids[top_blocks]; // 2 KB: 512 coarse seed block IDs
+    uint32_t cand_tiles[top_blocks]; // 2 KB: <512 tiles strictly above tile_seed_bin
+    int s_w[2][32];                // 256 B: CTA scan scratch
+    uint64_t warp_min[32];         // 256 B: seed min reduction
+    int n_seed, n_surv, n_cand_tiles;
+    int bin, rank, cnt, total;
+    uint64_t tau_seed;
+};
+
+// Pass 2: One 1,024-thread CTA per row. Uses 32x-smaller per-tile summaries (tile_s_max) to pick 512 tight coarse
+// seed blocks, evaluates exact FP32 score_ref on those 512 seeds to obtain exact tau_seed = min order_value(score_ref, b),
+// then filters u_keys using tile_u_max >= tau_key (skipping >92% of tiles without touching u_keys).
+__global__ void __launch_bounds__(sel_threads, 1) cert_seed_filter_kernel(const cert_seed_kargs a) {
+    __shared__ cert_seed_smem s;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int t = blockIdx.x;
+    const int depth = *a.depth;
+    if (depth < 0 || depth > a.max_cells - a.rows) {
+        return;
+    }
+    const int n_vis = (depth + t + 1) / ratio;
+    if (n_vis <= top_blocks || a.fallback[t] != 0u) {
+        return;
+    }
+    const int n_tiles = (n_vis + tile_blocks - 1) / tile_blocks;
+
+    // Zero 4,096-bin histogram & load row's normed queries into shared memory
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        s.hist[tid + i * sel_threads] = 0u;
+    }
+    if (tid < n_idx_head * (head_dim / 4)) {
+        reinterpret_cast<float4 *>(s.q_row)[tid] =
+            reinterpret_cast<const float4 *>(a.cert_q + static_cast<int64_t>(t) * n_idx_head * head_dim)[tid];
+    }
+    if (tid == 0) {
+        s.n_seed = 0;
+        s.n_surv = 0;
+        s.n_cand_tiles = 0;
+    }
+    __syncthreads();
+
+    const uint16_t * s_hi_row = a.s_hi + static_cast<int64_t>(t) * a.stride_blocks;
+    const uint32_t * tile_s_row = a.tile_s_max + static_cast<int64_t>(t) * a.stride_tiles;
+    bool seeded = false;
+
+    // Fast two-level tile-pruned seeding when n_tiles >= 512 (32x fewer elements than full block scan)
+    if (n_tiles >= top_blocks) {
+        for (int tile = tid; tile < n_tiles; tile += sel_threads) {
+            const uint32_t ts = tile_s_row[tile];
+            if (ts != 0u) {
+                atomicAdd(&s.hist[sh_to_bin(static_cast<uint16_t>(ts >> 16))], 1u);
+            }
+        }
+        __syncthreads();
+        find_4096(s.hist, top_blocks, s.s_w[0], s.bin, s.rank, s.cnt, s.total);
+
+        if (s.total >= top_blocks && s.bin >= 0) {
+            const int tile_seed_bin = s.bin;
+            // Collect all tiles strictly above tile_seed_bin (< 512 tiles guaranteed)
+            for (int tile = tid; tile < n_tiles; tile += sel_threads) {
+                const uint32_t ts = tile_s_row[tile];
+                if (ts != 0u && sh_to_bin(static_cast<uint16_t>(ts >> 16)) > tile_seed_bin) {
+                    const int p = atomicAdd(&s.n_cand_tiles, 1);
+                    if (p < top_blocks) {
+                        s.cand_tiles[p] = static_cast<uint32_t>(tile);
+                    }
+                }
+            }
+            __syncthreads();
+            const int n_ct = min(s.n_cand_tiles, top_blocks);
+
+            if (n_ct > 0) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    s.hist[tid + i * sel_threads] = 0u;
+                }
+                __syncthreads();
+                const int n_cand_blocks = n_ct * tile_blocks;
+                for (int i = tid; i < n_cand_blocks; i += sel_threads) {
+                    const int tile = static_cast<int>(s.cand_tiles[i >> 5]);
+                    const int b = tile * tile_blocks + (i & 31);
+                    const uint16_t h = b < n_vis ? s_hi_row[b] : 0u;
+                    if (h != 0u) {
+                        const int bn = sh_to_bin(h);
+                        if (bn > tile_seed_bin) {
+                            atomicAdd(&s.hist[bn], 1u);
+                        }
+                    }
+                }
+                __syncthreads();
+                find_4096(s.hist, top_blocks, s.s_w[0], s.bin, s.rank, s.cnt, s.total);
+                if (s.total >= top_blocks && s.bin >= 0) {
+                    // Exact global top-512 blocks of s_hi all live inside cand_tiles
+                    const int blk_seed_bin = s.bin;
+                    for (int i = tid; i < n_cand_blocks; i += sel_threads) {
+                        const int tile = static_cast<int>(s.cand_tiles[i >> 5]);
+                        const int b = tile * tile_blocks + (i & 31);
+                        const uint16_t h = b < n_vis ? s_hi_row[b] : 0u;
+                        if (h != 0u && sh_to_bin(h) > blk_seed_bin) {
+                            const int p = atomicAdd(&s.n_seed, 1);
+                            if (p < top_blocks) {
+                                s.seed_ids[p] = static_cast<uint32_t>(b);
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    if (s.n_seed < top_blocks) {
+                        for (int i0 = warp * 32; i0 < n_cand_blocks; i0 += sel_threads) {
+                            const int cur_n =
+                                __shfl_sync(0xffffffffu, *reinterpret_cast<const volatile int *>(&s.n_seed), 0, 32);
+                            if (cur_n >= top_blocks) {
+                                break;
+                            }
+                            const int i = i0 + lane;
+                            const int tile = i < n_cand_blocks ? static_cast<int>(s.cand_tiles[i >> 5]) : 0;
+                            const int b = tile * tile_blocks + (i & 31);
+                            const uint16_t h = (i < n_cand_blocks && b < n_vis) ? s_hi_row[b] : 0u;
+                            const bool take = (h != 0u) && (sh_to_bin(h) == blk_seed_bin);
+                            const uint32_t mask = __ballot_sync(0xffffffffu, take);
+                            if (mask != 0u) {
+                                int base = 0;
+                                if (lane == 0) {
+                                    base = atomicAdd(&s.n_seed, __popc(mask));
+                                }
+                                base = __shfl_sync(0xffffffffu, base, 0, 32);
+                                if (take) {
+                                    const int p = base + __popc(mask & ((1u << lane) - 1u));
+                                    if (p < top_blocks) {
+                                        s.seed_ids[p] = static_cast<uint32_t>(b);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    __syncthreads();
+                } else {
+                    // Take all M (< 512) blocks with bn > tile_seed_bin from cand_tiles
+                    for (int i = tid; i < n_cand_blocks; i += sel_threads) {
+                        const int tile = static_cast<int>(s.cand_tiles[i >> 5]);
+                        const int b = tile * tile_blocks + (i & 31);
+                        const uint16_t h = b < n_vis ? s_hi_row[b] : 0u;
+                        if (h != 0u && sh_to_bin(h) > tile_seed_bin) {
+                            const int p = atomicAdd(&s.n_seed, 1);
+                            if (p < top_blocks) {
+                                s.seed_ids[p] = static_cast<uint32_t>(b);
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+
+            // Fill any remaining seeds (< 512) from tiles whose best lane sits in tile_seed_bin
+            if (s.n_seed < top_blocks) {
+                for (int t0 = warp * 32; t0 < n_tiles; t0 += sel_threads) {
+                    const int cur_n =
+                        __shfl_sync(0xffffffffu, *reinterpret_cast<const volatile int *>(&s.n_seed), 0, 32);
+                    if (cur_n >= top_blocks) {
+                        break;
+                    }
+                    const int tile = t0 + lane;
+                    const uint32_t ts = tile < n_tiles ? tile_s_row[tile] : 0u;
+                    const bool take = (ts != 0u) && (sh_to_bin(static_cast<uint16_t>(ts >> 16)) == tile_seed_bin);
+                    const uint32_t mask = __ballot_sync(0xffffffffu, take);
+                    if (mask != 0u) {
+                        int base = 0;
+                        if (lane == 0) {
+                            base = atomicAdd(&s.n_seed, __popc(mask));
+                        }
+                        base = __shfl_sync(0xffffffffu, base, 0, 32);
+                        if (take) {
+                            const int p = base + __popc(mask & ((1u << lane) - 1u));
+                            if (p < top_blocks) {
+                                s.seed_ids[p] = static_cast<uint32_t>(tile * tile_blocks + static_cast<int>(ts & 31u));
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            seeded = true;
+        } else {
+            // Tombstones left < 512 live tiles: clear histogram before block-level fallback
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                s.hist[tid + i * sel_threads] = 0u;
+            }
+            __syncthreads();
+        }
+    }
+
+    if (!seeded) {
+        for (int b = tid; b < n_vis; b += sel_threads) {
+            const uint16_t h = s_hi_row[b];
+            if (h != 0u) {
+                atomicAdd(&s.hist[sh_to_bin(h)], 1u);
+            }
+        }
+        __syncthreads();
+
+        find_4096(s.hist, top_blocks, s.s_w[0], s.bin, s.rank, s.cnt, s.total);
+        if (s.total <= top_blocks || s.bin < 0) {
+            // Tombstones reduced live blocks to <= 512: fall back to select_row
+            if (tid == 0) {
+                a.fallback[t] = 1u;
+            }
+            return;
+        }
+        const int seed_bin = s.bin;
+
+        // Gather blocks strictly above seed_bin (< 512 blocks)
+        for (int b = tid; b < n_vis; b += sel_threads) {
+            const uint16_t h = s_hi_row[b];
+            if (h != 0u && sh_to_bin(h) > seed_bin) {
+                const int p = atomicAdd(&s.n_seed, 1);
+                if (p < top_blocks) {
+                    s.seed_ids[p] = static_cast<uint32_t>(b);
+                }
+            }
+        }
+        __syncthreads();
+
+        // Fill remaining seed slots up to 512 from seed_bin (warp-ballot + early break for all_tied speed)
+        if (s.n_seed < top_blocks) {
+            for (int b0 = warp * 32; b0 < n_vis; b0 += sel_threads) {
+                const int cur_n = __shfl_sync(0xffffffffu, *reinterpret_cast<const volatile int *>(&s.n_seed), 0, 32);
+                if (cur_n >= top_blocks) {
+                    break;
+                }
+                const int b = b0 + lane;
+                const uint16_t h = b < n_vis ? s_hi_row[b] : 0u;
+                const bool take = (h != 0u) && (sh_to_bin(h) == seed_bin);
+                const uint32_t mask = __ballot_sync(0xffffffffu, take);
+                if (mask != 0u) {
+                    int base = 0;
+                    if (lane == 0) {
+                        base = atomicAdd(&s.n_seed, __popc(mask));
+                    }
+                    base = __shfl_sync(0xffffffffu, base, 0, 32);
+                    if (take) {
+                        const int p = base + __popc(mask & ((1u << lane) - 1u));
+                        if (p < top_blocks) {
+                            s.seed_ids[p] = static_cast<uint32_t>(b);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Exact FP32 scoring of the 512 seed blocks (2 threads/seed block: hp=0 scores heads 0,1; hp=1 scores heads 2,3)
+    const int seed_idx = tid >> 1;
+    const int hp = tid & 1;
+    const int32_t sb = static_cast<int32_t>(s.seed_ids[seed_idx]);
+    const uint4 * sbase = a.summaries + static_cast<int64_t>(sb / tile_blocks) * tile_u4 + (sb % tile_blocks);
+    float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll 4
+    for (int c = 0; c < n_chunk; ++c) {
+        const uint4 u = __ldg(sbase + c * chunk_u4);
+        const float sv[4] = {__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w)};
+        a0 = dot4(sv, s.q_row[2 * hp + 0][c], a0);
+        a1 = dot4(sv, s.q_row[2 * hp + 1][c], a1);
+    }
+    const float r0 = relu(a0);
+    const float r1 = relu(a1);
+    const float p0 = __shfl_xor_sync(0xffffffffu, r0, 1, 32);
+    const float p1 = __shfl_xor_sync(0xffffffffu, r1, 1, 32);
+    uint64_t ov = ~0ull;
+    if (hp == 0) {
+        const float sc = ((r0 + r1) + p0) + p1; // exact ((h0 + h1) + h2) + h3 order
+        ov = order_value(select_key(sc), sb);
+    }
+    ov = warp_min_u64(ov);
+    if (lane == 0) {
+        s.warp_min[warp] = ov;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint64_t wm = warp_min_u64(s.warp_min[lane]);
+        if (lane == 0) {
+            s.tau_seed = wm;
+        }
+    }
+    __syncthreads();
+    const uint64_t tau_seed = s.tau_seed;
+    const uint32_t tau_key = static_cast<uint32_t>(tau_seed >> 32);
+
+    // Tile-pruned filter: skip entire 32-block tiles whenever tile_u_max < tau_key (exact, zero false rejections)
+    const int surv_cap = min(a.stride_surv, max(2048, n_vis / 4));
+    const uint32_t * tile_u_row = a.tile_u_max + static_cast<int64_t>(t) * a.stride_tiles;
+    const uint32_t * uk_row = a.u_keys + static_cast<int64_t>(t) * a.stride_blocks;
+    uint32_t * sid_row = a.surv_ids + static_cast<int64_t>(t) * a.stride_surv;
+    for (int t0 = warp * 32; t0 < n_tiles; t0 += sel_threads) {
+        const int cur_surv = __shfl_sync(0xffffffffu, *reinterpret_cast<const volatile int *>(&s.n_surv), 0, 32);
+        if (cur_surv > surv_cap) {
+            break;
+        }
+        const int tile_chk = t0 + lane;
+        const bool tile_hit = (tile_chk < n_tiles) && (tile_u_row[tile_chk] >= tau_key);
+        uint32_t hit_mask = __ballot_sync(0xffffffffu, tile_hit);
+        while (hit_mask != 0u) {
+            const int bit = __ffs(hit_mask) - 1;
+            hit_mask &= hit_mask - 1u;
+            const int tile = t0 + bit;
+            const int b = tile * tile_blocks + lane;
+            const uint32_t uk = b < n_vis ? uk_row[b] : 0u;
+            const bool surv = (uk != 0u) && (order_value(uk, b) >= tau_seed);
+            const uint32_t smask = __ballot_sync(0xffffffffu, surv);
+            if (smask != 0u) {
+                int base = 0;
+                if (lane == 0) {
+                    base = atomicAdd(&s.n_surv, __popc(smask));
+                }
+                base = __shfl_sync(0xffffffffu, base, 0, 32);
+                if (surv) {
+                    const int pos = base + __popc(smask & ((1u << lane) - 1u));
+                    if (pos < surv_cap) {
+                        sid_row[pos] = static_cast<uint32_t>(b);
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        a.surv_cnt[t] = static_cast<uint32_t>(s.n_surv);
+        if (s.n_surv > surv_cap || s.n_surv < top_blocks) {
+            a.fallback[t] = 1u;
+        }
+    }
+}
+
+struct cert_exact_kargs {
+    const uint4 * summaries;
+    const float * cert_q;
+    const uint32_t * surv_ids;
+    uint32_t * surv_keys;
+    const uint32_t * surv_cnt;
+    const uint32_t * fallback;
+    uint32_t * keys;
+    uint32_t * best1;
+    uint32_t * best2;
+    uint16_t * lanes;
+    const int32_t * depth;
+    int32_t max_cells;
+    int32_t rows;
+    int32_t stride_blocks;
+    int32_t stride_tiles;
+    int32_t stride_surv;
+};
+
+constexpr int32_t cert_exact_warps = 8;
+constexpr int32_t cert_exact_threads = cert_exact_warps * 32; // 256 threads/CTA
+
+// Pass 3: Multi-CTA exact FP32 scoring of surviving blocks only (4 threads/survivor, 1 head/thread, exact fmaf chain
+// in element order 0..127). When fallback[t] != 0 (e.g. n_vis < cert_min_blocks or all_tied > 25% survivors), scores
+// all n_vis blocks and populates keys/best1/best2/lanes identically to score_kernel.
+template <bool TB>
+__global__ void __launch_bounds__(cert_exact_threads, 2)
+cert_exact_score_kernel(const cert_exact_kargs a, const uint32_t * tomb) {
+    __shared__ float4 s_q[n_idx_head][head_dim / 4];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int t = blockIdx.y;
+    const int depth = *a.depth;
+    if (depth < 0 || depth > a.max_cells - a.rows) {
+        return;
+    }
+    const int n_vis = (depth + t + 1) / ratio;
+    if (n_vis <= top_blocks) {
+        return;
+    }
+    if (tid < n_idx_head * (head_dim / 4)) {
+        reinterpret_cast<float4 *>(s_q)[tid] =
+            reinterpret_cast<const float4 *>(a.cert_q + static_cast<int64_t>(t) * n_idx_head * head_dim)[tid];
+    }
+    __syncthreads();
+
+    if (a.fallback[t] == 0u) {
+        const int n_surv = static_cast<int>(a.surv_cnt[t]);
+        const uint32_t * sid_row = a.surv_ids + static_cast<int64_t>(t) * a.stride_surv;
+        uint32_t * sk_row = a.surv_keys + static_cast<int64_t>(t) * a.stride_surv;
+        const int grp = (blockIdx.x * cert_exact_threads + tid) >> 2;
+        const int n_grp = (gridDim.x * cert_exact_threads) >> 2;
+        const int h = tid & 3;
+        for (int i = grp; i < n_surv; i += n_grp) {
+            const int b = static_cast<int>(sid_row[i]);
+            const uint4 * base = a.summaries + static_cast<int64_t>(b / tile_blocks) * tile_u4 + (b % tile_blocks);
+            float acc = 0.0f;
+#pragma unroll 4
+            for (int c = 0; c < n_chunk; ++c) {
+                const uint4 u = __ldg(base + c * chunk_u4);
+                const float sv[4] = {__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z),
+                                     __uint_as_float(u.w)};
+                acc = dot4(sv, s_q[h][c], acc);
+            }
+            const float r0 = relu(acc);
+            const float r1 = __shfl_xor_sync(0xffffffffu, r0, 1, 32);
+            const float r2 = __shfl_xor_sync(0xffffffffu, r0, 2, 32);
+            const float r3 = __shfl_xor_sync(0xffffffffu, r1, 2, 32);
+            if (h == 0) {
+                const float sc = ((r0 + r1) + r2) + r3;
+                sk_row[i] = select_key(sc);
+            }
+        }
+        return;
+    }
+
+    // Fallback: exact FP32 full scan for row t (writes keys, best1, best2, lanes for select_row)
+    const int n_tiles = (n_vis + tile_blocks - 1) / tile_blocks;
+    const int G = gridDim.x * cert_exact_warps;
+    for (int tile = blockIdx.x * cert_exact_warps + warp; tile < n_tiles; tile += G) {
+        const int b = tile * tile_blocks + lane;
+        const bool ok = b < n_vis;
+        [[maybe_unused]] uint32_t tw = 0u;
+        if constexpr (TB) {
+            if (tomb != nullptr) {
+                tw = __ldg(tomb + tile);
+            }
+        }
+        const uint4 * base = a.summaries + static_cast<int64_t>(tile) * tile_u4 + lane;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll 4
+        for (int c = 0; c < n_chunk; ++c) {
+            const uint4 u = ok ? __ldcs(base + c * chunk_u4) : make_uint4(0u, 0u, 0u, 0u);
+            const float sv[4] = {__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z),
+                                 __uint_as_float(u.w)};
+            a0 = dot4(sv, s_q[0][c], a0);
+            a1 = dot4(sv, s_q[1][c], a1);
+            a2 = dot4(sv, s_q[2][c], a2);
+            a3 = dot4(sv, s_q[3][c], a3);
+        }
+        const float sc = ((relu(a0) + relu(a1)) + relu(a2)) + relu(a3);
+        uint32_t key;
+        if constexpr (TB) {
+            key = ok && (tomb == nullptr || ((tw >> lane) & 1u) == 0u) ? select_key(sc) : 0u;
+        } else {
+            key = ok ? select_key(sc) : 0u;
+        }
+        a.keys[static_cast<int64_t>(t) * a.stride_blocks + b] = key;
+        const uint32_t m1 = warp_max_u32(key);
+        const uint32_t bal1 = __ballot_sync(0xffffffffu, m1 != 0u && key == m1);
+        const int l1 = bal1 != 0u ? __ffs(bal1) - 1 : 0xff;
+        const uint32_t k2 = lane == l1 ? 0u : key;
+        const uint32_t m2 = warp_max_u32(k2);
+        const uint32_t bal2 = __ballot_sync(0xffffffffu, m2 != 0u && k2 == m2);
+        const int l2 = bal2 != 0u ? __ffs(bal2) - 1 : 0xff;
+        if (lane == 0) {
+            a.best1[static_cast<int64_t>(t) * a.stride_tiles + tile] = m1;
+            a.best2[static_cast<int64_t>(t) * a.stride_tiles + tile] = m2;
+            a.lanes[static_cast<int64_t>(t) * a.stride_tiles + tile] = static_cast<uint16_t>(l1 | (l2 << 8));
+        }
+    }
+}
+
+struct cert_select_kargs {
+    select_kargs sel;
+    const uint32_t * surv_ids;
+    const uint32_t * surv_keys;
+    const uint32_t * surv_cnt;
+    const uint32_t * fallback;
+    int32_t stride_surv;
+};
+
+// Pass 4: Exact top-512 selection from surviving blocks (with exact lower-block-ID tie rule + ascending bitonic sort),
+// delegating to select_row<TB> whenever n_vis <= 512 or fallback[t] != 0.
+template <bool TB>
+__global__ void __launch_bounds__(sel_threads, 1)
+cert_select_kernel(const cert_select_kargs ca, const uint32_t * tomb) {
+    extern __shared__ uint4 dyn[];
+    sel_smem & s = *reinterpret_cast<sel_smem *>(dyn);
+    const select_kargs & a = ca.sel;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int t = blockIdx.x;
+    const int depth = *a.depth;
+    if (depth < 0 || depth > a.max_cells - a.rows) {
+        if (tid == 0) {
+            *a.error = 4u;
+        }
+        return;
+    }
+    const int q = depth + t;
+    const int n_vis = (q + 1) / ratio;
+    if (n_vis <= top_blocks || ca.fallback[t] != 0u) {
+        select_row<TB>(a, t, s, tomb);
+        return;
+    }
+
+    // Compute row word offset in body (identical to select_row<TB>)
+    int off = 0;
+    if (!TB || tomb == nullptr) {
+        for (int r = 0; r < t; ++r) {
+            off += row_words_of(depth + r);
+        }
+    } else {
+        const int nv0 = (depth + 1) / ratio;
+        const int w0 = tiles_per_thread * tid;
+        int part = 0;
+#pragma unroll
+        for (int i = 0; i < tiles_per_thread; ++i) {
+            const int w = w0 + i;
+            if (w * tile_blocks < nv0) {
+                const uint32_t tm = __ldg(tomb + w);
+                const int nb = min(tile_blocks, nv0 - w * tile_blocks);
+                part += __popc(tm & (nb == 32 ? 0xffffffffu : (1u << nb) - 1u));
+            }
+        }
+        int dead0 = 0;
+        (void) cta_scan(part, &dead0, s.s_w[0]);
+        const auto live_of = [&](int nv) {
+            int d = dead0;
+            for (int b = nv0; b < nv; ++b) {
+                d += static_cast<int>((__ldg(tomb + (b >> 5)) >> (b & 31)) & 1u);
+            }
+            return nv - d;
+        };
+        for (int r = 0; r < t; ++r) {
+            const int qr = depth + r;
+            const int nv = (qr + 1) / ratio;
+            off += 2 + min(live_of(nv), top_blocks) + (qr + 1 - nv * ratio);
+        }
+    }
+
+    const int tail_start = n_vis * ratio;
+    const int n_t = q + 1 - tail_start;
+    const int n_sel = top_blocks;
+    uint32_t * out = a.body + off;
+    if (tid == 0) {
+        out[0] = static_cast<uint32_t>(n_sel);
+        out[1] = static_cast<uint32_t>(n_t);
+        a.offsets[t] = 4 * off;
+        if (t == a.rows - 1) {
+            a.offsets[a.rows] = 4 * (off + 2 + n_sel + n_t);
+        }
+        s.n_fin = 0;
+    }
+    if (tid < n_t) {
+        out[2 + n_sel + tid] = static_cast<uint32_t>(tail_start + tid);
+    }
+
+    const int n_surv = static_cast<int>(ca.surv_cnt[t]);
+    const uint32_t * sk_row = ca.surv_keys + static_cast<int64_t>(t) * ca.stride_surv;
+    const uint32_t * si_row = ca.surv_ids + static_cast<int64_t>(t) * ca.stride_surv;
+
+    // 12-bit top histogram (4,096 32-bit counters in s.u.hist)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        s.u.hist[tid + i * sel_threads] = 0u;
+    }
+    __syncthreads();
+    for (int i = tid; i < n_surv; i += sel_threads) {
+        const uint32_t k = sk_row[i];
+        if (k != 0u) {
+            atomicAdd(&s.u.hist[k >> 20], 1u);
+        }
+    }
+    __syncthreads();
+
+    find_4096(s.u.hist, n_sel, s.s_w[0], s.bin, s.rank, s.cnt, s.total);
+    if (s.bin < 0 && tid == 0) {
+        *a.error = 2u;
+    }
+    uint64_t prefix = static_cast<uint64_t>(max(s.bin, 0));
+    int sh = order_bits - 12;
+    int rank = s.rank;
+    int cnt = s.cnt;
+    const int cnt2 = cnt;
+    int passes = 0;
+    while (cnt > fin_cap && sh > 0) {
+        ++passes;
+        const int bits = min(fine_bits, sh);
+        const int nb = 1 << bits;
+        const int nsh = sh - bits;
+        for (int i = tid; i < nb; i += sel_threads) {
+            s.u.hist[i] = 0u;
+        }
+        __syncthreads();
+        for (int i = tid; i < n_surv; i += sel_threads) {
+            const uint32_t k = sk_row[i];
+            if (k != 0u) {
+                const uint64_t v = order_value(k, static_cast<int32_t>(si_row[i]));
+                if ((v >> sh) == prefix) {
+                    atomicAdd(&s.u.hist[static_cast<int>(v >> nsh) & (nb - 1)], 1u);
+                }
+            }
+        }
+        __syncthreads();
+        find_small(s, nb, rank, s.s_w[0]);
+        prefix = (prefix << bits) | static_cast<uint64_t>(max(s.bin, 0));
+        sh = nsh;
+        rank = s.rank;
+        cnt = s.cnt;
+    }
+    uint64_t tv = prefix;
+    if (sh > 0) {
+        for (int i = tid; i < n_surv; i += sel_threads) {
+            const uint32_t k = sk_row[i];
+            if (k != 0u) {
+                const uint64_t v = order_value(k, static_cast<int32_t>(si_row[i]));
+                if ((v >> sh) == prefix) {
+                    const int idx = atomicAdd(&s.n_fin, 1);
+                    if (idx < fin_cap) {
+                        s.fin[idx] = v;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int m = min(s.n_fin, fin_cap);
+            uint64_t mine[fin_cap / 32];
+            int above[fin_cap / 32];
+#pragma unroll
+            for (int j = 0; j < fin_cap / 32; ++j) {
+                mine[j] = lane + 32 * j < m ? s.fin[lane + 32 * j] : 0u;
+                above[j] = 0;
+            }
+            const int nj = (m + 31) >> 5;
+#pragma unroll 4
+            for (int i = 0; i < m; ++i) {
+                const uint64_t o = s.fin[i];
+#pragma unroll
+                for (int j = 0; j < fin_cap / 32; ++j) {
+                    if (j < nj) {
+                        above[j] += o > mine[j];
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < fin_cap / 32; ++j) {
+                if (lane + 32 * j < m && above[j] == rank - 1) {
+                    s.tv = mine[j];
+                }
+            }
+            if (lane == 0 && s.n_fin != cnt) {
+                *a.error = 3u;
+            }
+        }
+        __syncthreads();
+        tv = s.tv;
+    }
+
+    // Collect the exact 512 selected block IDs into s.u.sel (s.u.hist is dead past this point)
+    if (tid == 0) {
+        s.n_fail = 0;
+    }
+    __syncthreads();
+    for (int i = tid; i < n_surv; i += sel_threads) {
+        const uint32_t k = sk_row[i];
+        const uint32_t b = si_row[i];
+        if (k != 0u && order_value(k, static_cast<int32_t>(b)) >= tv) {
+            const int p = atomicAdd(&s.n_fail, 1);
+            if (p < top_blocks) {
+                s.u.sel[p] = b;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0 && s.n_fail != n_sel) {
+        *a.error = 1u;
+    }
+
+    // Bitonic sort ascending on s.u.sel[0..511]
+    for (int k = 2; k <= top_blocks; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            if (tid < top_blocks) {
+                const int ixj = tid ^ j;
+                if (ixj > tid) {
+                    const uint32_t a_val = s.u.sel[tid];
+                    const uint32_t b_val = s.u.sel[ixj];
+                    const bool asc = (tid & k) == 0;
+                    if ((asc && a_val > b_val) || (!asc && a_val < b_val)) {
+                        s.u.sel[tid] = b_val;
+                        s.u.sel[ixj] = a_val;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < n_sel) {
+        out[2 + tid] = s.u.sel[tid];
+    }
+    if (tid == 0) {
+        uint32_t * st = a.stats + t * n_stats;
+        st[0] = static_cast<uint32_t>(n_surv);
+        st[1] = static_cast<uint32_t>(n_vis);
+        st[2] = 0u;
+        st[3] = 2u; // certified QSA path
+        st[4] = static_cast<uint32_t>(cnt2);
+        st[5] = static_cast<uint32_t>(passes);
+        st[6] = sh > 0 ? static_cast<uint32_t>(s.n_fin) : 0u;
+        st[7] = 1u;
+    }
+}
+
+template <int B, int QA>
+bool launch_cert_coarse(int32_t ctas, const cert_coarse_kargs & k, const uint32_t * tomb, cudaStream_t st) {
+    if (tomb != nullptr) {
+        cert_coarse_kernel<B, QA, true><<<ctas, cert_coarse_threads, 0, st>>>(k, tomb);
+    } else {
+        cert_coarse_kernel<B, QA, false><<<ctas, cert_coarse_threads, 0, st>>>(k, nullptr);
+    }
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+// ---- Feature #13: real-key QSD1 dump capture kernel ----
+
+struct dump_dev_buf {
+    int32_t depth;
+    int32_t rope_off;
+    int32_t rows;
+    int32_t valid;
+    uint64_t summaries_addr;
+    uint64_t q_norm_addr;
+    float q_raw[max_rows * n_idx_head * head_dim];
+    float q_normed[max_rows * n_idx_head * head_dim];
+};
+
+__global__ void __launch_bounds__(128) dump_capture_kernel(dump_dev_buf * dst, int32_t rows, const int32_t * depth_p,
+                                                           const int32_t * rope_off_p, uint64_t summaries_addr,
+                                                           const float * q, const float * q_norm, rope_params rope) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int W = blockDim.x >> 5;
+    const int depth = *depth_p;
+    const int rope_off = rope_off_p != nullptr ? *rope_off_p : 0;
+    const int nv = rows * n_idx_head;
+    for (int v = warp; v < nv; v += W) {
+        float x[4];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const float val = q[v * head_dim + m * 32 + lane];
+            dst->q_raw[v * head_dim + m * 32 + lane] = val;
+            x[m] = val;
+        }
+        norm_rope(x, q_norm, fn::rms_eps, head_dim, depth + v / n_idx_head + rope_off, rope, lane);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            dst->q_normed[v * head_dim + m * 32 + lane] = x[m];
+        }
+    }
+    if (threadIdx.x == 0) {
+        dst->depth = depth;
+        dst->rope_off = rope_off;
+        dst->rows = rows;
+        dst->summaries_addr = summaries_addr;
+        dst->q_norm_addr = reinterpret_cast<uint64_t>(q_norm);
+        dst->valid = 1;
+    }
+}
+
 // ---- test support ----
 
 __global__ void oracle_kernel(const int op, const float * x, const float * y, float * out, const int n) {
@@ -1236,6 +2447,39 @@ size_t summary_bytes(int32_t n_blocks) {
     return tiles * static_cast<size_t>(tile_u4) * 16;
 }
 
+size_t coarse_bytes(int32_t n_blocks) {
+    const size_t tiles = (static_cast<size_t>(n_blocks) + tile_blocks - 1) / tile_blocks;
+    return tiles * static_cast<size_t>(coarse_tile_bytes);
+}
+
+namespace {
+
+std::atomic<int32_t> g_cert_override{-1}; // -1: read CHINOOK_QSA_CERT, 0: off, 1: on
+
+bool parse_env_bool(const char * name) {
+    const char * v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') {
+        return false;
+    }
+    return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "on") == 0 ||
+           std::strcmp(v, "yes") == 0 || std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "ON") == 0;
+}
+
+} // namespace
+
+bool cert_enabled() {
+    const int32_t ov = g_cert_override.load(std::memory_order_acquire);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static const bool env_on = parse_env_bool("CHINOOK_QSA_CERT");
+    return env_on;
+}
+
+void set_cert_enabled(bool on) {
+    g_cert_override.store(on ? 1 : 0, std::memory_order_release);
+}
+
 void invalidate_from(summary_index & idx, int32_t first) {
     if (first < idx.n_valid) {
         idx.n_valid = first < 0 ? 0 : first;
@@ -1252,28 +2496,40 @@ bool mark_updated(summary_index & idx, int32_t first, int32_t count) {
 
 bool summary_update(const update_args & a, void * stream) {
     if (stream == nullptr || a.keys == nullptr || a.k_norm == nullptr || a.summaries == nullptr || a.first < 0 ||
-        a.count < 1 || a.first + a.count > max_blocks || !aligned16(a.summaries)) {
+        a.count < 1 || a.first + a.count > max_blocks || !aligned16(a.summaries) ||
+        (a.coarse != nullptr && !aligned16(a.coarse))) {
         return false;
     }
     const update_kargs k = {a.keys,  a.k_norm,    a.summaries, a.first, a.count,  1.0f / static_cast<float>(ratio),
                             0.0f,    fn::rms_eps, head_dim,    a.rope,  nullptr,  nullptr,
                             0,       0,           nullptr,     0,       nullptr,  nullptr,
-                            a.rope_off, a.planes};
+                            a.rope_off, a.planes, a.coarse};
     const int warps = 4;
     summary_update_kernel<<<(a.count + warps - 1) / warps, warps * 32, 0, static_cast<cudaStream_t>(stream)>>>(k);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
+bool coarse_quantize(const float * summaries, void * coarse, int32_t first, int32_t count, void * stream) {
+    if (stream == nullptr || summaries == nullptr || coarse == nullptr || first < 0 || count < 1 ||
+        first + count > max_blocks || !aligned16(summaries) || !aligned16(coarse)) {
+        return false;
+    }
+    const int warps = 4;
+    coarse_quantize_kernel<<<(count + warps - 1) / warps, warps * 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        summaries, coarse, first, count);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
 bool summary_update(const round_update_args & a, void * stream) {
     if (stream == nullptr || a.keys == nullptr || a.k_norm == nullptr || a.summaries == nullptr ||
-        !aligned16(a.summaries) || a.ik == nullptr || a.depth == nullptr || a.rows < 1 || a.rows > max_rows ||
-        a.max_cells < a.rows || a.max_cells > max_cells) {
+        !aligned16(a.summaries) || (a.coarse != nullptr && !aligned16(a.coarse)) || a.ik == nullptr ||
+        a.depth == nullptr || a.rows < 1 || a.rows > max_rows || a.max_cells < a.rows || a.max_cells > max_cells) {
         return false;
     }
     const update_kargs k = {a.keys, a.k_norm,    a.summaries, 0,      0,           1.0f / static_cast<float>(ratio),
                             0.0f,   fn::rms_eps, head_dim,    a.rope, a.ik,        a.keys,
                             0,      a.rows,      a.depth,     a.max_cells, a.shift, a.rope_off,
-                            0,      nullptr};
+                            0,      nullptr,     a.coarse};
     // the most warps any depth needs: the blocks rows cells can complete (one for rows <= 4, SP2: two at 5) pooled and
     // rows cells written
     const int warps = 4;
@@ -1290,14 +2546,15 @@ bool summary_update_lanes(int32_t lanes, const round_update_args * a, const int3
     for (int32_t u = 0; u < lanes; ++u) {
         const round_update_args & x = a[u];
         if ((rows != nullptr && rows[u] == nullptr) || x.keys == nullptr || x.k_norm == nullptr ||
-            x.summaries == nullptr || !aligned16(x.summaries) || x.ik == nullptr || x.depth == nullptr || x.rows < 1 ||
-            x.rows > max_rows || (rows != nullptr && x.rows != max_rows) || x.max_cells < x.rows ||
-            x.max_cells > max_cells || x.shift != nullptr) {
+            x.summaries == nullptr || !aligned16(x.summaries) || (x.coarse != nullptr && !aligned16(x.coarse)) ||
+            x.ik == nullptr || x.depth == nullptr || x.rows < 1 || x.rows > max_rows ||
+            (rows != nullptr && x.rows != max_rows) || x.max_cells < x.rows || x.max_cells > max_cells ||
+            x.shift != nullptr) {
             return false;
         }
         p.a[u] = {x.keys,   x.k_norm, x.summaries, 0,      0, 1.0f / static_cast<float>(ratio), 0.0f,    fn::rms_eps,
                   head_dim, x.rope,   x.ik,        x.keys, 0, rows == nullptr ? x.rows : 0,     x.depth, x.max_cells,
-                  nullptr,  x.rope_off, 0, nullptr};
+                  nullptr,  x.rope_off, 0, nullptr, x.coarse};
         p.rows[u] = rows == nullptr ? nullptr : rows[u];
     }
     const int warps = 4;
@@ -1315,16 +2572,36 @@ int32_t stride_tiles_of(int32_t cap_cells) {
     return rem == 0 ? tiles : tiles + (tiles_per_thread - rem);
 }
 
-size_t workspace_bytes(int32_t cap_cells) {
+int32_t stride_surv_of(int32_t stride_blocks) {
+    return std::min(stride_blocks, std::max<int32_t>(2048, stride_blocks / 4));
+}
+
+size_t align16_sz(size_t n) {
+    return (n + 15u) & ~size_t(15u);
+}
+
+size_t workspace_bytes(int32_t cap_cells, bool cert) {
     const int32_t st = stride_tiles_of(cap_cells);
     const int32_t sb = st * tile_blocks;
     const size_t rb = static_cast<size_t>(max_rows) * sb * 4;
     const size_t rt = static_cast<size_t>(max_rows) * st;
     const size_t fw = rt * 4 + (words_in_smem ? 0 : rt * 4);
-    return rb + rt * 4 * 2 + rt * 2 + fw + 64 + static_cast<size_t>(max_rows) * n_stats * 4;
+    const size_t base = rb + rt * 4 * 2 + rt * 2 + fw + 64 + static_cast<size_t>(max_rows) * n_stats * 4;
+    if (!cert) {
+        return base;
+    }
+    const int32_t ss = stride_surv_of(sb);
+    size_t off = align16_sz(base);
+    off += align16_sz(static_cast<size_t>(max_rows) * sb * 2);                      // cert_s_hi
+    off += align16_sz(static_cast<size_t>(max_rows) * ss * 4);                      // cert_surv_ids
+    off += align16_sz(static_cast<size_t>(max_rows) * ss * 4);                      // cert_surv_keys
+    off += align16_sz(static_cast<size_t>(max_rows) * n_idx_head * head_dim * 4);   // cert_q
+    off += 64;                                                                      // cert_surv_cnt
+    off += 64;                                                                      // cert_fallback
+    return off;
 }
 
-workspace carve(void * base, int32_t cap_cells) {
+workspace carve(void * base, int32_t cap_cells, bool cert) {
     const int32_t st = stride_tiles_of(cap_cells);
     const int32_t sb = st * tile_blocks;
     uint8_t * p = static_cast<uint8_t *>(base);
@@ -1349,6 +2626,24 @@ workspace carve(void * base, int32_t cap_cells) {
     w.error = reinterpret_cast<uint32_t *>(p);
     p += 64;
     w.stats = reinterpret_cast<uint32_t *>(p);
+    p += static_cast<size_t>(max_rows) * n_stats * 4;
+    if (cert) {
+        const size_t used = static_cast<size_t>(p - static_cast<uint8_t *>(base));
+        p = static_cast<uint8_t *>(base) + align16_sz(used);
+        const int32_t ss = stride_surv_of(sb);
+        w.stride_surv = ss;
+        w.cert_s_hi = reinterpret_cast<uint16_t *>(p);
+        p += align16_sz(static_cast<size_t>(max_rows) * sb * 2);
+        w.cert_surv_ids = reinterpret_cast<uint32_t *>(p);
+        p += align16_sz(static_cast<size_t>(max_rows) * ss * 4);
+        w.cert_surv_keys = reinterpret_cast<uint32_t *>(p);
+        p += align16_sz(static_cast<size_t>(max_rows) * ss * 4);
+        w.cert_q = reinterpret_cast<float *>(p);
+        p += align16_sz(static_cast<size_t>(max_rows) * n_idx_head * head_dim * 4);
+        w.cert_surv_cnt = reinterpret_cast<uint32_t *>(p);
+        p += 64;
+        w.cert_fallback = reinterpret_cast<uint32_t *>(p);
+    }
     return w;
 }
 
@@ -1376,6 +2671,156 @@ int32_t select_launches(int32_t rows, int32_t depth) {
     return (depth + rows) / ratio > top_blocks ? 2 : 1;
 }
 
+namespace {
+
+bool select_cert_impl(int32_t rows, const select_args & a, cudaStream_t st) {
+    if (!aligned16(a.coarse) || a.ws.cert_s_hi == nullptr || a.ws.cert_surv_ids == nullptr ||
+        a.ws.cert_surv_keys == nullptr || a.ws.cert_q == nullptr || a.ws.cert_surv_cnt == nullptr ||
+        a.ws.cert_fallback == nullptr || a.ws.stride_surv < top_blocks) {
+        return false;
+    }
+    const int32_t max_tiles_cap = (a.max_cells / ratio + tile_blocks - 1) / tile_blocks;
+    const int32_t coarse_ctas = std::max(1, std::min(n_sm * 2, (max_tiles_cap + cert_coarse_warps - 1) / cert_coarse_warps));
+    const int32_t min_blk = std::max(top_blocks + 1, a.cert_min_blocks);
+    const cert_coarse_kargs ck = {reinterpret_cast<const uint4 *>(a.coarse),
+                                  a.q,
+                                  a.q_norm,
+                                  a.rope,
+                                  fn::rms_eps,
+                                  head_dim,
+                                  a.depth,
+                                  a.max_cells,
+                                  min_blk,
+                                  a.ws.keys,
+                                  a.ws.cert_s_hi,
+                                  a.ws.best1,
+                                  a.ws.best2,
+                                  a.ws.cert_q,
+                                  a.ws.cert_surv_cnt,
+                                  a.ws.cert_fallback,
+                                  a.ws.stride_blocks,
+                                  a.ws.stride_tiles,
+                                  0u,
+                                  a.rope_off};
+    const uint32_t * tb_bits = a.tombstone_bits;
+    bool ok = false;
+    switch (rows) {
+        case 1:
+            ok = a.q_ahead != 0 ? launch_cert_coarse<1, 1>(coarse_ctas, ck, tb_bits, st)
+                                : launch_cert_coarse<1, 0>(coarse_ctas, ck, tb_bits, st);
+            break;
+        case 2:
+            ok = launch_cert_coarse<2, 0>(coarse_ctas, ck, tb_bits, st);
+            break;
+        case 3:
+            ok = launch_cert_coarse<3, 0>(coarse_ctas, ck, tb_bits, st);
+            break;
+        case 4:
+            ok = launch_cert_coarse<4, 0>(coarse_ctas, ck, tb_bits, st);
+            break;
+        case 5:
+            ok = launch_cert_coarse<5, 0>(coarse_ctas, ck, tb_bits, st);
+            break;
+        case 6:
+            ok = launch_cert_coarse<6, 0>(coarse_ctas, ck, tb_bits, st);
+            break;
+        case 7:
+            ok = launch_cert_coarse<7, 0>(coarse_ctas, ck, tb_bits, st);
+            break;
+        case 8:
+            ok = launch_cert_coarse<8, 0>(coarse_ctas, ck, tb_bits, st);
+            break;
+        default:
+            break;
+    }
+    if (!ok) {
+        return false;
+    }
+
+    const cert_seed_kargs sdk = {reinterpret_cast<const uint4 *>(a.summaries),
+                                 a.ws.keys,
+                                 a.ws.cert_s_hi,
+                                 a.ws.best1,
+                                 a.ws.best2,
+                                 a.ws.cert_q,
+                                 a.ws.cert_surv_ids,
+                                 a.ws.cert_surv_cnt,
+                                 a.ws.cert_fallback,
+                                 a.depth,
+                                 a.max_cells,
+                                 rows,
+                                 a.ws.stride_blocks,
+                                 a.ws.stride_tiles,
+                                 a.ws.stride_surv};
+    cert_seed_filter_kernel<<<rows, sel_threads, 0, st>>>(sdk);
+    if (cudaPeekAtLastError() != cudaSuccess) {
+        return false;
+    }
+
+    const int32_t exact_ctas = std::max(1, std::min(n_sm, 64));
+    const cert_exact_kargs ek = {reinterpret_cast<const uint4 *>(a.summaries),
+                                 a.ws.cert_q,
+                                 a.ws.cert_surv_ids,
+                                 a.ws.cert_surv_keys,
+                                 a.ws.cert_surv_cnt,
+                                 a.ws.cert_fallback,
+                                 a.ws.keys,
+                                 a.ws.best1,
+                                 a.ws.best2,
+                                 a.ws.lanes,
+                                 a.depth,
+                                 a.max_cells,
+                                 rows,
+                                 a.ws.stride_blocks,
+                                 a.ws.stride_tiles,
+                                 a.ws.stride_surv};
+    const bool tb = tb_bits != nullptr;
+    if (tb) {
+        cert_exact_score_kernel<true><<<dim3(exact_ctas, rows), cert_exact_threads, 0, st>>>(ek, tb_bits);
+    } else {
+        cert_exact_score_kernel<false><<<dim3(exact_ctas, rows), cert_exact_threads, 0, st>>>(ek, nullptr);
+    }
+    if (cudaPeekAtLastError() != cudaSuccess) {
+        return false;
+    }
+
+    const cert_select_kargs csk = {{a.ws.keys, a.ws.best1, a.ws.best2, a.ws.lanes, a.ws.fails, a.ws.words, a.ws.error,
+                                    a.ws.stats, a.body, a.offsets, a.depth, a.max_cells, rows, a.ws.stride_blocks,
+                                    a.ws.stride_tiles},
+                                   a.ws.cert_surv_ids,
+                                   a.ws.cert_surv_keys,
+                                   a.ws.cert_surv_cnt,
+                                   a.ws.cert_fallback,
+                                   a.ws.stride_surv};
+    static std::atomic<uint32_t> cert_smem_done[2] = {{0u}, {0u}};
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+        return false;
+    }
+    if constexpr (sel_opt_in) {
+        if ((cert_smem_done[tb].load(std::memory_order_acquire) >> dev & 1u) == 0u) {
+            const cudaError_t e = tb ? cudaFuncSetAttribute(cert_select_kernel<true>,
+                                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                            static_cast<int>(sizeof(sel_smem)))
+                                     : cudaFuncSetAttribute(cert_select_kernel<false>,
+                                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                            static_cast<int>(sizeof(sel_smem)));
+            if (e != cudaSuccess) {
+                return false;
+            }
+            cert_smem_done[tb].fetch_or(1u << dev, std::memory_order_release);
+        }
+    }
+    if (tb) {
+        cert_select_kernel<true><<<rows, sel_threads, sizeof(sel_smem), st>>>(csk, tb_bits);
+    } else {
+        cert_select_kernel<false><<<rows, sel_threads, sizeof(sel_smem), st>>>(csk, nullptr);
+    }
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+} // namespace
+
 bool select(int32_t rows, const select_args & a, void * stream) {
     if (rows < 1 || rows > max_rows || (a.q_ahead != 0 && (a.q_ahead != 1 || rows != 1)) || stream == nullptr ||
         a.summaries == nullptr || a.q == nullptr || a.q_norm == nullptr || a.body == nullptr || a.offsets == nullptr ||
@@ -1387,6 +2832,9 @@ bool select(int32_t rows, const select_args & a, void * stream) {
         return false;
     }
     cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (a.coarse != nullptr && a.ws.cert_s_hi != nullptr) {
+        return select_cert_impl(rows, a, st);
+    }
     // launch 1 at the grid of the deepest depth the launch may see; at a shallower depth its CTAs past the depth's tiles
     // exit, and with no row past 512 blocks every CTA returns at once
     const score_grid g = grid_of(rows, a.max_cells - rows);
@@ -1537,13 +2985,23 @@ bool select_lanes(int32_t lanes, int32_t rows, const select_args * a, void * str
         return false;
     }
     int32_t deepest = 0;
+    bool all_cert = true;
     for (int32_t u = 0; u < lanes; ++u) {
         if (!select_args_ok(rows, a[u]) || a[u].q_ahead != 0) {
             return false;
         }
+        all_cert = all_cert && (a[u].coarse != nullptr && a[u].ws.cert_s_hi != nullptr);
         deepest = std::max(deepest, a[u].max_cells - rows);
     }
     cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (all_cert) {
+        for (int32_t u = 0; u < lanes; ++u) {
+            if (!select_cert_impl(rows, a[u], st)) {
+                return false;
+            }
+        }
+        return true;
+    }
     const score_grid   g  = grid_lanes(rows, deepest, lanes, test_depth);
     score_lanes_kargs sk = {};
     select_lanes_kargs k = {};
@@ -1622,6 +3080,204 @@ bool fast_math_oracle(int32_t op, const float * x, const float * y, float * out,
     }
     oracle_kernel<<<(n + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(op, x, y, out, n);
     return cudaPeekAtLastError() == cudaSuccess;
+}
+
+namespace {
+
+struct dump_state {
+    std::mutex mu;
+    bool initialized = false;
+    bool enabled = false;
+    bool done = false;
+    std::string path;
+    int32_t target_layer = 3;
+    int32_t min_blocks = top_blocks + 1;
+    int32_t device = -1;
+    int32_t layer = -1;
+    dump_dev_buf * dev_buf = nullptr;
+};
+
+dump_state & get_dump_state() {
+    static dump_state ds;
+    return ds;
+}
+
+void init_dump_state_locked(dump_state & ds) {
+    if (ds.initialized) {
+        return;
+    }
+    ds.initialized = true;
+    const char * p = std::getenv("CHINOOK_QSA_DUMP_PATH");
+    if (p != nullptr && p[0] != '\0') {
+        ds.enabled = true;
+        ds.path = p;
+        const char * l = std::getenv("CHINOOK_QSA_DUMP_LAYER");
+        if (l != nullptr && l[0] != '\0') {
+            ds.target_layer = std::atoi(l);
+        }
+        const char * mb = std::getenv("CHINOOK_QSA_DUMP_MIN_BLOCKS");
+        if (mb != nullptr && mb[0] != '\0') {
+            const int32_t v = std::atoi(mb);
+            if (v > 0) {
+                ds.min_blocks = v;
+            }
+        }
+    }
+}
+
+} // namespace
+
+bool dump_enabled() {
+    static const bool on = [] {
+        const char * p = std::getenv("CHINOOK_QSA_DUMP_PATH");
+        return p != nullptr && p[0] != '\0';
+    }();
+    return on;
+}
+
+int32_t dump_target_layer() {
+    static const int32_t layer = [] {
+        const char * l = std::getenv("CHINOOK_QSA_DUMP_LAYER");
+        return (l != nullptr && l[0] != '\0') ? std::atoi(l) : 3;
+    }();
+    return layer;
+}
+
+bool dump_capture(int32_t layer, int32_t rows, const int32_t * depth, const int32_t * rope_off, const float * summaries,
+                  const float * q, const float * q_norm, rope_params rope, void * stream) {
+    if (!dump_enabled() || layer != dump_target_layer()) {
+        return true;
+    }
+    if (stream == nullptr || depth == nullptr || summaries == nullptr || q == nullptr || q_norm == nullptr ||
+        rows < 1 || rows > max_rows) {
+        return false;
+    }
+    dump_state & ds = get_dump_state();
+    dump_dev_buf * dev_buf = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(ds.mu);
+        init_dump_state_locked(ds);
+        if (!ds.enabled || ds.done) {
+            return true;
+        }
+        int dev = -1;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+            return false;
+        }
+        if (ds.dev_buf == nullptr) {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &cap_status) == cudaSuccess &&
+                cap_status != cudaStreamCaptureStatusNone) {
+                return true;
+            }
+            if (cudaMalloc(&ds.dev_buf, sizeof(dump_dev_buf)) != cudaSuccess) {
+                return false;
+            }
+            (void)cudaMemset(ds.dev_buf, 0, sizeof(dump_dev_buf));
+            ds.device = dev;
+        }
+        if (ds.device != dev) {
+            return true;
+        }
+        ds.layer = layer;
+        dev_buf = ds.dev_buf;
+    }
+    dump_capture_kernel<<<1, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        dev_buf, rows, depth, rope_off, reinterpret_cast<uint64_t>(summaries), q, q_norm, rope);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+void maybe_flush_dump() {
+    if (!dump_enabled()) {
+        return;
+    }
+    dump_state & ds = get_dump_state();
+    std::lock_guard<std::mutex> lk(ds.mu);
+    init_dump_state_locked(ds);
+    if (!ds.enabled || ds.done || ds.dev_buf == nullptr || ds.device < 0) {
+        return;
+    }
+    int prev_dev = -1;
+    (void)cudaGetDevice(&prev_dev);
+    if (cudaSetDevice(ds.device) != cudaSuccess) {
+        return;
+    }
+    dump_dev_buf host_buf = {};
+    if (cudaMemcpy(&host_buf, ds.dev_buf, sizeof(dump_dev_buf), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (prev_dev >= 0) (void)cudaSetDevice(prev_dev);
+        return;
+    }
+    if (host_buf.valid == 0 || host_buf.rows < 1 || host_buf.rows > max_rows || host_buf.depth < 0) {
+        if (prev_dev >= 0) (void)cudaSetDevice(prev_dev);
+        return;
+    }
+    const int32_t n_blocks = (host_buf.depth + host_buf.rows) / ratio;
+    if (n_blocks < ds.min_blocks || n_blocks > max_blocks || host_buf.summaries_addr == 0 ||
+        host_buf.q_norm_addr == 0) {
+        if (prev_dev >= 0) (void)cudaSetDevice(prev_dev);
+        return;
+    }
+
+    const size_t tiled_floats = summary_bytes(n_blocks) / sizeof(float);
+    std::vector<float> tiled(tiled_floats);
+    std::vector<float> q_norm_h(head_dim);
+    const bool cp_ok =
+        cudaMemcpy(tiled.data(), reinterpret_cast<const void *>(host_buf.summaries_addr),
+                   tiled_floats * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+        cudaMemcpy(q_norm_h.data(), reinterpret_cast<const void *>(host_buf.q_norm_addr),
+                   static_cast<size_t>(head_dim) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (prev_dev >= 0) {
+        (void)cudaSetDevice(prev_dev);
+    }
+    if (!cp_ok) {
+        return;
+    }
+
+    // Untile summaries from [tile][chunk=e/4][lb][e%4] into contiguous row-major [n_blocks][128]
+    std::vector<float> flat(static_cast<size_t>(n_blocks) * head_dim);
+    for (int32_t b = 0; b < n_blocks; ++b) {
+        const size_t tbase = static_cast<size_t>(b / tile_blocks) * tile_blocks * head_dim;
+        const size_t lb = static_cast<size_t>(b % tile_blocks);
+        float * dst = &flat[static_cast<size_t>(b) * head_dim];
+        for (int32_t e = 0; e < head_dim; ++e) {
+            dst[e] = tiled[tbase + static_cast<size_t>(e / 4) * tile_blocks * 4 + lb * 4 + static_cast<size_t>(e % 4)];
+        }
+    }
+
+    dump_header hdr;
+    hdr.magic = dump_magic;
+    hdr.layer = ds.layer;
+    hdr.depth = host_buf.depth;
+    hdr.rows = host_buf.rows;
+    hdr.n_blocks = n_blocks;
+    hdr.head_dim_val = head_dim;
+    hdr.n_idx_head_val = n_idx_head;
+    hdr.rope_off = host_buf.rope_off;
+
+    const std::string tmp_path = ds.path + ".tmp";
+    FILE * f = std::fopen(tmp_path.c_str(), "wb");
+    if (f == nullptr) {
+        std::fprintf(stderr, "FNFL: QSA dump failed to open %s\n", tmp_path.c_str());
+        return;
+    }
+    const size_t q_elems = static_cast<size_t>(host_buf.rows) * n_idx_head * head_dim;
+    const bool wr_ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+                       std::fwrite(flat.data(), sizeof(float), flat.size(), f) == flat.size() &&
+                       std::fwrite(host_buf.q_normed, sizeof(float), q_elems, f) == q_elems &&
+                       std::fwrite(host_buf.q_raw, sizeof(float), q_elems, f) == q_elems &&
+                       std::fwrite(q_norm_h.data(), sizeof(float), head_dim, f) == static_cast<size_t>(head_dim) &&
+                       std::fclose(f) == 0;
+    if (!wr_ok) {
+        std::fprintf(stderr, "FNFL: QSA dump write failed for %s\n", tmp_path.c_str());
+        return;
+    }
+    if (std::rename(tmp_path.c_str(), ds.path.c_str()) != 0) {
+        std::fprintf(stderr, "FNFL: QSA dump rename %s -> %s failed\n", tmp_path.c_str(), ds.path.c_str());
+        return;
+    }
+    ds.done = true;
+    std::fprintf(stderr, "FNFL: QSA dump written to %s (layer=%d, depth=%d, rows=%d, n_blocks=%d, rope_off=%d)\n",
+                 ds.path.c_str(), hdr.layer, hdr.depth, hdr.rows, hdr.n_blocks, hdr.rope_off);
 }
 
 } // namespace fn::qsa
