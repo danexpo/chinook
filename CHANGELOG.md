@@ -3,6 +3,23 @@
 All notable changes to **Chinook** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-13
+
+### Added
+- Opt-in compile-time MoE routed top-k for Qwen4 (`-DFNFL_QWEN4_TOPK=<1..16>`, default `8`, Volta `sm_70` only when above `8`) and runtime Watch Your Norms Eq. 4 routing rescale (`--fnfl-route-norm-k <N>`, default `0` off) (#33, contributed by @theMadCatter). When `--fnfl-route-norm-k` is set (for example `8` on a `k=16` build), routed expert weights are normalized by the sum of the top-N probabilities instead of all K so primary experts stay at their trained scale while extra experts mix in cleanly. With the default `FNFL_QWEN4_TOPK=8` and flag off, compiled decode and prefill router paths match `v0.11.0` bit-for-bit.
+- Added standalone GPU numerical and metadata tests (`fn/kernels/dense/route_norm_test.cu`, `fn/kernels/dense/route_prefill_test.cu`, `fn/kernels/experts/meta_test.cu`) and parameterized `fn/xchg/xchg2_test.cpp` route widths by `fn::n_expert_used`.
+
+### Fixed
+- Fixed 2-GPU CUDA graph launch deadlocks under `compute-sanitizer` and launch-blocking env vars (`CUDA_LAUNCH_BLOCKING`, `HIP_LAUNCH_BLOCKING`, `FNFL_PARALLEL_GRAPH_LAUNCH`) by launching card 0 and card 1 graphs concurrently from two host threads when a blocking launch environment is detected (`fn/runtime/graph_launch.h`). Normal production launches remain single-threaded with zero thread overhead.
+- Fixed tight KV pool serialization in `tu_kv_can_admit` (`tools/server/server-tu.h`) by capping the per-writer spare-page reserve at `max(0, total_pages - n_slots)`, allowing configurations like `-np 2 -c 32768` (2 pages) to overlap 1-page requests in joint decode while keeping full headroom on larger pools.
+- Added cross-backend and safety guards across extended top-k paths: HIP-compatible `__builtin_trap()`, Flash-Next (`k=10`) expert-cache and 4-lane fused gate/up preservation, upfront row-limit checks, DFlash2 graph capture and adaptive depth clamping to `fn::experts::max_rows`, canonical decimal `FNFL_QWEN4_TOPK` validation (`1..16`), and fail-loud rejection of `--fnfl-route-norm-k` on non-core model architectures and split-layer runs.
+
+### Verification and compatibility
+- On dual Tesla V100 (`sm_70`, `-DFNFL_QWEN4_TOPK=16`), `route_norm_test`, `route_prefill_test` (`0.000e+00` max diff), `meta_test` (`4000/4000` across `B=1..5`), `fnfl-splice-test`, and `fnfl-host-decode-test` passed with 0 errors under `compute-sanitizer --tool memcheck`. Live 2-GPU Q8_K_XL runs under `compute-sanitizer --tool memcheck` with default CUDA graphs (`--fnfl-route-norm-k 8 --fnfl-spec-d 4 -np 2 -c 32768`) overlapped both slots in joint decode (18 joint rounds, 451 graph nodes per card) with 0 errors.
+- Contributor 40-prompt eval on Qwen4-35B-A3B: Q8_0 on dual V100 improved from 29/40 at stock `k=8` to 36/40 at `k=16` with Eq. 4 (code 11/16 to 15/16), while `k=24` regressed to 25/40; Q4_K_M on single V100 was flat at 31/40 vs 31/40.
+- On dual Radeon RX 6900 XT (ROCm HIP `gfx1030`, `k=8`), full `llama-server` builds for Qwen4 and Flash-Next Coder, `fnfl-splice-test`, `fnfl-host-decode-test`, router/meta GPU tests, CLI rejection checks, and live Qwen4 smoke tests passed.
+- Extended test-time top-k (`FNFL_QWEN4_TOPK > 8`) is **experimental**: it is supported only on NVIDIA Volta (`sm_70`) resident builds, caps speculative verify/decode to 5 rows (`spec_d <= 4`), disables expert-cache mode when `max_slots > 64`, and falls back from 4-lane fused gate/up to per-lane when 4 slots decode together.
+
 ## [0.11.0] - 2026-12-12
 
 ### Added
