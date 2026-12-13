@@ -22,11 +22,15 @@ using dfmt = fn::dense::fmt;
 
 // ---- gate/up ----------------------------------------------------------------------------------------------------
 constexpr int32_t x_meta = n_sub * 16; // bytes of a row's staged run meta {d, s, sum of codes 0..15, 16..31}
+template <int B> __host__ __device__ constexpr int32_t gu_red_bufs() {
 #ifdef FNFL_PASCAL
-constexpr int32_t red_bufs = 1; // Pascal (48 KiB cap): single-buffered partials + sync after glu_out; B=1..5 fit 48 KiB
+    return 1; // Pascal (48 KiB cap): single-buffered partials + sync after glu_out; B=1..5 fit 48 KiB
+#elif defined(FNFL_HIP)
+    return B >= 6 ? 1 : 2; // RDNA2 (64 KiB LDS): double-buffered for B<=5, single-buffered for B=6..8
 #else
-constexpr int32_t red_bufs = 2; // Volta / RDNA2: double-buffered partials (next unit overlaps glu_out)
+    return 2; // Volta (96 KiB): double-buffered partials
 #endif
+}
 constexpr int32_t gu_depth = 2;        // 16-byte loads a thread in flight: 640 x 2 x 16 = 20 KB an SM
 constexpr int32_t iq3s_off = 15360;    // the IQ3_S grid in the grid buffer (gu_layout_of(fmt::iq3_s).grid_off)
 static_assert(gu_layout_of(fmt::iq3_s).grid_off == iq3s_off && gu_layout_of(fmt::iq3_s).grid_len == 2048, "IQ3_S grid");
@@ -63,7 +67,7 @@ static_assert(gu_list_bytes<4> <= 32 && gu_list_bytes<5> <= 32 && gu_list_bytes<
 template <int C> constexpr int32_t gu_meta_bytes = static_cast<int32_t>(sizeof(meta_c<C>));
 static_assert(gu_meta_bytes<4> % 16 == 0 && gu_meta_bytes<5> % 16 == 0, "16-byte aligned list region");
 template <fmt F, dfmt FG, dfmt FU, int B> __host__ __device__ constexpr int32_t gu_smem_bytes() {
-    return gu_grid_len<F, FG, FU>() + B * (x_codes + x_meta) + red_bufs * B * 64 * red_stride * 4 +
+    return gu_grid_len<F, FG, FU>() + B * (x_codes + x_meta) + gu_red_bufs<B>() * B * 64 * red_stride * 4 +
            gu_meta_bytes<cap_of(B)> + gu_list_bytes<cap_of(B)>; // the meta and the block's units (XB2, XB3)
 }
 
@@ -394,14 +398,14 @@ __device__ __forceinline__ void glu_out(const gate_up_args & a, const float * rb
 // routed unit's channels; the whole partials region, sh_stride floats a row): no shuffles, whose divergent-path calls
 // spilled at B = 4. The GLU warp sums the 40 in (step, quarter) order.
 constexpr int32_t sh_steps = D / fn::dense::step_k;
-#ifdef FNFL_PASCAL
-constexpr int32_t sh_parts  = sh_steps;     // Pascal: warp-reduce the 4 quarter lanes before storing so sh_stride <= red_stride
-constexpr int32_t sh_stride = sh_parts + 1;
-#else
-constexpr int32_t sh_parts  = 4 * sh_steps; // a shared unit's partials a (row, channel): sh_steps x 4 quarter lanes
-constexpr int32_t sh_stride = sh_parts + 1; // floats a row: odd, so the GLU warp's column reads are conflict-free
-#endif
-static_assert(sh_stride <= red_bufs * red_stride, "the shared unit's partials fit the partials region");
+template <int B> __host__ __device__ constexpr int32_t gu_sh_parts() {
+    return gu_red_bufs<B>() == 1 ? sh_steps : 4 * sh_steps;
+}
+template <int B> __host__ __device__ constexpr int32_t gu_sh_stride() {
+    return gu_sh_parts<B>() + 1;
+}
+static_assert(gu_sh_stride<1>() <= gu_red_bufs<1>() * red_stride && gu_sh_stride<8>() <= gu_red_bufs<8>() * red_stride,
+              "the shared unit's partials fit the partials region");
 
 template <dfmt FD> __device__ __forceinline__ const uint8_t * sh_step(const uint8_t * w, int32_t tile, int32_t s) {
     return w + (int64_t(tile) * (D / fn::dense::step_k) + s) * fn::dense::step_bytes(FD, 4);
@@ -440,22 +444,22 @@ __device__ __forceinline__ void sh_item(const fn::dense::raw<FD> & v, int32_t s,
         acc[b] = 0.0f;
     }
     fn::dense::dots<FD, B>(o, s, q, x, acc);
-#ifdef FNFL_PASCAL
+    if constexpr (gu_red_bufs<B>() == 1) {
 #pragma unroll
-    for (int32_t b = 0; b < B; ++b) {
-        float v = acc[b];
-        v += __shfl_xor_sync(0xffffffffu, v, 1);
-        v += __shfl_xor_sync(0xffffffffu, v, 2);
-        if (q == 0) {
-            red[(b * 64 + row) * sh_stride + s] = v;
+        for (int32_t b = 0; b < B; ++b) {
+            float v = acc[b];
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            if (q == 0) {
+                red[(b * 64 + row) * gu_sh_stride<B>() + s] = v;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int32_t b = 0; b < B; ++b) {
+            red[(b * 64 + row) * gu_sh_stride<B>() + 4 * s + q] = acc[b];
         }
     }
-#else
-#pragma unroll
-    for (int32_t b = 0; b < B; ++b) {
-        red[(b * 64 + row) * sh_stride + 4 * s + q] = acc[b];
-    }
-#endif
 }
 
 template <dfmt FG, dfmt FU, int B>
@@ -757,7 +761,7 @@ template <typename FAM> constexpr int32_t gu_u_sgrid_of = gu_family_reads_iq3s<F
 template <typename FAM> constexpr int32_t gu_u_sgrid_of = gu_u_sgrid_bytes;
 #endif
 template <int B, typename FAM = gu_iq2, int NB = n_sm> __host__ __device__ constexpr int32_t gu_u_smem_bytes() {
-    return FAM::table + gu_u_sgrid_of<FAM> + B * (x_codes + x_meta) + red_bufs * B * 64 * red_stride * 4 +
+    return FAM::table + gu_u_sgrid_of<FAM> + B * (x_codes + x_meta) + gu_red_bufs<B>() * B * 64 * red_stride * 4 +
            gu_meta_bytes<cap_of(B)> + gu_list_bytes<cap_of(B), NB>;
 }
 template <bool U, fmt F, dfmt FG, dfmt FU> __host__ __device__ constexpr int32_t gu_grid_region() {
@@ -797,7 +801,7 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel(gate_up_args a) 
     constexpr int32_t xs_off = gu_grid_len<F, FG, FU>();
     constexpr int32_t xm_off = xs_off + B * x_codes;
     constexpr int32_t red_off = xm_off + B * x_meta;
-    constexpr int32_t meta_off = red_off + red_bufs * B * 64 * red_stride * 4;
+    constexpr int32_t meta_off = red_off + gu_red_bufs<B>() * B * 64 * red_stride * 4;
     static_assert(xs_off % 16 == 0 && xm_off % 16 == 0 && red_off % 16 == 0 && meta_off % 16 == 0,
                   "16-byte aligned shared regions");
     const gu_smem_view<C> sv   = { smem,
@@ -982,7 +986,7 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel(gate_up_args a) 
             const uint32_t mask = m.mask[unit_at(i) / n_group];
             const int32_t tn = unit_at(i + 1);
             const uint8_t * tile_next = tn >= 0 ? tile_of(tn) : tile;
-            float * red_buf = sv.red + (red_bufs == 1 ? 0 : buf * B * 64 * red_stride);
+            float * red_buf = sv.red + (gu_red_bufs<B>() == 1 ? 0 : buf * B * 64 * red_stride);
 
             // the d chunk: rows 0..7's d (the K-quants: then their scales)
             float dh8[8];
@@ -1147,9 +1151,9 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel(gate_up_args a) 
                 glu_out<gu_warps, red_stride>(a, red_buf + w * 64 * red_stride, slot_of(m, u, w), t - u * n_group,
                                               lane);
             }
-#ifdef FNFL_PASCAL
-            __syncthreads();
-#endif
+            if constexpr (gu_red_bufs<B>() == 1) {
+                __syncthreads();
+            }
         };
         // the ring's phase is a compile-time constant (R12): when a unit's chunks are a multiple of DEPTH every unit
         // starts at phase 0, so one copy of the unit body serves them all (EX2 B3: the executed code a launch fetches
@@ -1186,7 +1190,7 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel(gate_up_args a) 
         shared_unit<FG, FU, B>(a, sh_g, sw, sl, x, sv.sgrid, sv.red);
         __syncthreads();
         if (sw < B) {
-            glu_out<sh_parts, sh_stride>(a, sv.red + sw * 64 * sh_stride, m.n_slots + sw, sh_g, sl);
+            glu_out<gu_sh_parts<B>(), gu_sh_stride<B>()>(a, sv.red + sw * 64 * gu_sh_stride<B>(), m.n_slots + sw, sh_g, sl);
         }
     }
 }
@@ -1317,7 +1321,7 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
     constexpr int32_t xs_off = gu_grid_region<U, F, FG, FU>();
     constexpr int32_t xm_off = xs_off + B * x_codes;
     constexpr int32_t red_off = xm_off + B * x_meta;
-    constexpr int32_t meta_off = red_off + red_bufs * B * 64 * red_stride * 4;
+    constexpr int32_t meta_off = red_off + gu_red_bufs<B>() * B * 64 * red_stride * 4;
     static_assert(xs_off % 16 == 0 && xm_off % 16 == 0 && red_off % 16 == 0 && meta_off % 16 == 0,
                   "16-byte aligned shared regions");
     const gu_smem_view<C> sv = {
@@ -1519,7 +1523,7 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
                 const uint32_t mask = m.mask[unit_at(i) / n_group];
                 const int32_t tn = unit_at(i + 1);
                 const uint8_t * tile_next = tn >= 0 ? tile_of(fc, tn) : tile;
-                float * red_buf = sv.red + (red_bufs == 1 ? 0 : buf * B * 64 * red_stride);
+                float * red_buf = sv.red + (gu_red_bufs<B>() == 1 ? 0 : buf * B * 64 * red_stride);
 
                 // the unit's active rows' fragments, once: slot k the k-th active row
                 const int32_t n_act = __popc(mask);
@@ -1580,9 +1584,9 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
                     glu_out<gp_parts, red_stride>(a, red_buf + w * 64 * red_stride, slot_of(m, u, w),
                                                   t - u * n_group, lane);
                 }
-#ifdef FNFL_PASCAL
-                __syncthreads();
-#endif
+                if constexpr (gu_red_bufs<B>() == 1) {
+                    __syncthreads();
+                }
             };
             // a unit is 2 CC chunks: when that is a multiple of gp_depth every unit starts at phase 0 (one copy of
             // the body), else two units a trip, one copy a phase
@@ -1645,7 +1649,7 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
         }
         __syncthreads();
         if (sw < B) {
-            glu_out<sh_parts, sh_stride>(a, sv.red + sw * 64 * sh_stride, m.n_slots + sw, sh_g, sl);
+            glu_out<gu_sh_parts<B>(), gu_sh_stride<B>()>(a, sv.red + sw * 64 * gu_sh_stride<B>(), m.n_slots + sw, sh_g, sl);
         }
     }
 }

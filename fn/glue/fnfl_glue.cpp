@@ -1064,6 +1064,9 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         c.lookup    = 6;
         lookup_auto = true;
     }
+    if (!c.symbolic_draft && env_is("CHINOOK_SYMBOLIC_DRAFT", "1")) {
+        c.symbolic_draft = true;
+    }
     // qwen35 on 16 GB cards: the untied token_embd to pinned host RAM when the weights take over 65% of a card
     bool embd_auto = false;
     bool embd_env  = false; // CHINOOK_HOST_EMBD=1: an explicit request through the environment
@@ -1647,6 +1650,9 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     c.dflash2_retrieve  = params.config.dflash2_retrieve;
     c.dflash2_far_cap   = params.config.dflash2_far_cap;
     c.hybrid            = params.config.hybrid;
+    c.symbolic_draft    = params.config.symbolic_draft || env_is("CHINOOK_SYMBOLIC_DRAFT", "1");
+    c.symbolic_tok.token_to_piece = params.tokenizer.token_to_piece;
+    c.symbolic_tok.encode         = params.tokenizer.encode;
     c.small_read_rows = params.config.small_read_rows;  // MUP1
     c.draft.subset = params.config.draft_subset.empty()
                          ? resolve_default_subset(/*allow_empty=*/!mtp_on)
@@ -1736,6 +1742,9 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     }
     fprintf(stderr, "FNFL: --fnfl-lookup %d (lookup drafts: %s)\n", fn::runtime::lookup_min_match(),
             fn::runtime::lookup_min_match() > 0 ? "on" : "off");
+    fprintf(stderr, "FNFL: --fnfl-symbolic-draft %s (W<=7 symbolic refactor drafter; tokenizer %s)\n",
+            c.symbolic_draft ? "on" : "off (default)",
+            c.symbolic_tok.valid() ? "ready" : "none");
     fn::model::graph_copy_skip(params.config.graph_copy_skip);
 #ifdef FNFL_HIP
     // ROCm does not support capturing cross-device streams into a single multi-GPU prompt graph.
@@ -2223,11 +2232,12 @@ fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & res
         result.d        = out.d;
         result.a        = out.a;
         result.lookup   = out.lookup;
+        result.symbolic = out.symbolic;
         think_of(engine, slot, result);
         return to_status(out.st);
     }
     const fnfl_status st = to_status(engine->rt.step(slot, result.tokens, result.n_tokens, result.end,
-                                                     &result.d, &result.a, &result.lookup));
+                                                     &result.d, &result.a, &result.lookup, &result.symbolic));
     think_of(engine, slot, result);
     return st;
 }
@@ -2307,6 +2317,7 @@ fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t
         results[k].d        = out[k].d;
         results[k].a        = out[k].a;
         results[k].lookup   = out[k].lookup;
+        results[k].symbolic = out[k].symbolic;
         status[k]           = to_status(out[k].st);
         errors[k]           = out[k].why;
         think_of(engine, slots[k], results[k]);

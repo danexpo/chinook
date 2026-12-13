@@ -29,6 +29,7 @@
 #include "fn/runtime/image_rows.h"
 #include "fn/runtime/ngram_lookup.h"
 #include "fn/runtime/ple_host.h"
+#include "fn/runtime/symbolic_draft.h"
 #include "fn/runtime/versions.h"
 #include "fn/vision/image.h"
 
@@ -83,6 +84,8 @@ struct target_options {
     fn::dflash2::engine * dflash2 = nullptr; // DFlash2: native CUDA drafter (replaces MTP when non-null)
     float                 dflash2_tau = 0.0f;
     float                 mtp_tau     = 0.0f;
+    bool                  symbolic_draft = false; // W<=7 CPU symbolic refactor drafter (default off)
+    symbolic_tokenizer    symbolic_tok;
 };
 
 // false with the reason unless the draft settings are buildable (draft_options::attention)
@@ -182,6 +185,21 @@ class target {
     int32_t lookup_propose(int32_t width, int32_t limit, int32_t * out) {
         return lookup_.propose(l_.tok, width, limit, out);
     }
+    bool symbolic_draft_on() const { return sym_.enabled(); }
+    int32_t verify_max_rows() const;
+    int32_t verify_max_d() const { return verify_max_rows() - 1; }
+    void symbolic_on_prompt_ready() {
+        if (sym_.enabled()) {
+            sym_.on_prompt_ready(l_.tok);
+        }
+    }
+    int32_t symbolic_propose(int32_t limit, int32_t * out) {
+        return sym_.propose(l_.tok, limit, out);
+    }
+    void symbolic_observe(int32_t proposed, int32_t accepted) {
+        sym_.observe_round(proposed, accepted);
+    }
+    const symbolic_stats & symbolic_stats_cur() const { return sym_.stats(); }
 
     // MUP1 piece 5: the slot's rotary position offset. Every rotary site reads position = cell + offset: the target's
     // and the draft's round descriptors (pos, pos_off), the prompt path's attention, index and draft catch-up (the
@@ -562,6 +580,7 @@ class target {
     ple_params ple_;
     ledger l_;
     ngram_lookup lookup_;
+    symbolic_drafter sym_;
     slot_versions v_;
     model::use_counters own_u_[2];     // eager mode's exchange counters
     model::use_counters * u_ = own_u_; // MU1: the engine's when shared (target_options::eager_uses)

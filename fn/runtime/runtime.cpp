@@ -219,13 +219,35 @@ bool step_propose(target & t, int32_t budget, int32_t d_max, std::chrono::steady
                   int32_t prefer_drafter) {
     round_result r;
     const bool use_df2 = t.dflash2_on() && (prefer_drafter == 2 || (prefer_drafter == 0 && !t.mtp_on()));
-    const int32_t lookup_cap = t.dflash2_on() ? max_spec_d_eff : model::draft_max_steps;
+    const int32_t verify_cap = std::min(max_spec_d_eff, t.verify_max_d());
+    const int32_t lookup_cap = (t.dflash2_on() || t.symbolic_draft_on()) ? verify_cap : model::draft_max_steps;
     const int32_t cap_d = use_df2 ? max_spec_d_eff : model::draft_max_steps;
     const int32_t d = std::min(std::min(d_max, cap_d), budget - 1);
     const int32_t m = lookup ? lookup_min_match() : 0;
     const fn::samp::options & so = t.sampling();
     const bool greedy = !(so.temp > 0.0f);
-    if (m > 0 && after_draft == nullptr && (greedy || (so.top_k >= 1 && so.top_k <= fn::samp::max_k))) {
+    const bool cpu_draft_ok = after_draft == nullptr && (greedy || (so.top_k >= 1 && so.top_k <= fn::samp::max_k));
+    if (lookup && t.symbolic_draft_on() && cpu_draft_ok) {
+        int32_t prop[max_spec_d];
+        const int32_t sym_w = std::min(verify_cap, budget - 1);
+        const int32_t n = t.symbolic_propose(sym_w, prop);
+        if (n >= 1) {
+            for (int32_t j = 0; j < n && !greedy; ++j) {
+                if (!write_point_q(t, j, prop[j], err)) {
+                    return false;
+                }
+            }
+            s.kind = 2;
+            s.d = n;
+            s.symbolic = true;
+            for (int32_t j = 0; j < n; ++j) {
+                s.prop[j] = prop[j];
+            }
+            s.to_draft_s = since(t0);
+            return true;
+        }
+    }
+    if (m > 0 && cpu_draft_ok) {
         int32_t prop[max_spec_d];
         const int32_t n = t.lookup_propose(m, std::min(lookup_cap, budget - 1), prop);
         if (n >= std::min(lookup_min_props(), budget - 1)) {
@@ -286,6 +308,8 @@ bool step_rest(target & t, int32_t budget, const std::vector<int32_t> & eog, std
         return false;
     }
     s.kind = 1;
+    s.lookup = false;
+    s.symbolic = false;
     s.n_out = 1;
     s.out[0] = r.out[0];
     s.waits = 2; // the draft step and the round
@@ -310,6 +334,9 @@ bool step_cut(target & t, const std::vector<int32_t> & eog, const round_result &
     s.to_verify_s = after(t0, rv.t_done_s);
     s.a = rv.n_out - 1;
     s.n_out = rv.n_out;
+    if (s.symbolic) {
+        t.symbolic_observe(s.d, s.a);
+    }
     for (int32_t j = 0; j < rv.n_out; ++j) {
         s.out[j] = rv.out[j];
     }
@@ -451,6 +478,8 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     o.sampling.penalty_present = c_.penalty_present;
     o.draft = c_.draft;
     o.mtp_tau = c_.mtp_tau;
+    o.symbolic_draft = c_.symbolic_draft;
+    o.symbolic_tok = c_.symbolic_tok;
     o.draft.on       = c_.draft.on && c_.stage != 1;  // TTTS1: the draft is the back's
     o.both_paths = true;
     o.eager = c_.eager;
@@ -754,7 +783,7 @@ void engine::finish(slot_rt & x, const char * ended) {
     if (c_.adaptive_d || (df2_ != nullptr && c_.dflash2_tau != 0.0f) || (df2_ == nullptr && c_.mtp_tau != 0.0f)) {
         int32_t adapt_spec = 0;
         for (const step_info & st : x.steps) {
-            adapt_spec += (st.kind == 2 && !st.lookup) ? 1 : 0;
+            adapt_spec += (st.kind == 2 && !st.lookup && !st.symbolic) ? 1 : 0;
         }
         if (adapt_spec > 0) {
             fprintf(stderr,
@@ -819,7 +848,7 @@ void engine::finish(slot_rt & x, const char * ended) {
         own_s += w / 1e3;
     }
     s.span_s = x.steps.empty() ? 0.0 : x.t_span_s;
-    char buf[1600];
+    char buf[2048];
     // MU1: the slot last, so the line's fields parse as the one-slot engine's (reconcile_run.py's FNFL_REQ_RE)
     // FMU2: and the speculative steps whose verify round was a joint round's lane, before it
     int32_t joints = 0;
@@ -841,8 +870,21 @@ void engine::finish(slot_rt & x, const char * ended) {
                  lk_steps ? double(lk_props) / lk_steps : 0.0, lk_steps ? double(lk_acc) / lk_steps : 0.0,
                  lk_steps ? double(lk_out) / lk_steps : 0.0);
     }
+    char sym[256] = "";
+    if (x.t->symbolic_draft_on()) {
+        const symbolic_stats & ss = x.t->symbolic_stats_cur();
+        snprintf(sym, sizeof(sym),
+                 "; symbolic steps %lld (proposals %lld [%.3f/step], accepted %lld [%.3f/step, %.1f%%], "
+                 "disengagements %lld%s)",
+                 static_cast<long long>(ss.rounds), static_cast<long long>(ss.proposals),
+                 ss.rounds ? double(ss.proposals) / ss.rounds : 0.0, static_cast<long long>(ss.accepted),
+                 ss.rounds ? double(ss.accepted) / ss.rounds : 0.0,
+                 ss.proposals ? 100.0 * double(ss.accepted) / ss.proposals : 0.0,
+                 static_cast<long long>(ss.disengagements),
+                 ss.rule_kind.empty() ? "" : (std::string(", rule=") + ss.rule_kind).c_str());
+    }
     const std::string who =
-        std::string(lk) +
+        std::string(lk) + std::string(sym) +
         (n_slots() > 1 ? "; joint rounds " + std::to_string(joints) + "; slot " + std::to_string(x.t->slot_index())
                        : std::string());
     snprintf(buf, sizeof(buf),
@@ -1139,6 +1181,7 @@ run_status engine::prefill(int32_t                           slot,
         pf_->drop_all();
         return failed(run_status::error, "prefill: " + err_);
     }
+    t.symbolic_on_prompt_ready();
     return run_status::ok;
 }
 
@@ -1181,6 +1224,7 @@ run_status engine::restore_ready(const ready_state & s) {
     x.keep.clear();
     x.n_gen = 0;
     x.steps.clear();
+    x.t->symbolic_on_prompt_ready();
     return run_status::ok;
 }
 
@@ -1248,12 +1292,13 @@ run_status engine::step_enter(int32_t slot, const int32_t * out, int32_t & b) {
 }
 
 run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end, int32_t * d_out,
-                        int32_t * a_out, bool * lookup_out) {
+                        int32_t * a_out, bool * lookup_out, bool * symbolic_out) {
     n_out = 0;
     end = false;
     if (d_out != nullptr) { *d_out = 0; }
     if (a_out != nullptr) { *a_out = 0; }
     if (lookup_out != nullptr) { *lookup_out = false; }
+    if (symbolic_out != nullptr) { *symbolic_out = false; }
     const double     t0 = pace::clock_ms();
     int32_t b = 0;
     const run_status rs = step_enter(slot, out, b);
@@ -1290,7 +1335,7 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
     }
     step_info s;
     const bool ran = runtime::step(*x.t, b, spec_d, eog(slot), s, err_, nullptr, &x.think, prefer_drafter);
-    const run_status st   = step_leave(slot, ran, s, out, n_out, end, d_out, a_out, lookup_out);
+    const run_status st   = step_leave(slot, ran, s, out, n_out, end, d_out, a_out, lookup_out, symbolic_out);
     const bool       left = st != run_status::ok || end;
     pace_steps(&slot, 1, t0, &left);
     return st;
@@ -1335,11 +1380,12 @@ void engine::step_joint(const int32_t * slots, int32_t n, joint_step_out * res) 
 }
 
 run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32_t * out, int32_t & n_out, bool & end,
-                              int32_t * d_out, int32_t * a_out, bool * lookup_out) {
+                              int32_t * d_out, int32_t * a_out, bool * lookup_out, bool * symbolic_out) {
     slot_rt & x = s_[size_t(slot)];
     if (d_out != nullptr) { *d_out = 0; }
     if (a_out != nullptr) { *a_out = 0; }
     if (lookup_out != nullptr) { *lookup_out = false; }
+    if (symbolic_out != nullptr) { *symbolic_out = false; }
     x.think_forced = 0;
     for (int32_t j = 0; j < max_step_tokens; ++j) {
         x.think_add[j] = 0;
@@ -1362,7 +1408,8 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
         if (d_out != nullptr) { *d_out = s.d; }
         if (a_out != nullptr) { *a_out = s.a; }
         if (lookup_out != nullptr) { *lookup_out = s.lookup; }
-        if (!s.lookup) {
+        if (symbolic_out != nullptr) { *symbolic_out = s.symbolic; }
+        if (!s.lookup && !s.symbolic) {
             if (c_.hybrid && df2_ != nullptr) {
                 if (!s.joint) {
                     x.hpick.observe(s.n_out, s.wall_s);
@@ -1503,7 +1550,7 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
     }
     const auto leave = [&](int32_t k, bool ran, const step_info & s) {
         res[k].st = step_leave(slots[k], ran, s, res[k].out, res[k].n_out, res[k].end,
-                               &res[k].d, &res[k].a, &res[k].lookup);
+                               &res[k].d, &res[k].a, &res[k].lookup, &res[k].symbolic);
         res[k].why = res[k].st == run_status::ok ? std::string() : err_;
     };
     if (!mem.empty()) {
@@ -2337,6 +2384,7 @@ read_status engine::read_step(int32_t slot, int32_t n_groups, read_mode mode, co
                 x.t->set_pos_offset(x.t->images().offset_at(j.to));  // VIS1: decode's offset, off(N)
             }
             x.t->drop_pixels();
+            x.t->symbolic_on_prompt_ready();
             x.sub_ready = x.t->submitted();
             end_lines(true, -1);
             j.live = false;

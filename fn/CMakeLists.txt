@@ -243,6 +243,8 @@ add_library(fnfl-runtime STATIC
     runtime/prefill.h
     runtime/runtime.cpp
     runtime/runtime.h
+    runtime/symbolic_draft.cpp
+    runtime/symbolic_draft.h
     runtime/target.cpp
     runtime/target.h
     runtime/think_budget.cpp
@@ -315,6 +317,16 @@ add_dependencies(fnfl-link fnfl-check-includes)
 add_executable(fnfl-host-decode-test EXCLUDE_FROM_ALL runtime/host_decode_test.cpp)
 target_compile_features(fnfl-host-decode-test PRIVATE cxx_std_17)
 target_include_directories(fnfl-host-decode-test PRIVATE "${CMAKE_SOURCE_DIR}")
+
+# CPU regression tests for W<=7 symbolic refactor drafter (fn/runtime/symbolic_draft.{h,cpp}).
+add_executable(fnfl-symbolic-draft-test EXCLUDE_FROM_ALL
+    runtime/symbolic_draft_test.cpp
+    runtime/symbolic_draft.cpp
+    runtime/symbolic_draft.h)
+target_compile_features(fnfl-symbolic-draft-test PRIVATE cxx_std_17)
+target_include_directories(fnfl-symbolic-draft-test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(fnfl-symbolic-draft-test PRIVATE ${FNFL_WARNINGS})
+add_dependencies(fnfl-symbolic-draft-test fnfl-check-includes)
 
 # TTTSBS: the host safety build (no CUDA, no card), outside the default build: the split's buffer lifetimes on the
 # failure paths (safety-test), the link-test's host-buffer mode and pipe-test, with the lifetime ledger and the link's

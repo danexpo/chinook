@@ -1191,6 +1191,17 @@ private:
         lp.config.hc_packed       = params_base.fnfl.hc_packed;
         lp.config.hc_route        = params_base.fnfl.hc_route;
         lp.config.lookup          = params_base.fnfl.lookup;
+        lp.config.symbolic_draft  = params_base.fnfl.symbolic_draft;
+        {
+            const llama_vocab * const v = vocab;
+            lp.tokenizer.token_to_piece = [v](int32_t tok) -> std::string {
+                return common_token_to_piece(v, static_cast<llama_token>(tok), false);
+            };
+            lp.tokenizer.encode = [v](const std::string & text) -> std::vector<int32_t> {
+                std::vector<llama_token> toks = common_tokenize(v, text, false, false);
+                return std::vector<int32_t>(toks.begin(), toks.end());
+            };
+        }
         lp.config.graph_copy_skip = params_base.fnfl.graph_copy_skip;
         lp.config.prompt_graphs   = params_base.fnfl.prompt_graphs;
         lp.config.hc_up_staged    = params_base.fnfl.hc_up_staged;
@@ -2726,8 +2737,8 @@ private:
             for (int32_t j = 0; j < r.d; ++j) {
                 slot.n_accepted_per_pos[j] += r.a > j ? 1 : 0;
             }
-            // J12 (adaptive depth): count MTP steps only (exclude --fnfl-lookup steps whose d is fixed at 4)
-            if ((params_base.fnfl.adaptive_d || model_meta.adaptive_d) && !r.lookup && r.d >= 1 && r.d <= 7) {
+            // J12 (adaptive depth): count MTP steps only (exclude --fnfl-lookup / --fnfl-symbolic-draft steps)
+            if ((params_base.fnfl.adaptive_d || model_meta.adaptive_d) && !r.lookup && !r.symbolic && r.d >= 1 && r.d <= 7) {
                 slot.adaptive_d_hist[(size_t) r.d]++;
                 if (slot.adaptive_prev_d != 0 && r.d != slot.adaptive_prev_d) {
                     slot.adaptive_changes++;
