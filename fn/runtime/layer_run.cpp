@@ -4,6 +4,7 @@
 #include "fn/kernels/qsa/qsa.h"
 #include "fn/kernels/round/round.h"
 #include "fn/quant/kv_q8_ref.h"
+#include "fn/runtime/graph_launch.h"
 #include "fn/xchg/xchg.h"
 
 #include <cuda_runtime.h>
@@ -556,14 +557,15 @@ bool pair_runner::capture(int32_t rows, int32_t depth, const float * const in0[2
 }
 
 bool pair_runner::replay(float ms[2], std::string & err) {
-    for (int32_t c = 0; c < 2; ++c) {
-        cudaSetDevice(m_->device[c]);
-        cudaStream_t s = stream(st_[c]);
-        if (exec_[c] == nullptr || !cuda_ok(cudaEventRecord(static_cast<cudaEvent_t>(ev_[c][0]), s), "record", err) ||
-            !cuda_ok(cudaGraphLaunch(static_cast<cudaGraphExec_t>(exec_[c]), s), "launch", err) ||
-            !cuda_ok(cudaEventRecord(static_cast<cudaEvent_t>(ev_[c][1]), s), "record", err)) {
-            return false;
-        }
+    if (exec_[0] == nullptr || exec_[1] == nullptr) {
+        err = "pair_runner::replay: missing captured graph";
+        return false;
+    }
+    void * const ev0[2]     = {ev_[0][0], ev_[1][0]};
+    void * const ev1[2]     = {ev_[0][1], ev_[1][1]};
+    bool         ok_card[2] = {false, false};
+    if (!fn::runtime::launch_graph_pair(2, m_->device, exec_, st_, ev0, ev1, "launch", ok_card, err)) {
+        return false;
     }
     if (!sync(err)) {
         return false;

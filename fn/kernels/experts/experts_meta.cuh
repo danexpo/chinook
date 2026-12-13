@@ -253,11 +253,6 @@ template <int B, typename ID> __device__ __forceinline__ void build_meta_3(const
     }
     const int32_t tot0 = __shfl_sync(full, s0, 31);
     const int32_t tot1 = __shfl_sync(full, s1, 31);
-    if constexpr (max_slots > 64) {
-        if (lane + 64 < max_slots) {
-            m.slot_base[lane + 64] = tot0 + tot1;
-        }
-    }
     const int32_t tot2 = __shfl_sync(full, s2, 31);
     m.slot_base[lane] = s0 - c0;
     m.slot_base[lane + 32] = tot0 + s1 - c1;

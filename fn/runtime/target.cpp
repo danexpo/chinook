@@ -10,6 +10,7 @@
 #include "fn/kernels/round/version.h"
 #include "fn/model/kv_tier.h"
 #include "fn/model/layer.h"
+#include "fn/runtime/graph_launch.h"
 #include "fn/runtime/nvtx.h"
 #include "fn/xchg/slow.h"
 #include "fn/xchg/xchg.h"
@@ -1634,21 +1635,17 @@ bool target::round_launch(int32_t rows, bool timed, staged_round & sr, std::stri
         // starts when its own graph reaches it, not after the other card's cudaGraphLaunch call returns
         std::atomic_thread_fence(std::memory_order_release);
         reinterpret_cast<volatile uint64_t *>(flag_)[0] = rd;
-        for (int32_t c = 0; c < 2; ++c) {
-            cudaStream_t s = static_cast<cudaStream_t>(st_[c]);
-            const bool launch = !(m_->single && c == 1); // ME3: one device's graph holds both cards' passes
-            if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-                (timed && !cuda_ok(cudaEventRecord(static_cast<cudaEvent_t>(ev_[c][2]), s), "event", err)) ||
-                (launch && !cuda_ok(cudaGraphLaunch(static_cast<cudaGraphExec_t>(exec_[var_][rows][c]), s),
-                                    "graph launch", err)) ||
-                (timed && !cuda_ok(cudaEventRecord(static_cast<cudaEvent_t>(ev_[c][3]), s), "event", err))) {
-                if (svc != nullptr) {
-                    svc->pass_abandon(err); // ME3: the posted jobs end failed
-                }
-                return false;
+        void * const lexec[2] = {exec_[var_][rows][0], m_->single ? nullptr : exec_[var_][rows][1]};
+        void * const ev2[2]   = {timed ? ev_[0][2] : nullptr, timed ? ev_[1][2] : nullptr};
+        void * const ev3[2]   = {timed ? ev_[0][3] : nullptr, timed ? ev_[1][3] : nullptr};
+        bool         ok_card[2] = {false, false};
+        if (!launch_graph_pair(2, m_->device, lexec, st_, ev2, ev3, "graph launch", ok_card, err)) {
+            if (svc != nullptr) {
+                svc->pass_abandon(err); // ME3: the posted jobs end failed
             }
-            sub_.target_graphs += launch ? 1 : 0;
+            return false;
         }
+        sub_.target_graphs += (ok_card[0] ? 1 : 0) + (!m_->single && ok_card[1] ? 1 : 0);
     }
     sr.t3 = clock_t_::now();
     next_round_ = rd + 1;
@@ -2908,15 +2905,15 @@ bool target::draft_round(int32_t kind, int32_t rows, int64_t first, int32_t hsrc
         // TTTS7: the start condition before the launches (the slot was written at draft_stage)
         std::atomic_thread_fence(std::memory_order_release);
         reinterpret_cast<volatile uint64_t *>(flag_)[0] = rd;
-        for (int32_t c = 0; c < (m_->single ? 1 : 2); ++c) { // ME3: one device's graph holds both cards' phases
-            if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-                !cuda_ok(cudaGraphLaunch(static_cast<cudaGraphExec_t>(dexec_[dmode_][k == 0 ? var_ : 0][k][rows][c]),
-                                         static_cast<cudaStream_t>(st_[c])),
-                         "graph launch", err)) {
-                return false;
-            }
-            (step ? sub_.draft_graphs : sub_.catchup_graphs) += 1;
+        const int32_t dv = k == 0 ? var_ : 0;
+        void * const  dexec[2] = {dexec_[dmode_][dv][k][rows][0],
+                                  m_->single ? nullptr : dexec_[dmode_][dv][k][rows][1]};
+        bool          ok_card[2] = {false, false};
+        if (!launch_graph_pair(m_->single ? 1 : 2, m_->device, dexec, st_, nullptr, nullptr,
+                               "graph launch", ok_card, err)) {
+            return false;
         }
+        (step ? sub_.draft_graphs : sub_.catchup_graphs) += (ok_card[0] ? 1 : 0) + (!m_->single && ok_card[1] ? 1 : 0);
     }
     sr.t1 = clock_t_::now();
     next_round_ = rd + 1;
