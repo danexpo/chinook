@@ -788,6 +788,7 @@ bool plan_stage(const std::string & model_path,
     sp.ple_ngram       = m.ple_ngram;
     sp.kv_q8           = kv_q8;
     sp.win             = m.win;
+    sp.qsa_cert        = fn::qsa::cert_enabled();
     fn::loader::file_state_params(m, sp);  // TTTS3: the Q4 file's head and PLE state, as the run load's
     p                  = stage_plan();
     for (int32_t c = 0; c < 2; ++c) {

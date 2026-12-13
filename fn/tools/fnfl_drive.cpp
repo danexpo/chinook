@@ -208,6 +208,7 @@
 #include "fn/kernels/ple/ple_test.h"
 #include "fn/kernels/qsa/qa2_test.h"
 #include "fn/kernels/qsa/qsa_prompt_test.h"
+#include "fn/kernels/qsa/qsa.h"
 #include "fn/kernels/qsa/qsa_test.h"
 #include "fn/kernels/qsa/qsaj_test.h"
 #include "fn/kernels/samp/samp_ref.h"
@@ -608,6 +609,17 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "%s: --split-layer is 2 .. 47 and --fnfl-split-groups 1 or 2\n", argv[0]);
         return 2;
     }
+    // Feature #13: --fnfl-qsa-cert / --qsa-cert anywhere in argv enables SYM_INT8 certified exact QSA rejection
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--fnfl-qsa-cert") == 0 || strcmp(argv[i], "--qsa-cert") == 0) {
+            fn::qsa::set_cert_enabled(true);
+            for (int j = i; j + 1 <= argc; ++j) {
+                argv[j] = argv[j + 1];
+            }
+            argc -= 1;
+            --i;
+        }
+    }
     // KV8: --kv-format bf16|q8 (or the server's --fnfl-kv-format) anywhere after the command, taken out of argv alike:
     // the target KV's format for the target commands, qa2-test, qsp-test and state-test mu1 (bf16 unless given).
     // TTTS1: also before the command (the pinned loads' form, fnfl-drive --kv-format q8 spec ...)
@@ -837,8 +849,33 @@ int main(int argc, char ** argv) {
     }
 #ifdef FNFL_DRIVE_BENCH
     if (argc >= 2 && strcmp(argv[1], "qa-bench") == 0) {
-        const int device = argc >= 3 ? atoi(argv[2]) : 0;
-        return fnfl_qsa_bench(device, argc >= 4 ? argv[3] : "all", argc >= 5 ? argv[4] : "");
+        int device = 0;
+        std::string mode_s = "all";
+        std::string fixture_s;
+        int pos = 0;
+        for (int i = 2; i < argc; ++i) {
+            if (strcmp(argv[i], "--cert") == 0) {
+                if (mode_s != "dump-file") {
+                    mode_s = "cert";
+                }
+            } else if (strcmp(argv[i], "--dump-file") == 0 && i + 1 < argc) {
+                mode_s = "dump-file";
+                fixture_s = argv[++i];
+            } else if (strncmp(argv[i], "--dump-file=", 12) == 0) {
+                mode_s = "dump-file";
+                fixture_s = argv[i] + 12;
+            } else {
+                if (pos == 0) {
+                    device = atoi(argv[i]);
+                } else if (pos == 1) {
+                    mode_s = argv[i];
+                } else if (pos == 2) {
+                    fixture_s = argv[i];
+                }
+                ++pos;
+            }
+        }
+        return fnfl_qsa_bench(device, mode_s.c_str(), fixture_s.c_str());
     }
 #endif
     const std::string fx_hx7      = fn::cases::fixture_path("hx7-case");  // QA1's HX7 case

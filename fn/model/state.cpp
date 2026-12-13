@@ -213,6 +213,20 @@ std::vector<buffer_class> state_classes(const state_params & p) {
         index.parts.push_back(one("L" + std::to_string(l) + " summaries", c, (int64_t)fn::qsa::summary_bytes(blocks)));
     }
     out.push_back(index);
+    if (p.qsa_cert) {
+        buffer_class index_coarse{"target index coarse (QSA_CERT)",
+                                  "qsa.h: SYM_INT8 coarse summaries coarse_bytes(cells / 4) (132 B/block) on the owner",
+                                  {}};
+        for (int32_t l = fn::full_attn_interval - 1; l < fn::n_layer; l += fn::full_attn_interval) {
+            if (!p.win.layer(l)) {
+                continue;
+            }
+            const int32_t c = index_owner(l);
+            index_coarse.parts.push_back(one("L" + std::to_string(l) + " coarse", c,
+                                             static_cast<int64_t>(fn::qsa::coarse_bytes(blocks))));
+        }
+        out.push_back(index_coarse);
+    }
     if (key_tier) {
         out.push_back(target_keys);
     }
@@ -236,6 +250,11 @@ std::vector<buffer_class> state_classes(const state_params & p) {
     draft_index.parts.push_back(both("select depth", 4));
     if (p.win.head) {
         out.push_back(draft_index);
+        if (p.qsa_cert) {
+            out.push_back({"draft index coarse (QSA_CERT)",
+                           "qsa.h: draft SYM_INT8 coarse summaries coarse_bytes(cells / 4) (132 B/block) on both cards",
+                           {both(dl + " coarse", static_cast<int64_t>(fn::qsa::coarse_bytes(blocks)))}});
+        }
     }
     if (key_tier && p.win.head) {
         out.push_back({"draft index keys (ME6)",
@@ -297,7 +316,8 @@ std::vector<buffer_class> state_classes(const state_params & p) {
          "qsa::attn::workspace_bytes",
          {both("HC sublayer (B <= 5)", (int64_t)fn::hc::workspace_bytes()),
           both("EX1 decode (B <= 5)", (int64_t)fn::experts::workspace_bytes()),
-          both("QSA select scratch", (int64_t)fn::qsa::workspace_bytes(p.n_cells > 0 ? p.n_cells : fn::qsa::max_cells)),
+          both("QSA select scratch",
+               (int64_t)fn::qsa::workspace_bytes(p.n_cells > 0 ? p.n_cells : fn::qsa::max_cells, p.qsa_cert)),
           both("QSA select I/O (B <= 5)", select_io),
           both("EX1 grid table", (int64_t)fn::experts::grid_bytes),
           both("R2 layer activations (B <= 5)", (int64_t)layer_ws_bytes()),
@@ -401,7 +421,8 @@ bool slot_class(const std::string & name) {
     return pooled_class(name) || name == "GDN state" || name == "convolution histories" ||
            name == "round and pass (TG1)" || name == "draft round (DR1)" || name == "sampler (SM1)" ||
            name == "target index keys (ME6)" || name == "draft index keys (ME6)" || name == "KV tier (ME1)" ||
-           name == "index key windows (ME6)";
+           name == "index key windows (ME6)" || name == "target index coarse (QSA_CERT)" ||
+           name == "draft index coarse (QSA_CERT)";
 }
 
 bool pooled_class(const std::string & name) {

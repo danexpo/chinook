@@ -278,11 +278,12 @@ bool draft_select(pass_card & p, draft_card & d, std::string & err) {
     sa.depth = d.sel_depth;
     sa.max_cells = d.max_cells;
     sa.rope = fn::qsa::model_rope();
-    sa.ws = fn::qsa::carve(p.c.qsa_ws, p.c.qsa_ws_cells);
+    sa.ws = fn::qsa::carve(p.c.qsa_ws, p.c.qsa_ws_cells, p.c.qsa_ws_cert);
     sa.body = ws.sel_body;
     sa.offsets = ws.sel_off;
     sa.q_ahead = 1;
     sa.rope_off  = &p.desc->pos_off;  // MUP1 piece 5
+    sa.coarse = d.idx_coarse;
     if (!fn::qsa::select(1, sa, p.c.stream)) {
         return fail(err, "draft select");
     }
@@ -533,6 +534,7 @@ bool index_update(pass_card & p, draft_card & d, int32_t rows, std::string & err
     ua.rope_off  = &p.desc->pos_off;  // MUP1 piece 5
     ua.rows = rows;
     ua.max_cells = d.max_cells;
+    ua.coarse = d.idx_coarse;
     if (p.c.kv != nullptr) { // ME6: the host-backed tier's key window (kv_tier.h)
         ua.keys = p.c.kv->keys(p.c.card, kv_tier::draft_attn);
         ua.shift = p.c.kv->shift(p.c.card);
@@ -750,11 +752,12 @@ bool joint_attn(draft_joint & J, int32_t j, const use_counters & u, std::string 
             sa.depth = dk.sel_depth;
             sa.max_cells = dk.max_cells;
             sa.rope = fn::qsa::model_rope();
-            sa.ws = fn::qsa::carve(p.c.qsa_ws, p.c.qsa_ws_cells);
+            sa.ws = fn::qsa::carve(p.c.qsa_ws, p.c.qsa_ws_cells, p.c.qsa_ws_cert);
             sa.body = J.sel_body[k];
             sa.offsets = J.sel_off[k];
             sa.q_ahead = 1;
             sa.rope_off  = &pk.desc->pos_off;  // MUP1 piece 5
+            sa.coarse = dk.idx_coarse;
             if (!fn::qsa::select(1, sa, p.c.stream)) {
                 return fail(err, "joint draft select");
             }
@@ -1164,6 +1167,7 @@ bool catchup_index(catchup_joint & j, std::string & err) {
         x.rope_off                     = &p.desc->pos_off;  // MUP1 piece 5
         x.rows = fn::qsa::max_rows; // summary_update_lanes sizes grid by qsa::max_rows; device reads *rows[k] (1..5)
         x.max_cells = d.max_cells;
+        x.coarse = d.idx_coarse;
         rows[k] = &p.desc->rows;
     }
     if (!fn::qsa::summary_update_lanes(j.lanes, a, rows, j.p[0]->c.stream)) {
@@ -1254,6 +1258,12 @@ bool draft_index_init(model & m, int32_t card, draft_card & d, std::string & err
     const std::string dl = "L" + std::to_string(fn::n_layer);
     d.idx_keys = reinterpret_cast<uint16_t *>(class_part(m, XK, (dl + " keys").c_str(), card, err));
     d.idx_summ = reinterpret_cast<float *>(class_part(m, X, (dl + " summaries").c_str(), card, err));
+    if (const reserved_class * cc = m.state_class("draft index coarse (QSA_CERT)")) {
+        const int32_t pc = part_of(cc, (dl + " coarse").c_str());
+        if (pc >= 0) {
+            d.idx_coarse = cc->part_ptr(pc, card);
+        }
+    }
     d.sel_depth = reinterpret_cast<int32_t *>(class_part(m, X, "select depth", card, err));
     draft_index_weights w0;
     if (d.idx_keys == nullptr || d.idx_summ == nullptr || d.sel_depth == nullptr ||

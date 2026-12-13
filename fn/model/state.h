@@ -113,6 +113,8 @@ struct state_params {
     // QSA layer's K and V int8 codes [cells][256], then the parts "K scales" and "V scales", FP16 [cells][64], cell-major
     // (cell c, QSA layer o, group g at [c * 64 + 4 o + g]; fn/kernels/qsa/kv_q8.cuh). Two devices, resident only
     bool kv_q8 = false;
+    // Feature #13 (--fnfl-qsa-cert / CHINOOK_QSA_CERT=1): allocate SYM_INT8 coarse summary classes & cert scratch (0 bytes when false)
+    bool qsa_cert = false;
     window  win;  // TTTS1: the box's layers and extras (whole by default)
     // TTTS2: output.weight is Q8_0 or Q6_K (Qwen4 UD-Q4_K_XL): the draft head copy holds the matching rows
     bool            head_q8    = false;

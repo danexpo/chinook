@@ -2538,6 +2538,7 @@ bool prompt_path::layer_half(const prompt_chunk & c,
                     ua.rope_off  = c.rope_off;  // MUP1 piece 5
                     // VIS1: each block at its first row's planes, each query at its row's
                     ua.planes = c.bplanes[k] != nullptr ? c.bplanes[k] + 4 * (b0 - c.start / fn::qsa::ratio) : nullptr;
+                    ua.coarse = st.idx_coarse;
                     fn::qsa::qsp_index_args ia;
                     ia.summaries = st.idx_summaries;
                     ia.iq        = iq;
@@ -3233,6 +3234,7 @@ bool prompt_path::draft_half(const prompt_chunk & c, int32_t h, int32_t phase, s
                 ua.rope      = fn::qsa::model_rope();
                 ua.rope_off  = c.rope_off;  // MUP1 piece 5
                 ua.planes    = c.bplanes[k] != nullptr ? c.bplanes[k] + 4 * (b0 - c.start / fn::qsa::ratio) : nullptr;
+                ua.coarse    = d.idx_coarse;
                 if (!dtc(pt, nullptr) || !fn::qsa::qsp_keys(n, static_cast<int32_t>(pos0), ik, keys, d.max_cells, s) ||
                     (ua.count > 0 && !fn::qsa::summary_update(ua, s)) ||
                     (kt != nullptr && !kt->write_back_keys(k, kv_tier::draft_attn, pos0, n, s, err))) {

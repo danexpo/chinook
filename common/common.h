@@ -452,6 +452,7 @@ struct common_params_fnfl {
     bool                 spec_d_explicit = false; // --fnfl-spec-d given: Chinook's autoconfig keeps spec_d
     bool                 host_embd       = false; // --fnfl-host-embd: untied token_embd in pinned host RAM (qwen35)
     bool                 no_autoconfig   = false; // --fnfl-no-autoconfig: no auto defaults or sibling discovery
+    bool                 qsa_cert        = false; // --fnfl-qsa-cert: SYM_INT8 + seeded 16-subset certified exact QSA rejection
     int32_t              small_read_rows = 512;   // MUP1: beside writers a read of at most N rows runs in one step
     // APF1 (--fnfl-writer-pause-ms P, 10 .. 1,000; live through POST /props tu.writer_pause_ms): beside writers each
     // box runs read units only before the latest start that keeps every writer group's next step within P ms

@@ -75,6 +75,7 @@ struct draft_card {
     draft_index_weights iw;        // card 0: the GGUF regions; card 1: the "draft index (SP2)" copies
     uint16_t * idx_keys = nullptr; // BF16 [max_cells][128]
     float * idx_summ = nullptr;    // tiled F32 summaries
+    void * idx_coarse = nullptr;   // Feature #13: tiled SYM_INT8 coarse summaries (null when cert OFF)
     int32_t * sel_depth = nullptr; // device: n_before - 1, step 0's select depth
     float * conf_out = nullptr;    // mapped host device ptr [8]: greedy (max,sum)*4, sampled q_prob*4 (optional)
 };
