@@ -7,6 +7,7 @@
 #include "fn/kernels/qsa/qsa.h"
 #include "fn/loader/run_load.h"
 #include "fn/kernels/dense/dense_prompt.h"
+#include "fn/kernels/experts/experts.h"
 #include "fn/kernels/hc/hc.h"
 #include "fn/kernels/hc/hc_prompt.h"
 #include "fn/model/graph_rec.h"
@@ -218,6 +219,11 @@ bool fnfl_settings(const fnfl_config & c, fn::settings::values & v, std::string 
         }
     }
     const bool cached = (c.single_card >= 0 && c.single_resident != 1) || c.cached_tp;
+    if (cached && fn::experts::max_slots > 64) { // the expert cache's CPU slot mask (experts.h down_args::ext_slots) is 64 bits
+        err = "a test-time routed top-k exceeding 64 routing slots (-DFNFL_QWEN4_TOPK) needs a resident mode "
+              "(--fnfl-single-resident on, or resident TP): the expert cache's CPU slot mask holds 64 routed slots";
+        return false;
+    }
     if (!cached && v.any(1)) {
         err = c.single_card >= 0 && c.single_resident == 1
                   ? "an expert cache setting cannot be used with --fnfl-single-resident on (no expert cache); "
@@ -473,9 +479,9 @@ std::string find_inkling2_dspark(const std::filesystem::path & model) {
 // when a GGUF cannot be read. Terms: every model tensor except host-only tensors (per_layer_token_embd), using each
 // format's packed device size (matching fn/loader/loader.cpp); a separate draft file as stored; device-side mmproj if
 // not --fnfl-vision-host; the KV cache at the configured context; plus fixed context/graph/workspace/state overhead.
-constexpr int64_t  sr1_work_bytes   = 3ll << 30;    // 1 card: both logical cards' state, prompt arena, graphs, context
+constexpr int64_t  sr1_work_bytes   = (fn::n_expert_used > fn::n_expert_used_train ? 4ll : 3ll) << 30;    // 1 card: both logical cards' state, prompt arena, graphs, context (+1 GiB for extended top-k scratch)
 constexpr uint64_t sr1_margin_bytes = 1ull << 30;   // 1 card: headroom left free at the estimate
-constexpr int64_t  tp_work_bytes    = 2ll << 30;    // 2-card TP: per-card state, prompt arena, graphs, context (~2 GiB measured)
+constexpr int64_t  tp_work_bytes    = (2ll << 30) + (fn::n_expert_used > fn::n_expert_used_train ? (512ll << 20) : 0ll); // 2-card TP: per-card state, prompt arena, graphs, context (~2 GiB measured)
 constexpr uint64_t tp_margin_bytes  = 512ull << 20; // 2-card TP: per-card headroom left free at the estimate
 // MS1: each slot past the first: its own classes (GDN state and histories, round and pass, draft round, sampler: 2 x
 // 108.6 MiB) and its graphs; measured 323 MiB a slot on one V100 (Qwen4-35B-A3B, 229376 cells, KV8, 1 vs 4 slots)
@@ -1283,6 +1289,11 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     if (!fnfl_gguf_read_meta(params.model_path, g, err)) {
         return nullptr;
     }
+    if (params.config.route_norm_k > 0 && g.arch != fn::arch) {
+        err = "FNFL: --fnfl-route-norm-k is only supported on " + std::string(fn::arch) +
+              " models (this model arch is " + g.arch + ")";
+        return nullptr;
+    }
     if (g.arch == "qwen35") {
         fnfl_load_params q35_params = params;
         if (params.config.spec_d == 0 || q35_params.config.draft_subset == "none") {
@@ -1399,6 +1410,11 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         err = "--fnfl-split-layer is 2 .. " + std::to_string(fn::n_layer - 1) +
               " on resident TP (not with --fnfl-single-card, --fnfl-cached-tp or --fnfl-kv-host); it is " +
               std::to_string(split_k);
+        return nullptr;
+    }
+    if (split_k != 0 && params.config.route_norm_k > 0) {
+        err = "--fnfl-route-norm-k is not supported with --fnfl-split-layer (follower stage does not propagate "
+              "router norm calibration)";
         return nullptr;
     }
     const int32_t max_slots = split_k != 0 ? fn::runtime::max_split_slots : 4;
@@ -1561,6 +1577,19 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     if (const char * e = std::getenv("FNFL_JOINT_ROUTER_TC"); e != nullptr && e[0] == '0') {
         c.joint_router_tc = false;
         fprintf(stderr, "FNFL: joint router on the lone (bitwise) launch (FNFL_JOINT_ROUTER_TC=0)\n");
+    }
+    fn::dense::set_route_norm_k(params.config.route_norm_k);
+    if (fn::dense::route_norm_k() > 0) {
+        fprintf(stderr, "FNFL: routed top-k %d (trained %d); --fnfl-route-norm-k %d: Eq. 4 token_alpha, weights p_i / "
+                        "sum(top-%d p)\n", fn::dense::route_used, fn::n_expert_used_train, fn::dense::route_norm_k(),
+                fn::dense::route_norm_k());
+        if (fn::dense::route_norm_k() != fn::n_expert_used_train) {
+            fprintf(stderr, "FNFL: warning: --fnfl-route-norm-k %d differs from checkpoint trained top-k %d\n",
+                    fn::dense::route_norm_k(), fn::n_expert_used_train);
+        }
+    } else {
+        fprintf(stderr, "FNFL: routed top-k %d (trained %d)%s\n", fn::dense::route_used, fn::n_expert_used_train,
+                params.config.route_norm_k > 0 ? "; --fnfl-route-norm-k at or above the routed top-k: off" : "");
     }
     if (params.config.deterministic) {
         c.joint_router_tc = false;

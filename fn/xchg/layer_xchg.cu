@@ -135,21 +135,20 @@ __global__ void __launch_bounds__(32 * max_rows) send_route_kernel(const int32_t
                                                                    const float * __restrict__ sg,
                                                                    int32_t * __restrict__ ids_local, uint32_t * peer) {
     const int32_t b = threadIdx.x / 32;
-    const int32_t l = threadIdx.x % 32;
-    if (l >= words_route) {
-        return;
+    // lane l words l, l + 32, ...: a test-time top-k above 8 (FNFL_QWEN4_TOPK) makes words_route 36 (> 32 lanes)
+    for (int32_t l = threadIdx.x % 32; l < words_route; l += 32) {
+        uint32_t w = 0u;
+        if (l < route_used) {
+            const int32_t id = ids_full[b * ids_stride + l];
+            ids_local[b * route_used + l] = id;
+            w = static_cast<uint32_t>(id);
+        } else if (l < 2 * route_used) {
+            w = canonical(wts[b * route_used + (l - route_used)]);
+        } else if (l == 2 * route_used) {
+            w = canonical(sg[b]);
+        }
+        peer[b * words_route + l] = w;
     }
-    uint32_t w = 0u;
-    if (l < route_used) {
-        const int32_t id = ids_full[b * ids_stride + l];
-        ids_local[b * route_used + l] = id;
-        w = static_cast<uint32_t>(id);
-    } else if (l < 2 * route_used) {
-        w = canonical(wts[b * route_used + (l - route_used)]);
-    } else if (l == 2 * route_used) {
-        w = canonical(sg[b]);
-    }
-    peer[b * words_route + l] = w;
 }
 
 // one thread per 16-byte word (striding when n4 > blockDim.x, e.g. B = 6..8)

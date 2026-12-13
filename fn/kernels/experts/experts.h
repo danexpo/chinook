@@ -95,7 +95,9 @@ constexpr int32_t n_ff_card = fn::n_ff_expert / 2; // channels a card owns per e
 #ifdef FNFL_MODEL_FN
 constexpr int32_t max_rows = 5;     // SP2: up to 5-row verification pass (1 anchor + 4 MTP drafts)
 #else
-constexpr int32_t max_rows = 8;     // DF2: up to 8-row verification pass
+// DF2: up to 8-row verification pass. A test-time top-k above 8 (FNFL_QWEN4_TOPK) doubles the routed slots: down's
+// shared memory (experts.cu dn_smem) then fits Volta's 96 KiB only up to 5 rows (1 anchor + 4 drafts)
+constexpr int32_t max_rows = fn::n_expert_used > 8 ? 5 : 8;
 #endif
 constexpr int32_t max_slots = fn::n_expert_used * max_rows; // routed (expert, row) pairs at max_rows
 constexpr int32_t glu_slots = max_slots + max_rows;         // and the shared expert's rows

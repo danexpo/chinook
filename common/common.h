@@ -504,6 +504,7 @@ struct common_params_fnfl {
     bool                 adaptive_d_explicit = false; // --fnfl-adaptive-d given: autoconfig keeps explicit choice
     bool                 n_parallel_auto     = false; // true when -np was auto (-1) and defaulted in server.cpp
     bool                 deterministic       = false; // --fnfl-deterministic: GPU-only expert misses & lone joint router
+    int32_t              route_norm_k        = 0;     // --fnfl-route-norm-k: Eq. 4 token_alpha (0: off)
     int32_t              adaptive_window   = 64;    // J12: accept-rate EMA time constant, spec steps
     int32_t              adaptive_cooldown = 64;    // J12: spec steps between policy changes
     int32_t              adaptive_margin   = 50;    // J12: EV hysteresis band, per-mille

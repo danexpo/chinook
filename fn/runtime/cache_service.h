@@ -12,6 +12,7 @@
 // only with the service idle. The refill's batches are the loan's (svc::refill); the service submits them when it
 // has no window and yields to a queued window.
 
+#include "fn/runtime/miss_split.h"
 #include "fn/kernels/experts/experts_cpu.h"
 #include "fn/model/layer.h"
 #include "fn/model/model.h"
@@ -131,7 +132,7 @@ class window_service final : public svc::work {
 
   private:
     static constexpr int32_t max_u = fn::experts::max_slots;
-    static_assert(max_u <= 64, "ME5: miss_split's bound (split::max_misses) and the arrays below");
+    static_assert(max_u <= fn::runtime::split::max_misses, "ME5: miss_split's bound (split::max_misses) and the arrays below");
     static constexpr int32_t max_b = fn::experts::max_rows;
     struct win_rec {
         bool live = false, lane = false, cpu = false;

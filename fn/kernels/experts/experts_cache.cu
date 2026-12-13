@@ -13,7 +13,7 @@ namespace {
 
 constexpr int32_t n_ex = fn::n_expert;
 constexpr int32_t n_used = fn::n_expert_used;
-constexpr int32_t resolve_threads = 64;
+constexpr int32_t resolve_threads = n_used * max_rows <= 64 ? 64 : 128; // 128: test-time top-k above 8
 static_assert(n_used * max_rows <= resolve_threads, "resolve_kernel needs one thread per routing slot");
 
 // resolve: thread p < 10 B takes routing entry p. Every thread of an expert writes the same values to its table

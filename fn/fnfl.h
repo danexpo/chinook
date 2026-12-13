@@ -133,6 +133,7 @@ struct fnfl_config {
     bool adaptive_d_explicit = false; // true when --fnfl-adaptive-d was explicitly passed on CLI
     bool n_parallel_auto     = false; // true when -np was auto (-1) and defaulted in server.cpp
     bool deterministic       = false; // --fnfl-deterministic: GPU-only expert misses & lone joint router for exact temp=0 repeatability
+    int32_t route_norm_k     = 0;     // --fnfl-route-norm-k: "Watch Your Norms" Eq. 4 token_alpha over the top-N mass (0: off)
     bool host_embd           = false; // --fnfl-host-embd: keep untied token_embd in pinned host RAM (qwen35)
     bool no_autoconfig       = false; // --fnfl-no-autoconfig (or CHINOOK_AUTOCONFIG=0): disable auto defaults/discovery
     // Context extension CLI overrides (qwen35; empty / <=0 falls back to CHINOOK_ROPE_* env vars then defaults)

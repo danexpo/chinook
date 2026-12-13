@@ -207,8 +207,10 @@ inline tu_kv_check tu_kv_can_admit(const tu_kv_pool_view & p, int32_t slot_id, i
     out.avail_pages       = avail;
     out.active_others     = active;
     // Reserve 1 spare page per other active slot so concurrent writers crossing a 16K page boundary do not fail
-    // mid-decode; drops to 0 when active == 0 (guaranteed deadlock-free).
-    const int32_t reserve  = (active > 0 && out.need_pages < p.total_pages) ? active : 0;
+    // mid-decode; cap the reserve at total_pages - n_slots so tight pools (e.g. -np 2 -c 32768 = 2 pages) still
+    // allow all configured slots to overlap on 1-page requests. Drops to 0 when active == 0 (deadlock-free).
+    const int32_t max_reserve = std::max<int32_t>(0, p.total_pages - p.n_slots);
+    const int32_t reserve     = (active > 0 && out.need_pages < p.total_pages) ? std::min(active, max_reserve) : 0;
     const int32_t required = std::max<int32_t>(out.extra_pages + reserve, min_avail_override);
     if (active > 0 && required > avail) {
         out.decision = tu_kv_decision::wait;

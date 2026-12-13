@@ -32,6 +32,7 @@ constexpr int32_t n_expert = 512;
 constexpr int32_t n_expert_draft = 512;
 #endif
 constexpr int32_t n_expert_used = 10;
+constexpr int32_t n_expert_used_train = 10; // the checkpoint's expert_used_count (Eq. 4's k_train)
 constexpr int32_t n_ff_expert = 640;
 constexpr int32_t n_ff_shared = 640;
 
@@ -55,7 +56,18 @@ constexpr int32_t full_attn_interval = 4;
 
 constexpr int32_t n_expert = 256;
 constexpr int32_t n_expert_draft = 256;
-constexpr int32_t n_expert_used = 8;
+#ifndef FNFL_QWEN4_TOPK
+#define FNFL_QWEN4_TOPK 8
+#endif
+constexpr int32_t n_expert_used = FNFL_QWEN4_TOPK; // routed experts a token (FNFL_QWEN4_TOPK; the checkpoint's: 8)
+constexpr int32_t n_expert_used_train = 8;          // the checkpoint's expert_used_count (Eq. 4's k_train)
+static_assert(n_expert_used >= 1 && n_expert_used <= 16,
+              "FNFL_QWEN4_TOPK is 1..16 (down's 5-row dn_smem fits Volta's 96 KiB up to 16)");
+#if defined(FNFL_HIP) || defined(FNFL_SMEM_64K) || defined(FNFL_PASCAL) || defined(FNFL_TURING)
+// down's routing capacity (experts.cu dn_smem<5>, ~95 KiB at top-k 16) needs Volta's 96 KiB a block
+static_assert(n_expert_used <= 8, "FNFL_QWEN4_TOPK above 8 is Volta-only (96 KiB shared memory a block): not for "
+                                  "HIP, Turing (64 KiB) or Pascal (48 KiB)");
+#endif
 constexpr int32_t n_ff_expert = 512;
 constexpr int32_t n_ff_shared = 512;
 

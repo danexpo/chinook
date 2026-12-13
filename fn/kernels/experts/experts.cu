@@ -1040,6 +1040,9 @@ template <bool X, fmt F, fmt FS, int B> bool launch_down_x(const down_args & a, 
     down_kernel_vb<X, F, FS, B, depth, nt><<<n_sm, nt, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
 #else
+    if constexpr (fn::n_expert_used > fn::n_expert_used_train && smem > 96 * 1024) {
+        return false; // test-time top-k above trained: past 96 KiB a block at this capacity (max_rows caps decode at 5)
+    } else {
     static_assert(smem <= 96 * 1024, "one block's shared memory");
     static std::atomic<uint32_t> attr_done{0u};
     constexpr int32_t            nt = dn_codec<F>::threads;
@@ -1049,6 +1052,7 @@ template <bool X, fmt F, fmt FS, int B> bool launch_down_x(const down_args & a, 
     }
     down_kernel<X, F, FS, B, depth, nt><<<n_sm, nt, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
+    }
 #endif
 }
 
@@ -1791,6 +1795,11 @@ bool gate_up_lanes_supported(fmt                        f,
         return false;
     }
 #endif
+    // a test-time top-k above trained (FNFL_QWEN4_TOPK): 4 lanes hold more ranks a block than a warp's lanes
+    // (launch_gate_up_lanes refuses them); report it before any lane is prepared so layer.cpp runs per-lane gate_up
+    if (fn::n_expert_used > fn::n_expert_used_train && lanes > 3) {
+        return false;
+    }
     for (int32_t k = 0; k < lanes; ++k) {
         gate_up_args p;
         const gate_up_args & y = a.s[k];
@@ -1977,6 +1986,7 @@ bool down(fmt f, fmt fs, int32_t rows, const down_args & a, void * stream) {
         !act_ok(a.glu, glu_slots, n_ff_card) || !aligned4(a.ids) || !aligned16(a.meta) || !aligned4(a.wts) ||
         !aligned4(a.sg) || !aligned4(a.out) || stream == nullptr || (a.status != nullptr && !aligned4(a.status)) ||
         !null_or_aligned(a.wt, 8) || (a.wt == nullptr && (a.ext_slots != 0 || a.ext_slots_d != nullptr)) ||
+        (a.wt != nullptr && n_used * rows > 64) ||
         (n_used * rows < 64 && (a.ext_slots >> (n_used * rows)) != 0) || !null_or_aligned(a.ext_slots_d, 8)) {
         return false;
     }

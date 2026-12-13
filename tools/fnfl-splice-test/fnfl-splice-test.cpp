@@ -617,7 +617,49 @@ int main() {
             ok = false; got += " case8b";
         }
 
-        put("KV pool admission gate (transient wait, per-writer headroom, vision wait, no deadlock, too_big)", ok, got);
+        // Case 9: tight pool (-np 2 -c 32768 -> 2 pages, 2 slots): 1p + 1p overlaps, 2p waits until slot 0 finishes
+        tu_kv_pool_view tight2;
+        tight2.total_pages = 2;
+        tight2.page_cells  = 16384;
+        tight2.n_slots     = 2;
+        tight2.free_pages  = 1;
+        tight2.mapped[0] = 1; tight2.busy[0] = true;
+        tight2.mapped[1] = 0; tight2.busy[1] = false;
+        auto c9a = tu_kv_can_admit(tight2, 1, 1000);
+        if (c9a.decision != tu_kv_decision::admit || c9a.need_pages != 1) {
+            ok = false; got += " case9a";
+        }
+        auto c9b = tu_kv_can_admit(tight2, 1, 20000);
+        if (c9b.decision != tu_kv_decision::wait || c9b.need_pages != 2) {
+            ok = false; got += " case9b";
+        }
+        tight2.busy[0] = false;
+        auto c9c = tu_kv_can_admit(tight2, 1, 20000);
+        if (c9c.decision != tu_kv_decision::admit) {
+            ok = false; got += " case9c";
+        }
+
+        // Case 10: tight 4-slot pool (-np 4 -c 98304 -> 6 pages, 4 slots): cap reserve at 6 - 4 = 2 so 4th 1p slot admits
+        tu_kv_pool_view tight4;
+        tight4.total_pages = 6;
+        tight4.page_cells  = 16384;
+        tight4.n_slots     = 4;
+        tight4.free_pages  = 3;
+        tight4.mapped[0] = 1; tight4.busy[0] = true;
+        tight4.mapped[1] = 1; tight4.busy[1] = true;
+        tight4.mapped[2] = 1; tight4.busy[2] = true;
+        tight4.mapped[3] = 0; tight4.busy[3] = false;
+        auto c10a = tu_kv_can_admit(tight4, 3, 1000);
+        if (c10a.decision != tu_kv_decision::admit) {
+            ok = false; got += " case10a";
+        }
+        // 2p request on slot 3 with 3 active others still waits (2 + 2 > 3)
+        auto c10b = tu_kv_can_admit(tight4, 3, 20000);
+        if (c10b.decision != tu_kv_decision::wait) {
+            ok = false; got += " case10b";
+        }
+
+        put("KV pool admission gate (transient wait, per-writer headroom, tight-pool overlap, vision wait, no deadlock, too_big)", ok, got);
     }
 
     std::printf("fnfl-splice-test: %s\n", n_fail == 0 ? "all PASS" : "FAIL");

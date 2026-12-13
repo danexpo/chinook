@@ -1783,7 +1783,7 @@ void advance(use_counters & u, const layer_weights & w, int32_t sub) {
 }
 
 bool check_step(const card_ctx & c, const layer_weights & w, const layer_state & st, int32_t rows, std::string & err) {
-    if (rows < 1 || rows > layer_max_rows || c.n_before == nullptr || c.pos == nullptr ||
+    if (rows < 1 || rows > std::min(layer_max_rows, fn::experts::max_rows) || c.n_before == nullptr || c.pos == nullptr ||
         (w.gdn && (c.cur == nullptr || c.gsel == nullptr)) || (!w.gdn && st.n_cells < rows)) {
         return fail(err, "rows out of range, or no device depth, positions, committed slot or GDN selector");
     }

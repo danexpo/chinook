@@ -1,6 +1,7 @@
 #include "fn/runtime/runtime.h"
 #include "fn/runtime/state_blob.h"
 
+#include "fn/kernels/experts/experts.h"
 #include "fn/model/kv_pool.h"
 #include "fn/model/model.h"
 #include "fn/runtime/nvtx.h"
@@ -206,7 +207,9 @@ int32_t lookup_min_props() {
 // Pascal 48 KiB smem cap: Qwen4 gate_up fits B <= 6 (45.4-47.4 KiB), so DFlash2/lookup cap at d = 5.
 constexpr int32_t max_spec_d_eff = 5;
 #else
-constexpr int32_t max_spec_d_eff = max_spec_d;
+// The experts' routing capacity caps a verification at fn::experts::max_rows rows (5 on Flash-Next or extended top-k,
+// 8 on stock Qwen4), so DFlash2 / lookup drafts cap at max_rows - 1.
+constexpr int32_t max_spec_d_eff = std::min(max_spec_d, fn::experts::max_rows - 1);
 #endif
 // Hybrid DFlash2+MTP mode: MTP arm cap (Qwen4 Dec-7 MTP wins through d=3 on V100; Flash-Next stays at d=2).
 constexpr int32_t hybrid_mtp_max_d = (fn::n_layer == 40) ? 3 : 2;
@@ -519,7 +522,7 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         fnfl_arm_adaptive(s_[size_t(i)].adapt_d, unused_c, arm_adapt, c_.adaptive_window,
                           c_.adaptive_cooldown, c_.adaptive_margin, false,
                           df2_only ? adaptive_depth::k_delta_ms_dflash2 : adaptive_depth::k_delta_ms_qwen4,
-                          df2_only ? max_spec_d : model::draft_max_steps, row_frac_pm);
+                          df2_only ? max_spec_d_eff : model::draft_max_steps, row_frac_pm);
     }
     target * const t0 = s_[0].t.get();
     if (df2_ != nullptr && !t0->init_dflash2_mask(err)) {
