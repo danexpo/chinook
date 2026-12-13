@@ -1452,8 +1452,21 @@ private:
                 /* reasoning_budget      */ params_base.sampling.reasoning_budget_tokens,
                 /* reasoning_budget_msg  */ params_base.sampling.reasoning_budget_message,
                 /* force_pure_content    */ params_base.force_pure_content_parser,
-                /* allow_image           */ fnfl_vision(engine)  // VIS1 Stage B
+                /* allow_image           */ fnfl_vision(engine), // VIS1 Stage B
+                /* max_images            */ params_base.fnfl.max_images
             };
+
+            if (chat_params.allow_image &&
+                (params_base.fnfl.max_images != max_request_images || params_base.fnfl.max_image_body_mb > 0)) {
+                if (has_image_body_override(!params_base.mmproj.path.empty(), params_base.fnfl.max_images, params_base.fnfl.max_image_body_mb)) {
+                    SRV_INF("FNFL vision request limits: --fnfl-max-images %d, HTTP body limit %.1f MiB\n",
+                            chat_params.max_images,
+                            double(resolve_image_body_bytes(params_base.fnfl.max_images, params_base.fnfl.max_image_body_mb)) / (1024.0 * 1024.0));
+                } else {
+                    SRV_INF("FNFL vision request limits: --fnfl-max-images %d, HTTP body limit default (httplib)\n",
+                            chat_params.max_images);
+                }
+            }
 
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());

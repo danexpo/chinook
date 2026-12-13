@@ -238,19 +238,34 @@ struct server_chat_params {
     bool force_pure_content = false;
     // VIS1 Stage B: the engine reads images (FNFL with --mmproj): image_url parts with data URLs become media markers
     bool                               allow_image        = false;
+    int32_t                            max_images         = 16;
 };
 
 // VIS1 Stage B: the marker an image part leaves in the rendered prompt (the reference server's form)
 const char * get_media_marker();
 
-// VIS1 Stage B: images a request at most (fn/vision's limits; more is a 400)
+// VIS1 Stage B: default images a request at most (fn/vision's limits; more is a 400).
 // 16, not the reference's 8: an agent turn is one user upload plus its tool screenshots, and a client that batches
-// its tool results sends them in one request (measured on ours: 400s from pi turns carrying 9+ screenshots). The
-// request body limit below scales with this constant.
-constexpr int32_t max_request_images   = 16;
-// VIS1 Stage B: the request body limit with --mmproj (the ticket's "about 213 MB": eight 20 MB images in base64,
-// 8 x 26,666,668 bytes, plus 8 MiB for the rest of the request); without it httplib's default (100 MB) stands
-constexpr size_t  max_image_body_bytes = size_t(max_request_images) * ((20000000 + 2) / 3 * 4) + 8 * 1024 * 1024;
+// its tool results sends them in one request (measured on ours: 400s from pi turns carrying 9+ screenshots).
+// Configurable via --fnfl-max-images (1..1024).
+constexpr int32_t max_request_images        = 16;
+// VIS1 Stage B: default request body limit with --mmproj (~415 MiB for 16 images); auto-capped at 512 MiB when
+// --fnfl-max-images > 16 unless --fnfl-max-image-body-mb is given explicitly.
+constexpr size_t  max_image_body_bytes      = size_t(max_request_images) * ((20000000 + 2) / 3 * 4) + 8 * 1024 * 1024;
+constexpr size_t  max_image_body_auto_cap   = size_t(512) * 1024 * 1024;
+
+inline bool has_image_body_override(bool has_mmproj, int32_t limit_images, int32_t max_body_mb) {
+    return has_mmproj || limit_images > max_request_images || max_body_mb > 0;
+}
+
+inline size_t resolve_image_body_bytes(int32_t limit_images, int32_t max_body_mb) {
+    if (max_body_mb > 0) {
+        return size_t(max_body_mb) * 1024 * 1024;
+    }
+    const int32_t n = limit_images > 0 ? limit_images : max_request_images;
+    const size_t scaled = size_t(n) * ((20000000 + 2) / 3 * 4) + 8 * 1024 * 1024;
+    return scaled < max_image_body_auto_cap ? scaled : max_image_body_auto_cap;
+}
 
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);
