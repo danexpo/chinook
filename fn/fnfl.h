@@ -33,6 +33,7 @@ enum fnfl_status : int32_t {
 struct fnfl_config {
     std::string draft_subset; // the draft's subset ID file (--fnfl-draft-subset)
     std::string ple_table;    // PN1: the PLE table's residency, lazy or full (--fnfl-ple-table); empty: lazy
+    std::string ple_gguf;     // optional standalone GGUF overriding per_layer_token_embd.weight (--fnfl-ple-gguf)
     // STALL (--fnfl-ple-warm on|off): a lazy table is read in (and locked when RAM allows) on a background thread
     // once loaded; it expires when the engineer decides lazy residency keeps the warm as its only path
     bool        ple_warm = true;

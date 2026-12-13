@@ -582,6 +582,12 @@ bool core_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g, 
     }
     int64_t wbytes[2] = {0, 0};
     for (const std::string & path : shards) {
+        if (!p.config.ple_gguf.empty() && &path != &shards.front()) {
+            std::error_code ec;
+            if (!std::filesystem::exists(path, ec)) {
+                continue;
+            }
+        }
         fnfl_gguf_dir dir;
         if (!fnfl_gguf_read_dir(path, dir, err)) {
             return false;
@@ -697,6 +703,12 @@ int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t 
     const std::string draft_pfx = "blk." + std::to_string(fn::n_layer) + ".";
     constexpr bool k_down_ok = (fn::n_ff_expert / 2) % 256 == 0;
     for (const std::string & path : shards) {
+        if (!p.config.ple_gguf.empty() && &path != &shards.front()) {
+            std::error_code ec;
+            if (!std::filesystem::exists(path, ec)) {
+                continue;
+            }
+        }
         fnfl_gguf_dir dir;
         if (!fnfl_gguf_read_dir(path, dir, err)) {
             return -1;
@@ -802,7 +814,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     fnfl_config & c = p.config;
     const bool auto_on = !c.no_autoconfig && !env_is("CHINOOK_AUTOCONFIG", "0");
     fnfl_gguf_meta g;
-    if (!fnfl_gguf_read_meta(p.model_path, g, err)) {
+    if (!fnfl_gguf_read_meta(p.model_path, g, err, p.config.ple_gguf)) {
         return false;
     }
     const bool core = g.arch == fn::arch;
@@ -1307,7 +1319,12 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         return nullptr;
     }
     fnfl_gguf_meta g;
-    if (!fnfl_gguf_read_meta(params.model_path, g, err)) {
+    if (!fnfl_gguf_read_meta(params.model_path, g, err, params.config.ple_gguf)) {
+        return nullptr;
+    }
+    if (!params.config.ple_gguf.empty() && g.arch != fn::arch) {
+        err = "FNFL: --fnfl-ple-gguf is only supported on " + std::string(fn::arch) +
+              " models (this model arch is " + g.arch + ")";
         return nullptr;
     }
     if (params.config.route_norm_k > 0 && g.arch != fn::arch) {
@@ -1579,6 +1596,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
 
     fn::runtime::engine_config c;
     c.model_path = params.model_path;
+    c.ple_gguf   = params.config.ple_gguf;
     const int32_t one = params.config.single_card;
     // SR1: one card with the routed experts resident (both logical cards on the device, no expert cache)
     const bool resident_one = one >= 0 && params.config.single_resident == 1;
@@ -1697,6 +1715,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     fn::loader::load_params lp;
     lp.model_path    = params.model_path;
     lp.draft_path    = params.draft_path;
+    lp.ple_gguf      = params.config.ple_gguf;
     lp.lora_adapters = params.lora_adapters;
     lp.skip_draft    = !mtp_on;
     if (one >= 0) {
@@ -1787,6 +1806,16 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             params.config.hc_packed ? "on" : "off (default)", hc_route.empty() ? "peer (default)" : hc_route.c_str(), params.config.graph_copy_skip ? "on" : "off (default)",
             use_prompt_graphs ? "on (default)" : "off (HIP default)", params.config.hc_up_staged ? "on" : "off (default)",
             params.config.dense_grouped ? "on" : "off (default)");
+    if (!params.config.ple_gguf.empty()) {
+        fprintf(stderr, "FNFL: --fnfl-ple-gguf %s\n", params.config.ple_gguf.c_str());
+    }
+    {
+        fn::runtime::ple_params ple_check;
+        if (!fn::runtime::read_ple_params(lp.model_path, ple_check, err, lp.ple_gguf)) {
+            err = "PLE: " + err;
+            return nullptr;
+        }
+    }
     fn::loader::run_load_report lr;
     auto m = std::make_unique<fn::model::model>();
     if (!fn::loader::load_for_run(lp, c.n_ctx_slot, *m, lr, err)) {
@@ -1799,6 +1828,14 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             double(lr.free_after[1]) / 1073741824.0);
     fprintf(stderr, "FNFL: --fnfl-ple-table %s%s\n", fn::runtime::ple_residency_name(lp.ple_table),
             params.config.ple_table.empty() ? " (default)" : "");
+    {
+        const int32_t t_ple = fn::model::model::find("per_layer_token_embd.weight");
+        if (t_ple >= 0 && m->ple_table != nullptr && m->ple_bytes > 0) {
+            fprintf(stderr, "FNFL: PLE table format: %s (%.2f GiB, %s)\n", m->tp(t_ple).format,
+                    double(m->ple_bytes) / 1073741824.0,
+                    m->ple_owned.data() == nullptr ? "in-place mmap" : "owned host buffer");
+        }
+    }
     for (const std::string & line : fn::loader::ple_table_lines(lr)) {
         fprintf(stderr, "FNFL: %s\n", line.c_str());
     }

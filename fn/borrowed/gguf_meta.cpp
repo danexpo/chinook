@@ -3,6 +3,8 @@
 #include "gguf.h"
 #include "llama.h"
 
+#include <cstring>
+#include <filesystem>
 #include <memory>
 #include <vector>
 
@@ -56,21 +58,25 @@ int64_t get_int(const gguf_context * ctx, const std::string & key) {
     }
 }
 
-// the elements and bytes of every tensor in one shard
-void add_tensors(const gguf_context * ctx, fnfl_gguf_meta & meta) {
+// the elements and bytes of every tensor in one shard (optionally skipping per_layer_token_embd.weight)
+void add_tensors(const gguf_context * ctx, fnfl_gguf_meta & meta, bool skip_ple = false) {
     const int64_t n = gguf_get_n_tensors(ctx);
     for (int64_t i = 0; i < n; ++i) {
+        if (skip_ple && std::strcmp(gguf_get_tensor_name(ctx, i), "per_layer_token_embd.weight") == 0) {
+            continue;
+        }
         const ggml_type type = gguf_get_tensor_type(ctx, i);
         const size_t bytes = gguf_get_tensor_size(ctx, i);
         meta.size += bytes;
         meta.n_params += (uint64_t)(bytes / ggml_type_size(type)) * (uint64_t)ggml_blck_size(type);
+        meta.n_tensors += 1;
     }
-    meta.n_tensors += n;
 }
 
 } // namespace
 
-bool fnfl_gguf_read_meta(const std::string & path, fnfl_gguf_meta & meta, std::string & err) {
+bool fnfl_gguf_read_meta(const std::string & path, fnfl_gguf_meta & meta, std::string & err,
+                         const std::string & ple_gguf) {
     meta = fnfl_gguf_meta();
 
     gguf_ptr first = open_meta(path);
@@ -98,7 +104,8 @@ bool fnfl_gguf_read_meta(const std::string & path, fnfl_gguf_meta & meta, std::s
     const int64_t ftype = get_int(ctx, "general.file_type");
     meta.format_name = ftype >= 0 ? llama_ftype_name((llama_ftype)ftype) : "unknown";
 
-    add_tensors(ctx, meta);
+    const bool use_ple_override = !ple_gguf.empty() && meta.arch == "qwen4exp";
+    add_tensors(ctx, meta, use_ple_override);
 
     const int64_t n_split = get_int(ctx, "split.count");
     meta.n_shards = n_split > 1 ? (int32_t)n_split : 1;
@@ -111,12 +118,43 @@ bool fnfl_gguf_read_meta(const std::string & path, fnfl_gguf_meta & meta, std::s
         std::vector<char> shard(path.size() + 32);
         for (int32_t i = 1; i < meta.n_shards; ++i) {
             llama_split_path(shard.data(), shard.size(), prefix.data(), i, meta.n_shards);
+            if (use_ple_override) {
+                std::error_code ec;
+                if (!std::filesystem::exists(shard.data(), ec)) {
+                    continue; // allow omitted PLE-only shard when --fnfl-ple-gguf supplies per_layer_token_embd.weight
+                }
+            }
             gguf_ptr other = open_meta(shard.data());
             if (!other) {
                 err = std::string("cannot read the GGUF shard '") + shard.data() + "'";
                 return false;
             }
-            add_tensors(other.get(), meta);
+            add_tensors(other.get(), meta, use_ple_override);
+        }
+    }
+    if (use_ple_override) {
+        gguf_ptr ple = open_meta(ple_gguf);
+        if (!ple) {
+            err = "cannot read --fnfl-ple-gguf '" + ple_gguf + "'";
+            return false;
+        }
+        bool found_ple = false;
+        const int64_t n = gguf_get_n_tensors(ple.get());
+        for (int64_t i = 0; i < n; ++i) {
+            if (std::strcmp(gguf_get_tensor_name(ple.get(), i), "per_layer_token_embd.weight") != 0) {
+                continue;
+            }
+            const ggml_type type = gguf_get_tensor_type(ple.get(), i);
+            const size_t bytes = gguf_get_tensor_size(ple.get(), i);
+            meta.size += bytes;
+            meta.n_params += (uint64_t)(bytes / ggml_type_size(type)) * (uint64_t)ggml_blck_size(type);
+            meta.n_tensors += 1;
+            found_ple = true;
+            break;
+        }
+        if (!found_ple) {
+            err = "--fnfl-ple-gguf '" + ple_gguf + "' does not contain per_layer_token_embd.weight";
+            return false;
         }
     }
     return true;

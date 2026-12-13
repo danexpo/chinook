@@ -49,10 +49,13 @@ struct ple_params {
 };
 
 // Reads the ple.* keys and the table's shape from the model's GGUF files (first shard; the table may be in any
-// shard) and checks them against FNFL's constants: layers [1], ngram 3, 8 heads an n-gram, conv kernel 4, EOS
-// 248,044, 16 offsets and vocabularies whose rows lie inside the table, the table IQ4_NL with 160 values a row.
-// False, with err set, on any difference.
-bool read_ple_params(const std::string & first_shard, ple_params & p, std::string & err);
+// shard, or in ple_gguf when given) and checks them against FNFL's constants: layers [1], ngram 3, 8 heads an n-gram,
+// conv kernel 4, EOS 248,044, 16 offsets and vocabularies whose rows lie inside the table, and a supported PLE format
+// (Q8_0, IQ4_NL, Q5_0, Q5_1 or BF16) with ple_head_dim values a row. When ple_gguf is non-empty, any ple.* or
+// general.architecture keys present in ple_gguf are validated against the loaded model. False, with err set, on any
+// difference.
+bool read_ple_params(const std::string & first_shard, ple_params & p, std::string & err,
+                     const std::string & ple_gguf = std::string());
 
 // PN1: the table's residency (--fnfl-ple-table, fnfl-drive --ple-table). lazy (the default, Amendment 1): the plain
 // mapping, nothing pinned, PL1's hints before each gather. full: populated and pinned at load by ple_pin.

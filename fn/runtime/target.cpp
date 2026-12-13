@@ -258,7 +258,7 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
         }
         o_.pass.n_records = nt;
     }
-    if (!read_ple_params(o.model_path, ple_, err)) {
+    if (!read_ple_params(o.model_path, ple_, err, o.ple_gguf)) {
         return false;
     }
     if (m.ple_table == nullptr) {

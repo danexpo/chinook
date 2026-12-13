@@ -447,6 +447,7 @@ enum common_reasoning_format {
 struct common_params_fnfl {
     std::string          draft_subset;           // empty: the engine's default
     std::string          ple_table;              // lazy or full; empty: the engine's default (lazy)
+    std::string          ple_gguf;               // optional standalone GGUF overriding per_layer_token_embd.weight
     bool                 ple_warm = true;        // STALL: --fnfl-ple-warm on|off
     int32_t              spec_d         = 2;     // SP2: the drafts a speculative step proposes, 1..4
     bool                 spec_d_explicit = false; // --fnfl-spec-d given: Chinook's autoconfig keeps spec_d

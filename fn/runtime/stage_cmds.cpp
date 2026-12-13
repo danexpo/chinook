@@ -101,6 +101,7 @@ int fnfl_stage(const fnfl_target_args & a) {
     }
     rt::engine_config c;
     c.model_path = a.model_path;
+    c.ple_gguf   = a.ple_gguf;
     c.n_ctx_slot = cells;
     c.draft      = dopt;
     c.eog        = a.eog.empty() ? std::vector<int32_t>{ 248046 } : a.eog;

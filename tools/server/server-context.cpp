@@ -1162,6 +1162,7 @@ private:
         }
         lp.config.draft_subset   = params_base.fnfl.draft_subset;
         lp.config.ple_table      = params_base.fnfl.ple_table;
+        lp.config.ple_gguf       = params_base.fnfl.ple_gguf;
         lp.config.ple_warm       = params_base.fnfl.ple_warm;
         lp.config.spec_d            = params_base.fnfl.spec_d;
         lp.config.spec_d_explicit   = params_base.fnfl.spec_d_explicit;  // Chinook autoconfig

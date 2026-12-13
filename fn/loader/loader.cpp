@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1066,17 +1067,13 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
     int32_t      rblk = g.block_elems, rbb = g.block_bytes;
     switch (tp.lay) {
         case layout::host:
-            if (q50 || q51) {
-                // ggml-org Q4_K_M (Q5_0) / Q5_K_M (Q5_1): read in place from the mapping, as stored, and decoded
-                // per row on the host (fn/runtime/ple_host.cpp read_ple_params, fn::quant decode_q5_0 /
-                // decode_q5_1). Converting it to an owned Q8_0 table cost ~20 GiB of anonymous host memory for
-                // Qwen4-35B-A3B (swappable, and not counted by the host-RAM admission)
-            } else if (bf16) {
-                // GSQ-RCO's ngram-BF16.gguf: held as Q8_0 in the owned host table (open_model own_host_table);
-                // read_ple_params reads such a file's table as Q8_0 rows to match
-                res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
+            if (q50 || q51 || bf16) {
+                // Q5_0, Q5_1 and BF16: read in place from the file mapping, as stored, and decoded per row on the
+                // host (fn/runtime/ple_host.cpp read_ple_params, fn::quant::decode_row). Keeping the table mapped in
+                // place avoids blocking load-time Q8_0 conversion and ~20 GiB of anonymous host allocation while
+                // preserving full BF16 precision (pages remain file-backed and evictable).
             } else if (!q8 && !iq4nl) {
-                return refuse("the host table takes Q8_0, IQ4_NL, Q5_0, Q5_1, or BF16 (as Q8_0)");
+                return refuse("the host table takes Q8_0, IQ4_NL, Q5_0, Q5_1, or BF16");
             }
             break;
         case layout::gguf:
@@ -1246,10 +1243,9 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
     return true;
 }
 
-// GSQ-RCO: a BF16 PLE table converted to Q8_0 rows into the model's owned host table (m.ple_owned),
-// on up to 32 threads (the file pages read once, in order); m.ple_table and m.ple_bytes then point there. The table
-// stays correct for the lazy residency (already resident), the pin (populate and register the owned pages) and the
-// warm (populate is a no-op; the lock follows its margin rule). No-op when the table needs no conversion
+// Host PLE table conversion into m.ple_owned when a future source format requires load-time Q8_0 conversion.
+// No-op when the table needs no conversion (currently all supported formats: Q8_0, IQ4_NL, Q5_0, Q5_1, and BF16 stay
+// mapped in place).
 bool own_host_table(model::model & m, std::string & err) {
     int32_t t = -1;
     for (int32_t i = 0; i < model::n_tensors; ++i) {
@@ -1449,8 +1445,15 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     m.placed_card_bytes[0] = model::weight_card_bytes[0];
     m.placed_card_bytes[1] = model::weight_card_bytes[1];
     const std::string draft_prefix = "blk." + std::to_string(fn::n_layer) + ".";
+    const bool has_ple_override = !p.ple_gguf.empty();
     for (const std::string & path : paths) {
         const bool draft_file = has_separate_draft && (&path == &paths.back());
+        if (has_ple_override && !draft_file && &path != &paths.front()) {
+            struct stat st = {};
+            if (stat(path.c_str(), &st) != 0 && errno == ENOENT) {
+                continue; // allow omitted PLE-only shard when --fnfl-ple-gguf supplies per_layer_token_embd.weight
+            }
+        }
         fnfl_gguf_dir dir;
         if (!fnfl_gguf_read_dir(path, dir, err)) {
             return false;
@@ -1467,9 +1470,13 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
         if (!expand_merged(dir.tensors, expanded, err)) {
             return false;
         }
+        bool used_from_file = false;
         for (const fnfl_gguf_tensor & g : expanded) {
             if ((p.skip_draft || (!draft_file && has_separate_draft)) && g.name.rfind(draft_prefix, 0) == 0) {
                 continue; // skip MTP draft block when drafting is off, or separate draft file provides blk.N_LAYER.*
+            }
+            if (has_ple_override && g.name == "per_layer_token_embd.weight") {
+                continue; // standalone --fnfl-ple-gguf supplies per_layer_token_embd.weight
             }
             const auto it = index.find(g.name);
             if (it == index.end()) {
@@ -1501,6 +1508,7 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
                 return false;
             }
             seen[it->second] = true;
+            used_from_file   = true;
             s.file = f.get();
             s.offset = g.offset;
             s.src_blk        = g.block_elems;
@@ -1511,6 +1519,66 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
                 m.ple_table = f->data() + g.offset;
                 m.ple_bytes = g.bytes;
             }
+        }
+        if (used_from_file) {
+            m.files.push_back(std::move(f));
+        }
+    }
+    if (has_ple_override) {
+        fnfl_gguf_dir dir;
+        if (!fnfl_gguf_read_dir(p.ple_gguf, dir, err)) {
+            return false;
+        }
+        auto f = std::make_unique<model::mapped_file>();
+        if (!f->open(p.ple_gguf, err)) {
+            return false;
+        }
+        if (dir.file_bytes > f->size()) {
+            err = "'" + p.ple_gguf + "' is shorter than its tensor directory";
+            return false;
+        }
+        const auto it_ple = index.find("per_layer_token_embd.weight");
+        if (it_ple == index.end()) {
+            err = "per_layer_token_embd.weight has no placement";
+            return false;
+        }
+        bool found_ple = false;
+        for (const fnfl_gguf_tensor & g : dir.tensors) {
+            if (g.name != "per_layer_token_embd.weight") {
+                continue;
+            }
+            if (found_ple) {
+                err = "GGUF tensor 'per_layer_token_embd.weight' appears twice in '" + p.ple_gguf + "'";
+                return false;
+            }
+            if (!resolve_format(m, it_ple->second, g, err)) {
+                return false;
+            }
+            const model::tensor_place & tp   = m.tp(it_ple->second);
+            model::tensor_source &      s    = m.sources[it_ple->second];
+            const bool                  conv = s.conv != model::src_conv::none;
+            if ((!conv && (strcasecmp(g.type_name.c_str(), tp.format) != 0 || g.block_elems != tp.block_elems ||
+                           g.block_bytes != tp.block_bytes)) ||
+                g.ne[0] != tp.ne[0] || g.ne[1] != tp.ne[1] || g.ne[2] != tp.ne[2] || g.ne[3] != 1 ||
+                (int64_t) g.bytes != tp.stored_bytes) {
+                err = "GGUF tensor '" + g.name + "' (" + g.type_name + ") in --fnfl-ple-gguf '" + p.ple_gguf +
+                      "' does not match its placement";
+                return false;
+            }
+            seen[it_ple->second] = true;
+            s.file               = f.get();
+            s.offset             = g.offset;
+            s.src_blk            = g.block_elems;
+            s.src_bb             = g.block_bytes;
+            s.row_bytes          = tp.ne[0] / g.block_elems * g.block_bytes;
+            s.file_type          = g.type_name;
+            m.ple_table          = f->data() + g.offset;
+            m.ple_bytes          = g.bytes;
+            found_ple            = true;
+        }
+        if (!found_ple) {
+            err = "GGUF file '" + p.ple_gguf + "' (--fnfl-ple-gguf) does not contain per_layer_token_embd.weight";
+            return false;
         }
         m.files.push_back(std::move(f));
     }

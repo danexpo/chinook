@@ -465,6 +465,7 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     }
     target_options o;
     o.model_path = c_.model_path;
+    o.ple_gguf   = c_.ple_gguf;
     o.timeout_s = c_.timeout_s;
     o.sample = true;
     o.sampling = fn::samp::options(); // the launch sampling until a request sets its own

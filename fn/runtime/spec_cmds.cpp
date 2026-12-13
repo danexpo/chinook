@@ -2112,6 +2112,7 @@ int fnfl_spec_run(const fnfl_target_args & a) {
     }
     rt::engine_config c;
     c.model_path = a.model_path;
+    c.ple_gguf   = a.ple_gguf;
     c.n_ctx_slot = cells;
     c.draft = dopt;
     c.eog = a.eog.empty() ? std::vector<int32_t>{eos_tokenizer} : a.eog;
@@ -2712,6 +2713,7 @@ int fnfl_spec_ab(const fnfl_target_args & a) {
     }
     rt::engine_config c;
     c.model_path = a.model_path;
+    c.ple_gguf   = a.ple_gguf;
     c.n_ctx_slot = cells;
     c.draft = dopt;
     c.eog = a.eog.empty() ? std::vector<int32_t>{eos_tokenizer} : a.eog;

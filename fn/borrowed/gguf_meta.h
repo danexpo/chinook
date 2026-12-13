@@ -29,5 +29,7 @@ struct fnfl_gguf_meta {
     uint64_t size = 0;
 };
 
-// path: the first shard; the others are found from its split.count. Returns false and sets err on failure
-bool fnfl_gguf_read_meta(const std::string & path, fnfl_gguf_meta & meta, std::string & err);
+// path: the first shard; the others are found from its split.count. ple_gguf (optional): standalone GGUF overriding
+// per_layer_token_embd.weight for qwen4exp models. Returns false and sets err on failure.
+bool fnfl_gguf_read_meta(const std::string & path, fnfl_gguf_meta & meta, std::string & err,
+                         const std::string & ple_gguf = std::string());

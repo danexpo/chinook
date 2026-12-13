@@ -39,6 +39,7 @@ namespace fn::loader {
 struct load_params {
     std::string model_path; // the first target shard
     std::string draft_path; // the MTP draft GGUF
+    std::string ple_gguf;   // optional standalone GGUF overriding per_layer_token_embd.weight
     std::vector<fnfl_lora_adapter> lora_adapters; // optional GGUF LoRA adapters merged at load time
     int32_t device[2] = {0, 1};
     int32_t threads_per_card = 5;
