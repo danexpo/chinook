@@ -143,6 +143,9 @@ class symbolic_drafter {
         std::unordered_map<std::string, std::vector<int32_t>> reorder_rules;
         std::unordered_map<std::string, sig_add_rule> sig_add_rules;
         bool propagate_wrappers = false;
+        std::string propagate_seed_fn;
+        std::unordered_set<std::string> wrapper_fns;
+        bool permanent_mismatch = false;
         int32_t aligned_lines = 0;
         int32_t exact_anchor_lines = 0;
         int32_t compared_lines = 0;
@@ -181,6 +184,7 @@ class symbolic_drafter {
     size_t cached_code_start_ = static_cast<size_t>(-1);
     size_t cached_completed_count_ = static_cast<size_t>(-1);
     int32_t cached_block_idx_ = -1;
+    std::vector<uint8_t> dead_blocks_;
     refactor_state cached_state_;
 
     // Anti-FP runtime feedback state

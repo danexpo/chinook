@@ -108,6 +108,31 @@ std::vector<std::string> split_lines_strip_cr(const std::string & text) {
     return out;
 }
 
+// Like split_lines_strip_cr, but treats '\n' as a separator so a trailing '\n'
+// (from an already-completed blank line whose own terminator was sliced off) produces a trailing "".
+std::vector<std::string> split_completed_lines_strip_cr(const std::string & text) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (true) {
+        const size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) {
+            std::string line = text.substr(pos);
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            out.push_back(std::move(line));
+            break;
+        }
+        std::string line = text.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        out.push_back(std::move(line));
+        pos = nl + 1;
+    }
+    return out;
+}
+
 const std::unordered_set<std::string> & keywords_for(symbolic_lang lang) {
     static const std::unordered_set<std::string> k_py = {
         "False", "None", "True", "and", "as", "assert", "async", "await", "break",
@@ -374,7 +399,11 @@ std::string replace_in_braces(const std::string & s,
                 i = j;
                 continue;
             }
-        } else if (!dollar_brace && s[i] == '{' && (i + 1 >= n || s[i + 1] != '{')) {
+        } else if (!dollar_brace && s[i] == '{' && i + 1 < n && s[i + 1] == '{') {
+            out += "{{";
+            i += 2;
+            continue;
+        } else if (!dollar_brace && s[i] == '{') {
             int depth = 1;
             size_t j = i + 1;
             while (j < n && depth > 0) {
@@ -617,10 +646,6 @@ bool parse_func_header(const std::string & line, symbolic_lang lang, symbolic_fu
         }
         open_idx = line.find('(', name_pos + name.size());
     } else if (lang == symbolic_lang::typescript) {
-        if (starts_with(s, "return ") || starts_with(s, "if") || starts_with(s, "for") ||
-            starts_with(s, "while") || starts_with(s, "switch") || starts_with(s, "catch")) {
-            return false;
-        }
         const size_t lp = s.find('(');
         if (lp == std::string::npos) {
             return false;
@@ -632,6 +657,10 @@ bool parse_func_header(const std::string & line, symbolic_lang lang, symbolic_fu
             return false;
         }
         const auto toks = lex_non_ws(s.substr(0, lp), lang);
+        if (toks.empty() ||
+            (toks[0].kind == tok_kind::ident && (is_control_flow_kw(toks[0].text) || toks[0].text == "return"))) {
+            return false;
+        }
         size_t idx = 0;
         while (idx < toks.size() && toks[idx].kind == tok_kind::ident &&
                (toks[idx].text == "export" || toks[idx].text == "async" || toks[idx].text == "function" ||
@@ -649,9 +678,7 @@ bool parse_func_header(const std::string & line, symbolic_lang lang, symbolic_fu
         const size_t name_pos = line.find(name);
         open_idx = line.find('(', name_pos + name.size());
     } else if (lang == symbolic_lang::cpp) {
-        if (starts_with(s, "if") || starts_with(s, "for") || starts_with(s, "while") ||
-            starts_with(s, "switch") || starts_with(s, "return") || starts_with(s, "#") ||
-            starts_with(s, "else") || starts_with(s, "case ") || starts_with(s, "//")) {
+        if (starts_with(s, "#") || starts_with(s, "//")) {
             return false;
         }
         if (!(ends_with(s, "{") || ends_with(s, ";"))) {
@@ -670,13 +697,20 @@ bool parse_func_header(const std::string & line, symbolic_lang lang, symbolic_fu
         if (toks.size() < 2 || toks.back().kind != tok_kind::ident) {
             return false;
         }
-        name = toks.back().text;
-        if (is_keyword(lang, name)) {
+        if (toks[0].kind == tok_kind::ident && (is_control_flow_kw(toks[0].text) || toks[0].text == "return")) {
             return false;
         }
-        // Reject calls like `foo(x);`: before must have a return type token before `name`
-        // (and not a control keyword or operator like `return`)
-        if (toks[0].kind == tok_kind::ident && is_control_flow_kw(toks[0].text)) {
+        // Walk past any qualified name (e.g. Foo::bar); a declaration/definition still needs a return type before it.
+        // This rejects qualified call statements like `std::printf("hi");`.
+        size_t name_start = toks.size() - 1;
+        while (name_start >= 2 && toks[name_start - 1].text == "::" && toks[name_start - 2].kind == tok_kind::ident) {
+            name_start -= 2;
+        }
+        if (name_start == 0) {
+            return false;
+        }
+        name = toks.back().text;
+        if (is_keyword(lang, name)) {
             return false;
         }
         open_idx = lp;
@@ -1351,6 +1385,30 @@ std::unordered_set<std::string> compute_wrapper_closure(const symbolic_source_bl
     return wrappers;
 }
 
+std::string apply_sig_add_calls_to_line(const std::string & line,
+                                        const std::string & fn_name,
+                                        int32_t insert_pos,
+                                        const std::string & call_arg_expr,
+                                        symbolic_lang lang) {
+    std::string out = line;
+    const auto calls = find_calls_in_line(out, fn_name, lang);
+    for (size_t ci = calls.size(); ci > 0; --ci) {
+        const auto & cs = calls[ci - 1];
+        if ((insert_pos == 0 && !cs.args.empty() && cs.args.front() == call_arg_expr) ||
+            (insert_pos == -1 && !cs.args.empty() && cs.args.back() == call_arg_expr)) {
+            continue;
+        }
+        std::vector<std::string> na = cs.args;
+        if (insert_pos == 0) {
+            na.insert(na.begin(), call_arg_expr);
+        } else {
+            na.push_back(call_arg_expr);
+        }
+        out = out.substr(0, cs.open_idx + 1) + join_args(na) + out.substr(cs.close_idx);
+    }
+    return out;
+}
+
 bool is_prose_prefix(const std::string & line) {
     const std::string s = trim_copy(line);
     if (s.empty()) {
@@ -1360,6 +1418,26 @@ bool is_prose_prefix(const std::string & line) {
     if (starts_with(s, "##") || starts_with(s, "# ") || starts_with(s, "- ") || starts_with(s, "* ") ||
         starts_with(s, "> ") || starts_with(s, "1. ")) {
         return true;
+    }
+    const bool has_code_sig =
+        starts_with(s, "def ") || starts_with(s, "async def ") || starts_with(s, "class ") ||
+        starts_with(s, "struct ") || starts_with(s, "func ") || starts_with(s, "function ") ||
+        starts_with(s, "export ") || starts_with(s, "interface ") || starts_with(s, "#include") ||
+        starts_with(s, "import ") || starts_with(s, "from ") || starts_with(s, "package ") ||
+        starts_with(s, "type ") || starts_with(s, "return ") || starts_with(s, "//") ||
+        starts_with(s, "{") || starts_with(s, "}") ||
+        s.find("->") != std::string::npos || s.find(":=") != std::string::npos ||
+        s.find('(') != std::string::npos || s.find(';') != std::string::npos || s.find('=') != std::string::npos;
+    if (!has_code_sig) {
+        int spaces = 0;
+        for (char c : s) {
+            if (c == ' ') {
+                ++spaces;
+            }
+        }
+        if (spaces >= 4) {
+            return true;
+        }
     }
     return false;
 }
@@ -1394,6 +1472,7 @@ void symbolic_drafter::reset_turn_state() {
     cached_code_start_ = static_cast<size_t>(-1);
     cached_completed_count_ = static_cast<size_t>(-1);
     cached_block_idx_ = -1;
+    dead_blocks_.clear();
     cached_state_ = refactor_state();
     consecutive_misses_ = 0;
     recent_prop_[0] = recent_prop_[1] = recent_prop_[2] = 0;
@@ -1457,6 +1536,7 @@ void symbolic_drafter::on_truncate(size_t total_tokens) {
         cached_code_start_ = static_cast<size_t>(-1);
         cached_completed_count_ = static_cast<size_t>(-1);
         cached_block_idx_ = -1;
+        dead_blocks_.clear();
         cached_state_ = refactor_state();
     }
 }
@@ -1471,6 +1551,11 @@ void symbolic_drafter::index_prompt_text(const std::string & prompt_text) {
         if (open == std::string::npos) {
             break;
         }
+        const bool at_line_start = (open == 0 || prompt_text[open - 1] == '\n');
+        if (!at_line_start) {
+            pos = open + 3;
+            continue;
+        }
         const size_t nl = prompt_text.find('\n', open + 3);
         if (nl == std::string::npos) {
             break;
@@ -1480,7 +1565,13 @@ void symbolic_drafter::index_prompt_text(const std::string & prompt_text) {
             continue;
         }
         const std::string hint_str = trim_copy(prompt_text.substr(open + 3, nl - (open + 3)));
-        const size_t close = prompt_text.find("\n```", nl);
+        // Handle empty fenced block ```\n``` without size_t underflow
+        if (nl + 1 < prompt_text.size() && prompt_text.compare(nl + 1, 3, "```") == 0) {
+            const size_t close_nl = prompt_text.find('\n', nl + 4);
+            pos = (close_nl == std::string::npos) ? prompt_text.size() : close_nl + 1;
+            continue;
+        }
+        const size_t close = prompt_text.find("\n```", nl + 1);
         if (close == std::string::npos) {
             break;
         }
@@ -1489,7 +1580,8 @@ void symbolic_drafter::index_prompt_text(const std::string & prompt_text) {
         if (build_source_block(body, parse_lang_hint(hint_str), blk)) {
             found.push_back(std::move(blk));
         }
-        pos = close + 4;
+        const size_t close_nl = prompt_text.find('\n', close + 4);
+        pos = (close_nl == std::string::npos) ? prompt_text.size() : close_nl + 1;
     }
 
     // Pass 2: fallback for unfenced raw code blocks in the prompt
@@ -1554,6 +1646,44 @@ symbolic_drafter::refactor_state symbolic_drafter::infer_state(
     size_t oi = 0;
     size_t ei = 0;
 
+    // Support partial-file rewrites where the model starts emitting partway into a source block
+    // (e.g., only the refactored function/class). Only seek past line 0 if line 0 does not match
+    // directly, via trivial import skip, or via a single-line rename / signature edit.
+    if (n_emit >= 2 && n_orig > 1 && orig_lines[0] != completed_lines[0]) {
+        bool matches_head = is_trivial_import_removal(orig_lines[0], lang);
+        if (!matches_head && infer_single_line_rename(orig_lines[0], completed_lines[0], lang).ok) {
+            matches_head = true;
+        }
+        if (!matches_head) {
+            symbolic_func_header h0, he;
+            if (parse_func_header(orig_lines[0], lang, h0) && parse_func_header(completed_lines[0], lang, he) &&
+                h0.name == he.name) {
+                matches_head = true;
+            }
+        }
+        if (!matches_head) {
+            const std::string e0_trim = trim_copy(completed_lines[0]);
+            symbolic_func_header he;
+            const bool e0_is_hdr = parse_func_header(completed_lines[0], lang, he);
+            for (size_t k = 1; k < n_orig; ++k) {
+                if (orig_lines[k] == completed_lines[0] && e0_trim.size() >= 8) {
+                    oi = k;
+                    break;
+                }
+                if (e0_is_hdr) {
+                    auto hit = blk.func_headers.find(k);
+                    if (hit != blk.func_headers.end()) {
+                        if (hit->second.name == he.name ||
+                            infer_single_line_rename(orig_lines[k], completed_lines[0], lang).ok) {
+                            oi = k;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     while (ei < n_emit && oi < n_orig) {
         const std::string & o_ln = orig_lines[oi];
         const std::string & e_ln = completed_lines[ei];
@@ -1592,6 +1722,10 @@ symbolic_drafter::refactor_state symbolic_drafter::infer_state(
             if (!all_trivial) {
                 st.unexplained_edits += static_cast<int32_t>(matched_skip);
                 st.compared_lines += static_cast<int32_t>(matched_skip);
+                if (ei + 4 < n_emit) {
+                    st.permanent_mismatch = true;
+                }
+                break;
             }
             if (non_empty) {
                 ++st.compared_lines;
@@ -1625,13 +1759,10 @@ symbolic_drafter::refactor_state symbolic_drafter::infer_state(
                     }
                 }
             }
-            if (non_empty) {
-                ++st.compared_lines;
-                ++st.aligned_lines;
+            if (ei + 4 < n_emit) {
+                st.permanent_mismatch = true;
             }
-            ei += matched_ins + 1;
-            ++oi;
-            continue;
+            break;
         }
 
         if (non_empty) {
@@ -1720,6 +1851,7 @@ symbolic_drafter::refactor_state symbolic_drafter::infer_state(
                     for (auto & kv : st.sig_add_rules) {
                         if (kv.second.insert_pos == ins_pos && kv.second.param_name == new_name) {
                             st.propagate_wrappers = true;
+                            st.propagate_seed_fn = kv.first;
                             if (!kv.second.has_call_arg) {
                                 kv.second.has_call_arg = true;
                                 kv.second.call_arg_expr = new_name;
@@ -1759,7 +1891,7 @@ symbolic_drafter::refactor_state symbolic_drafter::infer_state(
         }
 
         // 3. Call-site edit for an observed sig_add rule (reveals exact call_arg_expr)
-        if (!explained && !st.sig_add_rules.empty()) {
+        if (!explained && !st.sig_add_rules.empty() && !has_control_flow_change(o_ln, e_ln, lang)) {
             for (auto & kv : st.sig_add_rules) {
                 const std::string & fn_name = kv.first;
                 sig_add_rule & rule = kv.second;
@@ -1794,7 +1926,8 @@ symbolic_drafter::refactor_state symbolic_drafter::infer_state(
                                 inferred_arg = e_args.back();
                             }
                         }
-                        if (ok_ins && !inferred_arg.empty()) {
+                        if (ok_ins && !inferred_arg.empty() &&
+                            apply_sig_add_calls_to_line(o_ln, fn_name, rule.insert_pos, inferred_arg, lang) == e_ln) {
                             rule.has_call_arg = true;
                             rule.call_arg_expr = inferred_arg;
                             st.triggered = true;
@@ -1806,7 +1939,7 @@ symbolic_drafter::refactor_state symbolic_drafter::infer_state(
                 }
             }
             // Tolerate body-internal usage of the newly added parameter (without control-flow change)
-            if (!explained && !has_control_flow_change(o_ln, e_ln, lang)) {
+            if (!explained) {
                 for (const auto & kv : st.sig_add_rules) {
                     if (line_contains_ident(e_ln, kv.second.param_name, lang)) {
                         explained = true;
@@ -1888,6 +2021,10 @@ symbolic_drafter::refactor_state symbolic_drafter::infer_state(
             if (has_control_flow_change(o_ln, e_ln, lang)) {
                 ++st.control_flow_edits;
             }
+            if (ei + 4 < n_emit) {
+                st.permanent_mismatch = true;
+            }
+            break;
         }
 
         ++oi;
@@ -1910,6 +2047,14 @@ symbolic_drafter::refactor_state symbolic_drafter::infer_state(
         }
     }
 
+    if (st.triggered && st.propagate_wrappers && !st.sig_add_rules.empty()) {
+        std::unordered_set<std::string> seeds;
+        for (const auto & kv : st.sig_add_rules) {
+            seeds.insert(kv.first);
+        }
+        st.wrapper_fns = compute_wrapper_closure(blk, seeds);
+    }
+
     st.orig_cursor = oi;
     return st;
 }
@@ -1924,14 +2069,21 @@ std::string symbolic_drafter::project_window(const symbolic_source_block & blk,
     const symbolic_lang lang = blk.lang;
 
     auto sig_rules = st.sig_add_rules;
-    std::unordered_set<std::string> wrapper_fns;
-    if (st.propagate_wrappers && !sig_rules.empty()) {
-        std::unordered_set<std::string> seeds;
-        for (const auto & kv : sig_rules) {
-            seeds.insert(kv.first);
+    const std::unordered_set<std::string> & wrapper_fns = st.wrapper_fns;
+    if (st.propagate_wrappers && !sig_rules.empty() && !wrapper_fns.empty()) {
+        auto seed_it = !st.propagate_seed_fn.empty() ? sig_rules.find(st.propagate_seed_fn) : sig_rules.end();
+        if (seed_it == sig_rules.end()) {
+            for (auto it = sig_rules.begin(); it != sig_rules.end(); ++it) {
+                if (it->second.has_call_arg) {
+                    seed_it = it;
+                    break;
+                }
+            }
         }
-        wrapper_fns = compute_wrapper_closure(blk, seeds);
-        const sig_add_rule & base_rule = sig_rules.begin()->second;
+        if (seed_it == sig_rules.end()) {
+            seed_it = sig_rules.begin();
+        }
+        const sig_add_rule base_rule = seed_it->second;
         for (const auto & wfn : wrapper_fns) {
             if (sig_rules.find(wfn) == sig_rules.end()) {
                 sig_rules[wfn] = base_rule;
@@ -1959,25 +2111,22 @@ std::string symbolic_drafter::project_window(const symbolic_source_block & blk,
         // Rule 3: parameter addition (+ optional wrapper propagation)
         if (!sig_rules.empty()) {
             bool header_rewritten = false;
-            if (st.propagate_wrappers) {
-                symbolic_func_header hdr;
-                if (parse_func_header(ln, lang, hdr) && wrapper_fns.find(hdr.name) != wrapper_fns.end()) {
-                    for (const auto & kv : sig_rules) {
-                        const sig_add_rule & r = kv.second;
-                        if (r.has_call_arg &&
-                            std::find(hdr.param_names.begin(), hdr.param_names.end(), r.param_name) ==
-                                hdr.param_names.end()) {
-                            std::vector<std::string> np = hdr.params_raw;
-                            if (r.insert_pos == 0) {
-                                np.insert(np.begin(), r.param_decl);
-                            } else {
-                                np.push_back(r.param_decl);
-                            }
-                            ln = hdr.prefix + "(" + join_args(np) + ")" + hdr.suffix;
-                            header_rewritten = true;
-                            break;
+            symbolic_func_header hdr;
+            if (parse_func_header(ln, lang, hdr)) {
+                auto rit = sig_rules.find(hdr.name);
+                if (rit != sig_rules.end()) {
+                    const sig_add_rule & r = rit->second;
+                    if (std::find(hdr.param_names.begin(), hdr.param_names.end(), r.param_name) ==
+                        hdr.param_names.end()) {
+                        std::vector<std::string> np = hdr.params_raw;
+                        if (r.insert_pos == 0) {
+                            np.insert(np.begin(), r.param_decl);
+                        } else {
+                            np.push_back(r.param_decl);
                         }
+                        ln = hdr.prefix + "(" + join_args(np) + ")" + hdr.suffix;
                     }
+                    header_rewritten = true;
                 }
             }
             if (!header_rewritten) {
@@ -1987,21 +2136,7 @@ std::string symbolic_drafter::project_window(const symbolic_source_block & blk,
                     if (!r.has_call_arg) {
                         continue;
                     }
-                    const auto calls = find_calls_in_line(ln, fn_name, lang);
-                    for (size_t ci = calls.size(); ci > 0; --ci) {
-                        const auto & cs = calls[ci - 1];
-                        if ((r.insert_pos == 0 && !cs.args.empty() && cs.args.front() == r.call_arg_expr) ||
-                            (r.insert_pos == -1 && !cs.args.empty() && cs.args.back() == r.call_arg_expr)) {
-                            continue;
-                        }
-                        std::vector<std::string> na = cs.args;
-                        if (r.insert_pos == 0) {
-                            na.insert(na.begin(), r.call_arg_expr);
-                        } else {
-                            na.push_back(r.call_arg_expr);
-                        }
-                        ln = ln.substr(0, cs.open_idx + 1) + join_args(na) + ln.substr(cs.close_idx);
-                    }
+                    ln = apply_sig_add_calls_to_line(ln, fn_name, r.insert_pos, r.call_arg_expr, lang);
                 }
             }
         }
@@ -2043,6 +2178,7 @@ int32_t symbolic_drafter::propose_impl(const int32_t * out_toks, size_t n_out_to
         cached_code_start_ = static_cast<size_t>(-1);
         cached_completed_count_ = static_cast<size_t>(-1);
         cached_block_idx_ = -1;
+        dead_blocks_.clear();
     }
     for (size_t i = synced_out_toks_; i < n_out_toks; ++i) {
         committed_text_ += decode_token_cached(out_toks[i]);
@@ -2108,13 +2244,16 @@ int32_t symbolic_drafter::propose_impl(const int32_t * out_toks, size_t n_out_to
 
     const std::string completed_block = committed_text_.substr(code_start, last_nl - code_start);
     const std::string partial_line = committed_text_.substr(last_nl + 1);
-    const auto completed_lines = split_lines_strip_cr(completed_block);
+    const auto completed_lines = split_completed_lines_strip_cr(completed_block);
     if (completed_lines.size() < 2) {
         return 0;
     }
 
     // Recompute alignment only when a new completed line arrives (or code_start changes)
     if (cached_code_start_ != code_start || cached_completed_count_ != completed_lines.size()) {
+        if (cached_code_start_ != code_start || dead_blocks_.size() != blocks_.size()) {
+            dead_blocks_.assign(blocks_.size(), 0);
+        }
         cached_code_start_ = code_start;
         cached_completed_count_ = completed_lines.size();
         cached_block_idx_ = -1;
@@ -2122,7 +2261,14 @@ int32_t symbolic_drafter::propose_impl(const int32_t * out_toks, size_t n_out_to
 
         int32_t best_score = -1;
         for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+            if (dead_blocks_[bi]) {
+                continue;
+            }
             refactor_state cand = infer_state(blocks_[bi], completed_lines);
+            if (cand.permanent_mismatch) {
+                dead_blocks_[bi] = 1;
+                continue;
+            }
             if (cand.triggered) {
                 const int32_t score = cand.aligned_lines * 4 + cand.exact_anchor_lines;
                 if (score > best_score) {

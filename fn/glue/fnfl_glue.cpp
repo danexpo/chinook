@@ -2369,6 +2369,7 @@ fnfl_status fnfl_step_pipe(fnfl_engine *      engine,
         results[k].d = out[k].d;
         results[k].a = out[k].a;
         results[k].lookup = out[k].lookup;
+        results[k].symbolic = out[k].symbolic;
         status[k] = to_status(out[k].st);
         errors[k] = out[k].why;
         think_of(engine, slots[k], results[k]);

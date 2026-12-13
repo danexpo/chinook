@@ -740,6 +740,170 @@ void test_mechanical_cases(const mock_bpe_tokenizer & tok) {
         ++passed;
     }
 
+    // M18: Blank-line boundary (\n\n and PEP 8 \n\n\n) must NOT propose a duplicate '\n'
+    {
+        symbolic_drafter drafter;
+        drafter.set_tokenizer(tok.make_callbacks());
+        drafter.set_enabled(true);
+        const std::string prompt =
+            "```python\n"
+            "def old_fn(x: int) -> int:\n"
+            "    return x + 1\n"
+            "\n"
+            "\n"
+            "def run(v: int) -> int:\n"
+            "    a = old_fn(v)\n"
+            "    return old_fn(a)\n"
+            "```\n";
+        drafter.on_prompt_text_ready(prompt);
+        // Stop right after the first blank line
+        const auto out1 = tok.encode("```python\ndef new_fn(x: int) -> int:\n    return x + 1\n\n");
+        int32_t prop[7] = {};
+        const int32_t n1 = drafter.propose_from_output(out1, 7, prop);
+        std::string dec1;
+        auto cb = tok.make_callbacks();
+        for (int32_t j = 0; j < n1; ++j) {
+            dec1 += cb.token_to_piece(prop[j]);
+        }
+        check(n1 > 0 && dec1.rfind("\ndef run", 0) == 0,
+              "M18a single blank line proposes second blank line then def run: got '" + dec1 + "'");
+        // Stop right after both PEP 8 blank lines
+        const auto out2 = tok.encode("```python\ndef new_fn(x: int) -> int:\n    return x + 1\n\n\n");
+        const int32_t n2 = drafter.propose_from_output(out2, 7, prop);
+        std::string dec2;
+        for (int32_t j = 0; j < n2; ++j) {
+            dec2 += cb.token_to_piece(prop[j]);
+        }
+        check(n2 > 0 && dec2.rfind("def run", 0) == 0,
+              "M18b double blank line proposes def run directly (no duplicate newline): got '" + dec2 + "'");
+        ++passed;
+    }
+
+    // M19: Empty fenced block and inline backticks in prompt must not corrupt indexing
+    {
+        symbolic_drafter drafter;
+        drafter.set_tokenizer(tok.make_callbacks());
+        drafter.set_enabled(true);
+        const std::string prompt =
+            "Ignore inline ```snippet``` and empty block:\n"
+            "```\n"
+            "```\n"
+            "Real code:\n"
+            "```python\n"
+            "def old_fn(x: int) -> int:\n"
+            "    return x + 1\n"
+            "def run(v: int) -> int:\n"
+            "    a = old_fn(v)\n"
+            "    return old_fn(a)\n"
+            "```\n";
+        drafter.on_prompt_text_ready(prompt);
+        check(drafter.num_indexed_blocks() == 1, "M19 empty fence + inline backticks index only the real block");
+        const std::string out =
+            "```python\n"
+            "def new_fn(x: int) -> int:\n"
+            "    return x + 1\n"
+            "def run(v: int) -> int:\n"
+            "    a = new_fn(v)\n"
+            "    return new_fn(a)\n"
+            "```";
+        const auto r = run_decode_sim(tok, prompt, out);
+        check(r.exact_output_match && r.rounds > 0 && r.accepted == r.proposals && !r.disengaged,
+              "M19 decode after empty fence");
+        ++passed;
+    }
+
+    // M20: Python f-string escaped braces {{old_fn}} must NOT be renamed while {old_fn(v)} IS renamed
+    {
+        const std::string prompt =
+            "```python\n"
+            "def old_fn(x: int) -> int:\n"
+            "    return x + 1\n"
+            "def run(v: int) -> str:\n"
+            "    a = old_fn(v)\n"
+            "    b = old_fn(a)\n"
+            "    return f\"{{old_fn}}={old_fn(b)}\"\n"
+            "```\n";
+        const std::string out =
+            "```python\n"
+            "def new_fn(x: int) -> int:\n"
+            "    return x + 1\n"
+            "def run(v: int) -> str:\n"
+            "    a = new_fn(v)\n"
+            "    b = new_fn(a)\n"
+            "    return f\"{{old_fn}}={new_fn(b)}\"\n"
+            "```";
+        const auto r = run_decode_sim(tok, prompt, out);
+        check(r.exact_output_match && r.rounds > 0 && r.accepted == r.proposals && !r.disengaged,
+              "M20 Python f-string escaped braces preserved");
+        ++passed;
+    }
+
+    // M21: C++ sig_add with forward declaration + later definition header (must insert param_decl, not call_arg_expr)
+    {
+        const std::string prompt =
+            "```cpp\n"
+            "int32_t alloc_buf(int32_t size);\n"
+            "int32_t make_all() {\n"
+            "    int32_t a = alloc_buf(64);\n"
+            "    int32_t b = alloc_buf(128);\n"
+            "    return a + b;\n"
+            "}\n"
+            "int32_t alloc_buf(int32_t size) {\n"
+            "    return size;\n"
+            "}\n"
+            "```\n";
+        const std::string out =
+            "```cpp\n"
+            "int32_t alloc_buf(int32_t size, int32_t align);\n"
+            "int32_t make_all() {\n"
+            "    int32_t a = alloc_buf(64, 16);\n"
+            "    int32_t b = alloc_buf(128, 16);\n"
+            "    return a + b;\n"
+            "}\n"
+            "int32_t alloc_buf(int32_t size, int32_t align) {\n"
+            "    return size;\n"
+            "}\n"
+            "```";
+        const auto r = run_decode_sim(tok, prompt, out);
+        check(r.exact_output_match && r.rounds > 0 && r.accepted == r.proposals && !r.disengaged &&
+                  r.rule_kind == "sig_add",
+              "M21 C++ sig_add forward decl + definition header");
+        ++passed;
+    }
+
+    // M22: TypeScript method starting with control-flow prefix (formatName) + partial-file rewrite
+    {
+        const std::string prompt =
+            "```typescript\n"
+            "export class Formatter {\n"
+            "    formatName(first: string, last: string): string {\n"
+            "        return first + last;\n"
+            "    }\n"
+            "    renderAll(): string {\n"
+            "        const a = this.formatName(\"Ada\", \"Lovelace\");\n"
+            "        const b = this.formatName(\"Grace\", \"Hopper\");\n"
+            "        return a + b;\n"
+            "    }\n"
+            "}\n"
+            "```\n";
+        const std::string out =
+            "```typescript\n"
+            "    formatName(last: string, first: string): string {\n"
+            "        return first + last;\n"
+            "    }\n"
+            "    renderAll(): string {\n"
+            "        const a = this.formatName(\"Lovelace\", \"Ada\");\n"
+            "        const b = this.formatName(\"Hopper\", \"Grace\");\n"
+            "        return a + b;\n"
+            "    }\n"
+            "```";
+        const auto r = run_decode_sim(tok, prompt, out);
+        check(r.exact_output_match && r.rounds > 0 && r.accepted == r.proposals && !r.disengaged &&
+                  r.rule_kind == "sig_reorder",
+              "M22 TS formatName method + partial-file rewrite");
+        ++passed;
+    }
+
     std::printf("Mechanical refactor tests: %d/%d passed\n", passed, passed);
 }
 
@@ -1294,6 +1458,58 @@ void test_negative_controls(const mock_bpe_tokenizer & tok) {
             "No edits were requested so both files can stay as written.\n";
         const auto r = run_decode_sim(tok, prompt, out);
         check(r.rounds == 0, "N22 multi-file prompt with prose output must not trigger");
+        ++passed;
+    }
+
+    // N23: sig_add call-site edit mixed with control-flow / ternary logic must NOT trigger
+    {
+        const std::string prompt =
+            "```cpp\n"
+            "int32_t alloc_buf(int32_t size) {\n"
+            "    return size;\n"
+            "}\n"
+            "int32_t make_all(bool ok) {\n"
+            "    int32_t a = alloc_buf(64);\n"
+            "    int32_t b = alloc_buf(128);\n"
+            "    return a + b;\n"
+            "}\n"
+            "```\n";
+        const std::string out =
+            "```cpp\n"
+            "int32_t alloc_buf(int32_t size, int32_t align) {\n"
+            "    return size + align;\n"
+            "}\n"
+            "int32_t make_all(bool ok) {\n"
+            "    int32_t a = ok ? alloc_buf(64, 16) : 0; if (a < 0) return -1;\n"
+            "    int32_t b = ok ? alloc_buf(128, 16) : 0; if (b < 0) return -1;\n"
+            "    return a + b;\n"
+            "}\n"
+            "```";
+        const auto r = run_decode_sim(tok, prompt, out);
+        check(r.rounds == 0, "N23 sig_add call-site with extra control-flow edit must not trigger");
+        ++passed;
+    }
+
+    // N24: C++ qualified call std::printf(...) must NOT be indexed as a declared function
+    {
+        const std::string prompt =
+            "```cpp\n"
+            "void log_vals(int32_t a, int32_t b) {\n"
+            "    std::printf(\"%d\", a);\n"
+            "    std::printf(\"%d\", b);\n"
+            "    std::printf(\"%d\", a + b);\n"
+            "}\n"
+            "```\n";
+        const std::string out =
+            "```cpp\n"
+            "void log_vals(int32_t a, int32_t b) {\n"
+            "    std::fprintf(stderr, \"%d\", a);\n"
+            "    std::fprintf(stderr, \"%d\", b);\n"
+            "    std::fprintf(stderr, \"%d\", a + b);\n"
+            "}\n"
+            "```";
+        const auto r = run_decode_sim(tok, prompt, out);
+        check(r.rounds == 0, "N24 C++ qualified call edit must not trigger");
         ++passed;
     }
 

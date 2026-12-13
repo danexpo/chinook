@@ -732,13 +732,28 @@ bool target::capture_target(int32_t v, int32_t b, int32_t c, std::string & err) 
 }
 
 int32_t target::verify_max_rows() const {
+    const bool wide = dflash2_on() || symbolic_draft_on();
 #if (defined(FNFL_HIP) || defined(FNFL_SMEM_64K)) && defined(FNFL_MODEL_FN)
     // 64 KiB shared-memory targets (RDNA2-4 LDS / Turing sm_75) verified on B = 1..3 (spec_d 1..2) for Flash-Next.
+    (void) wide;
     return 3;
-#elif defined(FNFL_PASCAL)
-    return std::min((dflash2_on() || o_.symbolic_draft) ? 6 : fn::xchg::joint_max_rows, fn::experts::max_rows);
 #else
-    return std::min((dflash2_on() || o_.symbolic_draft) ? max_b : fn::xchg::joint_max_rows, fn::experts::max_rows);
+#ifdef FNFL_PASCAL
+    int32_t cap = std::min(wide ? 6 : fn::xchg::joint_max_rows, fn::experts::max_rows);
+#else
+    int32_t cap = std::min(wide ? max_b : fn::xchg::joint_max_rows, fn::experts::max_rows);
+#endif
+    if (cap > fn::xchg::joint_max_rows) {
+        for (int32_t l = 0; l < fn::n_layer; ++l) {
+            const model::layer_weights & lw = p_[0].w[l];
+            if (lw.ex_gu_fmt >= 0 && lw.sh_gate.fmt >= 0 && lw.sh_up.fmt >= 0) {
+                cap = std::min(cap, fn::experts::gate_up_max_rows(static_cast<fn::experts::fmt>(lw.ex_gu_fmt),
+                                                                  static_cast<fn::dense::fmt>(lw.sh_gate.fmt),
+                                                                  static_cast<fn::dense::fmt>(lw.sh_up.fmt)));
+            }
+        }
+    }
+    return cap;
 #endif
 }
 

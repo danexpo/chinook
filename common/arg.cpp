@@ -4605,8 +4605,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--fnfl-symbolic-draft"},
         "FNFL: enable bit-exact W<=7 CPU symbolic refactor drafter for mechanical code refactors (symbol rename, "
-        "field rename, signature add/reorder). Runs alongside --fnfl-lookup and MTP on existing B<=8 decode verify "
-        "with zero GPU kernel changes (default: off; also CHINOOK_SYMBOLIC_DRAFT=1)",
+        "field rename, signature add/reorder). Runs ahead of --fnfl-lookup and MTP on B<=8 single-slot decode verify "
+        "(also widens --fnfl-lookup up to B<=8; inactive during joint multi-slot rounds; default: off; also "
+        "CHINOOK_SYMBOLIC_DRAFT=1)",
         [](common_params & params) { params.fnfl.symbolic_draft = true; }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(

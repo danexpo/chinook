@@ -25,8 +25,8 @@ constexpr int32_t x_meta = n_sub * 16; // bytes of a row's staged run meta {d, s
 template <int B> __host__ __device__ constexpr int32_t gu_red_bufs() {
 #ifdef FNFL_PASCAL
     return 1; // Pascal (48 KiB cap): single-buffered partials + sync after glu_out; B=1..5 fit 48 KiB
-#elif defined(FNFL_HIP)
-    return B >= 6 ? 1 : 2; // RDNA2 (64 KiB LDS): double-buffered for B<=5, single-buffered for B=6..8
+#elif defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
+    return B >= 6 ? 1 : 2; // 64 KiB cap (RDNA2-4 LDS / Turing sm_75): double-buffered for B<=5, single-buffered for B=6..8
 #else
     return 2; // Volta (96 KiB): double-buffered partials
 #endif
@@ -398,13 +398,18 @@ __device__ __forceinline__ void glu_out(const gate_up_args & a, const float * rb
 // routed unit's channels; the whole partials region, sh_stride floats a row): no shuffles, whose divergent-path calls
 // spilled at B = 4. The GLU warp sums the 40 in (step, quarter) order.
 constexpr int32_t sh_steps = D / fn::dense::step_k;
-template <int B> __host__ __device__ constexpr int32_t gu_sh_parts() {
-    return gu_red_bufs<B>() == 1 ? sh_steps : 4 * sh_steps;
-}
-template <int B> __host__ __device__ constexpr int32_t gu_sh_stride() {
-    return gu_sh_parts<B>() + 1;
-}
-static_assert(gu_sh_stride<1>() <= gu_red_bufs<1>() * red_stride && gu_sh_stride<8>() <= gu_red_bufs<8>() * red_stride,
+#if defined(FNFL_PASCAL) || defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
+// Pascal (48 KiB) and 64 KiB targets (HIP / Turing, single-buffered at B >= 6): warp-reduce the 4 quarter lanes
+// before storing for every B so shared-expert reduction order is strictly B-invariant (NC1 section 2).
+constexpr bool    gu_sh_quad_reduce = true;
+constexpr int32_t sh_parts          = sh_steps;
+constexpr int32_t sh_stride         = sh_parts + 1;
+#else
+constexpr bool    gu_sh_quad_reduce = false;
+constexpr int32_t sh_parts          = 4 * sh_steps; // a shared unit's partials a (row, channel): sh_steps x 4 quarter lanes
+constexpr int32_t sh_stride         = sh_parts + 1; // floats a row: odd, so the GLU warp's column reads are conflict-free
+#endif
+static_assert(sh_stride <= gu_red_bufs<1>() * red_stride && sh_stride <= gu_red_bufs<8>() * red_stride,
               "the shared unit's partials fit the partials region");
 
 template <dfmt FD> __device__ __forceinline__ const uint8_t * sh_step(const uint8_t * w, int32_t tile, int32_t s) {
@@ -444,20 +449,20 @@ __device__ __forceinline__ void sh_item(const fn::dense::raw<FD> & v, int32_t s,
         acc[b] = 0.0f;
     }
     fn::dense::dots<FD, B>(o, s, q, x, acc);
-    if constexpr (gu_red_bufs<B>() == 1) {
+    if constexpr (gu_sh_quad_reduce) {
 #pragma unroll
         for (int32_t b = 0; b < B; ++b) {
             float v = acc[b];
             v += __shfl_xor_sync(0xffffffffu, v, 1);
             v += __shfl_xor_sync(0xffffffffu, v, 2);
             if (q == 0) {
-                red[(b * 64 + row) * gu_sh_stride<B>() + s] = v;
+                red[(b * 64 + row) * sh_stride + s] = v;
             }
         }
     } else {
 #pragma unroll
         for (int32_t b = 0; b < B; ++b) {
-            red[(b * 64 + row) * gu_sh_stride<B>() + 4 * s + q] = acc[b];
+            red[(b * 64 + row) * sh_stride + 4 * s + q] = acc[b];
         }
     }
 }
@@ -1190,7 +1195,7 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel(gate_up_args a) 
         shared_unit<FG, FU, B>(a, sh_g, sw, sl, x, sv.sgrid, sv.red);
         __syncthreads();
         if (sw < B) {
-            glu_out<gu_sh_parts<B>(), gu_sh_stride<B>()>(a, sv.red + sw * 64 * gu_sh_stride<B>(), m.n_slots + sw, sh_g, sl);
+            glu_out<sh_parts, sh_stride>(a, sv.red + sw * 64 * sh_stride, m.n_slots + sw, sh_g, sl);
         }
     }
 }
@@ -1649,7 +1654,7 @@ __global__ void __launch_bounds__(gp_threads, 1) gate_up_kernel_p(gate_up_args a
         }
         __syncthreads();
         if (sw < B) {
-            glu_out<gu_sh_parts<B>(), gu_sh_stride<B>()>(a, sv.red + sw * 64 * gu_sh_stride<B>(), m.n_slots + sw, sh_g, sl);
+            glu_out<sh_parts, sh_stride>(a, sv.red + sw * 64 * sh_stride, m.n_slots + sw, sh_g, sl);
         }
     }
 }
@@ -1671,7 +1676,7 @@ bool launch_gate_up_px(const gate_up_args & a, cudaStream_t st) {
         return cudaPeekAtLastError() == cudaSuccess;
     }
 #else
-#ifdef FNFL_HIP
+#if defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
     if constexpr (smem > 64 * 1024) {
         return false;
     }
@@ -1708,7 +1713,7 @@ template <bool X, fmt F, dfmt FG, dfmt FU, int B> bool launch_gate_up_x(const ga
         return cudaPeekAtLastError() == cudaSuccess;
     }
 #else
-#ifdef FNFL_HIP
+#if defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
     if constexpr (smem > 64 * 1024) {
         return false;
     }
@@ -1782,7 +1787,7 @@ template <bool X, int B, typename FAM> bool launch_gate_up_ux(const gate_up_args
         return cudaPeekAtLastError() == cudaSuccess;
     }
 #else
-#ifdef FNFL_HIP
+#if defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
     if constexpr (smem > 64 * 1024) {
         return false;
     }
@@ -1824,7 +1829,7 @@ template <int B, typename FAM> bool launch_gate_up_pair(const gate_up_pair_args 
         return cudaPeekAtLastError() == cudaSuccess;
     }
 #else
-#ifdef FNFL_HIP
+#if defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
     if constexpr (smem > 64 * 1024) {
         return false;
     }
@@ -1887,7 +1892,7 @@ bool launch_gate_up_lanes(const gate_up_lanes_args & a, cudaStream_t st) {
     } else {
     static_assert(gu_list_ok<cap_of(B), NB>(), "a lane's units over NB blocks: one warp");
     static_assert(smem <= 96 * 1024, "one block's shared memory");
-#ifdef FNFL_HIP
+#if defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
     if constexpr (smem > 64 * 1024) {
         return false;
     }

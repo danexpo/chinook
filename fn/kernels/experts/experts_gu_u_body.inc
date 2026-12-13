@@ -536,6 +536,6 @@
         }
         __syncthreads();
         if (sw < B) {
-            glu_out<gu_sh_parts<B>(), gu_sh_stride<B>()>(a, sv.red + sw * 64 * gu_sh_stride<B>(), m.n_slots + sw, sh_g, sl);
+            glu_out<sh_parts, sh_stride>(a, sv.red + sw * 64 * sh_stride, m.n_slots + sw, sh_g, sl);
         }
     }
