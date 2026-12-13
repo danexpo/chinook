@@ -3,6 +3,23 @@
 All notable changes to **Chinook** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-13
+
+### Added
+- **Opt-in bit-exact `W<=7` CPU symbolic refactor drafter** (`--fnfl-symbolic-draft` / `CHINOOK_SYMBOLIC_DRAFT=1`, default OFF) (#37). Infers mechanical code refactors (symbol renames, member/declared field renames, parameter additions with wrapper propagation, and parameter reorders) strictly from the prompt source and committed output prefix, running ahead of `--fnfl-lookup` and MTP on single-slot `B<=8` decode verify with automatic anti-false-positive disengagement and O(1) amortized incremental line/fence scanning. Includes CPU test target `fnfl-symbolic-draft-test` (22 mechanical + 24 negative-control cases).
+- **Opt-in `SYM_INT8` certified exact 16-subset QSA block selection** (`--fnfl-qsa-cert` / `CHINOOK_QSA_CERT=1`, default OFF) (#39). Stores tiled `SYM_INT8` coarse summaries (`132 B/block`, 3.88x smaller than FP32) via a fused epilogue in `summary_update_kernel` / `summary_update_lanes_kernel` and runs a graph-safe 4-pass certified rejection pipeline (`cert_coarse_kernel`, two-level tile-pruned `cert_seed_filter_kernel`, `cert_exact_score_kernel`, `cert_select_kernel`) with automatic device-side FP32 fallback on degenerate/tied inputs and zero VRAM/graph overhead when disabled. Adds opt-in graph-safe real-key capture (`CHINOOK_QSA_DUMP_PATH`, `QSD1` format), standalone `fnfl-qsa-bench`, and CPU test target `fnfl-qsa-cert-cpu-test`.
+- **Configurable vision request limits** (`--fnfl-max-images <N>`, range `1..1024`, default `16`, env `CHINOOK_MAX_IMAGES`; `--fnfl-max-image-body-mb <MB>`, range `0..4096`, default `0` = auto capped at `512 MiB`, env `CHINOOK_MAX_IMAGE_BODY_MB`) (#40). Defaults preserve the exact previous 16-image / ~415 MiB behavior while allowing long vision/agent sessions without local patches.
+
+### Fixed
+- Decoupled shared-expert quad-reduction from `gu_red_bufs` in `fn/kernels/experts/experts_gu.cuh` so HIP, Pascal, and Turing (`FNFL_SMEM_64K`) use the same reduction order across all `B=1..8`, preserving bitwise greedy `B`-invariance on RDNA2 (#37).
+- Extended 64 KiB single-buffered reduction and launch guards in `experts_gu.cuh` to `FNFL_SMEM_64K` (Turing `sm_75`), added per-layer format clamping (`fn::experts::gate_up_max_rows()`), and guarded split `draft_catchup` (`rows=6..8`) carry re-snapshots in `fn/runtime/target.cpp` (#37).
+
+### Verification and compatibility
+- **Symbolic drafter (`--fnfl-symbolic-draft`, #37):** 12/12 (100%) SHA-256 bit-exact parity against baseline on both dual Radeon RX 6900 XT (ROCm HIP `gfx1030`: mechanical aggregate `321.2 -> 455.6 t/s`, `1.42x`, control `1.01x`) and dual Tesla V100 (CUDA `sm_70`), plus `fnfl-symbolic-draft-test` (46/46), `fnfl-adaptive-test` (1666/0), and `fnfl-host-decode-test` passing on both toolchains.
+- **Certified `SYM_INT8` QSA (`--fnfl-qsa-cert`, #39):** `fnfl-drive qa-test 0` passed 27/27 cases (0 failed checks) on Tesla V100 (`sm_70`) and `fnfl-qsa-cert-cpu-test` passed on both HIP and CUDA. Live `fnfl-qsa-bench` measured 0 top-512 mismatches across all synthetic cases and captured real Qwen4 Layer-3 63K `B=5` fixtures (95.46% rejection): RX 6900 XT `aniso_1M_B1` `2.54x` (`319.4 -> 125.6 us`), `aniso_1M_B3` `1.83x`, `aniso_256K_B1` `1.67x`; Tesla V100 `aniso_1M_B1` `1.37x` (`192.3 -> 140.8 us`), `aniso_256K_B1` `0.99x`.
+- **Vision request limits (#40):** Verified CLI `--help`, out-of-range rejection, CLI and env-var parsing, and live `llama-server` startup logging (`--fnfl-max-images 128, HTTP body limit 512.0 MiB`) on both HIP and CUDA.
+- Turing (`sm_75`) and Pascal (`sm_61`) `B=6..8` guards are **experimental** (compile/guard-verified; runtime tested on `sm_70` and `gfx1030`).
+
 ## [0.12.0] - 2026-12-13
 
 ### Added
