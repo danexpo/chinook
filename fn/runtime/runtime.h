@@ -73,6 +73,7 @@ struct step_info {
     double to_draft_s = -1, to_verify_s = -1, to_catchup_s = -1, to_one_s = -1;
     bool joint = false; // FMU2: the verify round was a joint round's lane (step_joint)
     bool lookup = false; // --fnfl-lookup: the proposals came from the context (no draft step), not the draft head
+    bool symbolic = false; // --fnfl-symbolic-draft: the proposals came from CPU symbolic refactor drafter
     // TTTS1 (engine_config::record_hash): the step's decision hash (the sampler record's, fn/kernels/samp/samp.h)
     uint64_t hash  = 0;
 };
@@ -163,6 +164,8 @@ struct engine_config {
     int32_t     dflash2_retrieve = 0;
     int32_t     dflash2_far_cap  = 0;
     bool        hybrid           = false;
+    bool        symbolic_draft   = false; // --fnfl-symbolic-draft / CHINOOK_SYMBOLIC_DRAFT=1
+    symbolic_tokenizer symbolic_tok;
     // ME3 (--ex-executor, --fnfl-expert-executor): false, the graph executor (the default, cached or not, one device
     // or two); true, the eager paired enqueue (the explicit diagnostic and ME3's base arm). experts, when set, makes
     // the routed experts' service (fn/runtime/expert_cache.h) after every other allocation of the engine, which then
@@ -220,6 +223,7 @@ struct joint_step_out {
     int32_t d = 0;      // J11-M: step's draft proposals (speculative step; 0 otherwise)
     int32_t a = 0;      // J11-M: accepted drafts
     bool lookup = false; // true when --fnfl-lookup proposed instead of the draft head
+    bool symbolic = false; // true when --fnfl-symbolic-draft proposed instead of lookup or the draft head
     // GLFL16 thinking budget: the reasoning tokens out[j] added to the request's count, and bit j: out[j] was a
     // closing token the budget forced (engine::think_step)
     int32_t think_add[max_step_tokens] = {};
@@ -360,7 +364,7 @@ class engine {
     // out holds max_step_tokens tokens. MU1: the slot's next cells mapped first (the KV pool; an idle slot reclaimed
     // when the pool is full; no_context when it stays full)
     run_status step(int32_t slot, int32_t * out, int32_t & n_out, bool & end, int32_t * d_out = nullptr,
-                    int32_t * a_out = nullptr, bool * lookup_out = nullptr);
+                    int32_t * a_out = nullptr, bool * lookup_out = nullptr, bool * symbolic_out = nullptr);
     // FMU2: one step of each of n distinct slots (1..4), as step each: the slots whose step is a speculative one at
     // d = 4 take their verify rounds as one joint round (fn/runtime/joint.h) when two or more do, between their own
     // draft steps and catch-ups; every other slot's step runs alone. res[k] is slots[k]'s (step's outputs and status)
@@ -613,7 +617,8 @@ class engine {
     // step's halves around its rounds: the checks and cells (b: the budget), and the record of a step that ran or not
     run_status step_enter(int32_t slot, const int32_t * out, int32_t & b);
     run_status step_leave(int32_t slot, bool ran, const step_info & s, int32_t * out, int32_t & n_out, bool & end,
-                          int32_t * d_out = nullptr, int32_t * a_out = nullptr, bool * lookup_out = nullptr);
+                          int32_t * d_out = nullptr, int32_t * a_out = nullptr, bool * lookup_out = nullptr,
+                          bool * symbolic_out = nullptr);
     // the slot's open request's closing check and summary (ended: why it ended)
     void finish(slot_rt & x, const char * ended);
     int32_t budget(const slot_rt & x) const;

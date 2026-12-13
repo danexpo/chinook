@@ -383,6 +383,10 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
         dc_[c].sparse = sparse_built_;
     }
     eager_ = o.eager;
+    sym_.set_enabled(o.symbolic_draft);
+    if (o.symbolic_tok.valid()) {
+        sym_.set_tokenizer(o.symbolic_tok);
+    }
     if (tier_ != nullptr) {
         tier_->set_graph(!eager_);
     }
@@ -657,6 +661,7 @@ bool target::restore_ready(const ready_state & s, std::string & err) {
         }
     }
     lookup_.reset();
+    sym_.reset();
     l_ = s.l;
     l_.cur = 0;
     l_.gdn = 0;
@@ -726,6 +731,32 @@ bool target::capture_target(int32_t v, int32_t b, int32_t c, std::string & err) 
     return o_.graph_nodes.empty() || write_nodes(v, b, c, err);
 }
 
+int32_t target::verify_max_rows() const {
+    const bool wide = dflash2_on() || symbolic_draft_on();
+#if (defined(FNFL_HIP) || defined(FNFL_SMEM_64K)) && defined(FNFL_MODEL_FN)
+    // 64 KiB shared-memory targets (RDNA2-4 LDS / Turing sm_75) verified on B = 1..3 (spec_d 1..2) for Flash-Next.
+    (void) wide;
+    return 3;
+#else
+#ifdef FNFL_PASCAL
+    int32_t cap = std::min(wide ? 6 : fn::xchg::joint_max_rows, fn::experts::max_rows);
+#else
+    int32_t cap = std::min(wide ? max_b : fn::xchg::joint_max_rows, fn::experts::max_rows);
+#endif
+    if (cap > fn::xchg::joint_max_rows) {
+        for (int32_t l = 0; l < fn::n_layer; ++l) {
+            const model::layer_weights & lw = p_[0].w[l];
+            if (lw.ex_gu_fmt >= 0 && lw.sh_gate.fmt >= 0 && lw.sh_up.fmt >= 0) {
+                cap = std::min(cap, fn::experts::gate_up_max_rows(static_cast<fn::experts::fmt>(lw.ex_gu_fmt),
+                                                                  static_cast<fn::dense::fmt>(lw.sh_gate.fmt),
+                                                                  static_cast<fn::dense::fmt>(lw.sh_up.fmt)));
+            }
+        }
+    }
+    return cap;
+#endif
+}
+
 bool target::set_expert_map(int32_t map, std::string & err) {
     if (map < 0 || map > 3) {
         return fail(err,
@@ -748,11 +779,7 @@ bool target::set_expert_map(int32_t map, std::string & err) {
             continue; // not captured
         }
         o_.sampling = var_opts_[v];
-#if (defined(FNFL_HIP) || defined(FNFL_SMEM_64K)) && defined(FNFL_MODEL_FN)
-        const int32_t cap_b = 3;
-#else
-        const int32_t cap_b = std::min(dflash2_on() ? max_b : fn::xchg::joint_max_rows, fn::experts::max_rows);
-#endif
+        const int32_t cap_b = verify_max_rows();
         for (int32_t b = 4; b <= cap_b && ok; ++b) {
             for (int32_t c = 0; c < 2 && ok; ++c) {
                 ok = cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) &&
@@ -774,12 +801,7 @@ bool target::set_expert_map(int32_t map, std::string & err) {
 }
 
 bool target::capture_variant(int32_t v, std::string & err) {
-#if (defined(FNFL_HIP) || defined(FNFL_SMEM_64K)) && defined(FNFL_MODEL_FN)
-    // 64 KiB shared-memory targets (RDNA2-4 LDS / Turing sm_75) verified on B = 1..3 (spec_d 1..2) for Flash-Next.
-    const int32_t cap_b = 3;
-#else
-    const int32_t cap_b = std::min(dflash2_on() ? max_b : fn::xchg::joint_max_rows, fn::experts::max_rows);
-#endif
+    const int32_t cap_b = verify_max_rows();
     for (int32_t b = 1; b <= cap_b; ++b) {
         for (int32_t c = 0; c < 2; ++c) {
             if (!capture_target(v, b, c, err)) {
@@ -859,6 +881,7 @@ bool target::keep_processed(std::string & err) {
         return fail(err, "keep_processed: N beyond the ledger");
     }
     lookup_.reset();
+    sym_.reset();
     l_.tok.resize(static_cast<size_t>(l_.n));
     l_.u = 0;
     l_.pending = -1;
@@ -1161,6 +1184,7 @@ bool target::clear_slot(bool zero_state, std::string & err) {
     }
     invalid_ = false;
     lookup_.reset();
+    sym_.reset();
     return v_.reset(l_, err); // the ledger emptied and cur 0 on both cards
 }
 
@@ -1168,6 +1192,7 @@ void target::set_prompt(const std::vector<int32_t> & tokens) {
     const uint32_t cur = l_.cur; // the cards' committed slot and GDN selector stay
     const uint32_t gdn = l_.gdn;
     lookup_.reset();
+    sym_.reset();
     l_ = ledger();
     l_.cur = cur;
     l_.gdn = gdn;
@@ -1704,7 +1729,7 @@ bool target::verify(int32_t d, const int32_t * prop, int32_t budget, round_resul
         return fail(err, "verify round: needs the sampler's verdict (T = 0 runs its greedy path)");
     }
     if (l_.u != 1 || l_.pending < 0 || d < 1 || d > fn::samp::max_drafts || prop == nullptr) {
-        return fail(err, "verify round: no pending token, or d outside 1 .. 4");
+        return fail(err, "verify round: no pending token, or d outside 1 .. " + std::to_string(fn::samp::max_drafts));
     }
     if (d + 1 > budget) {
         return fail(err, "verify round refused before launch: B " + std::to_string(d + 1) + " beyond the budget " +
@@ -2149,6 +2174,7 @@ bool target::cut(int32_t j, int64_t n_keep, std::string & err) {
     if (!v_.cut(l_, j, n_keep, err) || !check_ledger(err)) {
         return false;
     }
+    sym_.on_truncate(l_.tok.size());
     if (draft_n_ > l_.n) {
         if (dflash2_on()) {
             if (!o_.dflash2->truncate_slot(o_.slot, l_.n, st_[0], err)) {

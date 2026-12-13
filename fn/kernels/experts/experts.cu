@@ -1890,6 +1890,48 @@ bool gate_up(fmt f, fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const ga
     }
 }
 
+int32_t gate_up_max_rows(fmt f, fn::dense::fmt fg, fn::dense::fmt fu) {
+    if (f == fmt::q2_0) {
+        return std::min(4, max_rows);
+    }
+#ifdef FNFL_PASCAL
+    constexpr int32_t smem_cap = pascal_smem_max;
+#elif defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
+    constexpr int32_t smem_cap = 64 * 1024;
+#else
+    constexpr int32_t smem_cap = 96 * 1024;
+#endif
+    const bool extra_iq3s = (fg == fn::dense::fmt::iq3_s || fu == fn::dense::fmt::iq3_s) && f != fmt::iq3_s;
+    const int32_t per_triple_grid = gu_layout_of(f).grid_len + (extra_iq3s ? 2048 : 0);
+#ifndef FNFL_HIP
+    const bool iq2 = f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s;
+    // Non-HIP CUDA dispatches IQ2 formats at B >= 6 through gu_iq2 (4096-byte table + 2048-byte sgrid).
+    const int32_t wide_grid = iq2 ? (4096 + 2048) : per_triple_grid;
+#else
+    const int32_t wide_grid = per_triple_grid;
+#endif
+    constexpr int32_t x_meta_b = n_sub * 16;
+    for (int32_t b = max_rows; b >= 1; --b) {
+        const int32_t c = cap_of(b);
+#ifdef FNFL_PASCAL
+        const int32_t rbufs = 1;
+#elif defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
+        const int32_t rbufs = b >= 6 ? 1 : 2;
+#else
+        const int32_t rbufs = 2;
+#endif
+        const int32_t meta_b = meta_order_of(c);
+        const int32_t max_ranks = (max_units_of(c) + n_sm - 1) / n_sm;
+        const int32_t list_b = (2 * (max_ranks + 2) + 15) / 16 * 16;
+        const int32_t grid_b = b >= 6 ? wide_grid : per_triple_grid;
+        const int32_t smem = grid_b + b * (x_codes + x_meta_b) + rbufs * b * 64 * red_stride * 4 + meta_b + list_b;
+        if (smem <= smem_cap) {
+            return b;
+        }
+    }
+    return 1;
+}
+
 bool write_meta(int32_t rows, const int32_t * ids, const class_table & cw, uint8_t * meta, void * stream) {
     if (rows < 1 || rows > max_rows || !aligned4(ids) || !aligned16(meta) || stream == nullptr || !class_ok(cw)) {
         return false;

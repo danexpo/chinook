@@ -281,6 +281,8 @@ bool glu_finish(const float * gs, const float * us, int32_t n, int8_t * codes, f
 // deployed list, an unsupported row count or a null or misaligned pointer; return false after a failed launch
 // submission (the CUDA error is left for the caller).
 bool gate_up(fmt f, fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, void * stream);
+// Largest B in 1..max_rows whose gate/up shared memory fits this build's per-block limit for (f, fg, fu).
+int32_t gate_up_max_rows(fmt f, fn::dense::fmt fg, fn::dense::fmt fu);
 bool down(fmt f, fmt fs, int32_t rows, const down_args & a, void * stream);
 
 // ME10: one device and stream: both logical shards' gate/up of one cache pass in one launch, 72 blocks, 36 a shard.

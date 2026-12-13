@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -68,6 +69,9 @@ struct fnfl_config {
     // --fnfl-lookup N (0 off; -1 unset: FNFL_LOOKUP decides): lookup (n-gram) drafts when the last N tokens occurred
     // earlier in the context (fn/runtime/runtime.h set_lookup). Greedy outputs are bitwise the same.
     int32_t lookup = -1;
+    // --fnfl-symbolic-draft (also CHINOOK_SYMBOLIC_DRAFT=1; default off): bit-exact W<=7 CPU symbolic refactor
+    // drafter for mechanical code refactors (symbol rename, field rename, signature add/reorder).
+    bool symbolic_draft = false;
     // --fnfl-graph-copy-skip on|off (off): a prompt unit graph's copy nodes are not re-set on replay when their
     // parameters are unchanged (fn/model/graph_rec.h); bitwise the same
     bool graph_copy_skip = false;
@@ -166,11 +170,18 @@ struct fnfl_lora_adapter {
     float       scale = 1.0f;
 };
 
+// Plain tokenizer callbacks supplied by the shell for CPU-only symbolic speculation (no llama/ggml types here).
+struct fnfl_tokenizer_callbacks {
+    std::function<std::string(int32_t)> token_to_piece;
+    std::function<std::vector<int32_t>(const std::string &)> encode;
+};
+
 // the launch parameters the engine reads (the server's arguments, already parsed)
 struct fnfl_load_params {
     std::string model_path; // the first GGUF shard; the others are found by its split name
     std::string draft_path; // the MTP draft GGUF (required: speculation is the served path)
     std::vector<fnfl_lora_adapter> lora_adapters; // optional GGUF LoRA adapters merged at load time
+    fnfl_tokenizer_callbacks tokenizer;           // optional tokenizer hooks for --fnfl-symbolic-draft
     int32_t n_ctx = 0;      // total context over all slots, 0 for the model's training context
     // slots: 1, or MU1's 2..4 on resident TP (no expert cache, no host KV), where n_ctx is the shared KV pool's cells
     // and every slot's logical context (a lone user has all of it); or MXMU1's 2 on one card with the host-backed KV,
@@ -260,9 +271,11 @@ struct fnfl_step_result {
     bool end = false;
     // J11-M (draft telemetry): step's draft proposals and accepted count (speculative steps; 0 otherwise).
     // lookup: true when proposals came from --fnfl-lookup n-gram match instead of the MTP draft head.
+    // symbolic: true when proposals came from --fnfl-symbolic-draft instead of lookup or MTP.
     int32_t d = 0;
     int32_t a = 0;
     bool lookup = false;
+    bool symbolic = false;
     // GLFL16 thinking budget: the reasoning tokens tokens[i] added to the request's count (think_add[i]; 0 when the
     // request named no reasoning sequences) and whether the budget forced it (bit i of think_forced: a token of the
     // message, of the forced close's lead, of the closing sequence or of the forced close's tail)
