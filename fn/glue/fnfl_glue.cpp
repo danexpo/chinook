@@ -648,14 +648,32 @@ bool core_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g, 
     const int64_t n_ctx        = p.n_ctx > 0 ? std::min<int64_t>(p.n_ctx, max_slot_ctx) : max_slot_ctx;
     const int64_t kv_cells     = (kv_q8 && p.n_parallel > 1 && p.n_ctx > 0) ? int64_t(p.n_ctx) : n_ctx;
     const int64_t extra_slots  = int64_t(std::max(p.n_parallel, 1) - 1);
+    const bool    cert_on      = p.config.qsa_cert || fn::qsa::cert_enabled();
+    const int64_t n_slots_est  = int64_t(std::max(p.n_parallel, 1));
+    int64_t cert_card_bytes[2] = {0, 0};
+    if (cert_on) {
+        const int32_t blk_slot = fn::qsa::blocks_complete(int32_t(n_ctx));
+        const int64_t cbytes   = int64_t(fn::qsa::coarse_bytes(blk_slot));
+        const int64_t ws_delta = int64_t(fn::qsa::workspace_bytes(int32_t(n_ctx), true)) -
+                                 int64_t(fn::qsa::workspace_bytes(int32_t(n_ctx), false));
+        for (int32_t c = 0; c < 2; ++c) {
+            int32_t owned = 0;
+            for (int32_t l = fn::full_attn_interval - 1; l < fn::n_layer; l += fn::full_attn_interval) {
+                owned += ((l / fn::full_attn_interval) % 2) == c ? 1 : 0;
+            }
+            // Non-pooled per-slot target + draft coarse buffers + per-slot QSA cert workspace delta
+            cert_card_bytes[c] = n_slots_est * ((int64_t(owned) + 1) * cbytes + ws_delta);
+        }
+    }
     if (single_card) {
         const int64_t cell = fn::model::bytes_per_cell(0, kv_q8) + fn::model::bytes_per_cell(1, kv_q8);
-        est[0] = wbytes[0] + kv_cells * cell + sr1_work_bytes + extra_slots * sr1_slot_bytes;
+        est[0] = wbytes[0] + kv_cells * cell + sr1_work_bytes + extra_slots * sr1_slot_bytes +
+                 cert_card_bytes[0] + cert_card_bytes[1];
         est[1] = est[0];
     } else {
         for (int32_t c = 0; c < 2; ++c) {
             est[c] = wbytes[c] + kv_cells * fn::model::bytes_per_cell(c, kv_q8) + tp_work_bytes +
-                     extra_slots * (sr1_slot_bytes / 2);
+                     extra_slots * (sr1_slot_bytes / 2) + cert_card_bytes[c];
         }
     }
     return true;

@@ -312,10 +312,12 @@ struct dump_header {
 };
 bool dump_enabled();
 int32_t dump_target_layer();
+// Pre-allocate device snapshot buffer outside CUDA/HIP graph capture when dump_enabled() is true.
+void dump_init(int32_t device);
 // Graph-capture safe device snapshot of layer's QSA query + depth + rope_off (enqueued in qsa_body when layer matches).
 bool dump_capture(int32_t layer, int32_t rows, const int32_t * depth, const int32_t * rope_off, const float * summaries,
                   const float * q, const float * q_norm, rope_params rope, void * stream);
 // Host flush after a completed round (writes QSD1 file once when n_blocks >= min_blocks; no-op if disabled or done).
-void maybe_flush_dump();
+void maybe_flush_dump(void * stream = nullptr);
 
 } // namespace fn::qsa

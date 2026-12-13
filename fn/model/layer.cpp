@@ -2316,26 +2316,25 @@ size_t joint_route_bytes() {
 
 namespace {
 
-int64_t lane_kernel_ws_bytes(int32_t max_cells) {
+int64_t lane_kernel_ws_bytes(int32_t max_cells, bool qsa_cert) {
     const int32_t cells = max_cells > 0 ? max_cells : fn::qsa::max_cells;
-    return align256(int64_t(fn::qsa::workspace_bytes(cells, fn::qsa::cert_enabled()))) +
+    return align256(int64_t(fn::qsa::workspace_bytes(cells, qsa_cert))) +
            align256(int64_t(fn::qsa::attn::workspace_bytes())) + align256(int64_t(fn::gdn::workspace_bytes()));
 }
 
 } // namespace
 
-size_t joint_kernel_ws_bytes(int32_t max_cells) {
-    return static_cast<size_t>(fn::xchg::max_lanes * lane_kernel_ws_bytes(max_cells));
+size_t joint_kernel_ws_bytes(int32_t max_cells, bool qsa_cert) {
+    return static_cast<size_t>(fn::xchg::max_lanes * lane_kernel_ws_bytes(max_cells, qsa_cert));
 }
 
-void joint_lane_kernel_ws(void * base, int32_t u, card_ctx & c, int32_t max_cells) {
+void joint_lane_kernel_ws(void * base, int32_t u, card_ctx & c, int32_t max_cells, bool qsa_cert) {
     const int32_t cells = max_cells > 0 ? max_cells : fn::qsa::max_cells;
-    const bool cert = fn::qsa::cert_enabled();
-    uint8_t * p = static_cast<uint8_t *>(base) + int64_t(u) * lane_kernel_ws_bytes(cells);
+    uint8_t * p = static_cast<uint8_t *>(base) + int64_t(u) * lane_kernel_ws_bytes(cells, qsa_cert);
     c.qsa_ws = p;
     c.qsa_ws_cells = cells;
-    c.qsa_ws_cert = cert;
-    p += align256(int64_t(fn::qsa::workspace_bytes(cells, cert)));
+    c.qsa_ws_cert = qsa_cert;
+    p += align256(int64_t(fn::qsa::workspace_bytes(cells, qsa_cert)));
     c.attn_ws = p;
     p += align256(int64_t(fn::qsa::attn::workspace_bytes()));
     c.gdn_ws = p;

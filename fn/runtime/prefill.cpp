@@ -2475,6 +2475,72 @@ bool prefiller::state_adopt(target & t, const uint8_t * blob, int64_t bytes, con
                 return false;
             }
         }
+        // Feature #13: rebuild SYM_INT8 coarse summaries from the adopted FP32 summaries so certified QSA stays exact.
+        if (m_->qsa_cert) {
+            const int32_t target_blocks = h.n / fn::qsa::ratio;
+            if (target_blocks > 0) {
+                const model::reserved_class * sc = m_->state_class("target index keys and summaries");
+                const model::reserved_class * cc = m_->state_class("target index coarse (QSA_CERT)");
+                if (sc != nullptr && cc != nullptr) {
+                    for (int32_t l = fn::full_attn_interval - 1; l < fn::n_layer; l += fn::full_attn_interval) {
+                        if (!m_->win.layer(l) || (l / fn::full_attn_interval) % 2 != c) {
+                            continue;
+                        }
+                        const std::string L = "L" + std::to_string(l);
+                        int32_t ps = -1, pc = -1;
+                        for (size_t i = 0; i < sc->plan.parts.size(); ++i) {
+                            if (sc->plan.parts[i].name == L + " summaries") {
+                                ps = static_cast<int32_t>(i);
+                                break;
+                            }
+                        }
+                        for (size_t i = 0; i < cc->plan.parts.size(); ++i) {
+                            if (cc->plan.parts[i].name == L + " coarse") {
+                                pc = static_cast<int32_t>(i);
+                                break;
+                            }
+                        }
+                        if (ps >= 0 && pc >= 0) {
+                            const float * summ = reinterpret_cast<const float *>(sc->part_ptr(ps, c));
+                            void * coarse = cc->part_ptr(pc, c);
+                            if (summ != nullptr && coarse != nullptr &&
+                                !fn::qsa::coarse_quantize(summ, coarse, 0, target_blocks, s)) {
+                                return fail(err, "state adopt: coarse_quantize target " + L);
+                            }
+                        }
+                    }
+                }
+            }
+            const int32_t draft_blocks = h.index_n / fn::qsa::ratio;
+            if (m_->win.head && draft_blocks > 0) {
+                const model::reserved_class * dsc = m_->state_class("draft index (SP2)");
+                const model::reserved_class * dcc = m_->state_class("draft index coarse (QSA_CERT)");
+                if (dsc != nullptr && dcc != nullptr) {
+                    const std::string dl = "L" + std::to_string(fn::n_layer);
+                    int32_t ps = -1, pc = -1;
+                    for (size_t i = 0; i < dsc->plan.parts.size(); ++i) {
+                        if (dsc->plan.parts[i].name == dl + " summaries") {
+                            ps = static_cast<int32_t>(i);
+                            break;
+                        }
+                    }
+                    for (size_t i = 0; i < dcc->plan.parts.size(); ++i) {
+                        if (dcc->plan.parts[i].name == dl + " coarse") {
+                            pc = static_cast<int32_t>(i);
+                            break;
+                        }
+                    }
+                    if (ps >= 0 && pc >= 0) {
+                        const float * summ = reinterpret_cast<const float *>(dsc->part_ptr(ps, c));
+                        void * coarse = dcc->part_ptr(pc, c);
+                        if (summ != nullptr && coarse != nullptr &&
+                            !fn::qsa::coarse_quantize(summ, coarse, 0, draft_blocks, s)) {
+                            return fail(err, "state adopt: coarse_quantize draft");
+                        }
+                    }
+                }
+            }
+        }
         if (!cuda_ok(cudaStreamSynchronize(s), "state adopt: sync", err)) {
             return false;
         }

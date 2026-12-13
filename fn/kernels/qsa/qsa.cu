@@ -1433,6 +1433,7 @@ cert_coarse_kernel(const cert_coarse_kargs a, const uint32_t * tomb) {
 #pragma unroll 1
         for (int mask = 1; mask < 16; ++mask) {
             float sq = 0.0f;
+            bool q_nz = false;
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
                 float acc = 0.0f;
@@ -1440,10 +1441,16 @@ cert_coarse_kernel(const cert_coarse_kargs a, const uint32_t * tomb) {
                 if (mask & 2) acc += qh[1][m];
                 if (mask & 4) acc += qh[2][m];
                 if (mask & 8) acc += qh[3][m];
+                if (acc != 0.0f) {
+                    q_nz = true;
+                }
                 sq = __fmaf_rn(acc, acc, sq);
             }
             sq = warp_sum(sq);
-            const float n2 = (q_bad || !isfinite(sq)) ? INFINITY : (sq > 0.0f ? __fmaf_rn(sqrtf(sq), 1.0001f, 1e-30f) : 0.0f);
+            q_nz = __any_sync(0xffffffffu, q_nz);
+            const float n2 = (q_bad || !isfinite(sq))
+                                 ? INFINITY
+                                 : (sq > 0.0f ? __fmaf_rn(sqrtf(sq), 1.0001f, 1e-30f) : (q_nz ? 1e-18f : 0.0f));
             if (lane == 0) {
                 s_norm_qm[t][mask] = n2;
             }
@@ -1884,7 +1891,7 @@ __global__ void __launch_bounds__(sel_threads, 1) cert_seed_filter_kernel(const 
     }
     __syncthreads();
     const uint64_t tau_seed = s.tau_seed;
-    const uint32_t tau_key = static_cast<uint32_t>(tau_seed >> 32);
+    const uint32_t tau_key = static_cast<uint32_t>(tau_seed >> blk_bits);
 
     // Tile-pruned filter: skip entire 32-block tiles whenever tile_u_max < tau_key (exact, zero false rejections)
     const int surv_cap = min(a.stride_surv, max(2048, n_vis / 4));
@@ -1985,6 +1992,7 @@ cert_exact_score_kernel(const cert_exact_kargs a, const uint32_t * tomb) {
         const int grp = (blockIdx.x * cert_exact_threads + tid) >> 2;
         const int n_grp = (gridDim.x * cert_exact_threads) >> 2;
         const int h = tid & 3;
+        [[maybe_unused]] const uint32_t gmask = 0xfu << (lane & ~3);
         for (int i = grp; i < n_surv; i += n_grp) {
             const int b = static_cast<int>(sid_row[i]);
             const uint4 * base = a.summaries + static_cast<int64_t>(b / tile_blocks) * tile_u4 + (b % tile_blocks);
@@ -1997,9 +2005,9 @@ cert_exact_score_kernel(const cert_exact_kargs a, const uint32_t * tomb) {
                 acc = dot4(sv, s_q[h][c], acc);
             }
             const float r0 = relu(acc);
-            const float r1 = __shfl_xor_sync(0xffffffffu, r0, 1, 32);
-            const float r2 = __shfl_xor_sync(0xffffffffu, r0, 2, 32);
-            const float r3 = __shfl_xor_sync(0xffffffffu, r1, 2, 32);
+            const float r1 = __shfl_xor_sync(gmask, r0, 1, 32);
+            const float r2 = __shfl_xor_sync(gmask, r0, 2, 32);
+            const float r3 = __shfl_xor_sync(gmask, r1, 2, 32);
             if (h == 0) {
                 const float sc = ((r0 + r1) + r2) + r3;
                 sk_row[i] = select_key(sc);
@@ -2832,7 +2840,7 @@ bool select(int32_t rows, const select_args & a, void * stream) {
         return false;
     }
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (a.coarse != nullptr && a.ws.cert_s_hi != nullptr) {
+    if (a.coarse != nullptr && a.ws.cert_s_hi != nullptr && a.ws.stride_surv >= top_blocks) {
         return select_cert_impl(rows, a, st);
     }
     // launch 1 at the grid of the deepest depth the launch may see; at a shallower depth its CTAs past the depth's tiles
@@ -2990,7 +2998,7 @@ bool select_lanes(int32_t lanes, int32_t rows, const select_args * a, void * str
         if (!select_args_ok(rows, a[u]) || a[u].q_ahead != 0) {
             return false;
         }
-        all_cert = all_cert && (a[u].coarse != nullptr && a[u].ws.cert_s_hi != nullptr);
+        all_cert = all_cert && (a[u].coarse != nullptr && a[u].ws.cert_s_hi != nullptr && a[u].ws.stride_surv >= top_blocks);
         deepest = std::max(deepest, a[u].max_cells - rows);
     }
     cudaStream_t st = static_cast<cudaStream_t>(stream);
@@ -3143,6 +3151,29 @@ int32_t dump_target_layer() {
     return layer;
 }
 
+void dump_init(int32_t device) {
+    if (!dump_enabled() || device < 0) {
+        return;
+    }
+    dump_state & ds = get_dump_state();
+    std::lock_guard<std::mutex> lk(ds.mu);
+    init_dump_state_locked(ds);
+    if (!ds.enabled || ds.done || ds.dev_buf != nullptr) {
+        return;
+    }
+    int prev_dev = -1;
+    (void)cudaGetDevice(&prev_dev);
+    if (cudaSetDevice(device) == cudaSuccess) {
+        if (cudaMalloc(&ds.dev_buf, sizeof(dump_dev_buf)) == cudaSuccess) {
+            (void)cudaMemset(ds.dev_buf, 0, sizeof(dump_dev_buf));
+            ds.device = device;
+        }
+        if (prev_dev >= 0) {
+            (void)cudaSetDevice(prev_dev);
+        }
+    }
+}
+
 bool dump_capture(int32_t layer, int32_t rows, const int32_t * depth, const int32_t * rope_off, const float * summaries,
                   const float * q, const float * q_norm, rope_params rope, void * stream) {
     if (!dump_enabled() || layer != dump_target_layer()) {
@@ -3187,7 +3218,7 @@ bool dump_capture(int32_t layer, int32_t rows, const int32_t * depth, const int3
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-void maybe_flush_dump() {
+void maybe_flush_dump(void * stream) {
     if (!dump_enabled()) {
         return;
     }
@@ -3201,6 +3232,11 @@ void maybe_flush_dump() {
     (void)cudaGetDevice(&prev_dev);
     if (cudaSetDevice(ds.device) != cudaSuccess) {
         return;
+    }
+    if (stream != nullptr) {
+        (void)cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+    } else {
+        (void)cudaDeviceSynchronize();
     }
     dump_dev_buf host_buf = {};
     if (cudaMemcpy(&host_buf, ds.dev_buf, sizeof(dump_dev_buf), cudaMemcpyDeviceToHost) != cudaSuccess) {

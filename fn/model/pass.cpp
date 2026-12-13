@@ -786,7 +786,7 @@ bool pass_lane_init(const pass_card & slot, const fn::xchg::joint_rings & jr, in
     out.c.ex.ids = ids + int64_t(u) * joint_lane_rows * fn::n_expert_used;
     out.c.ex.wts = wts + int64_t(u) * joint_lane_rows * fn::n_expert_used;
     joint_lane_ex(route, u, out.c.ex); // FMU2 (build item 1): the lane's GLU slots and meta (the status word shared)
-    joint_lane_kernel_ws(kernel_ws, u, out.c, out.c.qsa_ws_cells); // FMS2 (build item 3): the lane's QSA, attend and GDN workspaces
+    joint_lane_kernel_ws(kernel_ws, u, out.c, out.c.qsa_ws_cells, out.c.qsa_ws_cert); // FMS2 (build item 3): the lane's QSA, attend and GDN workspaces
     out.c.record_mixed[0] = out.c.record_mixed[1] = nullptr;
     out.c.observe = nullptr;
     fn::samp::card_view & sv = out.samp;

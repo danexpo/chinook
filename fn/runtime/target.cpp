@@ -387,6 +387,12 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
     if (tier_ != nullptr) {
         tier_->set_graph(!eager_);
     }
+    if (fn::qsa::dump_enabled()) {
+        const int32_t dump_card = (fn::qsa::dump_target_layer() / fn::full_attn_interval) % 2;
+        if (dump_card >= 0 && dump_card < 2 && (!m_->single || dump_card == 0)) {
+            fn::qsa::dump_init(m_->device[dump_card]);
+        }
+    }
     if (!o.eager && !o.defer_capture && !capture(err)) {
         return false;
     }
@@ -1092,9 +1098,14 @@ bool target::restored(int64_t n, const std::vector<int32_t> & tokens, int32_t gd
 
 bool target::clear_slot(bool zero_state, std::string & err) {
     const model::slot_scope bind(*m_, o_.slot); // MU1: this slot's classes
-    const char * classes[] = {"target KV (K0)",          "target index keys and summaries",
-                              "target index keys (ME6)", "GDN state",
-                              "convolution histories",   "draft KV (F16)",
+    const char * classes[] = {"target KV (K0)",
+                              "target index keys and summaries",
+                              "target index keys (ME6)",
+                              "target index coarse (QSA_CERT)",
+                              "GDN state",
+                              "convolution histories",
+                              "draft KV (F16)",
+                              "draft index coarse (QSA_CERT)",
                               "draft round (DR1)"};
     for (int32_t c = 0; c < 2; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
@@ -1108,8 +1119,11 @@ bool target::clear_slot(bool zero_state, std::string & err) {
                 continue;
             }
             const model::reserved_class * rc = m_->state_class(cls);
-            if (rc == nullptr && std::strcmp(cls, "target index keys (ME6)") == 0) {
-                continue; // ME6: the keys' host class exists with the host-backed tier only
+            if (rc == nullptr &&
+                (std::strcmp(cls, "target index keys (ME6)") == 0 ||
+                 std::strcmp(cls, "target index coarse (QSA_CERT)") == 0 ||
+                 std::strcmp(cls, "draft index coarse (QSA_CERT)") == 0)) {
+                continue; // optional classes (host-backed tier / QSA cert)
             }
             if (rc == nullptr && !m_->win.head &&
                 (std::strcmp(cls, "draft KV (F16)") == 0 || std::strcmp(cls, "draft round (DR1)") == 0)) {
@@ -1588,7 +1602,11 @@ bool target::round_collect(int32_t kind, int32_t rows, bool upload_e, bool timed
             return fail(err, "round " + std::to_string(rd) + ": the cards' greedy tokens differ");
         }
     }
-    fn::qsa::maybe_flush_dump();
+    if (fn::qsa::dump_enabled()) {
+        const int32_t dump_card = (fn::qsa::dump_target_layer() / fn::full_attn_interval) % 2;
+        void * dump_st = (dump_card >= 0 && dump_card < 2) ? st_[dump_card] : nullptr;
+        fn::qsa::maybe_flush_dump(dump_st);
+    }
     return true;
 }
 
