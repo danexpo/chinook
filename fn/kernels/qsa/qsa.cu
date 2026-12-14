@@ -3445,6 +3445,15 @@ __global__ void __launch_bounds__(256, 2) prompt_score_tc_kernel(int32_t        
     // the A operand: vector m_a = 8 (qp & 1) + ra of the warp's 16 (zero past the slab's rows)
     const int32_t m_a   = 8 * (qp & 1) + ra;
     const int32_t row_a = r_grp + 4 * warp + (m_a >> 2);
+#ifdef FNFL_HIP
+    // On RDNA2, keeping af[16] live across an unrolled 16-step emulated mma884 loop spills ~599 VGPRs
+    // (2000 B private scratch/lane > ROCr's 1792 B HSA_SCRATCH_SINGLE_LIMIT), causing growing per-grid
+    // scratch allocations during prefill (#36). Stream q16 per k-step with unroll 2 instead (0 VGPR
+    // spills, 20 B private scratch).
+    const uint4 * const q16_a =
+        row_a < rows ? reinterpret_cast<const uint4 *>(q16 + (int64_t(row_a) * n_idx_head + (m_a & 3)) * head_dim) :
+                       nullptr;
+#else
     uint4         af[16];
 #pragma unroll
     for (int32_t j = 0; j < 16; ++j) {
@@ -3452,6 +3461,7 @@ __global__ void __launch_bounds__(256, 2) prompt_score_tc_kernel(int32_t        
                                    q16 + (int64_t(row_a) * n_idx_head + (m_a & 3)) * head_dim + 8 * j)) :
                                make_uint4(0u, 0u, 0u, 0u);
     }
+#endif
     // the epilogue's rows: vectors 8 (qp & 1) + lr + 2 rh, so heads (lane & 1) + 2 rh of row rsub
     const int32_t lr    = ((lane & 16) ? 4 : 0) | (lane & 1);
     const int32_t rsub  = 2 * (qp & 1) + ((lane >> 4) & 1);
@@ -3515,24 +3525,30 @@ __global__ void __launch_bounds__(256, 2) prompt_score_tc_kernel(int32_t        
                 acc[ni][i] = 0.0f;
             }
         }
-#pragma unroll
-        for (int32_t j = 0; j < 16; ++j) {  // k-steps 2 j, 2 j + 1
 #ifdef FNFL_HIP
-            const auto a0 = fnfl_hip_mma884_aprep(af[j].x, af[j].y);
-            const auto a1 = fnfl_hip_mma884_aprep(af[j].z, af[j].w);
-#endif
+#pragma unroll 2
+        for (int32_t j = 0; j < 16; ++j) {  // k-steps 2 j, 2 j + 1
+            const uint4 af_j = q16_a != nullptr ? __ldg(q16_a + j) : make_uint4(0u, 0u, 0u, 0u);
+            const auto  a0   = fnfl_hip_mma884_aprep(af_j.x, af_j.y);
+            const auto  a1   = fnfl_hip_mma884_aprep(af_j.z, af_j.w);
 #pragma unroll
             for (int32_t ni = 0; ni < 2; ++ni) {
                 const uint4 bf = *reinterpret_cast<const uint4 *>(kh + (16 * ni + 8 * (qp >> 1) + ra) * sc_stride + 8 * j);
-#ifdef FNFL_HIP
                 fnfl_hip_mma884_with_a(acc[ni], a0, bf.x, bf.y);
                 fnfl_hip_mma884_with_a(acc[ni], a1, bf.z, bf.w);
-#else
-                fn::tc::detail::mma884(acc[ni], af[j].x, af[j].y, bf.x, bf.y);
-                fn::tc::detail::mma884(acc[ni], af[j].z, af[j].w, bf.z, bf.w);
-#endif
             }
         }
+#else
+#pragma unroll
+        for (int32_t j = 0; j < 16; ++j) {  // k-steps 2 j, 2 j + 1
+#pragma unroll
+            for (int32_t ni = 0; ni < 2; ++ni) {
+                const uint4 bf = *reinterpret_cast<const uint4 *>(kh + (16 * ni + 8 * (qp >> 1) + ra) * sc_stride + 8 * j);
+                fn::tc::detail::mma884(acc[ni], af[j].x, af[j].y, bf.x, bf.y);
+                fn::tc::detail::mma884(acc[ni], af[j].z, af[j].w, bf.z, bf.w);
+            }
+        }
+#endif
         // the epilogue: columns 16 ni + 8 (qp >> 1) + cc + {0, 1, 4, 5}
         const bool on = row_on && tile * tile_blocks < n_vis;
         uint32_t   k1 = 0u, i1 = 0xffu, k2 = 0u, i2 = 0xffu;
