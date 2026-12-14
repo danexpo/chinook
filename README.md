@@ -19,10 +19,11 @@
 
 <p align="center">
   <a href="#why-chinook">Why Chinook?</a> ·
+  <a href="#supported-hardware">Hardware</a> ·
   <a href="#performance">Performance</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#native-cuda-dflash2--hybrid-dual-drafter-2-v100">DFlash2 &amp; Hybrid</a> ·
+  <a href="docs/configuration.md">Configuration</a> ·
   <a href="#credits--upstream-lineage">Credits</a>
 </p>
 
@@ -36,6 +37,23 @@ Older workhorse GPUs like used **Tesla V100 32GB** and **Radeon RX 6900 XT 16GB*
 - **2.1–5.6× lossless speedups on older workhorse silicon:** Hand-tuned CUDA and ROCm HIP kernels paired with built-in speculative decoding (bundled MTP, 6-gram lookup, opt-in `W<=7` symbolic refactor drafting, and native Q8 **DFlash2** block drafting) scale from single-card (`--fnfl-single-card`, hitting **172.5–183.8 t/s** 1-slot and **217.8–224.7 t/s** 4-slot on 1× V100 `Q4_K_M`) to dual-GPU parallelism: **337.5 t/s** mean / **364.4 t/s** math / **380.6 t/s** edit (**524.3 t/s** agg / **553.5 t/s** peak opt-in symbolic refactor, **6,316 t/s** prefill) on Qwen4-35B-A3B, **164–221 t/s** on Gemma 4 26B-A4B (**1,528 t/s** 5K prefill), and **110–145 t/s** on dense Qwen3.8-27B (**787 t/s** 2K prefill) on 2× Tesla V100, plus **252.3 t/s** mean / **273.1 t/s** math / **321.2 t/s** lk6 refactor (**455.6 t/s** opt-in symbolic refactor) on Qwen4-35B-A3B, **190–243 t/s** on Gemma 4 26B-A4B (**1,830 t/s** 5K prefill), and **85–110 t/s** on dense Qwen3.8-27B on 2× RX 6900 XT.
 - **Built for real multi-user & coding-agent workloads:** Simultaneous multi-slot serving with live 2 MiB VMM KV reclaim, up to **1,048,576 context positions per slot** on Qwen4, GPU sampling penalties under MTP + opt-in `--reasoning-loop-detect`, instant host-RAM prompt restore (**11.9 ms** on 2.2K Qwen3.8-27B turns, **~123 ms** on evicted 12K Qwen4 conversations with 0 ms/turn steady-state tax) with opt-in **FSB1 v2 same-host NVMe restart persistence** (**88.2 ms** cold-restart restore at 7.9K tokens via `--fnfl-pc-dir`), shared-prefix checkpoints & in-flight prefill coalescing, `/proc/meminfo` host-RAM admission, structured `context_over_budget` errors, and 0 GiB VRAM host-CPU vision (`mmproj-BF16.gguf`) with a **host-RAM LRU embedding cache** (**0.3–3.0 ms** repeat hits vs **1.8 s** CPU encode).
 - **One unified codebase across NVIDIA and AMD:** Over **97% shared** across NVIDIA Volta (`sm_70`), AMD RDNA2 (`gfx1030`), and NVIDIA Pascal (`sm_61` via auto-enabled `-DFNFL_PASCAL=ON`: 30 SMs, ≤48 KiB shared memory, native GP102 `dp4a`, FP32 MMA emulation), with automatic host-staged P2P fallback when direct GPU P2P is unavailable plus experimental compile-verified paths for RDNA3/4 (`gfx11xx`/`gfx12xx`) and Turing/Ampere/Ada (`sm_75..sm_89`). **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, **Qwen3.8-27B**, and **Inkling-2-Mini (+ DSpark)** are verified live on 2× Tesla V100 (CUDA), 2× RX 6900 XT (ROCm HIP), and 2× GTX 1080 Ti (`sm_61` Pascal, CUDA 12.9). Pairs naturally with [Tarmac](https://github.com/danexpo/tarmac) when pooling mixed NVIDIA, AMD, and Intel Arc machines behind one local endpoint.
+
+---
+
+## Supported Hardware
+
+| GPU Family | Backend & Arch | Status | Build Target / Notes |
+|---|---|---|---|
+| **NVIDIA Volta** (Tesla V100 32GB, 1x & 2x) | CUDA `sm_70` | **Verified** | `./tools/install.sh --cuda --arch 70` (CUDA 12.x; full tensor-core + VMM + single-card `SR1`/`MS1`) |
+| **AMD RDNA2** (Radeon RX 6900 XT 16GB, 1x & 2x) | ROCm HIP `gfx1030` | **Verified** | `./tools/install.sh --hip --arch gfx1030` (ROCm 7.2+; set `HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0`) |
+| **NVIDIA Pascal GP102** (2x GTX 1080 Ti 11GB) | CUDA `sm_61` | **Verified** *(community)* | `./tools/install.sh --cuda --arch 61` (auto `-DFNFL_PASCAL=ON`: 30-SM / `<=48 KiB` SMEM, `dp4a`, FP32 MMA) |
+| **NVIDIA Pascal GP102** (Tesla P40 24GB) | CUDA `sm_61` | **Experimental** | Shares GP102 `sm_61` path; physical P40 verification pending ([#3](https://github.com/danexpo/chinook/issues/3)) |
+| **NVIDIA Turing** (RTX 20xx / T4) | CUDA `sm_75` | **Experimental** | `./tools/install.sh --cuda --arch 75` (auto `-DFNFL_TURING=ON`: `64 KiB` SMEM tier; compile-verified, physical runs pending) |
+| **NVIDIA Ampere & Ada** (RTX 30xx / 40xx, A100 / L40) | CUDA `sm_80` / `sm_86` / `sm_89` | **Experimental** | `./tools/install.sh --cuda --arch 86` (cuBLAS TensorOp + `wmma` FA2 + auto host-staged P2P for non-NVLink pairs; compile-verified, physical runs pending) |
+| **AMD RDNA3 / RDNA3.5** (RX 7000, Strix Halo APU) | ROCm HIP `gfx1100` / `gfx1101` / `gfx1151` | **Experimental** | `./tools/install.sh --hip --arch gfx1100` (Wave32 WMMA + grouped BLAS MoE + UMA APU detection on `gfx1151`; compile-verified, physical runs pending) |
+| **AMD RDNA4** (RX 9000) | ROCm HIP `gfx1200` / `gfx1201` | **Experimental** | `./tools/install.sh --hip --arch gfx1200` (`GFX12` system-scope atomics + Wave32 WMMA; compile-verified, physical runs pending) |
+
+Consumer dual-GPU pairs without direct P2P / NVLink automatically fall back to mapped pinned host-RAM P2P across all 7 engines (exact greedy parity). See [`docs/configuration.md`](docs/configuration.md) for recommended per-GPU presets and flags.
 
 ---
 
@@ -235,6 +253,8 @@ flowchart LR
 
 ## Quick Start
 
+For full hardware presets, workload recommendations (coding agents, NVMe prompt cache, vision LRU, 128K-1M context, LoRA, symbolic draft), and gotchas, see the **[Configuration Guide (`docs/configuration.md`)](docs/configuration.md)**.
+
 ### One-Command Installer (CUDA & ROCm)
 
 ```bash
@@ -395,8 +415,9 @@ Chinook builds directly on the FNFL ecosystem and wider open-source inference co
 ---
 
 ## Documentation
+- Recommended presets, workload flags, and hardware tuning: [`docs/configuration.md`](docs/configuration.md)
 - Release history and experimental status notes: [`CHANGELOG.md`](CHANGELOG.md)
-- Detailed engine architecture, kernel design, and server docs: [`docs/fnfl/`](docs/fnfl/)
+- Detailed upstream FNFL engine architecture, kernel design, and internals: [`docs/fnfl/`](docs/fnfl/)
 
 <p align="center">
   <img src="media/chinook-mark.svg" alt="Chinook Emblem" width="76">
