@@ -3,6 +3,24 @@
 All notable changes to **Chinook** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-14
+
+### Added
+- **Native in-place BF16 PLE tables and `--fnfl-ple-gguf` override** (#41). Reads lossless BF16 PLE tables directly in-place via mmap without load-time re-quantization and allows pointing `--fnfl-ple-gguf` at an external BF16 PLE shard alongside a quantized Qwen4 trunk.
+- **Hardened FSB1 v2 prompt-cache fingerprints, exact metrics, and opt-in same-host NVMe restart persistence** (`--fnfl-pc-dir <DIR>` / `CHINOOK_PC_DIR`, `--fnfl-pc-disk-gb <GB>` / `CHINOOK_PC_DISK_GB`) (#42). Adds 256-bit SHA-256 `engine_fp` + 128-bit prefix checks (`FNV-1a` + `XXH64`), exact `uint64` `llamacpp:fnfl_pc_*` Prometheus counters, bounded zero-copy async NVMe writes, lock-free eviction, header-before-XXH64 validation, process-lifetime verification cache, and automatic quarantine + fallback on mismatch or corruption.
+- **Host-RAM LRU embedding cache for `--fnfl-vision-host`** (`--fnfl-vision-host-cache-mb <MB>` / `CHINOOK_VISION_HOST_CACHE_MB`, range `0..16384`, default `1024`, `0` disables) (#45). Caches merged `[nx * ny][out_width]` F32 image embeddings in host RAM (0 B VRAM) keyed by a 128-bit content digest (encoded-bytes digest + normalized patch-row hash) and token geometry `(nx, ny)`, preserving exact stream ordering across direct hits, multi-image cached chunks, queued hits behind uncached images, and duplicate images within one prompt. Adds CPU unit test target `fnfl-vision-cache-test`.
+
+### Fixed
+- **HIP QSA prompt scorer scratch growth and VGPR spills** (`fn/kernels/qsa/qsa.cu`) (#44, closes #36; thanks to @hermannroettger-hash for the `HSA_SCRATCH_SINGLE_LIMIT` root-cause analysis). Streams `q16` per k-step with `#pragma unroll 2` on HIP instead of holding `af[16]` across a 16x-unrolled emulated `mma884` loop, dropping `.private_segment_fixed_size` from `2,000 B` (`> 1,792 B` `HSA_SCRATCH_SINGLE_LIMIT`) to `20 B` and `.vgpr_spill_count` from `599` to `0` (`109` VGPRs), eliminating growing per-grid scratch VRAM spikes during prefill while keeping CUDA bit-for-bit unchanged.
+- **Decoupled 6-gram `lookup_cap` from `--fnfl-symbolic-draft`** (`fn/runtime/runtime.cpp`) (#43). Keeps regular 6-gram lookup at `model::draft_max_steps` (`4`, `B=5` verify) when `--fnfl-symbolic-draft` is active without DFlash2, preventing ~20 t/s regressions on regular traffic while keeping `W<=7` proposals intact for symbolic refactors.
+
+### Verification and compatibility
+- **HIP QSA prompt scorer (`#44`, dual RX 6900 XT `gfx1030`, ROCm 7.2.4):** 62-step growing-grid sweep (`4K..128K`, `rows=2048`) dropped peak VRAM growth from `+72 MiB` spike (`+18 MiB` retained) to `+13 MiB` flat, cut `qsp_select` total GPU time from `3,458.96 ms` to `828.03 ms` (`4.18x` faster), and matched baseline output checksums (`209bbe98f1bfa514`) 100% bit-exact.
+- **Host vision embedding cache (`#45`):** `fnfl-vision-cache-test` passed 22/22 under ASan/UBSan and Release builds on both ROCm HIP (`gfx1030`) and CUDA 12.9 (`sm_70`). Live dual RX 6900 XT `Qwen4-35B-A3B` + `mmproj-BF16.gguf` (`--fnfl-vision-host`, `640x480` images) reduced repeated image embeds from `1,744-1,858 ms` CPU encode to `0.3-3.0 ms` cache-hit upload with 100% bit-exact greedy parity across direct hits, duplicate-in-prompt hits, and multi-image cached chunks.
+- **FSB1 v2 + NVMe persistence (`#42`):** `state-blob-test` (10/10), `cartridge-store-test` (4/4), and `fnfl-cartridge-test` (15/15) passed under ASan/UBSan; live dual RX 6900 XT 4-stage verification measured `88.2 ms` cold-restart NVMe restore at 7.9K tokens (`0.36 s` vs `2.94 s` wall), 100% bit-exact parity after corruption quarantine, and fail-safe rejection on quantization/format mismatch.
+- **Native BF16 PLE (`#41`):** Verified live on dual RX 6900 XT (`gfx1030`) against `IQ4_NL` PLE baseline.
+- Physical runtime verification on NVIDIA Pascal (`sm_61` Tesla P40 24 GB), Turing/Ampere/Ada (`sm_75..sm_89`), and AMD RDNA3/3.5/4 (`gfx11xx`/`gfx12xx`) remains **experimental**.
+
 ## [0.13.0] - 2026-12-13
 
 ### Added
