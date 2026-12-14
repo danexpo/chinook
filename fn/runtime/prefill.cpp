@@ -252,6 +252,8 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
                          (m.win.ple() ? ple_hist_bytes : 0) + (m.win.head ? carry_bytes : 0)) {
         return fail(err, "prefill: a checkpoint's size is not the PLE history's and the GDN states' (FC-ST1)");
     }
+    const int32_t chunk_rows =
+        model::valid_prompt_chunk_rows(m.prompt_chunk_rows) ? m.prompt_chunk_rows : pf_chunk_rows;
     for (int32_t c = 0; c < 2; ++c) {
         for (int32_t i = 0; i < int32_t(ck_.size()); ++i) {
             ck_[size_t(i)][size_t(c)] = ck->part_ptr(i, c);
@@ -265,10 +267,9 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
                 dev_[s][1] = dev_[s][0];
                 continue;
             }
-            // the staging part is pf_chunk_rows x 2,560 F32, 256-byte aligned (state.cpp)
+            // the staging part is chunk_rows x n_embd F32, 256-byte aligned (state.cpp)
             dev_[s][c] = reinterpret_cast<float *>(st->part_ptr(s, c));
-            const int32_t stage_rows = model::one_card_prompt_rows(m.single && !m.expert_cache);  // HR1
-            if (dev_[s][c] == nullptr || st->plan.parts[s].bytes[c] < int64_t(stage_rows) * E * 4) {
+            if (dev_[s][c] == nullptr || st->plan.parts[s].bytes[c] < int64_t(chunk_rows) * E * 4) {
                 return fail(err, "prefill: staging slot " + std::to_string(s) + " is not reserved");
             }
         }
@@ -300,7 +301,7 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
     }
     for (float *& h : host_) {
         void * p = nullptr;
-        if (!cuda_ok(cudaHostAlloc(&p, size_t(pf_chunk_rows) * E * 4, cudaHostAllocPortable), "pinned staging", err)) {
+        if (!cuda_ok(cudaHostAlloc(&p, size_t(chunk_rows) * E * 4, cudaHostAllocPortable), "pinned staging", err)) {
             return false;
         }
         h = static_cast<float *>(p);
@@ -327,6 +328,7 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
 #endif
             xxh64_update(hs, backend, std::strlen(backend) + 1);
             xxh64_update(hs, &m.n_cells, sizeof(m.n_cells));
+            xxh64_update(hs, &chunk_rows, sizeof(chunk_rows));
             xxh64_update(hs, &m.kv_q8, sizeof(m.kv_q8));
             xxh64_update(hs, &m.qsa_cert, sizeof(m.qsa_cert));
             xxh64_update(hs, &m.skip_draft, sizeof(m.skip_draft));
@@ -356,13 +358,12 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
             state_fp_[0] = 1;
         }
     }
-    // HR1 (PR E): one device's single-resident chunk (FNFL_SINGLE_CHUNK), the arena carved for it
-    const int32_t rows = model::one_card_prompt_rows(m.single && !m.expert_cache);
-    max_chunk_rows_    = rows;
-    if (rows != pf_chunk_rows) {
-        chunk_rows_ = rows;
-        fprintf(stderr, "FNFL HR1: one-card prompt chunk %d rows (FNFL_SINGLE_CHUNK)\n", rows);
-        return pp_->init(m, pc, dc, err, "prefill arena (PB1)", rows, rows / 2);
+    // Runtime prefill chunk size (--fnfl-prompt-chunk or FNFL_SINGLE_CHUNK), the arena carved for it
+    max_chunk_rows_ = chunk_rows;
+    chunk_rows_     = chunk_rows;
+    if (chunk_rows != pf_chunk_rows) {
+        fprintf(stderr, "FNFL: prefill chunk %d rows (halves up to %d)\n", chunk_rows, chunk_rows / 2);
+        return pp_->init(m, pc, dc, err, "prefill arena (PB1)", chunk_rows, chunk_rows / 2);
     }
     return pp_->init(m, pc, dc, err);
 }
@@ -410,7 +411,7 @@ bool prefiller::loan_check(std::string & err) {
     // the largest chunk in both staging slots, the arena laid out for it (MX3: the cached one-half bound)
     std::vector<pf_chunk> two(2);
     two[0].rows = two[1].rows = chunk_rows_;
-    if (!pp_->layout(chunk_rows_, pf_max_half(chunk_rows_, legacy_ ? pf_split_rows : pf_cached_split_rows), err)) {
+    if (!pp_->layout(chunk_rows_, pf_max_half(chunk_rows_, pf_split_for(true, legacy_, max_chunk_rows_)), err)) {
         return false;
     }
     std::vector<model::byte_span> spans;
@@ -744,8 +745,8 @@ bool prefiller::run(target & t, pf_run_stats * st, std::string & err, const pref
     // ME3: a known-token short read (with the expert service, not the base arm): no staging, arena or loan. MX3: with
     // the expert service (not the base arm) a chunk of at most 4,096 rows runs as one half (the ring and its routing)
     model::expert_service * const xs = t.card(0).c.ex_service;
-    const int32_t split = xs != nullptr && !legacy_ ? pf_cached_split_rows : pf_split_rows;
-    const std::vector<pf_chunk> plan = plan_chunks(from, to, legacy_ ? pf_chunk_rows : chunk_rows_, split);
+    const int32_t split = pf_split_for(xs != nullptr, legacy_, max_chunk_rows_);
+    const std::vector<pf_chunk> plan = plan_chunks(from, to, legacy_ ? max_chunk_rows_ : chunk_rows_, split);
     tok_ = l.tok;
     pf_run_stats local;
     pf_run_stats & s = st != nullptr ? *st : local;
@@ -798,8 +799,8 @@ bool prefiller::run(target & t, pf_run_stats * st, std::string & err, const pref
             rh = std::max({rh, ch.half[0], ch.half[1]});
         }
         if (legacy_) {
-            rc = pf_chunk_rows;
-            rh = pf_half_rows;
+            rc = max_chunk_rows_;
+            rh = max_chunk_rows_ / 2;
         }
         if (!pp_->layout(rc, rh, err)) {
             return false;
@@ -1207,25 +1208,26 @@ bool prefiller::init_lane(target & t, std::string & err) {
     if (st == nullptr || m_->state_class("other-reader arena (MU1)") == nullptr) {
         return fail(err, "prefill: the other-reader lane's classes are not reserved (MU1)");
     }
+    const int32_t lrows = model::resolve_lane1_rows(max_chunk_rows_);
     for (int32_t c = 0; c < 2; ++c) {
         lane_dev_[c] = reinterpret_cast<float *>(st->part_ptr(0, c));
-        if (lane_dev_[c] == nullptr || st->plan.parts[0].bytes[c] < int64_t(model::lane_rows) * E * 4) {
+        if (lane_dev_[c] == nullptr || st->plan.parts[0].bytes[c] < int64_t(lrows) * E * 4) {
             return fail(err, "prefill: the other-reader lane's staging is not reserved");
         }
     }
     void * h = nullptr;
-    if (!cuda_ok(cudaHostAlloc(&h, size_t(model::lane_rows) * E * 4, cudaHostAllocPortable), "lane staging", err)) {
+    if (!cuda_ok(cudaHostAlloc(&h, size_t(lrows) * E * 4, cudaHostAllocPortable), "lane staging", err)) {
         return false;
     }
     lane_host_ = static_cast<float *>(h);
     pp2_ = std::make_unique<model::prompt_path>();
     model::pass_card * pc[2] = {&t.card(0), &t.card(1)};
     model::draft_card * dc[2] = {t.mtp_on() ? &t.draft(0) : nullptr, t.mtp_on() ? &t.draft(1) : nullptr};
-    return pp2_->init(*m_, pc, dc, err, "other-reader arena (MU1)", model::lane_rows, model::lane_half_rows);
+    return pp2_->init(*m_, pc, dc, err, "other-reader arena (MU1)", lrows, lrows / 2);
 }
 
 int32_t prefiller::lane_rows(int32_t lane) const {
-    return lane == 0 ? chunk_rows_ : lane == 1 && pp2_ != nullptr ? model::lane_rows : 0;
+    return lane == 0 ? chunk_rows_ : lane == 1 && pp2_ != nullptr ? model::resolve_lane1_rows(max_chunk_rows_) : 0;
 }
 
 bool prefiller::resident(target & t) const {
@@ -1689,8 +1691,8 @@ void prefiller::job_plan(int64_t                 from,
                          bool                    images) const {
     // as run(): MX3's one-half chunks with the expert service (not the base arm); ME3's short read (VIS1: never over
     // image rows)
-    const int32_t split = cached && !legacy_ ? pf_cached_split_rows : pf_split_rows;
-    plan = plan_chunks(from, to, legacy_ ? pf_chunk_rows : chunk_rows_, split);
+    const int32_t split = pf_split_for(cached, legacy_, max_chunk_rows_);
+    plan = plan_chunks(from, to, legacy_ ? max_chunk_rows_ : chunk_rows_, split);
     short_read          = !images && pf_short_read(from, to, short_read_, cached, legacy_);
 }
 
@@ -1723,8 +1725,8 @@ bool prefiller::job_hold(target & t, model::prompt_path & pp, const pf_chunk & c
     std::vector<model::byte_span> spans;
     const bool lent = xs->prompt_lent();
     if (lent) {
-        const int32_t rc = legacy_ ? pf_chunk_rows : ch.rows;
-        const int32_t rh = legacy_ ? pf_half_rows : std::max(ch.half[0], ch.half[1]);
+        const int32_t rc = legacy_ ? max_chunk_rows_ : ch.rows;
+        const int32_t rh = legacy_ ? max_chunk_rows_ / 2 : std::max(ch.half[0], ch.half[1]);
         if (!pp.layout(rc, rh, err)) {
             return false;
         }

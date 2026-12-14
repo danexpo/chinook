@@ -182,6 +182,7 @@ void compute_engine_state_fp(fn::model::model & m, const fn::runtime::engine_con
 
     // Runtime state and numerical execution configuration (hash fields individually; never hash struct padding)
     h.update(&m.n_cells, sizeof(m.n_cells));
+    h.update(&m.prompt_chunk_rows, sizeof(m.prompt_chunk_rows));
     const uint8_t flags[] = {
         uint8_t(m.kv_q8 ? 1 : 0),
         uint8_t(m.qsa_cert ? 1 : 0),
@@ -441,13 +442,14 @@ static void startup_ledger(const fn::model::model & m, const fn::runtime::engine
         }
     }
     (void)pooled_tail;
+    const int32_t l1_rows = fn::model::resolve_lane1_rows(m.prompt_chunk_rows);
     fprintf(stderr,
             "FNFL: MU1 ledger: %d slots; a slot's own classes (GDN state and histories, round and pass, draft round, "
             "sampler) %.2f / %.2f MiB on cards 0 / 1, %d copies; the engine's classes %.2f / %.2f MiB; the "
             "other-reader lane (its arena for %d-row chunks in %d-row halves and its staging) %.2f / %.2f MiB\n",
             m.n_slots, double(slot_b[0]) / 1048576.0, double(slot_b[1]) / 1048576.0, m.n_slots,
-            double(engine_b[0]) / 1048576.0, double(engine_b[1]) / 1048576.0, fn::model::lane_rows,
-            fn::model::lane_half_rows, double(lane_b[0]) / 1048576.0, double(lane_b[1]) / 1048576.0);
+            double(engine_b[0]) / 1048576.0, double(engine_b[1]) / 1048576.0, l1_rows,
+            l1_rows / 2, double(lane_b[0]) / 1048576.0, double(lane_b[1]) / 1048576.0);
     int64_t graphs[2] = {0, 0};
     for (int32_t s = 0; s < rt.n_slots(); ++s) {
         for (int32_t c = 0; c < 2; ++c) {
@@ -832,15 +834,31 @@ bool core_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g, 
             cert_card_bytes[c] = n_slots_est * ((int64_t(owned) + 1) * cbytes + ws_delta);
         }
     }
+    const int32_t def_chunk = fn::model::prompt_chunk_rows;
+    const int32_t rc        = fn::model::resolve_prompt_chunk_rows(p.config.prompt_chunk_rows, single_card, false);
     if (single_card) {
         const int64_t cell = fn::model::bytes_per_cell(0, kv_q8) + fn::model::bytes_per_cell(1, kv_q8);
-        est[0] = wbytes[0] + kv_cells * cell + sr1_work_bytes + extra_slots * sr1_slot_bytes +
-                 cert_card_bytes[0] + cert_card_bytes[1];
+        int64_t chunk_save = 0;
+        if (rc < def_chunk) {
+            const int64_t arena_def = fn::model::prompt_arena_bytes(def_chunk, def_chunk / 2, true, 0, int32_t(n_ctx)) +
+                                      fn::model::prompt_arena_bytes(def_chunk, def_chunk / 2, true, 1, int32_t(n_ctx));
+            const int64_t arena_rc  = fn::model::prompt_arena_bytes(rc, rc / 2, true, 0, int32_t(n_ctx)) +
+                                      fn::model::prompt_arena_bytes(rc, rc / 2, true, 1, int32_t(n_ctx));
+            chunk_save = std::max<int64_t>(0, arena_def - arena_rc) + 2LL * int64_t(def_chunk - rc) * fn::n_embd * 4;
+        }
+        est[0] = std::max<int64_t>(0, wbytes[0] + kv_cells * cell + sr1_work_bytes + extra_slots * sr1_slot_bytes +
+                                          cert_card_bytes[0] + cert_card_bytes[1] - chunk_save);
         est[1] = est[0];
     } else {
         for (int32_t c = 0; c < 2; ++c) {
-            est[c] = wbytes[c] + kv_cells * fn::model::bytes_per_cell(c, kv_q8) + tp_work_bytes +
-                     extra_slots * (sr1_slot_bytes / 2) + cert_card_bytes[c];
+            int64_t chunk_save = 0;
+            if (rc < def_chunk) {
+                const int64_t arena_def = fn::model::prompt_arena_bytes(def_chunk, def_chunk / 2, false, c, int32_t(n_ctx));
+                const int64_t arena_rc  = fn::model::prompt_arena_bytes(rc, rc / 2, false, c, int32_t(n_ctx));
+                chunk_save = std::max<int64_t>(0, arena_def - arena_rc) + 2LL * int64_t(def_chunk - rc) * fn::n_embd * 4;
+            }
+            est[c] = std::max<int64_t>(0, wbytes[c] + kv_cells * fn::model::bytes_per_cell(c, kv_q8) + tp_work_bytes +
+                                              extra_slots * (sr1_slot_bytes / 2) + cert_card_bytes[c] - chunk_save);
         }
     }
     return true;
@@ -969,7 +987,8 @@ int64_t standalone_weight_floor(const std::string & path, const std::string & ar
     return sum;
 }
 
-// the plan's adjustments on a copy of the launch parameters; false (err set) only when the GGUF cannot be read
+// the plan's adjustments on a copy of the launch parameters; false (err set) on unreadable GGUF, invalid config, or
+// admission refusal
 bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     namespace fs = std::filesystem;
     fnfl_config & c = p.config;
@@ -979,6 +998,20 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         return false;
     }
     const bool core = g.arch == fn::arch;
+    if (c.prompt_chunk_rows != 0) {
+        if (!core) {
+            std::fprintf(stderr,
+                         "CHINOOK_PLAN: note: --fnfl-prompt-chunk %d applies to %s only (ignored for %s)\n",
+                         c.prompt_chunk_rows, fn::arch, g.arch.c_str());
+        } else if (!fn::model::valid_prompt_chunk_rows(c.prompt_chunk_rows)) {
+            err = "FNFL: --fnfl-prompt-chunk must be " + std::to_string(fn::model::min_prompt_chunk_rows) + ".." +
+                  std::to_string(fn::model::prompt_chunk_rows) + " in multiples of 256";
+            return false;
+        } else if (c.split_layer != 0) {
+            err = "FNFL: --fnfl-prompt-chunk is not supported with --fnfl-split-layer";
+            return false;
+        }
+    }
     const bool q35  = g.arch == "qwen35";
     const bool q35m = g.arch == "qwen35moe";
     const bool g4   = g.arch == "gemma4";
@@ -1149,9 +1182,12 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
                 if (hip_no_cache) {
                     std::fprintf(stderr,
                                  "CHINOOK_PLAN: warning: resident TP estimate %.2f/%.2f GiB may not fit on %.1f/%.1f GiB cards; "
-                                 "lower -c or use a smaller quant (expert cache is not available on HIP)\n",
+                                 "lower -c%s or use a smaller quant (expert cache is not available on HIP)\n",
                                  double(est[0]) / 1073741824.0, double(est[1]) / 1073741824.0,
-                                 double(cap0) / 1073741824.0, double(cap1) / 1073741824.0);
+                                 double(cap0) / 1073741824.0, double(cap1) / 1073741824.0,
+                                 c.prompt_chunk_rows == 0 && fn::model::prompt_chunk_rows > 4096
+                                     ? ", pass --fnfl-prompt-chunk 4096,"
+                                     : "");
                 } else if (explicit_multi) {
                     std::fprintf(stderr,
                                  "CHINOOK_PLAN: warning: resident TP estimate %.2f/%.2f GiB may not fit on %.1f/%.1f GiB cards; "
@@ -1454,15 +1490,24 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     std::string lookup_txt = c.lookup >= 0 ? std::to_string(c.lookup) + (lookup_auto ? " (auto)" : " (explicit)")
                                            : std::string(lookup_env ? "FNFL_LOOKUP" : "engine default");
     std::string lora_txt = p.lora_adapters.empty() ? "none" : std::to_string(p.lora_adapters.size());
+    std::string chunk_txt = "n/a";
+    if (core) {
+        const int32_t rc = fn::model::resolve_prompt_chunk_rows(c.prompt_chunk_rows, c.single_card >= 0, cached_core);
+        chunk_txt        = std::to_string(rc) +
+                    (c.prompt_chunk_rows > 0 ? " (explicit)"
+                     : rc != fn::model::prompt_chunk_rows ? " (FNFL_SINGLE_CHUNK)"
+                                                          : " (default)");
+    }
     std::fprintf(stderr,
                  "CHINOOK_PLAN: gpus=%d [%s] arch=%s ftype=%s size=%.1fGiB engine=%s%s spec_d=%d (%s) adaptive_d=%s lookup=%s "
-                 "host_embd=%s md=%s%s mmproj=%s%s lora=%s draft_subset=%s single_resident=%s resident_tp=%s host_avail=%s autoconfig=%s\n",
+                 "host_embd=%s prompt_chunk=%s md=%s%s mmproj=%s%s lora=%s draft_subset=%s single_resident=%s resident_tp=%s host_avail=%s autoconfig=%s\n",
                  n_dev, gpus.c_str(), g.arch.c_str(), g.format_name.c_str(), double(g.size) / 1073741824.0, engine,
                  c.single_card >= 0 ? (" card " + std::to_string(c.single_card)).c_str() : "", c.spec_d,
                  spec_off ? "off" : c.spec_d_explicit ? "explicit" : spec_d_df2 ? "auto: dflash2" : auto_on ? "auto" : "default",
                  c.adaptive_d ? (adaptive_d_auto ? "on (auto)" : "on") : "off",
                  lookup_txt.c_str(),
                  c.host_embd ? (embd_auto ? "on (auto)" : "on") : "off",
+                 chunk_txt.c_str(),
                  spec_off ? "off" : p.draft_path.empty() ? (no_mtp_subset ? "none" : "bundled/none") : p.draft_path.c_str(),
                  md_auto ? " (auto)" : "",
                  c.mmproj.empty() ? "none" : c.mmproj.c_str(), mmproj_auto ? " (auto, vision_host)" : "",
@@ -1502,6 +1547,17 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         err = "FNFL: --fnfl-route-norm-k is only supported on " + std::string(fn::arch) +
               " models (this model arch is " + g.arch + ")";
         return nullptr;
+    }
+    if (params.config.prompt_chunk_rows != 0 && g.arch == fn::arch) {
+        if (!fn::model::valid_prompt_chunk_rows(params.config.prompt_chunk_rows)) {
+            err = "FNFL: --fnfl-prompt-chunk must be " + std::to_string(fn::model::min_prompt_chunk_rows) + ".." +
+                  std::to_string(fn::model::prompt_chunk_rows) + " in multiples of 256";
+            return nullptr;
+        }
+        if (params.config.split_layer != 0) {
+            err = "FNFL: --fnfl-prompt-chunk is not supported with --fnfl-split-layer";
+            return nullptr;
+        }
     }
     if (g.arch == "qwen35") {
         fnfl_load_params q35_params = params;
@@ -1814,8 +1870,14 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             fprintf(stderr, "FNFL: deterministic mode (--fnfl-deterministic): lone joint router\n");
         }
     }
+    const int32_t resolved_chunk =
+        fn::model::resolve_prompt_chunk_rows(params.config.prompt_chunk_rows, one >= 0, cached);
     c.short_read = cached ? sv.short_read : 0;
-    c.prompt_chunk = std::min(sv.prompt_chunk, fn::model::prompt_chunk_rows);
+    if (cached && sv.prompt_chunk > resolved_chunk) {
+        fprintf(stderr, "FNFL: clamping --fnfl-expert-prompt-chunk %d to --fnfl-prompt-chunk %d\n",
+                sv.prompt_chunk, resolved_chunk);
+    }
+    c.prompt_chunk = std::min(sv.prompt_chunk, resolved_chunk);
     if (cached) { // ME1: one device or cached TP, the routed experts from the expert cache
         const fnfl_config cf = params.config;
         c.experts = [cf, sv](fn::model::model & mm, const fn::model::service_hook & hook,
@@ -1902,6 +1964,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     lp.vision_host_f16     = params.config.vision_host_f16;     // VISH
     lp.vision_host_cache_mb = params.config.vision_host_cache_mb; // VISH
     lp.n_slots = params.n_parallel; // MU1
+    lp.prompt_chunk_rows = params.config.prompt_chunk_rows;
     lp.kv_window = sv.kv_window; // ME3: --fnfl-kv-window
     lp.kv_q8 = kv_q8;            // KV8
     if (params.config.qsa_cert) {
@@ -1931,6 +1994,10 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     fprintf(stderr, "FNFL: --fnfl-kv-format %s%s\n", kvc.line.c_str(),
             kv_q8 ? "; KV8: int8 K and V codes, an FP16 scale a group of 64; the draft KV and index keys BF16/F16"
                   : "");
+    fprintf(stderr, "FNFL: --fnfl-prompt-chunk %d%s\n", resolved_chunk,
+            params.config.prompt_chunk_rows > 0 ? ""
+            : resolved_chunk != fn::model::prompt_chunk_rows ? " (FNFL_SINGLE_CHUNK)"
+                                                             : " (default)");
     if (!params.config.ple_table.empty() && !fn::runtime::ple_residency_parse(params.config.ple_table, lp.ple_table)) {
         err = "--fnfl-ple-table is lazy or full, not '" + params.config.ple_table + "'";
         return nullptr;

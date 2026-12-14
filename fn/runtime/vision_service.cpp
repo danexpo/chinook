@@ -343,8 +343,9 @@ bool vision_service::attach(model::model & m, std::string & err) {
     const model::reserved_class * dc = m.state_class("vision work (VIS1)");
     const model::reserved_class * hc = m.state_class("vision staging (VIS1)");
     lanes_                           = 0;
+    const int32_t lane0_rows = m.prompt_chunk_rows > 0 ? m.prompt_chunk_rows : fn::runtime::pf_chunk_rows;
     for (int32_t l = 0; l < 2; ++l) {
-        const int32_t rows = l == 0 ? fn::runtime::pf_chunk_rows : model::lane_rows;
+        const int32_t rows = l == 0 ? lane0_rows : model::resolve_lane1_rows(lane0_rows);
         const int64_t pl   = dc->plan.parts[model::vision_lane_part(model::vp_planes, l)].bytes[0];
         if (pl == 0) {
             break;

@@ -118,6 +118,27 @@ void check_chunks() {
     expect(cached && rt::pf_max_half(2049, cs) == 2049 && rt::pf_max_half(4096, cs) == 4096 &&
                rt::pf_max_half(8192, cs) == 4096 && rt::pf_max_half(65, cs) == 65,
            "chunks (MX3, split 4,096): one half to 4,096 rows; the largest half (2,049 | 4,096 | 8,192 | 65)");
+    // Runtime chunk clamping (pf_split_for): every smaller chunk size keeps both halves <= max_rows / 2
+    bool clamped = true;
+    for (const int32_t rc : { 512, 1024, 2048, 4096 }) {
+        if (rc > rt::pf_chunk_rows) {
+            continue;
+        }
+        const int32_t rh = rc / 2;
+        for (const bool is_cached : { false, true }) {
+            const int32_t sp = rt::pf_split_for(is_cached, false, rc);
+            clamped = clamped && sp <= rh && rt::pf_max_half(rc, sp) <= rh;
+            for (const int64_t f : froms) {
+                for (const int64_t n : lens) {
+                    for (const auto & c : rt::plan_chunks(f, f + n, rc, sp)) {
+                        clamped = clamped && c.rows <= rc && c.half[0] <= rh && c.half[1] <= rh &&
+                                  (c.rows <= sp ? c.half[1] == 0 : (c.half[1] > 0 && c.half[0] % 64 == 0));
+                    }
+                }
+            }
+        }
+    }
+    expect(clamped, "chunks (runtime pf_split_for): halves bounded by rc / 2 for 512..4096");
     // the checkpoint arithmetic and the tail across a boundary (BG3: the last token its own chunk)
     const auto t = rt::plan_chunks(16184, 16584);
     expect(t.size() == 3 && t[0].rows == 200 && t[1].start == 16384 && t[1].rows == 199 && t[2].start == 16583 &&

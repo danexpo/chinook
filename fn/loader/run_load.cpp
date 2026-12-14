@@ -173,11 +173,21 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
     model::state_params sp = sp_in;
     sp.n_slots = n_slots; // BG3: the checkpoint class holds a book a slot
     sp.expert_cache = m.expert_cache; // HR1: FNFL_SINGLE_CHUNK applies to single-card resident only
+    if (sp.prompt_chunk_rows != 0 && !model::valid_prompt_chunk_rows(sp.prompt_chunk_rows)) {
+        err = "reserve: prompt chunk rows " + std::to_string(sp.prompt_chunk_rows) + " outside " +
+              std::to_string(model::min_prompt_chunk_rows) + ".." + std::to_string(model::prefill_stage_rows) +
+              " in multiples of 256";
+        return false;
+    }
+    const int32_t chunk_rows = model::resolve_prompt_chunk_rows(sp.prompt_chunk_rows, sp.single, sp.expert_cache);
+    const int32_t lane1_rows = model::resolve_lane1_rows(chunk_rows);
+    sp.prompt_chunk_rows     = chunk_rows;
     sp.qsa_cert = sp.qsa_cert || fn::qsa::cert_enabled();
     m.n_slots = n_slots;
     m.kv_q8 = sp.kv_q8;
     m.qsa_cert = sp.qsa_cert;
     m.n_cells = sp.n_cells;
+    m.prompt_chunk_rows = chunk_rows;
     if (!(sp.win.lo == m.win.lo && sp.win.hi == m.win.hi && sp.win.head == m.win.head)) {
         err = "reserve: the state's window is not the model's (TTTS1)";
         return false;
@@ -287,7 +297,8 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
     }
     // MS1: no other-reader lane on one device (its prompts read one at a time in lane 0)
     const bool lane = pooled && !m.single;
-    for (const model::buffer_class & plan : lane ? model::lane_classes(sp.n_cells) : std::vector<model::buffer_class>()) {
+    for (const model::buffer_class & plan :
+         lane ? model::lane_classes(sp.n_cells, lane1_rows) : std::vector<model::buffer_class>()) {
         std::unique_ptr<model::reserved_class> rc;
         if (!reserve_class(m, plan, host_bytes, rc, err)) {
             return false;
@@ -300,6 +311,8 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
         const bool           borrow = lane && !sp.win.whole() && !vision->planes_only;  // the back keeps its lane
         model::vision_params vp     = *vision;
         vp.lanes                    = lane && !borrow ? 2 : 1;
+        vp.lane_rows[0]             = chunk_rows;
+        vp.lane_rows[1]             = lane1_rows;
         if (!reserve_vision(m, vp, borrow, host_bytes, err)) {
             return false;
         }
@@ -375,6 +388,7 @@ bool load_for_run(const load_params & p, int32_t n_cells, model::model & m, run_
     sp.single = m.single;
     sp.kv_q8 = p.kv_q8;
     sp.qsa_cert = p.qsa_cert || fn::qsa::cert_enabled();
+    sp.prompt_chunk_rows = p.prompt_chunk_rows;
     sp.win             = m.win;  // TTTS1
     file_state_params(m, sp);
     model::vision_params vp;     // VIS1 Stage B

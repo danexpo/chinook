@@ -218,6 +218,8 @@ class model {
     // cells a slot of the reservation (reserve_state's state_params::n_cells)
     window  win;
     int32_t n_cells = 0;
+    // Resolved prefill chunk capacity (rows) for PB1 arena, PF1 staging, and VIS1 lane 0 (set by open_model/reserve_state)
+    int32_t prompt_chunk_rows = prefill_stage_rows;
 
     struct lora_stamp {
         std::string path;

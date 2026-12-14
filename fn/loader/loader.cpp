@@ -1361,6 +1361,13 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     m.vision_host_cache_mb = p.vision_host_cache_mb; // VISH
     m.kv_window = p.kv_window;
     m.skip_draft = p.skip_draft;
+    if (p.prompt_chunk_rows != 0 && !model::valid_prompt_chunk_rows(p.prompt_chunk_rows)) {
+        err = "prompt chunk rows " + std::to_string(p.prompt_chunk_rows) + " outside " +
+              std::to_string(model::min_prompt_chunk_rows) + ".." + std::to_string(model::prefill_stage_rows) +
+              " in multiples of 256";
+        return false;
+    }
+    m.prompt_chunk_rows = model::resolve_prompt_chunk_rows(p.prompt_chunk_rows, m.single, m.expert_cache);
     m.win          = p.win;
     if (!m.win.valid() || (!m.win.whole() && ((m.single && !p.weights_only) || m.expert_cache || m.kv_host))) {
         err = "TTTS1: a window (layers " + std::to_string(m.win.lo) + " .. " + std::to_string(m.win.hi) +

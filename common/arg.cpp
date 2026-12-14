@@ -4568,6 +4568,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "Chinook: enable SYM_INT8 + seeded 16-subset certified exact QSA block rejection (default: off; also CHINOOK_QSA_CERT=1)",
         [](common_params & params) { params.fnfl.qsa_cert = true; }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-prompt-chunk"}, "N",
+        "FNFL (qwen4exp): prefill chunk size in rows for arena and staging allocations, 0 (default: 8192, or 2048 on "
+        "Flash-Next Coder HIP) or 512..8192 in multiples of 256. Lowering to 4096 or 2048 frees ~0.49 or ~0.74 GiB "
+        "VRAM per card on 2-card Qwen4 (helps avoid evictions on display-attached GPUs or long contexts)",
+        [](common_params & params, int value) {
+            if (value != 0 && (value < 512 || value > 8192 || value % 256 != 0)) {
+                throw std::invalid_argument("--fnfl-prompt-chunk must be 0 or 512..8192 in multiples of 256");
+            }
+            params.fnfl.prompt_chunk_rows = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("CHINOOK_PROMPT_CHUNK"));
     // FNFL (MUP1 piece 3): small reads beside writers in one step
     add_opt(
         common_arg(
