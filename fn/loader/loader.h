@@ -86,6 +86,8 @@ struct load_params {
     bool                   weights_only = false;
     // Skip loading, converting, and allocating the MTP draft block (blk.<n_layer>) when MTP drafting is disabled
     bool                   skip_draft = false;
+    // Runtime prefill chunk size in rows (--fnfl-prompt-chunk; 0: build default / FNFL_SINGLE_CHUNK fallback)
+    int32_t                prompt_chunk_rows = 0;
 };
 
 // Wall times are measured with steady_clock on the host; busy times are summed over threads (thread-seconds).

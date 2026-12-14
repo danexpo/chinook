@@ -1359,6 +1359,7 @@ private:
         lp.config.host_embd           = params_base.fnfl.host_embd;      // Chinook: qwen35 host token_embd
         lp.config.no_autoconfig       = params_base.fnfl.no_autoconfig;  // Chinook: --fnfl-no-autoconfig
         lp.config.qsa_cert            = params_base.fnfl.qsa_cert;       // Chinook: --fnfl-qsa-cert
+        lp.config.prompt_chunk_rows   = params_base.fnfl.prompt_chunk_rows; // Chinook: --fnfl-prompt-chunk
         SRV_INF("FNFL end-of-generation IDs: %s\n", eog_list.c_str());
 
         std::string err;

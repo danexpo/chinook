@@ -61,6 +61,13 @@ constexpr int32_t pf_split_rows = 1536; // a chunk of at most this many rows run
 constexpr int32_t pf_cached_split_rows = pf_half_rows;
 constexpr int32_t pf_slice_rows = 4;    // Stage 1's substitute: decode passes of B <= 4
 
+// One-half split bound clamped to the allocated half capacity (max_rows / 2) so a smaller runtime --fnfl-prompt-chunk
+// never plans a single half larger than the carved arena's rh_max.
+inline int32_t pf_split_for(bool cached, bool legacy, int32_t max_rows = pf_chunk_rows) {
+    const int32_t base = cached && !legacy ? pf_cached_split_rows : pf_split_rows;
+    return std::min(base, std::max(max_rows / 2, 1));
+}
+
 struct pf_chunk {
     int64_t start = 0;
     int32_t rows = 0;

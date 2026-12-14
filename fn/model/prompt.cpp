@@ -965,7 +965,8 @@ void prompt_path::set_links() {
 
 bool prompt_path::layout(int32_t rc, int32_t rh, std::string & err) {
     if (rc < 1 || rc > rc_max_ || rh < 1 || rh > rh_max_ || (held_ && !held_whole_)) {
-        return fail(err, "prompt: a layout outside 1 .. 8,192 rows in halves of at most 4,096, or under a sized loan");
+        return fail(err, "prompt: a layout outside 1 .. " + std::to_string(rc_max_) + " rows in halves of at most " +
+                             std::to_string(rh_max_) + ", or under a sized loan");
     }
     for (int32_t c = 0; c < 2; ++c) {
         if (!carve(a_[size_t(c)], rc, rh, m_->single, c, err)) {
@@ -1008,7 +1009,8 @@ bool prompt_path::init(model & m, pass_card * const p[2], draft_card * const d[2
     lad_on_ = dense_q8_of(m);
     a_.assign(2, card_arena());
     if (rc_max < 1 || rc_max > RC || rh_max < 1 || rh_max > RH) {
-        return fail(err, "prompt: an arena layout outside 8,192 rows in halves of 4,096");
+        return fail(err, "prompt: an arena layout outside " + std::to_string(RC) + " rows in halves of " +
+                             std::to_string(RH));
     }
     rc_max_ = rc_max;
     rh_max_ = rh_max;

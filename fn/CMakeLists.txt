@@ -1261,6 +1261,13 @@ fnfl_target_flags(fnfl-qsa-cert-cpu-test)
 target_link_libraries(fnfl-qsa-cert-cpu-test PRIVATE fnfl-model fnfl-kernels-qsa fnfl-gpu-rt)
 add_dependencies(fnfl-qsa-cert-cpu-test fnfl-check-includes)
 
+# CPU-only regression test for runtime --fnfl-prompt-chunk sizing and split/half clamping
+add_executable(fnfl-prompt-chunk-test EXCLUDE_FROM_ALL
+    runtime/prompt_chunk_test.cpp)
+fnfl_target_flags(fnfl-prompt-chunk-test)
+target_link_libraries(fnfl-prompt-chunk-test PRIVATE fnfl-model fnfl-gpu-rt)
+add_dependencies(fnfl-prompt-chunk-test fnfl-check-includes)
+
 # Feature #13: standalone HIP/CUDA QSA benchmark binary (--cert, --dump-file, all, acceptance)
 add_executable(fnfl-qsa-bench EXCLUDE_FROM_ALL
     kernels/qsa/qsa_bench.cpp

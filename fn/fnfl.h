@@ -143,6 +143,7 @@ struct fnfl_config {
     bool host_embd           = false; // --fnfl-host-embd: keep untied token_embd in pinned host RAM (qwen35)
     bool no_autoconfig       = false; // --fnfl-no-autoconfig (or CHINOOK_AUTOCONFIG=0): disable auto defaults/discovery
     bool qsa_cert            = false; // --fnfl-qsa-cert (or CHINOOK_QSA_CERT=1): SYM_INT8 certified exact QSA rejection
+    int32_t prompt_chunk_rows = 0;    // --fnfl-prompt-chunk (or CHINOOK_PROMPT_CHUNK): 0 default, else 512..8192 in 256s
     // Context extension CLI overrides (qwen35; empty / <=0 falls back to CHINOOK_ROPE_* env vars then defaults)
     std::string rope_scale;       // none|yarn|ntk|dca
     float       rope_factor    = 0.0f;

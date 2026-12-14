@@ -72,7 +72,7 @@ Use `Q4_K_M` (or `UD-Q4_K_XL`) with `--fnfl-single-resident auto` (default when 
   --jinja -np 4 -c 229376 --metrics --slots
 ```
 
-Optional single-card headroom knobs: `FNFL_SINGLE_CHUNK=4096`, `FNFL_DRAFT_EXPERTS_Q5K=1` (saves ~300 MiB VRAM), and `FNFL_CKPT_PER_SLOT=N`.
+Optional single-card headroom knobs: `--fnfl-prompt-chunk 4096` (or `2048`; legacy single-card resident 4096-only env `FNFL_SINGLE_CHUNK=4096`), `FNFL_DRAFT_EXPERTS_Q5K=1` (saves ~300 MiB VRAM), and `FNFL_CKPT_PER_SLOT=N`.
 
 ### 2x AMD Radeon RX 6900 XT 16GB (ROCm HIP `gfx1030`, RDNA2)
 
@@ -94,7 +94,7 @@ HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0 \
   --jinja -np 2 -c 32768 --metrics --slots
 ```
 
-Context sizing on 2x 16 GB cards: `-np 2 -c 32768` (or `-np 4 -c 32768` / `-np 2 -c 98304` with Q8 KV / `-np 1 -c 49152` depending on model and graph reserve). Or use `./chinook-hip-run.sh`.
+Context sizing on 2x 16 GB cards: `-np 2 -c 32768` (or `-np 4 -c 32768` / `-np 2 -c 98304` with Q8 KV / `-np 1 -c 49152` depending on model and graph reserve). When one GPU drives displays or you run very long contexts (`-c 196608`), pass `--fnfl-prompt-chunk 4096` (or `2048`, env `CHINOOK_PROMPT_CHUNK`) to free ~0.49 GiB/card (~0.74 GiB/card at `2048`) from the prefill arena and staging buffers and avoid display-card VRAM evictions. Or use `./chinook-hip-run.sh`.
 
 ### NVIDIA Pascal GP102 (`sm_61`: 2x GTX 1080 Ti 11GB / Tesla P40 24GB)
 
