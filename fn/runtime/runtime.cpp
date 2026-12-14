@@ -220,7 +220,7 @@ bool step_propose(target & t, int32_t budget, int32_t d_max, std::chrono::steady
     round_result r;
     const bool use_df2 = t.dflash2_on() && (prefer_drafter == 2 || (prefer_drafter == 0 && !t.mtp_on()));
     const int32_t verify_cap = std::min(max_spec_d_eff, t.verify_max_d());
-    const int32_t lookup_cap = (t.dflash2_on() || t.symbolic_draft_on()) ? verify_cap : model::draft_max_steps;
+    const int32_t lookup_cap = t.dflash2_on() ? verify_cap : model::draft_max_steps;
     const int32_t cap_d = use_df2 ? max_spec_d_eff : model::draft_max_steps;
     const int32_t d = std::min(std::min(d_max, cap_d), budget - 1);
     const int32_t m = lookup ? lookup_min_match() : 0;
