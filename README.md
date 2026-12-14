@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="media/chinook-hero.png" alt="Chinook — High-Speed Speculative LLM Engine for NVIDIA Tesla V100 (CUDA sm_70) and AMD Radeon RX 6900 XT (HIP gfx1030)" width="100%">
+  <img src="media/chinook-hero.png" alt="Chinook: High-Speed Speculative LLM Engine for NVIDIA Tesla V100 (CUDA sm_70), Pascal (sm_61), and AMD Radeon RX 6900 XT (HIP gfx1030)" width="100%">
 </p>
 
 <p align="center">
@@ -13,8 +13,8 @@
 </p>
 
 <p align="center">
-  <strong>Run Qwen4-35B-A3B (200–380 t/s), Gemma 4 26B-A4B (164–322 t/s), Qwen3.8-27B (85–145 t/s), Qwen3.6-35B-A3B (105 t/s), and Inkling-2-Mini + DSpark (92–111 t/s) on used workhorse GPUs.</strong><br>
-  A drop-in <code>llama-server</code> replacement for standard GGUF models supporting zero-flag auto-configuration, single-GPU (<code>--fnfl-single-card</code>), dual-GPU tensor/expert parallelism, and multi-node split stages, pushing <strong>2.1–5.6× stock <code>llama.cpp</code></strong> on <strong>NVIDIA Tesla V100</strong> and <strong>AMD RX 6900 XT</strong> (plus live-verified <strong>NVIDIA Pascal GP102 <code>sm_61</code></strong> 30-SM / 48 KiB support on 2× GTX 1080 Ti; Tesla P40 24 GB pending) with <strong>100% lossless greedy parity</strong>.
+  <strong>Run Qwen4-35B-A3B (204–380 t/s; 455.6 t/s symbolic refactor), Gemma 4 26B-A4B (164–243 t/s), Qwen3.8-27B (85–145 t/s), Qwen3.6-35B-A3B (105 t/s), and Inkling-2-Mini + DSpark (92–111 t/s) on used workhorse GPUs.</strong><br>
+  A drop-in <code>llama-server</code> replacement for standard GGUF models supporting zero-flag auto-configuration, single-GPU resident/cached serving (<code>--fnfl-single-card</code>, <code>--fnfl-single-resident</code>), dual-GPU tensor/expert parallelism, and multi-node split stages, pushing <strong>2.1–5.6× stock <code>llama.cpp</code></strong> on <strong>NVIDIA Tesla V100</strong> and <strong>AMD RX 6900 XT</strong> (plus live-verified <strong>NVIDIA Pascal GP102 <code>sm_61</code></strong> 30-SM / 48 KiB support on 2× GTX 1080 Ti; Tesla P40 24 GB pending) with <strong>100% lossless greedy parity</strong>.
 </p>
 
 <p align="center">
@@ -33,16 +33,16 @@
 Older workhorse GPUs like used **Tesla V100 32GB** and **Radeon RX 6900 XT 16GB** cards still pack serious memory bandwidth, but stock inference engines leave most of it on the table on modern sparse MoE + hybrid-attention models. Chinook replaces the hot path end to end:
 
 - **Drop-in `llama-server` replacement:** Speaks the same OpenAI and Anthropic APIs with Jinja tool calling, load-time GGUF LoRA adapters (`--lora` / `--lora-scaled`, including stacked multi-adapter merges with zero decode regression), and multi-slot serving, auto-dispatching **Qwen4-35B-A3B** (`UD-Q4_K_XL` / `UD-Q6_K_XL` / `UD-Q8_K_XL` / `ggml-org` `Q4_K_M`–`Q6_K`, plus experimental `GSQ-RCO`), **Gemma 4 26B-A4B (+ `-md` MTP)**, **Qwen3.8-27B / Qwen3.5 (2B/9B/27B)**, **Qwen3.5/3.6-MoE (35B-A3B & 122B-A10B)**, **Thinking Machines Inkling-2-Mini & Inkling-2-Small (594B, + DSpark & native NVFP4)**, **GLM-4.5/4.6/4.7 MoE**, **Ling-3.2-Air (`bailingmoe3`)**, and **Qwen3.8-Flash-Next Coder** straight from standard GGUF files with zero model conversion.
-- **2.1–5.6× lossless speedups on older workhorse silicon:** Hand-tuned CUDA and ROCm HIP kernels paired with built-in speculative decoding (bundled MTP, 6-gram lookup, and native Q8 **DFlash2** block drafting) scale from single-card (`--fnfl-single-card`) to dual-GPU parallelism — hitting **286–380 t/s** on Qwen4-35B-A3B (**6,316 t/s** prefill), **164–277 t/s** on Gemma 4 26B-A4B, and **110–145 t/s** on dense Qwen3.8-27B on 2× Tesla V100, plus **200–322 t/s** on Gemma 4 26B-A4B, **204–238 t/s** on Qwen4-35B-A3B, and **85–110 t/s** on dense Qwen3.8-27B on 2× RX 6900 XT.
-- **Built for real multi-user & coding-agent workloads:** Simultaneous multi-slot serving with live 2 MiB VMM KV reclaim, instant host-RAM prompt restore (**11.9 ms** on 2.2K Qwen3.8-27B turns, **~123 ms** on evicted 12K Qwen4 conversations with 0 ms/turn steady-state tax), shared-prefix checkpoints & in-flight prefill coalescing, `/proc/meminfo` host-RAM admission, structured `context_over_budget` errors, and 0 GiB VRAM host-CPU vision (`mmproj-BF16.gguf`).
-- **One unified codebase across NVIDIA and AMD:** Over **97% shared** across NVIDIA Volta (`sm_70`), AMD RDNA2 (`gfx1030`), and NVIDIA Pascal (`sm_61` via auto-enabled `-DFNFL_PASCAL=ON`: 30 SMs, ≤48 KiB shared memory, native GP102 `dp4a`, FP32 MMA emulation). **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, **Qwen3.8-27B**, and **Inkling-2-Mini (+ DSpark)** are verified live on 2× Tesla V100 (CUDA), 2× RX 6900 XT (ROCm HIP), and 2× GTX 1080 Ti (`sm_61` Pascal, CUDA 12.9). Pairs naturally with [Tarmac](https://github.com/danexpo/tarmac) when pooling mixed NVIDIA, AMD, and Intel Arc machines behind one local endpoint.
+- **2.1–5.6× lossless speedups on older workhorse silicon:** Hand-tuned CUDA and ROCm HIP kernels paired with built-in speculative decoding (bundled MTP, 6-gram lookup, opt-in `W<=7` symbolic refactor drafting, and native Q8 **DFlash2** block drafting) scale from single-card (`--fnfl-single-card`, hitting **172.5–183.8 t/s** 1-slot and **217.8–224.7 t/s** 4-slot on 1× V100 `Q4_K_M`) to dual-GPU parallelism: **337.5 t/s** mean / **364.4 t/s** math / **380.6 t/s** edit (**524.3 t/s** agg / **553.5 t/s** peak opt-in symbolic refactor, **6,316 t/s** prefill) on Qwen4-35B-A3B, **164–221 t/s** on Gemma 4 26B-A4B (**1,528 t/s** 5K prefill), and **110–145 t/s** on dense Qwen3.8-27B (**787 t/s** 2K prefill) on 2× Tesla V100, plus **252.3 t/s** mean / **273.1 t/s** math / **321.2 t/s** lk6 refactor (**455.6 t/s** opt-in symbolic refactor) on Qwen4-35B-A3B, **190–243 t/s** on Gemma 4 26B-A4B (**1,830 t/s** 5K prefill), and **85–110 t/s** on dense Qwen3.8-27B on 2× RX 6900 XT.
+- **Built for real multi-user & coding-agent workloads:** Simultaneous multi-slot serving with live 2 MiB VMM KV reclaim, up to **1,048,576 context positions per slot** on Qwen4, GPU sampling penalties under MTP + opt-in `--reasoning-loop-detect`, instant host-RAM prompt restore (**11.9 ms** on 2.2K Qwen3.8-27B turns, **~123 ms** on evicted 12K Qwen4 conversations with 0 ms/turn steady-state tax) with opt-in **FSB1 v2 same-host NVMe restart persistence** (**88.2 ms** cold-restart restore at 7.9K tokens via `--fnfl-pc-dir`), shared-prefix checkpoints & in-flight prefill coalescing, `/proc/meminfo` host-RAM admission, structured `context_over_budget` errors, and 0 GiB VRAM host-CPU vision (`mmproj-BF16.gguf`) with a **host-RAM LRU embedding cache** (**0.3–3.0 ms** repeat hits vs **1.8 s** CPU encode).
+- **One unified codebase across NVIDIA and AMD:** Over **97% shared** across NVIDIA Volta (`sm_70`), AMD RDNA2 (`gfx1030`), and NVIDIA Pascal (`sm_61` via auto-enabled `-DFNFL_PASCAL=ON`: 30 SMs, ≤48 KiB shared memory, native GP102 `dp4a`, FP32 MMA emulation), with automatic host-staged P2P fallback when direct GPU P2P is unavailable plus experimental compile-verified paths for RDNA3/4 (`gfx11xx`/`gfx12xx`) and Turing/Ampere/Ada (`sm_75..sm_89`). **Qwen4-35B-A3B**, **Gemma 4 26B-A4B**, **Qwen3.8-27B**, and **Inkling-2-Mini (+ DSpark)** are verified live on 2× Tesla V100 (CUDA), 2× RX 6900 XT (ROCm HIP), and 2× GTX 1080 Ti (`sm_61` Pascal, CUDA 12.9). Pairs naturally with [Tarmac](https://github.com/danexpo/tarmac) when pooling mixed NVIDIA, AMD, and Intel Arc machines behind one local endpoint.
 
 ---
 
 ## Performance
 
 <p align="center">
-  <img src="media/chinook-v030-infographic.png" alt="Chinook v0.3.0 Full-Lineup Speculative LLM Performance on 2x NVIDIA Tesla V100 32GB (CUDA) and 2x AMD RX 6900 XT 16GB (HIP)" width="100%">
+  <img src="media/chinook-v014-infographic.png" alt="Chinook v0.14.0 Full-Lineup Speculative LLM Performance on 2x NVIDIA Tesla V100 32GB (CUDA), 2x AMD RX 6900 XT 16GB (HIP), and 2x GTX 1080 Ti (Pascal sm_61)" width="100%">
 </p>
 
 ### AMD RDNA2 — 2× Radeon RX 6900 XT 16GB (`UD-Q4_K_XL`, `-DFNFL_HIP=ON`)
@@ -51,15 +51,17 @@ Measured on 2× RX 6900 XT 16GB PCIe (`gfx1030`, ROCm 7.2.4, `HSA_ENABLE_SDMA=0 
 
 | Workload | Stock `llama.cpp` (ROCm) | Initial HIP Port | **Chinook (`-DFNFL_HIP=ON`)** | Speedup vs Stock |
 |---|---:|---:|---:|---:|
-| **Short Code (Fibonacci, greedy)** | 58.8 t/s | — | **224.1 t/s** | **3.81×** |
+| **Dec 7 MTP Suite (`d=4`, PR #14)** | — | 204.4 t/s mean *(206.1 LRU / 217.1 math)* | **252.3 t/s mean** · **269.3 LRU** · **273.1 math** · **258.6 refactor** | **+23.4% to +30.7%** vs old MTP |
+| **Mechanical Refactor (`--fnfl-symbolic-draft`)** | — | **321.2 t/s** *(MTP + `--fnfl-lookup 6`)* | **455.6 t/s** *(opt-in `W<=7` CPU drafter)* | **1.42×** *(100% SHA-256 exact)* |
+| **Short Code (Fibonacci, greedy, pre-Dec-7 MTP)** | 58.8 t/s | — | **224.1 t/s** | **3.81×** |
 | **256-tok Python Code (LRU Cache)** | ~59.0 t/s | 160.5 t/s | **204.0 t/s** | **3.46×** *(12.0 ms verify)* |
 | **256-tok Code Refactor / Edit** | ~81.0 t/s | 213.0 t/s | **228–238 t/s** | **2.82–2.94×** *(100% exact)* |
 | **Long Context Decode (21.4K–44.6K ctx)** | ~70.0 t/s *(40K)* | — | **154.8 t/s** *(21.4K)* / **145.0 t/s** *(44.6K)* | **2.07–2.21×** |
 | **2-Way Simultaneous Joint Decode (`-np 2 -c 49152`)** | — | — | **232.3 t/s agg** *(143–145/slot)* | Joint MTP graph & eager |
 | **4-Way Concurrent (`-np 4 -c 32768`)** | — | — | **188–219 t/s / slot** | Live 2 MiB VMM reclaim |
-| **Evicted 3.7K Conv TTFT (`--fnfl-pc-evict-only`)** | — | — | **201.3 ms** *(29.2 ms RAM adopt)* | **9.8×** vs cold *(100% exact)* |
-| **CPU Vision (`--mmproj mmproj-BF16.gguf`)** | — | — | **0 GiB VRAM** *(~1.1 GiB host RAM)* | `148.7 t/s` post-encode |
-| **5K–21.4K Prefill** | 2,380 t/s *(20K)* | 376.6 t/s | **2,909–2,960 t/s** | **1.24×** vs stock *(**7.8×** vs port v1)* |
+| **Evicted 3.7K / Cold-Restart 7.9K Restore** | — | — | **201.3 ms** *(RAM)* / **88.2 ms** *(NVMe)* | **9.8×** RAM / **8.2×** wall NVMe |
+| **CPU Vision + LRU Cache (`mmproj-BF16.gguf`)** | — | 1,744–1,858 ms *(cold)* | **0.3–3.0 ms** *(repeat hit, 0 GiB VRAM)* | `148.7 t/s` post-encode |
+| **5K–21.4K Prefill** | 2,380 t/s *(20K)* | 376.6 t/s | **2,909–2,960 t/s** *(QSA `qsp_select` 4.18×)* | **1.24×** vs stock *(0 VGPR spills)* |
 
 - **100% VRAM-resident:** ~21.7 GiB weights (~11 GiB/card), zero host-RAM engram offloading; remaining ~5 GiB/card supports `-np 2` / `-np 4` at `-c 32768` (pooled 2 MiB ROCm VMM KV pages) or up to `-c 49152` single-slot.
 - **100% greedy parity:** Verified character-for-character identical to stock `llama.cpp` across arithmetic, Fibonacci, and multi-block code generation.
@@ -83,9 +85,10 @@ Measured on 2× RX 6900 XT 16GB PCIe (`gfx1030`, ROCm 7.2.4, `HSA_ENABLE_SDMA=0 
 |---|---:|---:|---:|---:|
 | **Short Code (`fib(20)`, greedy)** | 78.5 t/s | 93.0 t/s | **226.6 / 243.1 t/s** *(94.0% / 91.3% MTP)* | **2.89–3.10×** *(100% exact)* |
 | **Math Step-by-Step (160t, greedy)** | 79.3 t/s | — | **222.8 t/s** *(`d=3`)* | **2.81×** *(100% exact)* |
-| **C++20 LRU Cache (384t, greedy)** | 79.0 t/s | 92.6 t/s | **190.4 / 200.5 t/s** *(80.2% / 77.7% MTP)* | **2.41–2.54×** *(100% exact)* |
+| **C++20 LRU Cache (384t, greedy)** | 79.0 t/s | 92.6 t/s | **200.5 t/s** *(fixed `d=4`)* / **212.4 t/s** *(v0.4 batched P2P + adaptive-d)* | **2.54–2.69×** *(100% exact)* |
 | **Python Refactor (384t, greedy)** | 78.1 t/s | 91.6 t/s | **218.1 / 214.8 t/s** *(83.7% / 79.1% MTP)* | **2.75–2.79×** |
-| **Needle-in-Haystack (2K / 13K / 24K)** | 62.0 t/s *(13K)* | — | **208.6 / 197.5 / 174.5 t/s** *(`1,205 / 907 / 760 t/s` pp)* | **3.19×** *(100% recall, all 3 depths)* |
+| **Long Prefill (5K / 12K, FA2 + HSH)** | — | — | **1,830 / 1,625 t/s** *(v0.7.0 prefill)* | **1.41× / 1.51×** vs v0.3.0 |
+| **Needle-in-Haystack (2K / 13K / 24K)** | 62.0 t/s *(13K)* | — | **208.6 / 197.5 / 174.5 t/s** *(pre-v0.7 `1,205 / 907 / 760` pp)* | **3.19×** *(100% recall, all 3 depths)* |
 
 #### Qwen3.8-27B & Qwen3.5 Dense-Hybrid Family (`general.architecture = "qwen35"`, auto-dispatched)
 
@@ -100,27 +103,32 @@ Dynamic-GGUF dense-hybrid engine (64L `D=5120`, `FFN=17408`, 48 GDN + 16 Full At
 | **C++20 LRU Cache (384t, greedy)** | 20.9 t/s | **67.0 t/s** | **84.5 t/s** | **4.04×** | **100% exact** |
 | **Multi-Turn Prefix Adopt (`--fnfl-pc`, 2.2K)** | 11,324 ms *(cold)* | — | **11.9 ms** *(287 MiB RAM adopt)* | **950×** *(prefill)* | **100% exact** |
 | **22.4 GiB `Q6_K_L` (`orcarouter`)** | — | **64.1 t/s** *(`11.22 GiB/card`, `3.68 GiB` free)* | — | — | Verified `Q6_K`/`Q4_0`/`Q8_0` |
-| **Needle-in-Haystack (2K / 13K / 24K)** | 19.8 t/s *(13K)* | **47.0 / 32.6 / 24.2 t/s** *(`199 / 125 / 91 t/s` pp)* | — | **1.65×** *(13K)* | **100% recall** (all 3 depths) |
-| **`Qwen3.5-9B` (`Q4_K_M`, 1× 6900 XT)** | — | **66.8 t/s** *(`--fnfl-single-card 0`, no MTP)* | — | — | Verified dynamic TP=1 |
+| **Long Prefill (5K / 12K, WY GDN + FA2 + HSH)** | — | **305.3 / 292.2 t/s** *(v0.7.0)* | — | **1.41× / 1.40×** vs v0.5.0 | **100% exact** |
+| **Long-Context 22.5K NIAH (`--fnfl-kv-format fwht_q4`)** | — | **51.0 t/s** *(vs `26.1` FP16; 128K fits w/ `4.14/4.46 GiB` free)* | — | **+95%** *(v0.7.0)* | **100% verbatim recall** |
+| **Needle-in-Haystack (2K / 13K / 24K)** | 19.8 t/s *(13K)* | **47.0 / 32.6 / 24.2 t/s** *(pre-v0.5 `199 / 125 / 91` pp)* | — | **1.65×** *(13K)* | **100% recall** (all 3 depths) |
+| **`Qwen3.5-9B` (`Q4_K_M`, 1× 6900 XT)** | — | **73.1 t/s** *(15.5K warp FP16, +40%)* · **79.8 t/s** *(44K `fwht_q4`)* · **812.3 t/s** *(5K pp)* | — | **1.92×** *(5K pp)* | Verified TP=1 (`128K` fits w/ `9 GiB` free) |
 
 #### Inkling-2-Mini (+ DSpark) & Qwen3.6-35B-A3B on 2× RX 6900 XT (auto-dispatched)
 
 | Model (2× RX 6900 XT, ROCm HIP) | No Draft | **With Auto DSpark (`d=3`)** | Speedup | Verification |
 |---|---:|---:|---:|---|
-| **`Inkling-2-Mini` (`GSQ-RCO-IQ3_S`)** | `57.0 t/s` *(`17.5 ms/step`)* | **`108.2 t/s`** *(fact, `3.17 tok/step`)* / **`92.1 t/s`** *(code, `fwd 1.56 ms`)* | **1.90×** | **100% exact** *(with `dspark-Caveling-2-Mini-Q8_0`; 4.24× LRU cache on host overflow)* |
-| **`Qwen3.6-35B-A3B` (`UD-IQ3_XXS`)** | **`104.7 t/s`** | — *(supports bundled MTP & `--fnfl-dflash2`)* | — | Verified TP=2 |
+| **`Inkling-2-Mini` (`GSQ-RCO-IQ3_S`)** | `57.0 t/s` *(`17.5 ms/step`)* | **`108.2 t/s`** *(fact, `3.17 tok/step`)* / **`92.1 t/s`** *(code; **`100.9 t/s`** `NVFP4` code)* | **1.90×** | **100% exact** *(with `dspark-*-Q8_0`; 0 GiB spill at 10.9 GiB cap in v0.9.3)* |
+| **`Qwen3.6-35B-A3B` (`UD-IQ3_XXS`)** | **`104.7 t/s`** *(5K/12K pp: **`1,501 / 1,359 t/s`**)* | — *(supports bundled MTP & `--fnfl-dflash2`)* | **1.16× / 1.15×** *(pp)* | Verified TP=2 |
 
 ### NVIDIA Volta — 2× Tesla V100 32GB PCIe (`UD-Q8_K_XL`, `-DFNFL_HIP=OFF`)
 
-Measured on 2× V100 32GB PCIe (`sm_70`, CUDA 12.9, `-np 4 -c 1048576`, pooled Q8 KV, sparse draft, `SPEC_D=2`, `--fnfl-adaptive-d 1`, `--fnfl-lookup 6`, `--fnfl-pc-evict-only --fnfl-pc-min-tokens 1024 --cache-ram 8192`):
+Measured on 2× V100 32GB PCIe (`sm_70`, CUDA 12.9, `-np 4 -c 1048576`, pooled Q8 KV, sparse draft, `--fnfl-adaptive-d 1`, `--fnfl-lookup 6`, `--fnfl-pc-evict-only --fnfl-pc-min-tokens 1024 --cache-ram 8192`; default `SPEC_D=3` since v0.6.2 with Dec 7 MTP weights, earlier rows noted at `d=2`):
 
 | Workload | Stock `llama.cpp` Q8 | Base / Fixed FNFL Qwen4 | **Chinook (`-DFNFL_HIP=OFF`)** |
 |---|---:|---:|---:|
-| **Code Edit / Refactor (`--fnfl-lookup`)** | 68.3 t/s | ~280 t/s | **380.6 t/s** *(5.6× vs stock, 0.000 ms draft)* |
-| **Math + Thinking (1-slot)** | ~86 t/s | 318.3 t/s | **318–323 t/s** *(holds `d=2`, 0% loss)* |
-| **Greedy Code Decode (1-slot)** | 68.3 t/s | 286.0 t/s | **286.8 t/s** *(4.2× vs stock, holds `d=2`)* |
+| **Dec 7 MTP Suite (`d=3` default, PR #14)** | — | 293.7 t/s mean *(pre-Dec-7 `d=2`)* | **337.5 t/s mean** · **364.4 math** · **354.8 LRU** · **347.1 refactor** *(**+14.9%**)* |
+| **Mechanical Refactor (`--fnfl-symbolic-draft`)** | — | 424.4 t/s *(MTP + `--fnfl-lookup 6`)* | **524.3 t/s agg** *(peak **553.5 t/s**, **1.24–1.32×**, 100% SHA-256 exact)* |
+| **Code Edit / Refactor (`--fnfl-lookup`)** | 68.3 t/s | ~280 t/s | **380.6 t/s** *(5.57× vs stock; **382.7 t/s** w/ DFlash2 GPU sel)* |
+| **Math + Thinking (1-slot, `d=2`)** | ~86 t/s | 318.3 t/s | **318–323 t/s** *(holds `d=2`, 0% loss)* |
+| **Greedy Code Decode (1-slot, `d=2`)** | 68.3 t/s | 286.0 t/s | **286.8 t/s** *(4.2× vs stock, holds `d=2`)* |
 | **High-Temp Prose `T=1.3` (`--fnfl-adaptive-d 1`)** | — | 189.5 t/s *(fixed `d=2`)* | **206.2 t/s** *(**+8.8%**, drops `d=2 → d=1`)* |
-| **4-Way Concurrent Decode (`-np 4`)** | 105 t/s agg | 292.5–338.7 t/s agg | **306.7–406 t/s agg** *(**349.3 t/s** pure MTP)* |
+| **4-Way Concurrent Decode (`-np 4`)** | 105 t/s agg | 292.5–338.7 t/s agg | **357.9–377.4 t/s agg** *(Dec 7 MTP `d=3`/`d=2`; up to **406 t/s** w/ lookup)* |
+| **1× V100 Single-Card Resident (`SR1`/`MS1`, `Q4_K_M`)** | 131–135 t/s *(4-slot)* | — | **172.5–183.8 t/s** *(1-slot)* · **217.8–224.7 t/s** *(4-slot)* · **4,231 t/s** *(29.8K pp)* |
 | **13K Multi-Chunk Prefill** | 1,224 t/s | 6,010 t/s | **6,316 t/s** *(5.2× vs stock)* |
 | **Evicted 12K Conv TTFT (`--fnfl-pc`)** | 1,899 ms | 1,899 ms | **123 ms** *(15.4× faster, 61.7 ms RAM adopt)* |
 | **Per-Turn State Cache Tax (`--fnfl-pc-evict-only`)** | — | ~224 ms/turn | **0 ms/turn** *(snapshots only evicted slots ≥1024t)* |
@@ -133,11 +141,12 @@ Measured on 2× Tesla V100 32GB PCIe (`sm_70`, CUDA 12.9, `-c 32768 -np 1`, `6.5
 
 | Workload (2× Tesla V100, `UD-IQ4_XS`) | Stock `llama.cpp` (CUDA) | Chinook 1× V100 + MTP (`d=4`) | **Chinook 2× V100 + MTP (`d=3` / `d=4`)** | Speedup vs Stock |
 |---|---:|---:|---:|---:|
-| **C++20 LRU Cache (384t, greedy)** | 93.1 t/s | **140.0 t/s** *(1.50× 2× stock!)* | **192.4 / 193.6 t/s** *(84.6% / 82.5% MTP)* | **2.07–2.08×** |
+| **C++20 LRU Cache (384t, greedy)** | 93.1 t/s | **140.0 t/s** *(1.50× 2× stock!)* | **193.6 t/s** *(v0.3)* / **220.8 t/s** *(v0.8.1 auto SWA FA2)* | **2.08–2.37×** |
 | **Math Step-by-Step (256t, greedy)** | 93.2 t/s | — | **184.5 / 173.0 t/s** *(82.3% / 73.9% MTP)* | **1.86–1.98×** |
 | **Short Code (`fib(20)`, greedy)** | 93.6 t/s | 115.9 t/s | **171.1 / 161.0 t/s** *(73.2% / 66.5% MTP)* | **1.72–1.83×** *(100% exact)* |
 | **Python Refactor (384t, greedy)** | 93.0 t/s | 113.8 t/s | **163.8 / 161.1 t/s** *(69.2% / 66.7% MTP)* | **1.73–1.76×** |
-| **Needle-in-Haystack (2K / 13K / 24K)** | 85.6 t/s *(13K)* | — | **164.3 / 146.6 / 133.1 t/s** *(`1,046 / 835 / 724 t/s` pp)* | **1.71×** *(100% recall, all 3 depths)* |
+| **Long Prefill & 12K Decode (v0.8.1 SWA FA2)** | — | — | **1,528.1 / 1,354.7 t/s** *(5K / 12K pp)* · **206.8 t/s** *(12K decode)* | v0.7 FA2 + v0.8.1 `dot2` |
+| **Needle-in-Haystack (2K / 13K / 24K)** | 85.6 t/s *(13K)* | — | **164.3 / 146.6 / 133.1 t/s** *(pre-v0.7 `1,046 / 835 / 724` pp)* | **1.71×** *(100% recall, all 3 depths)* |
 
 #### Qwen3.8-27B on 2× Tesla V100 (`Q5_K_M` + bundled MTP or native DFlash2 Q8, auto-dispatched)
 
@@ -150,18 +159,21 @@ Measured on 2× Tesla V100 32GB PCIe (`sm_70`, CUDA 12.9, `Swift-1.5-Qwen3.8-27B
 | **Math Step-by-Step (256t, greedy)** | 33.3 t/s | — | **110.6 t/s** | **121.8 t/s** *(84.9% DF2)* | **3.66×** | **100% exact** |
 | **Python Refactor (384t, greedy)** | 33.3 t/s | **55.1 t/s** *(1.65× 2× stock!)* | **105.9 t/s** | **115.6 t/s** | **3.47×** | **100% exact** |
 | **C++20 LRU Cache (384t, greedy)** | 33.3 t/s | **53.3 t/s** *(1.60× 2× stock!)* | **102.8 t/s** | **110.2 t/s** | **3.31×** | **100% exact** |
-| **Needle-in-Haystack (2K / 13K / 24K)** | 29.6 t/s *(13K)* | — | **73.5 / 46.1 / 33.6 t/s** *(`607 / 266 / 169 t/s` pp)* | — | **1.56×** *(13K)* | **100% recall** (all 3 depths) |
+| **Long Prefill (2K / 8K / 13K, WY GDN + FA2)** | — | — | **787.1 / 719.3 / 660.8 t/s** *(v0.5.0)* | — | **1.31–2.48×** *(vs pre-v0.5)* | **100% exact** |
+| **Long-Context Decode (13K / 24K / 128K `fwht_q4`)** | 29.6 t/s *(13K)* | — | **67.4 t/s** *(13K, 1.90×)* · **58.7 t/s** *(24K, 2.45×)* · **69.5 t/s** *(128K `fwht_q4`, 2.90×)* | **68.1 t/s** *(128K DF2)* | **1.90–2.90×** *(vs legacy FP16)* | **100% recall** |
+| **Needle-in-Haystack (2K / 13K / 24K, pre-v0.5)** | 29.6 t/s *(13K)* | — | **73.5 / 46.1 / 33.6 t/s** *(pre-v0.5 `607 / 266 / 169` pp)* | — | **1.56×** *(13K)* | **100% recall** (all 3 depths) |
 
-#### Inkling-2-Mini (Q8_0 & Native NVFP4 + DSpark) & Inkling-2-Small (594B) on 2× Tesla V100
+#### Inkling-2-Mini (Q8_0 & Native NVFP4 + DSpark), Inkling-2-Small (594B) & Ling-3.2-Air on 2× Tesla V100
 
-Measured on 2× Tesla V100 32GB PCIe (`sm_70`, CUDA 12.9, auto-discovered sibling `dspark-Inkling-2-Mini-Q8_0.gguf`, 4-lanes/sub-block coalesced `dec8` across all 18 quant formats, DSpark CUDA graph capture + fused `k_gemv_am`, adaptive `spec_d`, and auto 2 GiB GPU LRU expert cache):
+Measured on 2× Tesla V100 32GB PCIe (`sm_70`, CUDA 12.9, auto-discovered sibling `dspark-Inkling-2-Mini-Q8_0.gguf`, 4-lanes/sub-block coalesced `dec8` + `dp4a` across quant formats, bitwise NVFP4 unpack, DSpark CUDA graph capture + fused `k_gemv_am`, auto `adaptive_d`, and auto 2 GiB GPU LRU expert cache):
 
 | Model (2× Tesla V100, CUDA) | No Draft | **With Auto DSpark / LRU Cache (`d=4`)** | Speedup | Verification |
 |---|---:|---:|---:|---|
-| **`Inkling-2-Mini-Q8_0`** | `67.6 t/s` *(`14.8 ms/step`)* | **`111.1 t/s`** *(fact, `3.96 tok/step`, `mk 0.58 ms`)* / **`72.5 t/s`** *(code; **`77.3 t/s`** adaptive)* | **1.64×** | **100% exact** |
-| **`Inkling-2-Mini-UD-Q8_K_XL` (Native NVFP4 + `.scale`)** | `58.0 t/s` *(`17.2 ms/step`)* | **`99.9 t/s`** *(fact, `3.80 tok/step`, +41.5% vs v0.2)* / **`68.2 t/s`** *(code)* | **1.72×** | **100% exact** |
-| **`Inkling-2-Small-IQ2_XXS-mix` (594B, 139.7 GiB)** | `3.7 t/s` *(mapped PCIe)* | **`7.9 t/s`** *(auto 2 GiB LRU cache, `49.1%` hit, `MTP-BF16 fwd 11.86 ms` — 3.77×)* | **2.1×** | **100% exact** *(5L folded head)* |
-| **`Qwen4-35B-A3B-UD-Q6_K_XL`** | — | **`266.6 t/s`** *(bundled MTP + lookup)* | — | Verified TP=2 |
+| **`Inkling-2-Mini-Q8_0`** | `67.6 t/s` *(`14.8 ms/step`)* | **`111.1 t/s`** *(fact, `3.96 tok/step`, `mk 0.58 ms`)* / **`72.5 t/s`** *(code; **`77.3 t/s`** adaptive; `dp4a` -11.2% verify)* | **1.64×** | **100% exact** |
+| **`Inkling-2-Mini-UD-Q8_K_XL` (Native NVFP4 + `.scale`)** | `58.0 t/s` *(`17.2 ms/step`)* | **`99.9 t/s`** *(fact, `3.80 tok/step`)* / **`68.2 t/s`** *(code; v0.5 bitwise NVFP4 +11.5% code, v0.8 auto `adaptive_d` +27.4% prose)* | **1.72×** | **100% exact** |
+| **`Inkling-2-Small-IQ2_XXS-mix` (594B, 139.7 GiB)** | `3.7 t/s` *(mapped PCIe)* | **`7.9 t/s`** *(auto 2 GiB LRU cache, `49.1%` hit, `MTP-BF16 fwd 11.86 ms`, 3.77×)* | **2.1×** | **100% exact** *(5L folded head)* |
+| **`Ling-3.2-Air` (`bailingmoe3`, `IQ2_S`)** | **`76.7 t/s`** *(5K/12K pp: **`736.2 / 603.8 t/s`**)* | — | **+10.6% / +7.4%** *(v0.8 pp)* | Verified TP=2 |
+| **`Qwen4-35B-A3B-UD-Q6_K_XL`** | — | **`266.6 t/s`** *(bundled MTP + lookup; native `Q6_K` gu saves ~4.5–5.2 GB)* | — | Verified TP=2 |
 
 ### NVIDIA Pascal (`sm_61`): 2× GTX 1080 Ti 11GB (`GP102`, `-DFNFL_PASCAL=ON`)
 
@@ -170,6 +182,7 @@ Community-verified live on 2× GTX 1080 Ti (`sm_61`, 10.9 GiB each, CUDA 12.9, `
 | Model (`sm_61`, 32K ctx, `-np 1`) | Config | Decode (short / ~4K) | Prefill (~4K) | VRAM / Notes |
 |---|---|---:|---:|---|
 | **`Qwen4-35B-A3B` (`UD-IQ4_NL`)** | 2× GPU (auto cached-TP) | **50–52 / 44–47 t/s** | **878–1,058 t/s** | `10.5 GiB/card` (46/46 clean on `v0.9.1+`) |
+| **`Qwen4-35B-A3B` (`GSQ-RCO-Q2_K_XL`)** | 2× GPU (`--fnfl-deterministic`) | **92–93 t/s** *(MTP)* · **59.6–63 t/s** *(off)* | — | 100% bit-exact MTP on vs `--spec-type none` (`v0.9.4`) |
 | **`Qwen4-35B-A3B` (`UD-IQ4_NL`)** | 1× GPU (`--fnfl-single-card 0`) | **22–31 / 23–35 t/s** | **526–587 t/s** | Single-card expert cache |
 | **`Gemma 4 26B-A4B` (`UD-IQ4_XS` + MTP `Q8_0`)** | 2× GPU | **44.7 / 47.1 t/s** | **288 t/s** | `7.7 GiB/card` (1× GPU refused early by VRAM pre-check) |
 | **`Qwen3.8-27B` (`UD-Q5_K_M`)** | 2× GPU | **35.0 / 41.5 t/s** | **182 t/s** *(**198 t/s** w/ `FNFL_PASCAL_SGEMM=1`)* | `10.9–11.1 GiB/card` (+8.5% pp, ~48 MiB/card w/ SGEMM) |
@@ -195,7 +208,7 @@ flowchart LR
 - **RDNA2 prefill optimizations (`7.8×` vs initial port, `1.24×` faster than stock `llama.cpp`):**
   - Zero-LDS Wave32 DPP (`__builtin_amdgcn_mov_dpp`) + 2×-rate `v_dot2_f32_f16` (`__builtin_amdgcn_fdot2`) emulation for `mma884` & `mma884_rr`, with hoisted A/B fragment permutations across MoE, GDN, and QSA prefill (`ex_gu` 2.31×, `ex_dn` 2.23×, `gdn_recur` 1.28× faster, bit-exact against reference).
   - Exact head-tile sizing `m_blocks = (NH + 7) / 8` for QSA prompt attention and draft attention (`qsa_attend` 1.62× faster).
-  - Eliminated 12.4 KB/thread (`ep_down_kernel`) and 2.9 KB/thread (`ep_gate_up_kernel`) scratch spills down to **0 B spills**.
+  - Eliminated 12.4 KB/thread (`ep_down_kernel`), 2.9 KB/thread (`ep_gate_up_kernel`), and `599` VGPR spills in `prompt_score_tc_kernel` (`fn/kernels/qsa/qsa.cu`) down to **0 B / 0 VGPR spills** (cutting `qsp_select` GPU time **4.18×** and holding VRAM flat at `+13 MiB` across `4K..128K` growing grids).
   - Cliff-safe `rocBLAS` Tensile HSH (`HIP_R_16F` output + `HIPBLAS_COMPUTE_32F`) fast paths for dense prefill (`pd_tc`, 2.5–2.7× faster) and HC (`hct_down`/`hct_up`, 1.96× faster) using exact power-of-2 `alpha` scaling to prevent FP16 range overflow, aliased small-row F32 staging, and OOM-safe fallback.
 - **RDNA2 decode, joint multi-user & 2× GPU P2P optimizations:**
   - Direct non-cooperative `hc_sub_kernel` launch (`B ≥ 3` dynamic LDS union keeps `B = 1..6` under 32 KiB so all 52 blocks fit co-resident on 40 WGPs), eliminating ~20 µs/call of ROCm GWS cooperative dispatch overhead (`hc.sub` 1.48× faster: `4.54 → 3.07 ms` across 80 calls/step).
@@ -211,11 +224,12 @@ flowchart LR
 - **GLM-4 MoE (`fn/glm4moe/`) & Bailing MoE 3 (`fn/bailingmoe3/`):** Dedicated TP1/TP2 engines for `GLM-4.5 / 4.5-Air / 4.6 / 4.7` and `Ling-3.2-Air` (KDA + absorbed MLA + grouped sigmoid MoE) with coalesced `Q8_0` / `Q4_0` / `IQ4_NL` / `Q4_K`–`Q6_K` GEMV kernels.
 
 ### Qwen4-35B-A3B Core, Speculation & Multi-Slot Features
-- **Full 40-layer Qwen4 architecture:** `n_layer=40`, `D=2048`, `route_used=8`, `n_qsa=10`, `n_gdn=30`, PLE/engram, and MTP layer 40 (`UD-Q8_K_XL` and `UD-Q4_K_XL`).
+- **Full 40-layer Qwen4 architecture & 1M context:** `n_layer=40`, `D=2048`, `route_used=8`, `n_qsa=10`, `n_gdn=30`, PLE/engram, native `Q6_K`/`Q4_K`/`IQ4_XS`/`IQ3_S` routed expert codecs, single-card resident serving (`--fnfl-single-resident`), and up to **1,048,576 context positions per slot** via 18-bit QSA block selection (`v0.11.0`). Opt-in `--fnfl-qsa-cert` adds `SYM_INT8` certified exact 16-subset block selection (up to **2.54×** at 1M ctx on 6900 XT).
 - **Native in-place BF16 PLE & `--fnfl-ple-gguf` override:** Keeps `per_layer_token_embd.weight` mapped directly in native `BF16` (no load-time `Q8_0` conversion or ~20 GiB anonymous heap copy, 0 VRAM impact; ~38.15 GiB host page cache on Qwen4-35B-A3B with `--fnfl-ple-table lazy` and `--fnfl-ple-warm on|off`), and supports pairing any `qwen4exp` GGUF quant with a standalone PLE shard of matching table shape via `--fnfl-ple-gguf <path>`.
-- **Pooled-KV Prompt State Cache (`--fnfl-pc` / `--fnfl-pc-evict-only`):** Snapshots evicted slots (`≥ 1024` tokens) to host RAM with 0 ms/turn steady-state overhead and ~123 ms warm restore on re-entry.
-- **Adaptive MTP + EV-tau + Lookup (`--fnfl-adaptive-d 1`, `--fnfl-mtp-tau ev`, `--fnfl-lookup 6`):** Per-step expected-throughput gating plus zero-cost n-gram lookup drafting.
-- **Native CUDA DFlash2 & Hybrid Dual-Drafter (`--fnfl-dflash2`, `--fnfl-dflash2-retrieve 32`, `--fnfl-hybrid`):** `B ≤ 8` (`d ≤ 7`) single-slot verify, 32K int8 far-KV passage retrieval, and online per-request bandit routing between MTP and DFlash2 on V100.
+- **FSB1 v2 Prompt State Cache & NVMe Persistence (`--fnfl-pc`, `--fnfl-pc-evict-only`, `--fnfl-pc-dir`):** Snapshots evicted slots (`≥ 1024` tokens) to host RAM with 0 ms/turn steady-state overhead and ~123 ms warm restore, protected by 256-bit SHA-256 engine identity fingerprints and 128-bit prefix checks. Opt-in `--fnfl-pc-dir <DIR>` / `--fnfl-pc-disk-gb <GB>` adds same-host NVMe restart persistence (**88.2 ms** cold-restart restore at 7.9K tokens) with quarantine-on-mismatch and `llamacpp:fnfl_pc_*` Prometheus counters.
+- **Host-CPU Vision + LRU Embedding Cache (`--fnfl-vision-host-cache-mb`, `--fnfl-max-images`, `--fnfl-max-image-body-mb`):** Runs `mmproj-BF16.gguf` at 0 GiB VRAM with a 128-bit content-keyed host-RAM LRU cache (default `1024 MiB`, cutting repeated `640x480` image embeds from `1,744–1,858 ms` to `0.3–3.0 ms` with 100% bit-exact parity) and configurable request image/body limits.
+- **Adaptive MTP + EV-tau + Lookup + Symbolic Refactor Drafter (`--fnfl-adaptive-d 1`, `--fnfl-mtp-tau ev`, `--fnfl-lookup 6`, `--fnfl-symbolic-draft`):** Per-step expected-throughput gating, zero-cost 6-gram lookup, opt-in bit-exact `W<=7` CPU symbolic refactor drafting (**1.42×** on mechanical code refactors: `321.2 -> 455.6 t/s` on 2× 6900 XT), GPU sampling penalties under MTP, opt-in `--reasoning-loop-detect`, and `--spec-type none` / `--fnfl-spec-d 0` MTP weight skipping (freeing ~323–440 MiB/card).
+- **Native CUDA/HIP DFlash2, Hybrid Dual-Drafter & Experimental Volta Top-K (`--fnfl-dflash2`, `--fnfl-dflash2-retrieve 32`, `--fnfl-hybrid`, `-DFNFL_QWEN4_TOPK`, `--fnfl-route-norm-k`):** `B ≤ 8` (`d ≤ 7`) single-slot verify, zero-VRAM GPU selector (-16.7% draft step), 32K int8 far-KV passage retrieval, online per-request bandit routing between MTP and DFlash2, and experimental Volta `sm_70` extended top-k routing with Watch Your Norms Eq. 4 rescaling.
 
 ---
 
