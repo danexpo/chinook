@@ -251,6 +251,7 @@ add_library(fnfl-runtime STATIC
     runtime/think_budget.h
     runtime/versions.cpp
     runtime/versions.h
+    runtime/vision_cache.h
     runtime/vision_service.cpp
     runtime/vision_service.h
     runtime/stage.cpp
@@ -329,6 +330,15 @@ target_compile_features(fnfl-symbolic-draft-test PRIVATE cxx_std_17)
 target_include_directories(fnfl-symbolic-draft-test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_compile_options(fnfl-symbolic-draft-test PRIVATE ${FNFL_WARNINGS})
 add_dependencies(fnfl-symbolic-draft-test fnfl-check-includes)
+
+# Host-RAM LRU embedding cache unit test for --fnfl-vision-host (CPU-only, no CUDA/HIP)
+add_executable(fnfl-vision-cache-test EXCLUDE_FROM_ALL
+    runtime/vision_cache_test.cpp
+    runtime/vision_cache.h)
+target_compile_features(fnfl-vision-cache-test PRIVATE cxx_std_17)
+target_include_directories(fnfl-vision-cache-test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(fnfl-vision-cache-test PRIVATE ${FNFL_WARNINGS})
+add_dependencies(fnfl-vision-cache-test fnfl-check-includes)
 
 # TTTSBS: the host safety build (no CUDA, no card), outside the default build: the split's buffer lifetimes on the
 # failure paths (safety-test), the link-test's host-buffer mode and pipe-test, with the lifetime ledger and the link's

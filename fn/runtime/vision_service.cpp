@@ -41,6 +41,15 @@ cudaStream_t st(void * s) {
     return static_cast<cudaStream_t>(s);
 }
 
+vision_cache_key make_cache_key(const vision::prepared & img) {
+    vision_cache_key k;
+    k.digest     = img.digest;
+    k.patch_hash = hash_vision_patch_rows(img.rows.data(), img.rows.size());
+    k.nx         = img.nx;
+    k.ny         = img.ny;
+    return k;
+}
+
 }  // namespace
 
 vision_service::~vision_service() {
@@ -52,6 +61,8 @@ void vision_service::release() {
     host_v_.reset();
     hw_enc_ = vision::host::enc_weights();
     host_rows_.clear();
+    host_cache_.clear();
+    host_cache_.set_capacity(0);
     host_   = false;
     if (m_ == nullptr) {
         return;
@@ -149,12 +160,16 @@ bool vision_service::init(model::model & m, const std::string & path, std::strin
             release();
             return false;
         }
+        const int32_t cache_mb = std::max(0, m.vision_host_cache_mb);
+        host_cache_.set_capacity(size_t(cache_mb) * 1024ull * 1024ull);
         std::fprintf(stderr,
                      "FNFL vision: %s: host encoder (%s, %d worker threads): weights %.1f + %.1f MiB and scratch "
                      "%.1f MiB in pinned host memory rather than on the cards, %d read lane%s (%d and %d rows)\n",
                      path.c_str(), fng_version(), m.vision_host_threads, double(want_w[0]) / 1048576.0,
                      double(want_w[1]) / 1048576.0, double(want_s) / 1048576.0, lanes_, lanes_ > 1 ? "s" : "",
                      lane_rows_[0], lane_rows_[1]);
+        std::fprintf(stderr, "FNFL vision: host embedding cache: %s\n",
+                     cache_mb > 0 ? (std::to_string(cache_mb) + " MiB LRU (0 B VRAM)").c_str() : "disabled");
         // The three tuning knobs, on their own line so a reader can tell what this box was asked to do -- and, on
         // the f16 path, what the narrower operands actually cost. Those numbers are measured over every weight of
         // the six converted operands at load, not sampled, so the banner is evidence rather than a claim.
@@ -452,6 +467,13 @@ bool vision_service::advance(int32_t budget, std::string & err) {
 // to a host vector and this copies them into the lane's device rows, on card 1's stream - the stream copy_run
 // and supplied are already ordered on - so the ordering the rest of the service relies on is unchanged. A
 // graph run blocks, so a slice is complete when this returns, as it must be: a read step is synchronous.
+bool vision_service::upload_host_rows(int32_t lane, const float * data, size_t n_floats, std::string & err) {
+    return ok(cudaSetDevice(m_->device[1]), "device", err) &&
+           ok(cudaMemcpyAsync(rows_[lane], data, n_floats * sizeof(float), cudaMemcpyHostToDevice, st(s1_)),
+              "host vision: lane rows", err) &&
+           ok(cudaStreamSynchronize(st(s1_)), "host vision: lane rows", err);
+}
+
 bool vision_service::advance_host(int32_t budget, std::string & err) {
     const queued & q = queue_.front();
     // VISH (--fnfl-vision-host-cpus N): confine the thread running this slice and hand it back on the way out.
@@ -482,11 +504,10 @@ bool vision_service::advance_host(int32_t budget, std::string & err) {
     if (!host_v_.merge(host_rows_.data(), err)) {
         return fail(err, "host vision: merger: " + err);
     }
-    return ok(cudaSetDevice(m_->device[1]), "device", err) &&
-           ok(cudaMemcpyAsync(rows_[q.lane], host_rows_.data(), size_t(rows) * vision::out_width * 4,
-                              cudaMemcpyHostToDevice, st(s1_)),
-              "host vision: lane rows", err) &&
-           ok(cudaStreamSynchronize(st(s1_)), "host vision: lane rows", err);
+    if (q.cache_key_valid && host_cache_.capacity() > 0) {
+        host_cache_.put(q.cache_key, std::make_shared<std::vector<float>>(host_rows_));
+    }
+    return upload_host_rows(q.lane, host_rows_.data(), host_rows_.size(), err);
 }
 
 bool vision_service::copy_run(int32_t lane, const image_run & u, int64_t done, std::string & err) {
@@ -557,7 +578,40 @@ bool vision_service::encode_step(int32_t lane, int32_t blocks, std::string & err
     }
     while (budget > 0 && pending(lane)) {
         // the queue's front, whichever lane's (one encoder: images one after another)
-        const auto    t0  = std::chrono::steady_clock::now();
+        const auto t0 = std::chrono::steady_clock::now();
+        // Check for a host embedding cache hit (either queued behind an uncached image or populated by an
+        // earlier duplicate image in the same chunk). Uploading cached rows spends 0 encoder blocks.
+        if (next_ == 0 && host_ && queue_.front().cached == nullptr && queue_.front().cache_key_valid &&
+            host_cache_.capacity() > 0) {
+            auto hit = host_cache_.find(queue_.front().cache_key, /*count_miss=*/false);
+            if (hit != nullptr && hit->size() == size_t(queue_.front().span.tokens()) * vision::out_width) {
+                queue_.front().cached = std::move(hit);
+            }
+        }
+        if (next_ == 0 && queue_.front().cached != nullptr) {
+            const queued done = queue_.front();
+            if (!upload_host_rows(done.lane, done.cached->data(), done.cached->size(), err)) {
+                forget(done.lane);
+                return false;
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            held_[done.lane] = { done.slot, done.span.cell, done.span.digest, done.span.nx, done.span.ny };
+            std::fprintf(stderr,
+                         "FNFL vision: slot %d: cache hit for image at cell %lld (%d x %d tokens), uploaded in %.1f ms "
+                         "(%zu cached, %.1f MiB)\n",
+                         done.slot, static_cast<long long>(done.span.cell), done.span.nx, done.span.ny, ms,
+                         host_cache_.entries(), double(host_cache_.bytes()) / 1048576.0);
+            queue_.pop_front();
+            next_ = 0;
+            if (!copy_run(done.lane, done.run, done.done, err) ||
+                (!pending(done.lane) && !supplied(done.streams, err)) ||
+                !ok(cudaSetDevice(m_->device[1]), "device", err) ||
+                !ok(cudaStreamSynchronize(st(s1_)), "supplied rows", err)) {
+                forget(done.lane);
+                return false;
+            }
+            continue;
+        }
         const int32_t was = next_;
         // the tests' synthetic rows: the whole image in one slice
         bool          good =
@@ -713,17 +767,47 @@ bool vision_service::queue_rows(int32_t               slot,
             if (img != nullptr && (img->nx != s.nx || img->ny != s.ny || img->digest != s.digest)) {
                 return fail(err, "the image at cell " + std::to_string(s.cell) + " differs from its span");
             }
-            queued q;
-            q.lane       = lane;
-            q.slot       = slot;
-            q.span       = s;
-            q.img        = std::move(img);
-            q.run        = u;
-            q.done       = done;
-            q.streams[0] = streams[0];
-            q.streams[1] = streams[1];
-            queue_.push_back(std::move(q));
-            queued_any = true;
+            vision_cache_key                  ck;
+            bool                              ck_valid = false;
+            vision_embedding_cache::value_ptr cached;
+            if (host_ && host_cache_.capacity() > 0 && img != nullptr) {
+                ck       = make_cache_key(*img);
+                ck_valid = true;
+                auto hit = host_cache_.find(ck);
+                if (hit != nullptr && hit->size() == size_t(s.tokens()) * vision::out_width) {
+                    cached = std::move(hit);
+                }
+            }
+            if (cached != nullptr && !queued_any) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!upload_host_rows(lane, cached->data(), cached->size(), err)) {
+                    return false;
+                }
+                const double ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                hd = { slot, s.cell, s.digest, s.nx, s.ny };
+                std::fprintf(stderr,
+                             "FNFL vision: slot %d: cache hit for image at cell %lld (%d x %d tokens), uploaded in %.1f ms "
+                             "(%zu cached, %.1f MiB)\n",
+                             slot, static_cast<long long>(s.cell), s.nx, s.ny, ms, host_cache_.entries(),
+                             double(host_cache_.bytes()) / 1048576.0);
+                now = true;
+            } else {
+                queued q;
+                q.lane            = lane;
+                q.slot            = slot;
+                q.span            = s;
+                q.img             = std::move(img);
+                q.run             = u;
+                q.done            = done;
+                q.streams[0]      = streams[0];
+                q.streams[1]      = streams[1];
+                q.cache_key       = ck;
+                q.cache_key_valid = ck_valid;
+                q.cached          = std::move(cached);
+                queue_.push_back(std::move(q));
+                queued_any = true;
+            }
         }
         // a held image's rows now (stream order before a later image's merger into the lane's rows)
         if (now && !copy_run(lane, u, done, err)) {

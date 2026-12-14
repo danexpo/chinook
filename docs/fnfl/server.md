@@ -111,6 +111,11 @@ only apply when `--mmproj` is present, and every one of them defaults to what FN
   weight set (about 853 MiB against 1707 MiB), encodes roughly 10% faster, and measured equal-or-better parity
   against the FP64 oracle at every geometry tested; it costs about 0.7 s more at load, and the loader reports the
   error energy the conversion moved.
+- **`--fnfl-vision-host-cache-mb N`** (0 to 16384, default `1024`, env `CHINOOK_VISION_HOST_CACHE_MB`): host-RAM LRU
+  cache budget in MiB for `--fnfl-vision-host` merged image embeddings (0 B VRAM; `0` disables). Keys each encoded
+  image by its 128-bit content digest (encoded-bytes digest + normalized patch-row hash) and token geometry `(nx, ny)`,
+  so re-prefilling an evicted or resumed screenshot-heavy session uploads cached embeddings in ~1-2 ms per image
+  instead of re-encoding them on CPU.
 
 The cost is latency, and only on the reads that carry an image. A 640x480 image takes about 2.03 s of host encoding
 against 42.6 ms on the cards; 1920x1088 takes about 26.8 s against a quarter of a second. While a host encode runs,

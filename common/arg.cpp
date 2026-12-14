@@ -4504,6 +4504,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--fnfl-vision-host-cache-mb"}, "MB",
+        "FNFL: host-RAM LRU cache budget in MiB for --fnfl-vision-host merged image embeddings, 0..16384 "
+        "(default: 1024; 0 disables). Reuses encoded image embeddings across slot evictions and session resumes "
+        "using a 128-bit content key with 0 B VRAM",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 16384) {
+                throw std::invalid_argument("--fnfl-vision-host-cache-mb is 0..16384");
+            }
+            params.fnfl.vision_host_cache_mb = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("CHINOOK_VISION_HOST_CACHE_MB"));
+    add_opt(common_arg(
         {"--fnfl-max-images"}, "N",
         "FNFL: maximum number of images accepted in a single chat request, 1..1024 (default: 16). "
         "Values above 16 also raise the HTTP payload limit up to the 512 MiB auto cap unless "

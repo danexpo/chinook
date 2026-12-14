@@ -206,6 +206,7 @@ class model {
     int32_t vision_host_slice = 1;   // VISH: encoder blocks one host read step finishes
     int32_t vision_host_cpus = 0;    // VISH: cores the host encoder threads are confined to (0: unset)
     bool    vision_host_f16 = false; // VISH: the graphs multiply half-width weights
+    int32_t vision_host_cache_mb = 1024; // VISH: host-RAM LRU cache budget in MiB for merged image embeddings (0 off)
     // KV8 (--fnfl-kv-format q8): the target KV classes hold the 8-bit format (state_params::kv_q8), set by
     // reserve_state
     bool kv_q8 = false;

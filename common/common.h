@@ -488,6 +488,7 @@ struct common_params_fnfl {
     int32_t              vision_host_slice = 1;   // encoder blocks one host read step may finish
     int32_t              vision_host_cpus  = 0;   // cores to confine host encode to (0: wherever they land)
     bool                 vision_host_f16   = false;  // encode from the half-width weights: half the pinned set
+    int32_t              vision_host_cache_mb = 1024; // host-RAM LRU cache for merged host-vision embeddings (0 off)
     int32_t              max_images        = 16;     // VIS1 Stage B: max images per request (1..1024, default 16)
     int32_t              max_image_body_mb = 0;      // VIS1 Stage B: HTTP payload cap in MiB with vision (0: auto)
     int32_t              device_cap_mib  = -1;    // ME1: a ceiling on the device's whole use (-1: none)

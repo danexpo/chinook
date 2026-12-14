@@ -103,6 +103,7 @@ struct fnfl_config {
     int32_t vision_host_slice = 1;   // VISH (--fnfl-vision-host-slice N): encoder blocks a host read step finishes
     int32_t vision_host_cpus = 0;    // VISH (--fnfl-vision-host-cpus N): cores to confine those threads to; 0 off
     bool    vision_host_f16 = false; // VISH (--fnfl-vision-host-weights f16): half-width weights, half the pinned MB
+    int32_t vision_host_cache_mb = 1024; // VISH (--fnfl-vision-host-cache-mb N): host-RAM embedding LRU cache (0 off)
     int32_t device_cap_mib = -1;  // ME1 (--fnfl-device-cap-mib): a ceiling on the device's whole use; -1 none
     // ME2 (--fnfl-expert-profile PATH, --fnfl-expert-profile-save PATH, --fnfl-expert-swap-overlap 0|1; expire at
     // ME2's disposition): the cache's boot ranking (a STRP file; empty: expert order), where it saves the learned

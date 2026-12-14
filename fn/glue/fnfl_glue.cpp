@@ -1900,6 +1900,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     lp.vision_host_slice   = params.config.vision_host_slice;   // VISH
     lp.vision_host_cpus    = params.config.vision_host_cpus;    // VISH
     lp.vision_host_f16     = params.config.vision_host_f16;     // VISH
+    lp.vision_host_cache_mb = params.config.vision_host_cache_mb; // VISH
     lp.n_slots = params.n_parallel; // MU1
     lp.kv_window = sv.kv_window; // ME3: --fnfl-kv-window
     lp.kv_q8 = kv_q8;            // KV8

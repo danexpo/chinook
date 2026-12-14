@@ -62,6 +62,7 @@ struct load_params {
     int32_t vision_host_slice = 1;   // VISH
     int32_t vision_host_cpus = 0;    // VISH
     bool    vision_host_f16 = false; // VISH
+    int32_t vision_host_cache_mb = 1024; // VISH: host-RAM LRU cache budget for merged image embeddings (0 off)
     // MU1 (--parallel 2..4, resident TP): the slots; above one, each slot's own classes (fn/model/state.h slot_class)
     // and the shared KV pool (fn/model/kv_pool.h) at n_cells a slot, and the other-reader lane's classes. MXMU1: or 2
     // on one card with the expert cache and the host-backed tier: each slot's classes of its own, no pool or lane
