@@ -1358,6 +1358,7 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     m.vision_host_slice   = p.vision_host_slice;   // VISH
     m.vision_host_cpus    = p.vision_host_cpus;    // VISH
     m.vision_host_f16     = p.vision_host_f16;     // VISH
+    m.vision_host_cache_mb = p.vision_host_cache_mb; // VISH
     m.kv_window = p.kv_window;
     m.skip_draft = p.skip_draft;
     m.win          = p.win;

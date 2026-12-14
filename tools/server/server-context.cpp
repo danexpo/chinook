@@ -1342,6 +1342,7 @@ private:
         lp.config.vision_host_slice   = params_base.fnfl.vision_host_slice;        // VISH: blocks per read step
         lp.config.vision_host_cpus    = params_base.fnfl.vision_host_cpus;         // VISH: cores to confine them to
         lp.config.vision_host_f16     = params_base.fnfl.vision_host_f16;          // VISH: half-width weights
+        lp.config.vision_host_cache_mb = params_base.fnfl.vision_host_cache_mb;    // VISH: host embedding LRU cache
         lp.config.device_cap_mib  = params_base.fnfl.device_cap_mib;
         lp.config.expert_profile      = params_base.fnfl.expert_profile;
         lp.config.expert_profile_save = params_base.fnfl.expert_profile_save;

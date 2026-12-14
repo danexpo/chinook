@@ -30,6 +30,7 @@
 #include "fn/runtime/image_rows.h"
 #include "fn/runtime/prefill.h"
 #include "fn/runtime/target.h"
+#include "fn/runtime/vision_cache.h"
 #include "fn/vision/encoder.h"
 #include "fn/vision/weights.h"
 
@@ -89,6 +90,8 @@ class vision_service final : public pf_images {
     int32_t lanes() const { return lanes_; }
 
     int64_t encodes() const { return encodes_; }  // images encoded since init
+    int64_t cache_hits() const { return host_cache_.hits(); }  // host embedding cache hits since init
+    size_t  cache_entries() const { return host_cache_.entries(); }
 
   private:
     struct held {
@@ -107,10 +110,13 @@ class vision_service final : public pf_images {
         image_span                              span;
         std::shared_ptr<const vision::prepared> img;
         image_run                               run;
-        int64_t                                 done       = 0;
-        void *                                  streams[2] = { nullptr, nullptr };
-        int32_t                                 steps      = 0;
-        double                                  wall_s     = 0;
+        int64_t                                 done            = 0;
+        void *                                  streams[2]      = { nullptr, nullptr };
+        int32_t                                 steps           = 0;
+        double                                  wall_s          = 0;
+        vision_cache_key                        cache_key;
+        bool                                    cache_key_valid = false;
+        vision_embedding_cache::value_ptr       cached;
     };
 
     bool queue_rows(int32_t               slot,
@@ -127,6 +133,7 @@ class vision_service final : public pf_images {
     // VISH (--fnfl-vision-host): the same slice machine with no card in it. The queue, the runs and the lane's
     // device rows are unchanged; only the encoder and the merged rows' route to the lane differ.
     bool advance_host(int32_t budget, std::string & err);
+    bool upload_host_rows(int32_t lane, const float * data, size_t n_floats, std::string & err);
     bool synthetic(const image_span & s, int32_t lane, std::string & err);  // the tests' rows into the lane's
     bool copy_run(int32_t lane, const image_run & u, int64_t done, std::string & err);
     bool supplied(void * const streams[2], std::string & err);  // the target streams wait for the supply copies
@@ -172,6 +179,7 @@ class vision_service final : public pf_images {
     vision::host::encoder_host     host_v_;
     vision::host::enc_weights hw_enc_;
     std::vector<float>             host_rows_;
+    vision_embedding_cache         host_cache_;
     uint8_t *                      tok_dev_[2] = { nullptr, nullptr };
     std::deque<queued> queue_;
     int32_t            next_    = 0;  // the queue front's next encoder block (0: not begun)
