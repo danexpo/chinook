@@ -3,6 +3,16 @@
 All notable changes to **Chinook** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Optional NemoChonk-Volta engine (`-DCHINOOK_NEMOCHONK=ON`, default OFF).** Adds a first-class dedicated engine for **Mistral 5 Nano** (`NemoChonk-Nano-95B-A7B-Preview`, GGUF `general.architecture = "nemochonk"`, 95B MoE / about 6.7B active, MXFP4 experts + Q8_0 trunk + depth-3 MTP head) under `fn/nemochonk/`, plus the OpenAI-compatible `fnfl-nemochonk-server` and the lossless-parity / benchmark `fnfl-nemochonk-parity` tools under `tools/`. Volta-only (`sm_70` Tensor Cores: `mma.sync.m8n8k4`); refuses to coexist with `FNFL_HIP=ON`. Ported from [`theMadCatter/NemoChonk-Volta@4b42a14`](https://github.com/theMadCatter/NemoChonk-Volta/tree/4b42a140eea1353aebad2158be5a633ad93301f3) by Chris / KD0CQ (Copyright © 2026 Defiantic LLC, MIT).
+- **Headline perf on 2x V100 32GB (TP=2):** about **2,988 tok/s** pp4096 prefill by default (**3,315 tok/s** with the opt-in FP16 all-reduce `NEMOCHONK_PF_AR_FP16=1`), about **124 tok/s** greedy MTP decode at 512 context, and **up to 352K** tokens on two cards or **1,000,000** with the parity tool's `--kv-gpu <id>` third-card KV offload. Greedy MTP decode is bit-exact vs MTP-off (64/64 identical at 8K, 64K, 125K per NemoChonk-Volta parity runs).
+- **Docs:** new [`docs/fnfl/nemochonk.md`](docs/fnfl/nemochonk.md) with the model card, weight files, env flags, long-context measurements and the on-GPU validation checklist (build + parity + bench + server smoke on 2x Tesla V100).
+
+### Unchanged
+- Default Chinook build (`tools/install.sh`, `fnfl-qwen4-run.sh`, `chinook-hip-run.sh`, Dockerfiles) continues to produce identical artefacts: the main `llama-server` keeps auto-dispatching Qwen4-35B-A3B (`qwen4`), Gemma 4 (`gemma4`), Qwen3.5/3.6 dense + MoE (`qwen35`, `qwen35moe`), GLM 4 MoE (`glm4moe`), BailingMoE3 (`bailingmoe3`), and Inkling-2 / Inkling-2-loop (`inkling2`, `inkling2_loop`). `fn/fnfl.h` only gains a terminal `#include "fn/nemochonk/nemochonk.h"` so the NemoChonk tools comply with `fn/tools/check-includes.py`'s hub-header rule from outside `fn/`; the `fnfl_engine` seam and dispatch in `fn/glue/` are untouched.
+
 ## [0.14.0] - 2026-12-14
 
 ### Added
