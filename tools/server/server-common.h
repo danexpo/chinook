@@ -213,7 +213,9 @@ llama_tokens tokenize_with_images(const llama_vocab *                           
                                   const std::string &                              prompt,
                                   const std::vector<std::pair<int32_t, int32_t>> & grids,
                                   llama_token                                      image_token,
-                                  std::vector<int64_t> &                           cells);
+                                  std::vector<int64_t> &                           cells,
+                                  const char *                                     img_start = "<|vision_start|>",
+                                  const char *                                     img_end   = "<|vision_end|>");
 
 std::vector<server_tokens> tokenize_input_prompts(
                                         const llama_vocab * vocab,
@@ -488,8 +490,8 @@ struct server_metrics {
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
     std::vector<uint64_t> n_accepted_per_pos; // Accepted tokens per draft position
-    // J12 (adaptive depth): spec_d actually used per MTP speculative step + depth policy changes
-    uint64_t fnfl_adaptive_d_hist[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    // J12 (adaptive depth): spec_d actually used per speculative step (depths 1..15) + depth policy changes
+    uint64_t fnfl_adaptive_d_hist[16] = {};
     uint64_t fnfl_adaptive_changes   = 0;
 
     // Metadata-only prompt-cache & admission observability (zero prompt text or token IDs)

@@ -16,9 +16,9 @@ namespace fn::dflash2 {
 
 constexpr int32_t max_taps      = 8;
 constexpr int32_t max_block     = 16;
-constexpr int32_t max_draft_out = 8;
+constexpr int32_t max_draft_out = 15;
 constexpr int32_t selector_k    = 16;
-constexpr int32_t max_rec_rows       = 8;
+constexpr int32_t max_rec_rows  = 16;
 constexpr int32_t k_far_chunk        = 16;
 constexpr int32_t k_far_capacity     = 32768;
 constexpr int32_t k_far_max_chunks   = k_far_capacity / k_far_chunk;
@@ -145,7 +145,13 @@ struct config {
     float   far_super_gamma  = k_far_hier_def_gamma;
     int32_t num_target_layers = 0;   // config.json "num_target_layers" (0 = not given)
     bool    q8_weights      = false; // true: q/k/v/o/gate/up/down + fc stored as Q8 (int8 + per-32 FP16 scales)
-    std::vector<int32_t> target_layer_ids; // from config.json: [19, 23, 27, 31, 35] (Qwen4) / [5, 19, 33, 47, 61] (Qwen3.8-27B)
+    bool    q4_weights      = false; // true: native GGUF Q4_K or Q4_0 draft weights
+    bool    from_gguf       = false; // true: loaded from a GGUF file (-md dflash-*.gguf)
+    bool    has_tok_norm    = false; // true: optional token_embd_norm.weight present
+    float   logit_scale     = 0.0f;  // optional draft logit scale (0 = disabled)
+    float   softcap         = 0.0f;  // optional draft final logit softcap (0 = disabled)
+    bool    softcap_post    = false; // optional selector_softcap_after_correction
+    std::vector<int32_t> target_layer_ids; // from config.json or GGUF dflash.target_layers
     std::vector<int32_t> tap_layers;       // prompt input layers: [20, 24, 28, 32, 36] (or [19..35] if tap_pre)
     std::vector<int32_t> record_layers;    // decode records_after layers: tap_layers[i] - 1 ([19..35], or [18..34] if tap_pre)
 };
@@ -183,8 +189,15 @@ public:
     bool           far_hierarchical() const;
     size_t         far_host_bytes() const;   // mapped pinned host bytes of the hierarchical far archives
     bool           q8_weights() const;
+    bool           q4_weights() const;
+    bool           has_tok_norm() const;
     size_t         weight_bytes() const;     // device bytes of the draft weights on Card 0
     size_t         workspace_bytes() const;  // all other device bytes (KV rings, taps, workspaces) on Card 0
+
+    // Optional slot KV ring serialization (for RAM / FSB1 v2 NVMe state blobs)
+    size_t         slot_state_bytes() const;
+    bool           save_slot_state(int32_t slot, void * dst, size_t bytes, void * stream0, std::string & err) const;
+    bool           load_slot_state(int32_t slot, const void * src, size_t bytes, void * stream0, std::string & err);
 
     // Per-slot, per-card decode/verify record landing buffers for pass_record_layer:
     //   x:      [max_rec_rows=5][4][1024] F32
@@ -259,7 +272,8 @@ public:
     //   draft_hidden_dev(): [d_want][hidden_size] F32 on Card 0, after DFlash2's own final norm (feed the target's
     //                       lm_head directly; NOT the target's output_norm)
     //   hp_pinned_host():   [d_want][selector_rank] F32 for select_tokens (valid after stream0 is synchronized)
-    bool draft_block_hidden(int32_t slot, int64_t pos, int32_t d_want, void * stream0, std::string & err);
+    bool draft_block_hidden(int32_t slot, int64_t pos, int32_t d_want, void * stream0, std::string & err,
+                            bool copy_hp_to_host = true);
 
     // Host-side candidate selector (greedy argmax chain).
     bool select_tokens(int32_t anchor_tok, int32_t d_want, const float * hp_host,
@@ -309,6 +323,11 @@ public:
                                      const float * top16_v1_dev, const int32_t * top16_i1_dev,
                                      void * stream0, void * stream1,
                                      int32_t * prop_out, float * probs_out, std::string & err) const;
+    bool merge_and_select_greedy_gpu_dev(int32_t anchor_tok, int32_t d_want, bool two_cards,
+                                         const float * top16_v0_dev, const int32_t * top16_i0_dev,
+                                         const float * top16_v1_dev, const int32_t * top16_i1_dev,
+                                         void * stream0, void * stream1,
+                                         int32_t * d_prop_out, float * d_probs_out, std::string & err) const;
     bool select_tokens_greedy_gpu(int32_t anchor_tok, int32_t d_want,
                                   const float * top16_vals_dev, const int32_t * top16_ids_dev,
                                   void * stream0, int32_t * prop_out, float * probs_out, std::string & err) const;
@@ -322,7 +341,7 @@ public:
     float *   anchor_embd_dev() const;
     float *   draft_hidden_dev() const;        // [max_draft_out][hidden_size] F32 on Card 0
     int8_t *  lm_x_codes(int32_t card) const;  // [max_draft_out][hidden_size] I8 on card
-    float *   lm_x_scales(int32_t card) const; // [max_draft_out][64][2] F32 on card
+    float *   lm_x_scales(int32_t card) const; // [max_draft_out][hidden_size/32][2] F32 on card
     float *   lm_top16_v(int32_t card) const;  // [max_draft_out][16] F32 on card
     int32_t * lm_top16_id(int32_t card) const; // [max_draft_out][16] I32 on card
     void *    sync_event_c0() const;           // cudaEvent_t on dev0
@@ -350,7 +369,7 @@ struct depth_policy {
     static constexpr double  k_row_guess = 0.08;  // a draft row's wall share before two depths are measured
     static constexpr int32_t k_cool      = 3;     // decided steps between changes
     static constexpr int32_t k_stale     = 64;    // steps after which a depth's reading is re-probed
-    static constexpr int32_t k_n         = max_draft_out; // depths 1 .. k_n - 1
+    static constexpr int32_t k_n         = max_draft_out + 1; // depths 1 .. max_draft_out (15)
 
     bool    on = false;
     int32_t lo = 1, hi = 1, start = 1, d = 1;

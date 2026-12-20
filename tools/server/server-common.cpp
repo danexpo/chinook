@@ -458,7 +458,9 @@ llama_tokens tokenize_with_images(const llama_vocab *                           
                                   const std::string &                              prompt,
                                   const std::vector<std::pair<int32_t, int32_t>> & grids,
                                   llama_token                                      image_token,
-                                  std::vector<int64_t> &                           cells) {
+                                  std::vector<int64_t> &                           cells,
+                                  const char *                                     img_start,
+                                  const char *                                     img_end) {
     cells.clear();
     const std::string marker = get_media_marker();
     llama_tokens      out;
@@ -481,10 +483,10 @@ llama_tokens tokenize_with_images(const llama_vocab *                           
         if (img >= grids.size()) {
             throw std::invalid_argument("the prompt has more image markers than images");
         }
-        text("<|vision_start|>");
+        if (img_start != nullptr && img_start[0] != '\0') text(img_start);
         cells.push_back(int64_t(out.size()));
         out.insert(out.end(), size_t(grids[img].first) * size_t(grids[img].second), image_token);
-        text("<|vision_end|>");
+        if (img_end != nullptr && img_end[0] != '\0') text(img_end);
         ++img;
         at = m + marker.size();
     }
@@ -1001,6 +1003,13 @@ void think_form_ids(const llama_vocab * vocab, const std::vector<int32_t> & open
     const auto holds = [](const std::vector<int32_t> & seq, int32_t t) {
         return std::find(seq.begin(), seq.end(), t) != seq.end();
     };
+    // Muse Glimmer forced reasoning close: <|eom|> ends to=self and must be followed by <|start|>assistant to=user<|message|>
+    if (close.size() == 1 && common_token_to_piece(vocab, static_cast<llama_token>(close[0]), true) == "<|eom|>") {
+        for (const llama_token x : common_tokenize(vocab, "<|start|>assistant to=user<|message|>", false, true)) {
+            tail.push_back(x);
+        }
+        return;
+    }
     bool ok = true;
     for (const llama_token x : common_tokenize(vocab, "\n", false, false)) {
         lead.push_back(x);

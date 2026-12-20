@@ -120,6 +120,7 @@ struct fnfl_config {
     // resident TP on two cards only; with more than one slot the KV pool is then n_ctx cells (each slot's context
     // stays at most the training context)
     std::string kv_format;
+    std::string cache_type_k; // optional -ctk hint (e.g. "q8_0", "q4_1") mapped when kv_format is empty on muse-glimmer
     // TTTS1 (--fnfl-split-layer K, 2 .. 47; 0: one box): the split across two boxes, resident TP on each. This server
     // is the leader, the front (layers 0 .. K - 1, the embeddings), connecting to its follower, `fnfl-drive stage`
     // (the back: layers K .. 47, the head and the draft), at split_addr:split_port (--fnfl-split-addr IP,
@@ -267,10 +268,9 @@ struct fnfl_model_meta {
     bool full_vocab_sampling = false; // Supports sampling without a top-k cap.
 };
 
-// one step's result: the 1-5 accepted tokens (SP2), and whether the slot's generation ended (an end-of-generation
-// token)
+// one step's result: up to 16 accepted tokens (1 anchor + up to 15 DFlash-2 proposals), and whether generation ended
 struct fnfl_step_result {
-    int32_t tokens[8] = {};
+    int32_t tokens[16] = {};
     int32_t n_tokens = 0;
     bool end = false;
     // J11-M (draft telemetry): step's draft proposals and accepted count (speculative steps; 0 otherwise).
@@ -283,10 +283,10 @@ struct fnfl_step_result {
     // GLFL16 thinking budget: the reasoning tokens tokens[i] added to the request's count (think_add[i]; 0 when the
     // request named no reasoning sequences) and whether the budget forced it (bit i of think_forced: a token of the
     // message, of the forced close's lead, of the closing sequence or of the forced close's tail)
-    int32_t think_add[8] = {};
+    int32_t think_add[16] = {};
     uint32_t think_forced = 0;
     // IFR1 R3: the reasoning tokens tokens[i] added past the budget to finish a UTF-8 character (not counted in it)
-    int32_t think_extra[8] = {};
+    int32_t think_extra[16] = {};
 };
 
 // IFR1 R3: a token's entry in fnfl_sampling::think_utf8 from its bytes (as the shell renders it); 0 for whole UTF-8
@@ -513,6 +513,9 @@ void fnfl_trace_writers(uint64_t mask);
 struct fnfl_image;
 
 int32_t fnfl_image_token();
+int32_t fnfl_engine_image_token(const fnfl_engine * engine);
+const char * fnfl_engine_image_start_tag(const fnfl_engine * engine);
+const char * fnfl_engine_image_end_tag(const fnfl_engine * engine);
 
 // the request limits for untrusted images: encoded bytes, decoded pixels (checked from the header before any pixel is
 // decoded), the widest side, and images a request; JPEG and PNG only
@@ -536,6 +539,12 @@ fnfl_image * fnfl_image_prepare(const uint8_t *           data,
                                 const fnfl_image_limits & limits,
                                 fnfl_image_info &         info,
                                 std::string &             err);
+fnfl_image * fnfl_engine_image_prepare(const fnfl_engine *       engine,
+                                       const uint8_t *           data,
+                                       size_t                    n,
+                                       const fnfl_image_limits & limits,
+                                       fnfl_image_info &         info,
+                                       std::string &             err);
 void         fnfl_image_free(fnfl_image * image);
 
 // the engine reads images (a projector loaded with --mmproj)

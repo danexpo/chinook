@@ -963,8 +963,30 @@ const func_builtins & value_bool_t::get_builtins() const {
     return builtins;
 }
 
-[[noreturn]] static value array_unique_not_implemented(const func_args &) {
-    throw not_implemented_exception("Array unique builtin not implemented");
+static value array_unique(const func_args & args) {
+    args.ensure_vals<value_array>();
+    const auto & arr = args.get_pos(0)->as_array();
+    const bool case_sensitive = args.get_kwarg("case_sensitive", mk_val<value_bool>(false))->as_bool();
+    auto result = mk_val<value_array>();
+    for (const auto & v : arr) {
+        bool dup = false;
+        for (const auto & seen : result->as_array()) {
+            if (!case_sensitive && is_val<value_string>(v) && is_val<value_string>(seen)) {
+                std::string a = v->as_string().str();
+                std::string b = seen->as_string().str();
+                std::transform(a.begin(), a.end(), a.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                std::transform(b.begin(), b.end(), b.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (a == b) { dup = true; break; }
+            } else if (value_compare(v, seen, value_compare_op::eq)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            result->push_back(v);
+        }
+    }
+    return result;
 }
 
 const func_builtins & value_array_t::get_builtins() const {
@@ -1210,7 +1232,7 @@ const func_builtins & value_array_t::get_builtins() const {
             }
             return result;
         }},
-        {"unique", array_unique_not_implemented},
+        {"unique", array_unique},
     };
     return builtins;
 }

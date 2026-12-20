@@ -2412,6 +2412,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
     add_opt(common_arg(
+        {"--cache-type-k-swa"}, "TYPE",
+        "KV cache data type for sliding-window K layers (Chinook Muse Glimmer keeps SWA rings in F16)",
+        [](common_params &, const std::string & value) {
+            (void) kv_cache_type_from_str(value);
+        }
+    ));
+    add_opt(common_arg(
+        {"--cache-type-v-swa"}, "TYPE",
+        "KV cache data type for sliding-window V layers (Chinook Muse Glimmer keeps SWA rings in F16)",
+        [](common_params &, const std::string & value) {
+            (void) kv_cache_type_from_str(value);
+        }
+    ));
+    add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",
         [](common_params & params) {
@@ -4074,6 +4088,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            if (!params.fnfl.spec_d_explicit) {
+                params.fnfl.spec_d          = std::min(15, value);
+                params.fnfl.spec_d_explicit = true;
+            }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
@@ -4541,10 +4559,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     // FNFL (SP2): the proposal count and the draft attention switch
     add_opt(common_arg(
         {"--fnfl-spec-d"}, "N",
-        "FNFL: the MTP drafts a speculative step proposes, 0 (off) or 1..7 (default: 2)",
+        "FNFL: the drafts a speculative step proposes, 0 (off) or 1..15 (per-engine cap enforced at load; default: 2)",
         [](common_params & params, int value) {
-            if (value < 0 || value > 7) {
-                throw std::invalid_argument("--fnfl-spec-d is 0..7");
+            if (value < 0 || value > 15) {
+                throw std::invalid_argument("--fnfl-spec-d is 0..15");
             }
             params.fnfl.spec_d = value;
             params.fnfl.spec_d_explicit = true; // Chinook's autoconfig keeps an explicit depth

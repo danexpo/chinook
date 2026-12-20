@@ -1095,6 +1095,14 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         return common_chat_params_init_qwen3_coder(tmpl, params);
     }
 
+    // Muse Glimmer 1.5 recipient-routed messages (to=self / to=user / to=<tool>) and ATEM tool calls
+    if (src.find("<atem:function_calls>") != std::string::npos &&
+        src.find("to=self") != std::string::npos &&
+        src.find("<|message|>") != std::string::npos) {
+        LOG_DBG("Using specialized template: Muse Glimmer\n");
+        return common_chat_params_init_muse_glimmer(tmpl, params);
+    }
+
     return std::nullopt;
 }
 

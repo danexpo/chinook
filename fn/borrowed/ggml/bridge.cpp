@@ -20,6 +20,8 @@
 // rope mode, this file stops compiling instead of producing a subtly wrong encoder.
 static_assert(FNG_T_F32  == (int)GGML_TYPE_F32,  "fng_type.F32 drifted from ggml_type");
 static_assert(FNG_T_F16  == (int)GGML_TYPE_F16,  "fng_type.F16 drifted from ggml_type");
+static_assert(FNG_T_Q4_1 == (int)GGML_TYPE_Q4_1, "fng_type.Q4_1 drifted from ggml_type");
+static_assert(FNG_T_Q8_0 == (int)GGML_TYPE_Q8_0, "fng_type.Q8_0 drifted from ggml_type");
 static_assert(FNG_T_BF16 == (int)GGML_TYPE_BF16, "fng_type.BF16 drifted from ggml_type");
 static_assert(FNG_ROPE_VISION == GGML_ROPE_TYPE_VISION, "fng_rope_mode.VISION drifted from ggml.h");
 static_assert(GGML_MROPE_SECTIONS == 4, "ggml_rope_multi section count changed");
@@ -117,9 +119,8 @@ fng_enc_t fng_enc_create(int threads) {
         ggml_backend_cpu_set_n_threads(e->be, threads);
     }
 
-    // Weight tensors: ~250 for a 27-block encoder with merger; 1024 leaves room for a bigger profile
-    // without a silent overflow, and no_alloc means this is tensor bookkeeping, not weight bytes.
-    e->wctx = init_ctx(ggml_tensor_overhead() * 1024 + 4096);
+    // Weight tensors: ~250 for 27-block Qwen3-VL, ~810 for 50-block Muse Glimmer; 2048 leaves room.
+    e->wctx = init_ctx(ggml_tensor_overhead() * 2048 + 4096);
     if (!e->wctx) {
         ggml_backend_free(e->be);
         delete e;
@@ -345,10 +346,20 @@ fng_t fng_gelu(fng_g_t g, fng_t a) {
     return (fng_t)ggml_unary(g->gctx, (struct ggml_tensor *)a, FNG_GGML_GELU_OP);
 }
 
+fng_t fng_gelu_erf(fng_g_t g, fng_t a) {
+    OP(g)
+    return (fng_t)ggml_unary(g->gctx, (struct ggml_tensor *)a, GGML_UNARY_OP_GELU_ERF);
+}
+
 fng_t fng_soft_max(fng_g_t g, fng_t a, float scale) {
     OP(g)
     // mask NULL, max_bias 0: vision attention is non-causal and unmasked (vision_ref.cpp::attention).
     return (fng_t)ggml_soft_max_ext(g->gctx, (struct ggml_tensor *)a, nullptr, scale, 0.0f);
+}
+
+fng_t fng_soft_max_mask(fng_g_t g, fng_t a, fng_t mask, float scale) {
+    OP(g)
+    return (fng_t)ggml_soft_max_ext(g->gctx, (struct ggml_tensor *)a, (struct ggml_tensor *)mask, scale, 0.0f);
 }
 
 fng_t fng_flash_attn(fng_g_t g, fng_t q, fng_t k, fng_t v, float scale) {
@@ -356,6 +367,12 @@ fng_t fng_flash_attn(fng_g_t g, fng_t q, fng_t k, fng_t v, float scale) {
     // max_bias 0 and logit_softcap 0 are "off" for this path - asserted by the parity gate, not trusted.
     return (fng_t)ggml_flash_attn_ext(g->gctx, (struct ggml_tensor *)q, (struct ggml_tensor *)k,
                                      (struct ggml_tensor *)v, nullptr, scale, 0.0f, 0.0f);
+}
+
+fng_t fng_flash_attn_mask(fng_g_t g, fng_t q, fng_t k, fng_t v, fng_t mask, float scale) {
+    OP(g)
+    return (fng_t)ggml_flash_attn_ext(g->gctx, (struct ggml_tensor *)q, (struct ggml_tensor *)k,
+                                     (struct ggml_tensor *)v, (struct ggml_tensor *)mask, scale, 0.0f, 0.0f);
 }
 
 fng_t fng_rope_multi(fng_g_t g, fng_t a, fng_t pos, int n_dims,
@@ -390,6 +407,11 @@ fng_t fng_view_4d(fng_g_t g, fng_t a, int64_t ne0, int64_t ne1, int64_t ne2, int
 fng_t fng_reshape_4d(fng_g_t g, fng_t a, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3) {
     OP(g)
     return (fng_t)ggml_reshape_4d(g->gctx, (struct ggml_tensor *)a, ne0, ne1, ne2, ne3);
+}
+
+fng_t fng_reshape_3d(fng_g_t g, fng_t a, int64_t ne0, int64_t ne1, int64_t ne2) {
+    OP(g)
+    return (fng_t)ggml_reshape_3d(g->gctx, (struct ggml_tensor *)a, ne0, ne1, ne2);
 }
 
 fng_t fng_reshape_2d(fng_g_t g, fng_t a, int64_t ne0, int64_t ne1) {

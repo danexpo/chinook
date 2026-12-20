@@ -183,9 +183,18 @@ bool check(const config & c, std::string & err) {
             return false;
         }
     }
-    for (const int32_t t : c.tail) {
-        if (holds(c.open, t)) {
-            err = "the forced close's tail holds a token of the opening sequence";
+    if (!c.open.empty() && !c.tail.empty()) {
+        int32_t m = 0;
+        const auto lo = static_cast<int32_t>(c.open.size());
+        for (const int32_t t : c.tail) {
+            m = match_next(c.open, m, t);
+            if (m == lo) {
+                err = "the forced close's tail contains the opening sequence";
+                return false;
+            }
+        }
+        if (m > 0) {
+            err = "the forced close's tail ends with a prefix of the opening sequence";
             return false;
         }
     }
@@ -543,6 +552,10 @@ int32_t tracker::observe(int32_t t) {
         const bool hit = active() && c_.tail[static_cast<size_t>(tail_)] == t;
         n_forced_ += hit ? 1 : 0;
         tail_ = hit && tail_ + 1 < static_cast<int32_t>(c_.tail.size()) ? tail_ + 1 : -1;
+        if (hit) {
+            om_ = 0;
+            return 0;
+        }
     }
     if (lo == 0) {
         return 0;

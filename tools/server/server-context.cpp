@@ -135,8 +135,8 @@ struct server_slot {
     // J11-M (draft telemetry): accepted count at each proposal position (merged into metrics on reset)
     std::vector<uint64_t> n_accepted_per_pos;
 
-    // J12 (adaptive depth): per-request depth histogram + transitions for MTP steps (zero when off)
-    uint64_t adaptive_d_hist[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    // J12 (adaptive depth): per-request depth histogram (1..15) + transitions for speculative steps (zero when off)
+    uint64_t adaptive_d_hist[16] = {};
     uint64_t adaptive_changes   = 0;
     int32_t  adaptive_prev_d    = 0;
 
@@ -412,6 +412,8 @@ public:
         return tu_props;
     }
 
+public:
+    fnfl_engine * get_engine() const { return engine; }
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -1350,6 +1352,9 @@ private:
         lp.config.settings            = params_base.fnfl.settings; // ME3
         lp.config.expert_reserve_mib  = params_base.fnfl.expert_reserve_mib;
         lp.config.kv_format           = params_base.fnfl.kv_format; // KV8
+        if (params_base.cache_type_k != GGML_TYPE_F16) {
+            lp.config.cache_type_k = ggml_type_name(params_base.cache_type_k);
+        }
         lp.config.split_layer         = params_base.fnfl.split_layer;  // TTTS1
         lp.config.split_addr          = params_base.fnfl.split_addr;
         lp.config.split_port          = params_base.fnfl.split_port;
@@ -2071,7 +2076,7 @@ private:
         for (const auto & im : task.images) {
             const int64_t cell = im.first;
             if (cell < 0 || cell >= static_cast<int64_t>(out.size()) ||
-                out[static_cast<size_t>(cell)] != fnfl_image_token()) {
+                out[static_cast<size_t>(cell)] != fnfl_engine_image_token(engine)) {
                 SLT_ERR(slot, "BG2: after %zu splice(s) the prompt has %zu tokens and image %lld's cell %lld %s\n",
                         shifts.size(), out.size(), static_cast<long long>(&im - task.images.data()),
                         static_cast<long long>(cell),
@@ -2908,8 +2913,8 @@ private:
             for (int32_t j = 0; j < r.d; ++j) {
                 slot.n_accepted_per_pos[j] += r.a > j ? 1 : 0;
             }
-            // J12 (adaptive depth): count MTP steps only (exclude --fnfl-lookup / --fnfl-symbolic-draft steps)
-            if ((params_base.fnfl.adaptive_d || model_meta.adaptive_d) && !r.lookup && !r.symbolic && r.d >= 1 && r.d <= 7) {
+            // J12 (adaptive depth): count model-draft steps only (exclude --fnfl-lookup / --fnfl-symbolic-draft steps)
+            if ((params_base.fnfl.adaptive_d || model_meta.adaptive_d) && !r.lookup && !r.symbolic && r.d >= 1 && r.d <= 15) {
                 slot.adaptive_d_hist[(size_t) r.d]++;
                 if (slot.adaptive_prev_d != 0 && r.d != slot.adaptive_prev_d) {
                     slot.adaptive_changes++;
@@ -3988,7 +3993,7 @@ private:
                 metrics.n_accepted_per_pos[i] += slot.n_accepted_per_pos[i];
             }
         }
-        for (int i = 1; i <= 7; ++i) {
+        for (int i = 1; i <= 15; ++i) {
             metrics.fnfl_adaptive_d_hist[i] += slot.adaptive_d_hist[i];
         }
         metrics.fnfl_adaptive_changes += slot.adaptive_changes;
@@ -4136,7 +4141,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(con
             for (size_t i = 0; i < files.size(); ++i) {
                 fnfl_image_info info;
                 std::string     err;
-                fnfl_image * im = fnfl_image_prepare(files[i].data(), files[i].size(), fnfl_image_limits(), info, err);
+                fnfl_image * im = fnfl_engine_image_prepare(ctx_server.get_engine(), files[i].data(), files[i].size(), fnfl_image_limits(), info, err);
                 if (im == nullptr) {
                     throw std::invalid_argument("image " + std::to_string(i + 1) + ": " + err);
                 }
@@ -4146,7 +4151,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(con
             files.clear();
             std::vector<int64_t> cells;
             inputs.emplace_back(
-                tokenize_with_images(ctx_server.vocab, prompt.get<std::string>(), grids, fnfl_image_token(), cells));
+                tokenize_with_images(ctx_server.vocab, prompt.get<std::string>(), grids,
+                                     fnfl_engine_image_token(ctx_server.get_engine()), cells,
+                                     fnfl_engine_image_start_tag(ctx_server.get_engine()),
+                                     fnfl_engine_image_end_tag(ctx_server.get_engine())));
             for (size_t i = 0; i < images.size(); ++i) {
                 images[i].first = cells[i];
             }

@@ -36,6 +36,8 @@ typedef struct fng_t_s   * fng_t;      // opaque ggml_tensor*
 enum fng_type {
     FNG_T_F32  = 0,
     FNG_T_F16  = 1,
+    FNG_T_Q4_1 = 3,
+    FNG_T_Q8_0 = 8,
     FNG_T_BF16 = 30
 };
 
@@ -86,8 +88,11 @@ fng_t fng_concat    (fng_g_t g, fng_t a, fng_t b, int dim);
 fng_t fng_add       (fng_g_t g, fng_t a, fng_t b);
 fng_t fng_norm      (fng_g_t g, fng_t a, float eps);              // LayerNorm (mean+var+scale+shift)
 fng_t fng_gelu      (fng_g_t g, fng_t a);                         // tanh GELU; asserts the op is exact
+fng_t fng_gelu_erf  (fng_g_t g, fng_t a);                         // exact erf GELU (Muse Glimmer ViT / MLP)
 fng_t fng_soft_max  (fng_g_t g, fng_t a, float scale);
+fng_t fng_soft_max_mask(fng_g_t g, fng_t a, fng_t mask, float scale);
 fng_t fng_flash_attn(fng_g_t g, fng_t q, fng_t k, fng_t v, float scale);
+fng_t fng_flash_attn_mask(fng_g_t g, fng_t q, fng_t k, fng_t v, fng_t mask, float scale);
 fng_t fng_rope_multi(fng_g_t g, fng_t a, fng_t pos, int n_dims,
                      int s0, int s1, int s2, int s3, int mode, float freq_base);
 fng_t fng_permute   (fng_g_t g, fng_t a, int ax0, int ax1, int ax2, int ax3);
@@ -96,6 +101,7 @@ fng_t fng_view_3d   (fng_g_t g, fng_t a, int64_t ne0, int64_t ne1, int64_t ne2,
 fng_t fng_view_4d   (fng_g_t g, fng_t a, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
                      size_t nb1, size_t nb2, size_t nb3, size_t off);
 fng_t fng_reshape_4d(fng_g_t g, fng_t a, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3);
+fng_t fng_reshape_3d(fng_g_t g, fng_t a, int64_t ne0, int64_t ne1, int64_t ne2);
 fng_t fng_reshape_2d(fng_g_t g, fng_t a, int64_t ne0, int64_t ne1);
 fng_t fng_cont      (fng_g_t g, fng_t a);
 fng_t fng_cast      (fng_g_t g, fng_t a, int type);
