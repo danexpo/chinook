@@ -141,6 +141,19 @@ option(LLAMA_OPENSSL    "llama: use openssl to support HTTPS" ON)
 option(LLAMA_SUBPROCESS "llama-common: use subprocess, required by server tools and server router mode" ${LLAMA_SUBPROCESS_DEFAULT})
 option(LLAMA_LLGUIDANCE "llama-common: include LLGuidance library for structured output in common utils" OFF)
 
+# CHINOOK: optional dedicated NemoChonk-Volta engine for Mistral 5 Nano
+# (NemoChonk-Nano-95B-A7B-Preview, 95B MoE / ~6.7B active, MXFP4 experts + Q8_0 trunk + depth-3 MTP head).
+#
+# Builds fn/nemochonk/ as a self-contained Volta (sm_70) CUDA library plus its own
+# fnfl-nemochonk-server (OpenAI-compatible) and fnfl-nemochonk-parity tools, alongside
+# the existing Chinook llama-server. The existing Qwen4 / Gemma 4 / Qwen3.5[moe] / GLM4
+# / BailingMoE3 / Inkling-2 engines and the default llama-server behaviour are untouched.
+#
+# Off by default so CI / tools/install.sh / Dockerfiles that don't ask for NemoChonk keep
+# producing identical artefacts. When ON this adds NVIDIA CUDA + sm_70 Tensor Core
+# kernels (mma.sync.m8n8k4), so it refuses to coexist with FNFL_HIP=ON.
+option(CHINOOK_NEMOCHONK "CHINOOK: build the NemoChonk-Volta engine (sm_70, Mistral 5 Nano)" OFF)
+
 
 # Required for relocatable CMake package
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/build-info.cmake)
