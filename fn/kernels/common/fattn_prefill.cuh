@@ -30,7 +30,8 @@ namespace fn::fattn {
 struct params {
     const float *    q        = nullptr; // [T, ldq] (F32)
     int32_t          ldq      = 0;
-    const float *    gate     = nullptr; // [T, n_q * HD] (F32) when HAS_GATE, else nullptr
+    const float *    gate     = nullptr; // [T, ldg] (F32) when HAS_GATE (ldg defaults to n_q * HD when 0)
+    int32_t          ldg      = 0;
     const uint16_t * k_cache  = nullptr; // FP16
     const uint16_t * v_cache  = nullptr; // FP16
     float *          out      = nullptr; // [T, ldo] (F32)
@@ -495,7 +496,8 @@ __global__ __launch_bounds__(dot2_cfg<HD>::NW * 32, 2) void fattn_dot2_kernel(pa
         const int64_t off = static_cast<int64_t>(tok) * p.ldo + static_cast<int64_t>(head) * HD + lane * C::E;
         float *       dst = p.out + off;
         if constexpr (HAS_GATE) {
-            const float * gp = p.gate + (static_cast<int64_t>(tok) * p.n_q + head) * HD + lane * C::E;
+            const int64_t g_stride = p.ldg > 0 ? p.ldg : static_cast<int64_t>(p.n_q) * HD;
+            const float * gp = p.gate + static_cast<int64_t>(tok) * g_stride + static_cast<int64_t>(head) * HD + lane * C::E;
 #pragma unroll
             for (int32_t g4 = 0; g4 < (C::E >> 2); ++g4) {
                 const float4 gv = reinterpret_cast<const float4 *>(gp)[g4];
@@ -736,7 +738,8 @@ __global__ __launch_bounds__((HD == 128 ? 4 : 2) * 32) void fattn_wmma_kernel(pa
                 const int32_t col = f * 16 + c;
                 float         val = w_sc[idx] * w_inv[r];
                 if constexpr (HAS_GATE) {
-                    const float gv = p.gate[(static_cast<int64_t>(tok) * p.n_q + qh) * HD + col];
+                    const int64_t g_stride = p.ldg > 0 ? p.ldg : static_cast<int64_t>(p.n_q) * HD;
+                    const float gv = p.gate[static_cast<int64_t>(tok) * g_stride + static_cast<int64_t>(qh) * HD + col];
                     val *= sigmoid_f(gv);
                 }
                 p.out[static_cast<int64_t>(tok) * p.ldo + static_cast<int64_t>(qh) * HD + col] = val;
@@ -795,7 +798,8 @@ __global__ __launch_bounds__((HD == 128 ? 4 : 2) * 32) void fattn_wmma_kernel(pa
         }
         const float   inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
         float *       dst = p.out + static_cast<int64_t>(tok) * p.ldo + static_cast<int64_t>(qh) * HD + lane * E;
-        const float * gp  = HAS_GATE ? (p.gate + (static_cast<int64_t>(tok) * p.n_q + qh) * HD + lane * E) : nullptr;
+        const int64_t g_stride = p.ldg > 0 ? p.ldg : static_cast<int64_t>(p.n_q) * HD;
+        const float * gp  = HAS_GATE ? (p.gate + static_cast<int64_t>(tok) * g_stride + static_cast<int64_t>(qh) * HD + lane * E) : nullptr;
 #pragma unroll
         for (int e = 0; e < E; ++e) {
             float v = or_v[e] * inv;

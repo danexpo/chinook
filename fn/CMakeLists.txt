@@ -222,7 +222,7 @@ add_library(fnfl-dflash2 STATIC
 fnfl_target_flags(fnfl-dflash2)
 target_compile_options(fnfl-dflash2 PRIVATE
     ${FNFL_GPU_STRICT_FLAGS})
-target_link_libraries(fnfl-dflash2 PUBLIC fnfl-gpu-rt fnfl-gpu-blas)
+target_link_libraries(fnfl-dflash2 PUBLIC fnfl-borrowed fnfl-grids fnfl-gpu-rt fnfl-gpu-blas)
 add_dependencies(fnfl-dflash2 fnfl-check-includes)
 
 # the runtime: request flow per slot; it holds the loaded model (R1)
@@ -824,9 +824,23 @@ target_compile_options(fnfl-inkling2 PRIVATE ${FNFL_GPU_STRICT_FLAGS})
 target_link_libraries(fnfl-inkling2 PUBLIC fnfl-borrowed fnfl-grids fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
 add_dependencies(fnfl-inkling2 fnfl-check-includes)
 
+# Self-contained Muse Glimmer 1.5 engine (general.architecture "muse-glimmer": 52L dense, 3:1 SWA-2048 NORM-RoPE /
+# Global-NoPE hybrid attention, sigmoid attn gate, dual-eps sandwich norms, native DFlash-2 up to d=15 / B=16); TP=2 or 1
+add_library(fnfl-muse-glimmer STATIC
+    muse_glimmer/muse_glimmer.h
+    muse_glimmer/muse_glimmer_types.h
+    muse_glimmer/muse_glimmer_kernels.cuh
+    muse_glimmer/muse_glimmer_kernels.cu
+    muse_glimmer/muse_glimmer_loader.cpp
+    muse_glimmer/muse_glimmer_engine.cpp)
+fnfl_target_flags(fnfl-muse-glimmer)
+target_compile_options(fnfl-muse-glimmer PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-muse-glimmer PUBLIC fnfl-borrowed fnfl-dflash2 fnfl-grids fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
+add_dependencies(fnfl-muse-glimmer fnfl-check-includes)
+
 fnfl_target_flags(fnfl-glue)
 target_link_libraries(fnfl-glue PUBLIC fnfl-loader fnfl-runtime fnfl-qwen35 fnfl-qwen35moe fnfl-gemma4 fnfl-glm4moe
-    fnfl-bailingmoe3 fnfl-inkling2 fnfl-borrowed fnfl-stamp)
+    fnfl-bailingmoe3 fnfl-inkling2 fnfl-muse-glimmer fnfl-borrowed fnfl-stamp)
 
 add_dependencies(fnfl-runtime  fnfl-check-includes)
 add_dependencies(fnfl-borrowed fnfl-check-includes)
@@ -1092,6 +1106,8 @@ add_library(fnfl-vision-cpu STATIC
     vision/host_affinity.h
     vision/host_vision.cpp
     vision/host_vision.h
+    vision/muse_vision.cpp
+    vision/muse_vision.h
     vision/host_encode.h
     vision/host_weights.cpp)
 fnfl_target_flags(fnfl-vision-cpu)

@@ -963,8 +963,67 @@ const func_builtins & value_bool_t::get_builtins() const {
     return builtins;
 }
 
-[[noreturn]] static value array_unique_not_implemented(const func_args &) {
-    throw not_implemented_exception("Array unique builtin not implemented");
+static value array_unique(const func_args & args) {
+    args.ensure_vals<value_array>();
+    const auto & arr = args.get_pos(0)->as_array();
+    value cs_val = args.get_kwarg_or_pos("case_sensitive", 1);
+    const bool case_sensitive = !is_val<value_undefined>(cs_val) && !is_val<value_none>(cs_val) && cs_val->as_bool();
+    value attr_val = args.get_kwarg_or_pos("attribute", 2);
+    const bool has_attr = !is_val<value_none>(attr_val) && !is_val<value_undefined>(attr_val);
+
+    auto extract_key = [&](const value & v) -> value {
+        if (!has_attr) return v;
+        if (is_val<value_string>(attr_val)) {
+            const std::string path = attr_val->as_string().str();
+            value cur = v;
+            size_t start = 0;
+            while (start <= path.size()) {
+                const size_t dot = path.find('.', start);
+                const std::string seg = (dot == std::string::npos) ? path.substr(start) : path.substr(start, dot - start);
+                const value kseg = mk_val<value_string>(seg);
+                if (is_val<value_object>(cur) && cur->has_key(kseg)) {
+                    cur = cur->at(kseg);
+                } else {
+                    return mk_val<value_undefined>();
+                }
+                if (dot == std::string::npos) break;
+                start = dot + 1;
+            }
+            return cur;
+        }
+        if (is_val<value_int>(attr_val)) {
+            const int64_t idx = attr_val->as_int();
+            if (is_val<value_array>(v) && idx >= 0 && static_cast<size_t>(idx) < v->as_array().size()) {
+                return v->at(idx);
+            }
+            return mk_val<value_undefined>();
+        }
+        return v;
+    };
+
+    auto result = mk_val<value_array>();
+    std::vector<value> seen_keys;
+    for (const auto & v : arr) {
+        value kv = extract_key(v);
+        bool dup = false;
+        for (const auto & seen : seen_keys) {
+            if (!case_sensitive && is_val<value_string>(kv) && is_val<value_string>(seen)) {
+                std::string a = kv->as_string().str();
+                std::string b = seen->as_string().str();
+                std::transform(a.begin(), a.end(), a.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                std::transform(b.begin(), b.end(), b.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (a == b) { dup = true; break; }
+            } else if (value_compare(kv, seen, value_compare_op::eq)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            seen_keys.push_back(kv);
+            result->push_back(v);
+        }
+    }
+    return result;
 }
 
 const func_builtins & value_array_t::get_builtins() const {
@@ -1210,7 +1269,7 @@ const func_builtins & value_array_t::get_builtins() const {
             }
             return result;
         }},
-        {"unique", array_unique_not_implemented},
+        {"unique", array_unique},
     };
     return builtins;
 }
