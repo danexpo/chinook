@@ -60,6 +60,12 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         { COMMON_CHAT_ROLE_TOOL,      "<|start|>tool"      },
     };
 
+    const bool extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    const bool has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    const bool tools_active        = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    const bool has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    const bool include_grammar     = has_response_format || tools_active;
+
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
@@ -68,16 +74,12 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
             data.generation_prompt += "<|eom|><|start|>assistant to=user<|message|>" + msg.render_content();
         }
         data.prompt.append(data.generation_prompt);
-    } else if (disable_thinking && inputs.add_generation_prompt) {
+    } else if (disable_thinking && inputs.add_generation_prompt && !tools_active) {
+        // Leave recipient open when tools are active so the model can route directly to to=<tool_name>.
         const std::string direct_user = " to=user<|message|>";
         data.generation_prompt += direct_user;
         data.prompt.append(direct_user);
     }
-
-    const bool extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    const bool has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    const bool has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
-    const bool include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto start_token = p.literal("<|start|>");
@@ -109,7 +111,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
             return p.zero_or_more(start + analysis) + start + response_format;
         }
 
-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+        if (tools_active) {
             auto arg_close    = p.tool_arg_close(p.literal("</atem:parameter>"));
             auto string_value = p.tool_arg_string_value(p.until("</atem:parameter>")) + arg_close;
 
@@ -119,7 +121,8 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
                 const auto &      function = tool.at("function");
                 const std::string name     = function.at("name");
 
-                std::vector<common_peg_parser> arg_rules;
+                std::vector<common_peg_parser> required_args;
+                std::vector<common_peg_parser> optional_args;
                 size_t param_index = 0;
                 foreach_parameter(function, [&](const common_chat_schema_property & prop,
                                                 const common_chat_schema_document_ptr & doc) {
@@ -134,18 +137,20 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
                                        arg_close;
                     }
 
-                    arg_rules.push_back(p.tool_arg(
+                    auto arg_rule = p.tool_arg(
                         p.tool_arg_open(p.literal("<atem:parameter name=\"") +
                                         p.tool_arg_name(p.literal(prop.name)) +
                                         p.literal("\">")) +
-                        value_parser));
+                        value_parser) + p.space();
+                    (prop.required ? required_args : optional_args).push_back(arg_rule);
                     ++param_index;
                 });
 
-                auto args = p.eps();
-                if (!arg_rules.empty()) {
-                    args = p.zero_or_more(p.choice(arg_rules) + p.space());
-                }
+                auto opt_any = optional_args.empty() ? p.eps() : p.zero_or_more(p.choice(optional_args));
+                auto req     = required_args.empty()
+                                   ? p.eps()
+                                   : p.permute("tool-" + std::to_string(tool_index) + "-req-args", required_args);
+                auto args    = required_args.empty() ? opt_any : (opt_any + req + opt_any);
 
                 auto open = p.tool_open(start_token + p.literal("assistant to=") + p.tool_name(p.literal(name)) + message);
                 auto body = p.rule("tool-" + std::to_string(tool_index),
@@ -160,12 +165,15 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
 
             auto more       = inputs.parallel_tool_calls ? p.zero_or_more(eom + tool_choice) : p.eps();
             auto tool_calls = p.rule("tool-calls", tool_choice + more);
+            auto commentary = p.rule("commentary",
+                p.literal(" to=commentary") + message + p.content(p.until("<|eom|>")) + eom);
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-                return p.zero_or_more(start + analysis) + tool_calls;
+                return p.zero_or_more(start + analysis) + p.optional(start + commentary) + tool_calls;
             }
             auto trailing_calls = p.optional(eom + tool_calls);
-            return p.zero_or_more(start + analysis) + (tool_calls | (start + final_msg + trailing_calls));
+            return p.zero_or_more(start + analysis) +
+                   ((p.optional(start + commentary) + tool_calls) | (start + final_msg + trailing_calls));
         }
 
         return p.zero_or_more(start + analysis) + start + final_msg;

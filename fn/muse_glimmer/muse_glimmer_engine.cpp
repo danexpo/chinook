@@ -161,14 +161,47 @@ struct tp_pool {
     ~tp_pool() { shutdown(); }
 };
 
+// Sample up to 3 x 64 KiB (head/mid/tail) + file size into an XXH64 content digest for FSB1 identity.
+uint64_t hash_file_sample(const std::string & path) {
+    if (path.empty()) return 0;
+    FILE * f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return fn::runtime::xxh64(path.data(), path.size(), 0x4d4744463201ull);
+    uint64_t h = 0x4d4744463201ull;
+    if (std::fseek(f, 0, SEEK_END) == 0) {
+        const long sz = std::ftell(f);
+        if (sz > 0) {
+            const uint64_t usz = static_cast<uint64_t>(sz);
+            h = fn::runtime::xxh64(&usz, sizeof(usz), h);
+            constexpr size_t k_chunk = 65536;
+            std::vector<uint8_t> buf(std::min<size_t>(k_chunk, static_cast<size_t>(usz)));
+            const uint64_t offs[3] = {
+                0,
+                usz > k_chunk ? (usz / 2 - k_chunk / 2) : 0,
+                usz > k_chunk ? (usz - k_chunk) : 0,
+            };
+            for (int i = 0; i < 3; ++i) {
+                if (i > 0 && offs[i] == offs[i - 1]) continue;
+                if (std::fseek(f, static_cast<long>(offs[i]), SEEK_SET) == 0) {
+                    const size_t n = std::fread(buf.data(), 1, buf.size(), f);
+                    if (n > 0) h = fn::runtime::xxh64(buf.data(), n, h ^ (static_cast<uint64_t>(i + 1) * 0x9e3779b97f4a7c15ull));
+                }
+            }
+        }
+    }
+    std::fclose(f);
+    return h;
+}
+
 // Build a 256-bit engine identity fingerprint combining model GGUF fingerprint, TP count, context,
-// Global KV format, and DFlash-2 attachment/geometry.
+// Global KV format, FSB1 layout revision, and DFlash-2 content/tap geometry.
 void build_engine_fp(const uint8_t model_fp[32], int32_t n_cards, int32_t n_ctx, int32_t swa_cells,
                      kv_fmt gfmt, bool has_df2, int32_t df2_card, size_t df2_state_bytes,
+                     uint64_t df2_content_hash, int32_t df2_ntaps, const int32_t * df2_rec_layer,
                      uint8_t out[32]) {
     struct fp_mix {
         uint8_t  base[32];
         uint32_t magic;
+        int32_t  layout_rev;
         int32_t  n_cards;
         int32_t  n_ctx;
         int32_t  swa_cells;
@@ -176,16 +209,25 @@ void build_engine_fp(const uint8_t model_fp[32], int32_t n_cards, int32_t n_ctx,
         int32_t  has_df2;
         int32_t  df2_card;
         uint64_t df2_state_bytes;
+        uint64_t df2_content_hash;
+        int32_t  df2_ntaps;
+        int32_t  df2_taps[fn::dflash2::max_taps];
     } m{};
     std::memcpy(m.base, model_fp, 32);
-    m.magic           = 0x4d473135u; // "MG15"
-    m.n_cards         = n_cards;
-    m.n_ctx           = n_ctx;
-    m.swa_cells       = swa_cells;
-    m.gfmt            = static_cast<int32_t>(gfmt);
-    m.has_df2         = has_df2 ? 1 : 0;
-    m.df2_card        = df2_card;
-    m.df2_state_bytes = static_cast<uint64_t>(df2_state_bytes);
+    m.magic            = 0x4d473235u; // "MG25" (FSB1 v2 layout with 16-tok SWA rewind cushion)
+    m.layout_rev       = 2;
+    m.n_cards          = n_cards;
+    m.n_ctx            = n_ctx;
+    m.swa_cells        = swa_cells;
+    m.gfmt             = static_cast<int32_t>(gfmt);
+    m.has_df2          = has_df2 ? 1 : 0;
+    m.df2_card         = df2_card;
+    m.df2_state_bytes  = static_cast<uint64_t>(df2_state_bytes);
+    m.df2_content_hash = df2_content_hash;
+    m.df2_ntaps        = df2_ntaps;
+    for (int32_t i = 0; i < df2_ntaps && i < fn::dflash2::max_taps; ++i) {
+        m.df2_taps[i] = df2_rec_layer[i];
+    }
 
     // 4 independent XXH64 lanes seeded distinctly -> 256 bits
     const uint64_t seeds[4] = {
@@ -339,11 +381,66 @@ struct engine::impl {
     int32_t                   gen_count = 0;
 
     // Async read job state
+    struct img_id {
+        int32_t  offset = 0;
+        int32_t  n_tok  = 0;
+        uint64_t hash   = 0;
+    };
     struct img_span {
         int32_t            offset = 0;
         int32_t            n_tok  = 0;
+        uint64_t           hash   = 0;
         std::vector<float> embeds;
     };
+    std::vector<img_id> slot_images;
+
+    // Clamp prefix reuse to the earliest position where resident visual KV spans diverge from incoming spans.
+    int32_t clamp_reuse_for_images(int32_t n_reuse, const std::vector<img_span> & incoming) const {
+        int32_t limit = n_reuse;
+        auto has_in = [&](const img_id & e) -> bool {
+            for (const auto & sp : incoming) {
+                if (sp.offset == e.offset && sp.n_tok == e.n_tok && sp.hash == e.hash) return true;
+            }
+            return false;
+        };
+        auto has_slot = [&](const img_span & sp) -> bool {
+            for (const auto & e : slot_images) {
+                if (e.offset == sp.offset && e.n_tok == sp.n_tok && e.hash == sp.hash) return true;
+            }
+            return false;
+        };
+        for (const auto & e : slot_images) {
+            if (e.offset < limit && !has_in(e)) {
+                limit = std::min(limit, e.offset);
+            }
+        }
+        for (const auto & sp : incoming) {
+            if (sp.offset < limit && !has_slot(sp)) {
+                limit = std::min(limit, sp.offset);
+            }
+        }
+        for (const auto & e : slot_images) {
+            if (e.offset < limit && e.offset + e.n_tok > limit) {
+                limit = std::min(limit, e.offset);
+            }
+        }
+        for (const auto & sp : incoming) {
+            if (sp.offset < limit && sp.offset + sp.n_tok > limit) {
+                limit = std::min(limit, sp.offset);
+            }
+        }
+        return std::max(0, limit);
+    }
+
+    void record_slot_images_up_to(const std::vector<img_span> & imgs, int32_t end_pos) {
+        slot_images.clear();
+        for (const auto & sp : imgs) {
+            if (sp.offset + sp.n_tok <= end_pos) {
+                slot_images.push_back({sp.offset, sp.n_tok, sp.hash});
+            }
+        }
+    }
+
     struct read_state {
         bool                  active      = false;
         bool                  cancel      = false;
@@ -613,7 +710,8 @@ struct engine::impl {
     }
 
     // ---- Capture CUDA/HIP graphs for B = 1..max_cap_b ----
-    bool capture_graphs(int32_t max_cap_b, std::string & err) {
+    bool capture_graphs(int32_t max_cap_b, bool & warmup_failed, std::string & err) {
+        warmup_failed = false;
         if (max_cap_b < 1) max_cap_b = 1;
         if (max_cap_b > k_max_b) max_cap_b = k_max_b;
 
@@ -647,7 +745,8 @@ struct engine::impl {
             }
         });
         if (!ok.load()) {
-            err = first_err;
+            warmup_failed = true;
+            err           = first_err;
             return false;
         }
 
@@ -702,49 +801,68 @@ struct engine::impl {
     // ---- Run Target Decode/Verify Step for B rows at position `at_pos` ----
     // Copies argmax IDs to cards[0].h_final_id[0..B-1] on stream completion.
     bool run_target_step(const int32_t * toks, int32_t B, int32_t at_pos, std::string & err) {
+        if (B < 1 || B > k_max_b) {
+            err = "muse_glimmer: target step B out of range";
+            return false;
+        }
+        // Decide graph vs eager uniformly across all TP cards before launching so collectives always pair up.
+        bool launch_graph = use_graph;
+        for (int32_t c = 0; c < n_cards; ++c) {
+            if (cards[static_cast<size_t>(c)].graphs[B] == nullptr) launch_graph = false;
+        }
+
         std::atomic<bool> ok{true};
         std::string       first_err;
         std::mutex        err_mu;
+        auto note_err = [&](const std::string & msg) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (first_err.empty()) first_err = msg;
+            ok.store(false);
+        };
 
         pool.run([&](int32_t c) {
             card_ctx &   cc = cards[static_cast<size_t>(c)];
             cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
-            (void) cudaSetDevice(cc.device);
+            const cudaError_t dev_e = cudaSetDevice(cc.device);
+            if (dev_e != cudaSuccess) note_err(std::string("cudaSetDevice: ") + cudaGetErrorString(dev_e));
 
             std::memcpy(cc.h_tokens, toks, static_cast<size_t>(B) * sizeof(int32_t));
             cc.h_meta[0] = at_pos;
-            (void) cudaMemcpyAsync(cc.d_tokens, cc.h_tokens, static_cast<size_t>(B) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, st);
-            (void) cudaMemcpyAsync(cc.d_pos, cc.h_meta, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+            cudaError_t ce = cudaMemcpyAsync(cc.d_tokens, cc.h_tokens, static_cast<size_t>(B) * sizeof(int32_t),
+                                             cudaMemcpyHostToDevice, st);
+            if (ce != cudaSuccess) note_err(std::string("d_tokens H2D: ") + cudaGetErrorString(ce));
+            ce = cudaMemcpyAsync(cc.d_pos, cc.h_meta, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+            if (ce != cudaSuccess) note_err(std::string("d_pos H2D: ") + cudaGetErrorString(ce));
 
             if (use_host_embd) {
                 stage_host_embd(cc, toks, B);
-                (void) cudaMemcpyAsync(cc.host_in, cc.h_embd_buf,
-                                       static_cast<size_t>(B) * hp.n_embd * sizeof(float),
-                                       cudaMemcpyHostToDevice, st);
+                ce = cudaMemcpyAsync(cc.host_in, cc.h_embd_buf,
+                                     static_cast<size_t>(B) * hp.n_embd * sizeof(float),
+                                     cudaMemcpyHostToDevice, st);
+                if (ce != cudaSuccess) note_err(std::string("host_in H2D: ") + cudaGetErrorString(ce));
             }
 
-            if (use_graph && cc.graphs[B] != nullptr) {
+            if (launch_graph) {
                 const cudaError_t ge = cudaGraphLaunch(static_cast<cudaGraphExec_t>(cc.graphs[B]), st);
                 if (ge != cudaSuccess) {
-                    std::lock_guard<std::mutex> lk(err_mu);
-                    if (first_err.empty()) first_err = std::string("cudaGraphLaunch: ") + cudaGetErrorString(ge);
-                    ok.store(false);
-                    return;
+                    note_err(std::string("cudaGraphLaunch: ") + cudaGetErrorString(ge));
+                    // Fall back to eager on this card only if single-card; on TP=2 peer may still sync.
+                    if (n_cards == 1) return;
                 }
             } else {
                 enqueue_target_decode(c, B);
+                const cudaError_t ke = cudaGetLastError();
+                if (ke != cudaSuccess) note_err(std::string("enqueue_target_decode: ") + cudaGetErrorString(ke));
             }
 
             if (c == 0) {
-                (void) cudaMemcpyAsync(cc.h_final_id, cc.d_final_id, static_cast<size_t>(B) * sizeof(int32_t),
-                                       cudaMemcpyDeviceToHost, st);
+                ce = cudaMemcpyAsync(cc.h_final_id, cc.d_final_id, static_cast<size_t>(B) * sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, st);
+                if (ce != cudaSuccess) note_err(std::string("h_final_id D2H: ") + cudaGetErrorString(ce));
             }
             const cudaError_t se = cudaStreamSynchronize(st);
             if (se != cudaSuccess) {
-                std::lock_guard<std::mutex> lk(err_mu);
-                if (first_err.empty()) first_err = std::string("cudaStreamSynchronize: ") + cudaGetErrorString(se);
-                ok.store(false);
+                note_err(std::string("cudaStreamSynchronize: ") + cudaGetErrorString(se));
             }
         });
         if (!ok.load()) {
@@ -914,7 +1032,8 @@ struct engine::impl {
         }
 
         // 4. Project through target's sharded lm_head + top-16 reduce on each card
-        const bool  has_draft_xform = (dc.logit_scale > 0.0f && dc.logit_scale != 1.0f) || dc.softcap > 0.0f;
+        const float pre_softcap     = dc.softcap_post ? 0.0f : dc.softcap;
+        const bool  has_draft_xform = (dc.logit_scale > 0.0f && dc.logit_scale != 1.0f) || pre_softcap > 0.0f;
         const float d_lscale        = dc.logit_scale > 0.0f ? dc.logit_scale : 1.0f;
         float   h_v[2][fn::dflash2::max_draft_out * fn::dflash2::selector_k];
         int32_t h_i[2][fn::dflash2::max_draft_out * fn::dflash2::selector_k];
@@ -932,7 +1051,7 @@ struct engine::impl {
             kern::gemv(cc.lm_head, hid_ptr[c], D, cc.q8_a, Dq, cc.logits, cc.vocab_n, d, st);
             if (has_draft_xform) {
                 kern::logit_scale_softcap_argmax(cc.logits, d, cc.vocab_n, cc.vocab_off,
-                                                 d_lscale, dc.softcap,
+                                                 d_lscale, pre_softcap,
                                                  cc.d_argmax_id, cc.d_argmax_v, st);
             }
             std::string terr;
@@ -1342,7 +1461,9 @@ struct engine::impl {
             err = "muse_glimmer: state blob requires 1 <= pos <= n_ctx";
             return false;
         }
-        swa_keep = std::min(at_pos, hp.n_swa);
+        // Keep a 16-token SWA cushion beyond hp.n_swa so adopted FSB1 blobs support 1-token re-eval
+        // (and short rewinds up to 16 tokens) without triggering a full re-prefill.
+        swa_keep = std::min(at_pos, std::min(lr.swa_cells, hp.n_swa + 16));
         const int32_t n_glob     = hp.n_global_layers();
         const int32_t n_swa_l    = hp.n_swa_layers();
         const int32_t n_kv_card  = hp.n_head_kv / n_cards;
@@ -1668,9 +1789,11 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
 
     // Build 256-bit FSB1 v2 engine identity fingerprint
-    const size_t df2_sb = (p_->use_df2 && p_->df2 != nullptr) ? p_->df2->slot_state_bytes() : 0;
+    const size_t   df2_sb   = (p_->use_df2 && p_->df2 != nullptr) ? p_->df2->slot_state_bytes() : 0;
+    const uint64_t df2_hash = p_->use_df2 ? hash_file_sample(params.config.dflash2_path) : 0;
     build_engine_fp(p_->lr.model_fp, p_->n_cards, p_->n_ctx, p_->lr.swa_cells,
-                    p_->global_kv, p_->use_df2, p_->df2_card, df2_sb, p_->engine_fp);
+                    p_->global_kv, p_->use_df2, p_->df2_card, df2_sb, df2_hash,
+                    p_->df2_ntaps, p_->df2_rec_layer, p_->engine_fp);
 
     // Capture graphs for B = 1 .. max_active_b
     const int32_t max_active_d = std::max({p_->spec_d,
@@ -1679,7 +1802,12 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     const int32_t max_cap_b    = std::min(k_max_b, 1 + max_active_d);
     if (p_->use_graph) {
         std::string gerr;
-        if (!p_->capture_graphs(max_cap_b, gerr)) {
+        bool        warmup_failed = false;
+        if (!p_->capture_graphs(max_cap_b, warmup_failed, gerr)) {
+            if (warmup_failed) {
+                err = "muse_glimmer: GPU decode warmup failed: " + gerr;
+                return false;
+            }
             std::fprintf(stderr, "FNFL muse_glimmer: graph capture failed (%s), falling back to eager\n", gerr.c_str());
             p_->use_graph = false;
         }
@@ -1797,17 +1925,25 @@ fnfl_status engine::prefill_with_embeds(int32_t slot, const int32_t * tokens, in
                                         const int32_t * image_offsets, const float * const * image_embeds,
                                         const int32_t * image_n_tokens, int32_t n_images,
                                         int32_t * n_processed, fnfl_progress progress, void * user) {
-    if (slot != 0 || (n_tokens > 0 && tokens == nullptr)) {
+    if (slot != 0 || n_tokens < 0 || (n_tokens > 0 && tokens == nullptr)) {
         p_->last_err = "muse_glimmer: invalid prefill arguments";
+        return FNFL_BAD_REQUEST;
+    }
+    if (p_->rj.active) {
+        p_->last_err = "muse_glimmer: slot 0 has an active read job";
+        return FNFL_BAD_REQUEST;
+    }
+    if (n_reuse < 0 || n_reuse > static_cast<int32_t>(p_->tokens.size())) {
+        p_->last_err = "muse_glimmer: requested n_reuse=" + std::to_string(n_reuse) +
+                       " exceeds retained token ledger (" + std::to_string(p_->tokens.size()) + ")";
         return FNFL_BAD_REQUEST;
     }
     const auto t0 = clk::now();
 
     std::vector<int32_t> full;
-    if (n_reuse > 0 && n_reuse <= static_cast<int32_t>(p_->tokens.size())) {
+    full.reserve(static_cast<size_t>(n_reuse) + static_cast<size_t>(n_tokens));
+    if (n_reuse > 0) {
         full.assign(p_->tokens.begin(), p_->tokens.begin() + n_reuse);
-    } else {
-        n_reuse = 0;
     }
     if (n_tokens > 0) {
         full.insert(full.end(), tokens, tokens + n_tokens);
@@ -1816,7 +1952,7 @@ fnfl_status engine::prefill_with_embeds(int32_t slot, const int32_t * tokens, in
     if (total <= 0 || total >= p_->n_ctx) {
         p_->last_err = "muse_glimmer: prompt length " + std::to_string(total) + " outside 1.." +
                        std::to_string(p_->n_ctx - 1);
-        return FNFL_BAD_REQUEST;
+        return FNFL_NO_CONTEXT;
     }
 
     std::vector<impl::img_span> imgs;
@@ -1829,34 +1965,52 @@ fnfl_status engine::prefill_with_embeds(int32_t slot, const int32_t * tokens, in
         for (int32_t k = 0; k < n_images; ++k) {
             const int32_t off = image_offsets[k];
             const int32_t nt  = image_n_tokens[k];
-            if (off < 0 || nt <= 0 || off + nt > total || image_embeds[k] == nullptr) {
+            if (off < 0 || nt <= 0 || image_embeds[k] == nullptr) {
                 p_->last_err = "muse_glimmer: invalid image span";
+                return FNFL_BAD_REQUEST;
+            }
+            if (off >= total) continue; // later phase of a phased read
+            if (off + nt > total) {
+                p_->last_err = "muse_glimmer: image span exceeds prompt length";
                 return FNFL_BAD_REQUEST;
             }
             impl::img_span sp;
             sp.offset = off;
             sp.n_tok  = nt;
             sp.embeds.assign(image_embeds[k], image_embeds[k] + static_cast<size_t>(nt) * p_->hp.n_embd);
+            sp.hash = fn::runtime::xxh64(sp.embeds.data(), sp.embeds.size() * sizeof(float), 0x4d47494d473135ull);
             imgs.push_back(std::move(sp));
         }
     }
 
-    // Decide reuse: pure extension when n_reuse == p_->pos and n_tokens > 0 and SWA ring covers n_reuse;
-    // otherwise check if n_reuse is still inside SWA ring intact range [ring_lo, pos] (can truncate cleanly!),
-    // else reset and re-prefill from 0.
-    int32_t from = n_reuse;
-    const bool swa_intact = (n_reuse <= p_->pos) &&
-                            (n_reuse == 0 || (n_reuse - std::min(n_reuse, p_->hp.n_swa)) >= p_->ring_lo);
-    if (n_tokens == 0 || !swa_intact) {
+    // Invalidate prior generation state before modifying KV.
+    p_->pending   = -1;
+    p_->bootstrap = false;
+    p_->budget    = 0;
+
+    // Clamp reuse to the earliest image divergence; for n_tokens == 0, re-evaluate at least the final token (FC-PF1).
+    int32_t from = p_->clamp_reuse_for_images(n_reuse, imgs);
+    if (n_tokens == 0 && from >= total) {
+        from = std::max(0, total - 1);
+    }
+
+    const bool swa_intact = (from <= p_->pos) &&
+                            (from == 0 || (from - std::min(from, p_->hp.n_swa)) >= p_->ring_lo);
+    if (!swa_intact) {
         p_->reset_gpu_state();
+        p_->slot_images.clear();
         from = 0;
-    } else if (n_reuse < p_->pos) {
-        // Truncate KV logically back to n_reuse (both Global prefix and SWA ring cells [ring_lo..n_reuse) are intact!)
-        p_->pos = n_reuse;
+    } else if (from < p_->pos) {
+        // Truncate KV logically back to `from` (Global prefix + SWA ring [ring_lo..from) are intact).
+        p_->pos = from;
+        p_->slot_images.erase(
+            std::remove_if(p_->slot_images.begin(), p_->slot_images.end(),
+                           [from](const impl::img_id & e) { return e.offset + e.n_tok > from; }),
+            p_->slot_images.end());
         if (p_->use_df2 && p_->df2 != nullptr) {
             std::string derr;
             (void) cudaSetDevice(p_->cards[static_cast<size_t>(p_->df2_card)].device);
-            (void) p_->df2->truncate_slot(0, n_reuse, p_->cards[static_cast<size_t>(p_->df2_card)].stream, derr);
+            (void) p_->df2->truncate_slot(0, from, p_->cards[static_cast<size_t>(p_->df2_card)].stream, derr);
             (void) cudaStreamSynchronize(
                 static_cast<cudaStream_t>(p_->cards[static_cast<size_t>(p_->df2_card)].stream));
         }
@@ -1873,15 +2027,19 @@ fnfl_status engine::prefill_with_embeds(int32_t slot, const int32_t * tokens, in
         std::string perr;
         if (!p_->run_prefill_chunk(full.data() + done, T, done, imgs.empty() ? nullptr : &imgs,
                                    is_last, df2_tap, perr)) {
+            p_->reset_gpu_state();
+            p_->tokens.clear();
+            p_->slot_images.clear();
             p_->last_err = perr;
             return FNFL_ERROR;
         }
         done += T;
         p_->pos     = done;
         p_->ring_lo = std::max(p_->ring_lo, p_->pos - p_->lr.swa_cells);
+        p_->tokens.assign(full.begin(), full.begin() + done);
+        p_->record_slot_images_up_to(imgs, done);
         if (!is_last && progress != nullptr && !progress(user, from, done, total)) {
-            p_->tokens.assign(full.begin(), full.begin() + done);
-            if (n_processed != nullptr) *n_processed = done - from;
+            if (n_processed != nullptr) *n_processed = done; // FNFL_CANCELLED: absolute retained tokens
             return FNFL_CANCELLED;
         }
     }
@@ -1904,6 +2062,10 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     result = fnfl_step_result{};
     if (slot != 0) {
         p_->last_err = "muse_glimmer: invalid slot";
+        return FNFL_BAD_REQUEST;
+    }
+    if (p_->rj.active) {
+        p_->last_err = "muse_glimmer: slot 0 has an active read job";
         return FNFL_BAD_REQUEST;
     }
     if (p_->budget <= 0 || (!p_->bootstrap && p_->pos >= p_->n_ctx - 1)) {
@@ -2012,6 +2174,9 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     const auto tv0 = clk::now();
     std::string verr;
     if (!p_->run_target_step(batch_toks, B, p_->pos, verr)) {
+        // Target step may have partially overwritten SWA ring rows before failing; invalidate GPU KV safely.
+        p_->reset_gpu_state();
+        p_->slot_images.clear();
         p_->last_err = verr;
         return FNFL_ERROR;
     }
@@ -2075,6 +2240,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
                 extra.push_back(cand);
             } else {
                 // Sample replacement from residual distribution max(0, p(x) - q(x))
+                std::vector<dist_entry> pdist_orig = pdist;
                 double rmass = 0.0;
                 for (auto & e : pdist) {
                     double qx = 0.0;
@@ -2089,9 +2255,8 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
                     for (auto & e : pdist) e.prob *= inv;
                     bonus = sample_from_dist(pdist, p_->rng);
                 } else {
-                    // Fallback to direct sample from target logits
-                    bonus = p_->sampler.sample(logits.data(), p_->hp.n_vocab, p_->samp, p_->rng,
-                                               p_->tokens, extra.data(), static_cast<int32_t>(extra.size()));
+                    // Fallback directly to the already-penalized, filtered target distribution (no double penalty).
+                    bonus = sample_from_dist(pdist_orig, p_->rng);
                 }
                 break;
             }
@@ -2162,7 +2327,8 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         p_->tokens.push_back(batch_toks[i]);
     }
     p_->pos     = old_pos + n_commit;
-    p_->ring_lo = std::max(p_->ring_lo, p_->pos - p_->lr.swa_cells);
+    // Target verify physically wrote all B rows [old_pos .. old_pos + B - 1] into SWA ring cells.
+    p_->ring_lo = std::max(p_->ring_lo, old_pos + B - p_->lr.swa_cells);
     p_->pending = result.tokens[final_n - 1];
     p_->budget -= final_n;
     p_->gen_count += final_n;
@@ -2212,6 +2378,10 @@ fnfl_status engine::truncate(int32_t slot, int32_t n_keep) {
         p_->last_err = "muse_glimmer: invalid slot";
         return FNFL_BAD_REQUEST;
     }
+    if (p_->rj.active) {
+        p_->last_err = "muse_glimmer: cannot truncate while read job is active";
+        return FNFL_BAD_REQUEST;
+    }
     if (n_keep < 0) n_keep = 0;
     if (n_keep >= p_->pos) {
         if (n_keep < static_cast<int32_t>(p_->tokens.size())) {
@@ -2220,15 +2390,37 @@ fnfl_status engine::truncate(int32_t slot, int32_t n_keep) {
         return FNFL_OK;
     }
 
-    if (n_keep == 0 || (n_keep - std::min(n_keep, p_->hp.n_swa)) < p_->ring_lo) {
-        // SWA ring has overwritten positions needed at n_keep -> full reset
+    bool splits_image = false;
+    for (const auto & sp : p_->slot_images) {
+        if (sp.offset < n_keep && sp.offset + sp.n_tok > n_keep) {
+            splits_image = true;
+            break;
+        }
+    }
+
+    if (n_keep == 0) {
         p_->reset_gpu_state();
         p_->tokens.clear();
+        p_->slot_images.clear();
+    } else if (splits_image || (n_keep - std::min(n_keep, p_->hp.n_swa)) < p_->ring_lo) {
+        // SWA ring has overwritten positions needed at n_keep (or n_keep bisects an image span):
+        // invalidate resident GPU KV so the next prefill replays from 0, but preserve the first
+        // n_keep tokens in the ledger so the caller's n_reuse suffix replay stays intact!
+        p_->reset_gpu_state();
+        p_->slot_images.clear();
+        if (n_keep < static_cast<int32_t>(p_->tokens.size())) {
+            p_->tokens.resize(static_cast<size_t>(n_keep));
+        }
     } else {
         p_->pos       = n_keep;
         p_->pending   = -1;
         p_->bootstrap = false;
+        p_->budget    = 0;
         p_->tokens.resize(static_cast<size_t>(n_keep));
+        p_->slot_images.erase(
+            std::remove_if(p_->slot_images.begin(), p_->slot_images.end(),
+                           [n_keep](const impl::img_id & e) { return e.offset + e.n_tok > n_keep; }),
+            p_->slot_images.end());
         if (p_->use_df2 && p_->df2 != nullptr) {
             std::string derr;
             card_ctx &  dcc = p_->cards[static_cast<size_t>(p_->df2_card)];
@@ -2271,17 +2463,27 @@ fnfl_status engine::read_begin_with_embeds(int32_t slot, const int32_t * tokens,
                                            const int32_t * image_offsets, const float * const * image_embeds,
                                            const int32_t * image_n_tokens, int32_t n_images,
                                            int32_t * n_processed, std::string & err) {
-    if (slot != 0 || (n_tokens > 0 && tokens == nullptr)) {
+    if (slot != 0 || n_tokens < 0 || (n_tokens > 0 && tokens == nullptr)) {
         err = "muse_glimmer: invalid read_begin arguments";
+        p_->last_err = err;
+        return FNFL_BAD_REQUEST;
+    }
+    if (p_->rj.active) {
+        err = "muse_glimmer: slot 0 already has an active read job";
+        p_->last_err = err;
+        return FNFL_BAD_REQUEST;
+    }
+    if (n_reuse < 0 || n_reuse > static_cast<int32_t>(p_->tokens.size())) {
+        err = "muse_glimmer: requested n_reuse=" + std::to_string(n_reuse) +
+              " exceeds retained token ledger (" + std::to_string(p_->tokens.size()) + ")";
         p_->last_err = err;
         return FNFL_BAD_REQUEST;
     }
 
     std::vector<int32_t> full;
-    if (n_reuse > 0 && n_reuse <= static_cast<int32_t>(p_->tokens.size())) {
+    full.reserve(static_cast<size_t>(n_reuse) + static_cast<size_t>(n_tokens));
+    if (n_reuse > 0) {
         full.assign(p_->tokens.begin(), p_->tokens.begin() + n_reuse);
-    } else {
-        n_reuse = 0;
     }
     if (n_tokens > 0) {
         full.insert(full.end(), tokens, tokens + n_tokens);
@@ -2304,8 +2506,14 @@ fnfl_status engine::read_begin_with_embeds(int32_t slot, const int32_t * tokens,
         for (int32_t k = 0; k < n_images; ++k) {
             const int32_t off = image_offsets[k];
             const int32_t nt  = image_n_tokens[k];
-            if (off < 0 || nt <= 0 || off + nt > total || image_embeds[k] == nullptr) {
+            if (off < 0 || nt <= 0 || image_embeds[k] == nullptr) {
                 err = "muse_glimmer: invalid image span";
+                p_->last_err = err;
+                return FNFL_BAD_REQUEST;
+            }
+            if (off >= total) continue; // later phase of a phased read
+            if (off + nt > total) {
+                err = "muse_glimmer: image span exceeds prompt length";
                 p_->last_err = err;
                 return FNFL_BAD_REQUEST;
             }
@@ -2313,23 +2521,37 @@ fnfl_status engine::read_begin_with_embeds(int32_t slot, const int32_t * tokens,
             sp.offset = off;
             sp.n_tok  = nt;
             sp.embeds.assign(image_embeds[k], image_embeds[k] + static_cast<size_t>(nt) * p_->hp.n_embd);
+            sp.hash = fn::runtime::xxh64(sp.embeds.data(), sp.embeds.size() * sizeof(float), 0x4d47494d473135ull);
             imgs.push_back(std::move(sp));
         }
     }
 
-    int32_t from = n_reuse;
-    const bool swa_intact = (n_reuse <= p_->pos) &&
-                            (n_reuse == 0 || (n_reuse - std::min(n_reuse, p_->hp.n_swa)) >= p_->ring_lo);
-    if (n_tokens == 0 || !swa_intact) {
+    p_->pending   = -1;
+    p_->bootstrap = false;
+    p_->budget    = 0;
+
+    int32_t from = p_->clamp_reuse_for_images(n_reuse, imgs);
+    if (n_tokens == 0 && from >= total) {
+        from = std::max(0, total - 1);
+    }
+
+    const bool swa_intact = (from <= p_->pos) &&
+                            (from == 0 || (from - std::min(from, p_->hp.n_swa)) >= p_->ring_lo);
+    if (!swa_intact) {
         p_->reset_gpu_state();
+        p_->slot_images.clear();
         from = 0;
-    } else if (n_reuse < p_->pos) {
-        p_->pos = n_reuse;
+    } else if (from < p_->pos) {
+        p_->pos = from;
+        p_->slot_images.erase(
+            std::remove_if(p_->slot_images.begin(), p_->slot_images.end(),
+                           [from](const impl::img_id & e) { return e.offset + e.n_tok > from; }),
+            p_->slot_images.end());
         if (p_->use_df2 && p_->df2 != nullptr) {
             std::string derr;
             card_ctx &  dcc = p_->cards[static_cast<size_t>(p_->df2_card)];
             (void) cudaSetDevice(dcc.device);
-            (void) p_->df2->truncate_slot(0, n_reuse, dcc.stream, derr);
+            (void) p_->df2->truncate_slot(0, from, dcc.stream, derr);
             (void) cudaStreamSynchronize(static_cast<cudaStream_t>(dcc.stream));
         }
     }
@@ -2350,6 +2572,7 @@ fnfl_read_status engine::read_step(int32_t slot, int32_t /*n_groups*/) {
     if (slot != 0 || !p_->rj.active) return FNFL_READ_ERROR;
     if (p_->rj.cancel) {
         p_->tokens.assign(p_->rj.full.begin(), p_->rj.full.begin() + p_->rj.done);
+        p_->record_slot_images_up_to(p_->rj.images, p_->rj.done);
         p_->rj.active = false;
         return FNFL_READ_CANCELLED;
     }
@@ -2364,6 +2587,9 @@ fnfl_read_status engine::read_step(int32_t slot, int32_t /*n_groups*/) {
     if (!p_->run_prefill_chunk(p_->rj.full.data() + p_->rj.done, T, p_->rj.done,
                                p_->rj.images.empty() ? nullptr : &p_->rj.images,
                                is_last, df2_tap, perr)) {
+        p_->reset_gpu_state();
+        p_->tokens.clear();
+        p_->slot_images.clear();
         p_->last_err  = perr;
         p_->rj.active = false;
         return FNFL_READ_ERROR;
@@ -2377,6 +2603,8 @@ fnfl_read_status engine::read_step(int32_t slot, int32_t /*n_groups*/) {
     p_->rj.longest_ms   = std::max(p_->rj.longest_ms, dt);
     p_->pos     = p_->rj.done;
     p_->ring_lo = std::max(p_->ring_lo, p_->pos - p_->lr.swa_cells);
+    p_->tokens.assign(p_->rj.full.begin(), p_->rj.full.begin() + p_->rj.done);
+    p_->record_slot_images_up_to(p_->rj.images, p_->rj.done);
 
     if (!is_last) {
         return FNFL_READ_CHUNK_DONE;
@@ -2417,8 +2645,12 @@ bool engine::read_info(int32_t slot, fnfl_read_report & info) const {
 // ---- RAM & FSB1 v2 NVMe State Blobs ----
 
 int64_t engine::state_size(int32_t slot, std::string & err) const {
-    if (slot != 0 || p_->pos <= 0 || static_cast<int32_t>(p_->tokens.size()) < p_->pos) {
-        err = "muse_glimmer: state_size requires a prefilled slot 0";
+    if (slot != 0 || p_->rj.active || p_->pos <= 0 || static_cast<int32_t>(p_->tokens.size()) < p_->pos) {
+        err = "muse_glimmer: state_size requires an idle prefilled slot 0";
+        return -1;
+    }
+    if (!p_->slot_images.empty()) {
+        err = "muse_glimmer: state blobs are text-only (slot contains image embeddings)";
         return -1;
     }
     std::vector<fn::runtime::ctx_blob_sec> secs;
@@ -2431,6 +2663,14 @@ int64_t engine::state_size(int32_t slot, std::string & err) const {
 fnfl_status engine::state_dump(int32_t slot, void * dst, int64_t bytes, std::string & err) {
     if (slot != 0 || dst == nullptr || p_->pos <= 0 || static_cast<int32_t>(p_->tokens.size()) < p_->pos) {
         err = "muse_glimmer: state_dump invalid slot or empty state";
+        return FNFL_BAD_REQUEST;
+    }
+    if (p_->rj.active) {
+        err = "muse_glimmer: state_dump refused while read job is active";
+        return FNFL_BAD_REQUEST;
+    }
+    if (!p_->slot_images.empty()) {
+        err = "muse_glimmer: state_dump refused for image-bearing prompt (text-only blobs)";
         return FNFL_BAD_REQUEST;
     }
     std::vector<fn::runtime::ctx_blob_sec> secs;
@@ -2471,6 +2711,10 @@ fnfl_status engine::state_adopt(int32_t slot, const void * src, int64_t bytes,
                                 const int32_t * pfx, int64_t n_pfx, std::string & err) {
     if (slot != 0 || src == nullptr || bytes <= 0 || pfx == nullptr || n_pfx <= 0) {
         err = "muse_glimmer: state_adopt invalid arguments";
+        return FNFL_BAD_REQUEST;
+    }
+    if (p_->rj.active) {
+        err = "muse_glimmer: state_adopt refused while read job is active";
         return FNFL_BAD_REQUEST;
     }
 
@@ -2520,14 +2764,17 @@ fnfl_status engine::state_adopt(int32_t slot, const void * src, int64_t bytes,
     }
 
     p_->reset_gpu_state();
+    p_->slot_images.clear();
     if (!p_->transfer_kv_sections(const_cast<uint8_t *>(static_cast<const uint8_t *>(src)),
                                   secs, at_pos, swa_k, false, err)) {
         p_->reset_gpu_state();
         p_->tokens.clear();
+        p_->slot_images.clear();
         return FNFL_ERROR;
     }
 
     p_->tokens.assign(pfx, pfx + at_pos);
+    p_->slot_images.clear();
     p_->pos       = at_pos;
     p_->ring_lo   = at_pos - swa_k;
     p_->pending   = -1;

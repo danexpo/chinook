@@ -1289,6 +1289,7 @@ private:
         lp.config.ple_warm       = params_base.fnfl.ple_warm;
         lp.config.spec_d            = params_base.fnfl.spec_d;
         lp.config.spec_d_explicit   = params_base.fnfl.spec_d_explicit;  // Chinook autoconfig
+        lp.config.spec_draft_n_max  = params_base.fnfl.spec_draft_n_max;
         lp.config.adaptive_d          = params_base.fnfl.adaptive_d;
         lp.config.adaptive_d_explicit = params_base.fnfl.adaptive_d_explicit;
         lp.config.n_parallel_auto     = params_base.fnfl.n_parallel_auto;

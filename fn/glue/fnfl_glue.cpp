@@ -1362,12 +1362,16 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         why += cached_core ? " adaptive_d (expert cache);" : " adaptive_d (auto);";
     }
     // qwen35 / qwen35moe / muse-glimmer + --fnfl-dflash2: the engine drafts a whole block (spec_d = k_dflash2_spec_d)
-    // unless --fnfl-spec-d is explicit, with or without the autoconfig; the plan reports the depth that runs
-    const bool spec_d_df2 = !spec_off && (q35 || q35m || mg) && !c.dflash2_path.empty() && !c.spec_d_explicit;
+    // unless --fnfl-spec-d is explicit; --spec-draft-n-max resolves here per architecture without regressing Qwen4.
     const int32_t df2_d = mg   ? fn::muse_glimmer::k_dflash2_spec_d :
                           q35m ? fn::qwen35moe::k_dflash2_spec_d :
                                  fn::qwen35::k_dflash2_spec_d;
-    if (spec_d_df2 && c.spec_d != df2_d) {
+    const bool spec_d_df2 = !spec_off && (q35 || q35m || mg) && !c.dflash2_path.empty() && !c.spec_d_explicit;
+    if (!c.spec_d_explicit && c.spec_draft_n_max >= 0 && (mg || ((q35 || q35m) && !c.dflash2_path.empty()))) {
+        c.spec_d          = std::min(df2_d, c.spec_draft_n_max);
+        c.spec_d_explicit = true;
+        why += " spec_d from --spec-draft-n-max;";
+    } else if (spec_d_df2 && c.spec_d != df2_d) {
         c.spec_d = df2_d;
         why += " spec_d per dflash2 block;";
     }
@@ -1771,6 +1775,12 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
                                       params.config.vision_host_cpus,
                                       params.config.vision_host_cache_mb,
                                       err)) {
+                delete eng;
+                return nullptr;
+            }
+            if (eng->mg_vision->proj_dim() != meta.n_embd) {
+                err = "muse_glimmer: mmproj projection_dim (" + std::to_string(eng->mg_vision->proj_dim()) +
+                      ") != target n_embd (" + std::to_string(meta.n_embd) + ")";
                 delete eng;
                 return nullptr;
             }
@@ -2593,6 +2603,12 @@ fnfl_status fnfl_prefill_images(fnfl_engine *             engine,
                 }
                 offs[static_cast<size_t>(i)]  = static_cast<int32_t>(images[i].cell);
                 ntoks[static_cast<size_t>(i)] = images[i].image->mp->nx * images[i].image->mp->ny;
+                const size_t need_el = static_cast<size_t>(ntoks[static_cast<size_t>(i)]) *
+                                       static_cast<size_t>(engine->mg_vision->proj_dim());
+                if (owned[static_cast<size_t>(i)] == nullptr || owned[static_cast<size_t>(i)]->size() != need_el) {
+                    engine->glue_err = "muse_glimmer: vision encoder returned mismatched embedding size";
+                    return FNFL_ERROR;
+                }
                 ptrs[static_cast<size_t>(i)]  = owned[static_cast<size_t>(i)]->data();
             }
             st = engine->mg->prefill_with_embeds(slot, tokens, n_tokens, n_reuse,
@@ -2728,7 +2744,9 @@ bool fnfl_state_adoptable(fnfl_engine * engine, int32_t slot) {
         return false;
     }
     if (engine->mg != nullptr) {
-        return slot == 0;
+        if (slot != 0) return false;
+        fnfl_pool_report pr;
+        return engine->mg->pool(pr) && !pr.busy[0];
     }
     if (engine->standalone()) {
         return false;
@@ -3468,6 +3486,12 @@ int32_t fnfl_read_begin_images(fnfl_engine *             engine,
             }
             offs[static_cast<size_t>(i)]  = static_cast<int32_t>(images[i].cell);
             ntoks[static_cast<size_t>(i)] = images[i].image->mp->nx * images[i].image->mp->ny;
+            const size_t need_el = static_cast<size_t>(ntoks[static_cast<size_t>(i)]) *
+                                   static_cast<size_t>(engine->mg_vision->proj_dim());
+            if (owned[static_cast<size_t>(i)] == nullptr || owned[static_cast<size_t>(i)]->size() != need_el) {
+                engine->glue_err = "muse_glimmer: vision encoder returned mismatched embedding size";
+                return -1;
+            }
             ptrs[static_cast<size_t>(i)]  = owned[static_cast<size_t>(i)]->data();
         }
         std::string err;

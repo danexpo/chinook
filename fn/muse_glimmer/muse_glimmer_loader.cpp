@@ -98,7 +98,7 @@ struct gguf_file {
                     nel *= static_cast<uint64_t>(std::max<int64_t>(1, t.ne[d]));
                 }
                 params += nel;
-                if (t.offset + t.bytes > ms->size) {
+                if (t.offset > ms->size || t.bytes > ms->size - t.offset) {
                     err = "muse_glimmer: tensor " + t.name + " runs past the end of " + p;
                     return false;
                 }
@@ -866,7 +866,7 @@ bool load_model(const std::string & model_path,
             !alloc(cc.q_prep, mr * qo_c, "q_prep") ||
             !alloc(cc.attn_o, mr * qo_c, "attn_o") ||
             !alloc(cc.q8_o, static_cast<size_t>(k_max_b) * q8a_row_bytes(qo_c), "q8_o") ||
-            !alloc(cc.attn_part, static_cast<size_t>(k_max_b) * n_q_c * k_attn_splits_glob * (hd + 2), "attn_part") ||
+            !alloc(cc.attn_part, static_cast<size_t>(k_max_b) * n_q_c * k_attn_splits_glob * (hd + k_attn_part_pad), "attn_part") ||
             !alloc(cc.part_a, mr * D, "part_a") ||
             !alloc(cc.part_f, mr * D, "part_f") ||
             !alloc(cc.ffn_g, mr * n_ff_c, "ffn_g") ||
@@ -972,7 +972,7 @@ bool load_model(const std::string & model_path,
     // Compute FSB1 v2 model+layout fingerprint
     {
         fn::loader::sha256 h;
-        const char * tag = "chinook-muse-glimmer-fp-v1";
+        const char * tag = "chinook-muse-glimmer-fp-v2";
         h.update(tag, std::strlen(tag) + 1);
         const int32_t cfg_i[] = {
             hp.n_layer, hp.n_embd, hp.n_ff, hp.n_head, hp.n_head_kv, hp.head_dim,
@@ -983,6 +983,16 @@ bool load_model(const std::string & model_path,
         for (const auto & a : lora_adapters) {
             h.update(a.path.data(), a.path.size());
             h.update(&a.scale, sizeof(a.scale));
+            struct stat lst{};
+            const int lfd = ::open(a.path.c_str(), O_RDONLY);
+            if (lfd >= 0 && fstat(lfd, &lst) == 0 && lst.st_size > 0) {
+                void * lm = mmap(nullptr, static_cast<size_t>(lst.st_size), PROT_READ, MAP_PRIVATE, lfd, 0);
+                if (lm != MAP_FAILED) {
+                    hash_sampled(h, static_cast<const uint8_t *>(lm), static_cast<size_t>(lst.st_size));
+                    munmap(lm, static_cast<size_t>(lst.st_size));
+                }
+            }
+            if (lfd >= 0) close(lfd);
         }
         const fn::loader::digest dig = h.finish();
         std::memcpy(lr.model_fp, dig.data(), 32);

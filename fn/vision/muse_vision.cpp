@@ -56,6 +56,19 @@ size2 muse_grid_size(int32_t img_w, int32_t img_h, int32_t max_tokens) {
     if (best_nph < 0) {
         best_nph = std::max<int32_t>(1, static_cast<int32_t>(std::lround(i_nph)));
         best_npw = std::max<int32_t>(1, static_cast<int32_t>(std::lround(i_npw)));
+        if (static_cast<int64_t>(best_nph) * best_npw > max_tokens) {
+            if (best_npw >= best_nph) {
+                best_npw = std::max<int32_t>(1, max_tokens / best_nph);
+                if (static_cast<int64_t>(best_nph) * best_npw > max_tokens) {
+                    best_nph = std::max<int32_t>(1, max_tokens / best_npw);
+                }
+            } else {
+                best_nph = std::max<int32_t>(1, max_tokens / best_npw);
+                if (static_cast<int64_t>(best_nph) * best_npw > max_tokens) {
+                    best_npw = std::max<int32_t>(1, max_tokens / best_nph);
+                }
+            }
+        }
     }
     return {best_npw * k_patch_hw, best_nph * k_patch_hw};
 }
@@ -254,7 +267,8 @@ struct host_encoder::impl {
                 const float * p01 = pos_emb.data() + static_cast<size_t>(y0 * pgrid + x1) * n_embd;
                 const float * p10 = pos_emb.data() + static_cast<size_t>(y1 * pgrid + x0) * n_embd;
                 const float * p11 = pos_emb.data() + static_cast<size_t>(y1 * pgrid + x1) * n_embd;
-                float *       dst = out.data() + static_cast<size_t>(y * pw + x) * n_embd;
+                float *       dst = out.data() +
+                    static_cast<size_t>(swap_pos_wh ? (x * ph + y) : (y * pw + x)) * n_embd;
                 for (int32_t d = 0; d < n_embd; ++d) {
                     dst[d] = w00 * p00[d] + w01 * p01[d] + w10 * p10[d] + w11 * p11[d];
                 }
@@ -512,6 +526,10 @@ bool host_encoder::load(const std::string & mmproj_path, int32_t threads, int32_
         err = "muse_vision: unexpected mmproj hyperparameters";
         return false;
     }
+    if (p_->n_embd % p_->n_head != 0) {
+        err = "muse_vision: n_embd must be divisible by n_head";
+        return false;
+    }
     p_->head_dim = p_->n_embd / p_->n_head;
     if (p_->head_dim <= 0 || p_->head_dim % 4 != 0) {
         err = "muse_vision: head_dim must be a multiple of 4";
@@ -560,6 +578,23 @@ bool host_encoder::load(const std::string & mmproj_path, int32_t threads, int32_
         return true;
     };
 
+    auto check_f32_1d = [&](const std::string & name, const raw_weight & w, int64_t expected_len) -> bool {
+        if (w.type != FNG_T_F32 || w.ne0 != expected_len || w.ne1 != 1 ||
+            w.data.size() != static_cast<size_t>(expected_len) * sizeof(float)) {
+            err = "muse_vision: tensor " + name + " must be F32[" + std::to_string(expected_len) + "]";
+            return false;
+        }
+        return true;
+    };
+    auto check_mat_2d = [&](const std::string & name, const raw_weight & w, int64_t expected_k, int64_t expected_m) -> bool {
+        if (w.ne0 != expected_k || (expected_m > 0 && w.ne1 != expected_m) || w.ne1 <= 0) {
+            err = "muse_vision: tensor " + name + " shape [" + std::to_string(w.ne0) + "," + std::to_string(w.ne1) +
+                  "] mismatch (expected [" + std::to_string(expected_k) + "," + std::to_string(expected_m) + "])";
+            return false;
+        }
+        return true;
+    };
+
     raw_weight pw0, pw1, pos_raw;
     if (!read_raw("v.patch_embd.weight", pw0) ||
         !read_raw("v.position_embd.weight", pos_raw) ||
@@ -570,6 +605,16 @@ bool host_encoder::load(const std::string & mmproj_path, int32_t threads, int32_
         !read_raw("mm.0.weight", p_->mm0_w) ||
         !read_raw("mm.1.weight", p_->mm1_w) ||
         !read_raw("mm.2.weight", p_->mm2_w)) {
+        std::fclose(f);
+        return false;
+    }
+    if (!check_f32_1d("v.pre_ln.weight", p_->pre_ln_w, p_->n_embd) ||
+        !check_f32_1d("v.pre_ln.bias", p_->pre_ln_b, p_->n_embd) ||
+        !check_f32_1d("v.post_ln.weight", p_->post_ln_w, p_->n_embd) ||
+        !check_f32_1d("v.post_ln.bias", p_->post_ln_b, p_->n_embd) ||
+        !check_mat_2d("mm.0.weight", p_->mm0_w, static_cast<int64_t>(p_->n_embd) * 4, 0) ||
+        !check_mat_2d("mm.1.weight", p_->mm1_w, p_->mm0_w.ne1, 0) ||
+        !check_mat_2d("mm.2.weight", p_->mm2_w, p_->mm1_w.ne1, p_->proj_dim)) {
         std::fclose(f);
         return false;
     }
@@ -587,17 +632,28 @@ bool host_encoder::load(const std::string & mmproj_path, int32_t threads, int32_
     }
     p_->patch_w.resize(static_cast<size_t>(k_patch_vals) * p_->n_embd);
     std::memcpy(p_->patch_w.data(), pw0.data.data(), pw0.data.size());
-    if (has_pw1 && pw1.type == FNG_T_F32 && pw1.data.size() == pw0.data.size()) {
+    if (has_pw1) {
+        if (pw1.type != FNG_T_F32 || pw1.data.size() != pw0.data.size()) {
+            std::fclose(f);
+            err = "muse_vision: unexpected v.patch_embd.weight.1 shape/type";
+            return false;
+        }
         const float * s1 = reinterpret_cast<const float *>(pw1.data.data());
         for (size_t i = 0; i < p_->patch_w.size(); ++i) p_->patch_w[i] += s1[i];
     }
 
-    if (pos_raw.type != FNG_T_F32 || pos_raw.ne0 != p_->n_embd) {
+    if (pos_raw.type != FNG_T_F32 || pos_raw.ne0 != p_->n_embd || pos_raw.ne1 <= 0 ||
+        pos_raw.data.size() != static_cast<size_t>(pos_raw.ne0) * static_cast<size_t>(pos_raw.ne1) * sizeof(float)) {
         std::fclose(f);
         err = "muse_vision: unexpected v.position_embd.weight shape/type";
         return false;
     }
     p_->pgrid = static_cast<int32_t>(std::lround(std::sqrt(static_cast<double>(pos_raw.ne1))));
+    if (p_->pgrid <= 0 || static_cast<int64_t>(p_->pgrid) * p_->pgrid != pos_raw.ne1) {
+        std::fclose(f);
+        err = "muse_vision: v.position_embd.weight rows must form a square grid";
+        return false;
+    }
     p_->pos_emb.resize(pos_raw.data.size() / sizeof(float));
     std::memcpy(p_->pos_emb.data(), pos_raw.data.data(), pos_raw.data.size());
 
@@ -620,7 +676,23 @@ bool host_encoder::load(const std::string & mmproj_path, int32_t threads, int32_
             !read_raw(pfx + "ffn_up.weight", B.up_w) ||
             !read_raw(pfx + "ffn_up.bias", B.up_b) ||
             !read_raw(pfx + "ffn_down.weight", B.dn_w) ||
-            !read_raw(pfx + "ffn_down.bias", B.dn_b)) {
+            !read_raw(pfx + "ffn_down.bias", B.dn_b) ||
+            !check_f32_1d(pfx + "ln1.weight", B.ln1_w, p_->n_embd) ||
+            !check_f32_1d(pfx + "ln1.bias", B.ln1_b, p_->n_embd) ||
+            !check_mat_2d(pfx + "attn_q.weight", B.q_w, p_->n_embd, p_->n_embd) ||
+            !check_f32_1d(pfx + "attn_q.bias", B.q_b, p_->n_embd) ||
+            !check_mat_2d(pfx + "attn_k.weight", B.k_w, p_->n_embd, p_->n_embd) ||
+            !check_f32_1d(pfx + "attn_k.bias", B.k_b, p_->n_embd) ||
+            !check_mat_2d(pfx + "attn_v.weight", B.v_w, p_->n_embd, p_->n_embd) ||
+            !check_f32_1d(pfx + "attn_v.bias", B.v_b, p_->n_embd) ||
+            !check_mat_2d(pfx + "attn_out.weight", B.o_w, p_->n_embd, p_->n_embd) ||
+            !check_f32_1d(pfx + "attn_out.bias", B.o_b, p_->n_embd) ||
+            !check_f32_1d(pfx + "ln2.weight", B.ln2_w, p_->n_embd) ||
+            !check_f32_1d(pfx + "ln2.bias", B.ln2_b, p_->n_embd) ||
+            !check_mat_2d(pfx + "ffn_up.weight", B.up_w, p_->n_embd, p_->n_ff) ||
+            !check_f32_1d(pfx + "ffn_up.bias", B.up_b, p_->n_ff) ||
+            !check_mat_2d(pfx + "ffn_down.weight", B.dn_w, p_->n_ff, p_->n_embd) ||
+            !check_f32_1d(pfx + "ffn_down.bias", B.dn_b, p_->n_embd)) {
             std::fclose(f);
             return false;
         }

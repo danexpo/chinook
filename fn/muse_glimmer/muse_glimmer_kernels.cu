@@ -1682,7 +1682,7 @@ __global__ __launch_bounds__(k_attn_rpb * 32) void attention_grouped_kernel(attn
         reinterpret_cast<float4 *>(out + (static_cast<int64_t>(b) * a.n_q + qh) * k_attn_hd)[lane] =
             make_float4(v[0], v[1], v[2], v[3]);
     } else {
-        float * dst = part + ((static_cast<int64_t>(b) * a.n_q + qh) * n_split + split) * (k_attn_hd + 2);
+        float * dst = part + ((static_cast<int64_t>(b) * a.n_q + qh) * n_split + split) * (k_attn_hd + k_attn_part_pad);
         reinterpret_cast<float4 *>(dst)[lane] = make_float4(o[0], o[1], o[2], o[3]);
         if (lane == 0) {
             dst[k_attn_hd]     = m;
@@ -1703,16 +1703,17 @@ __global__ __launch_bounds__(128) void attention_combine_gate_kernel(const float
     const int32_t    bh   = static_cast<int32_t>(blockIdx.x);
     const int32_t    d    = static_cast<int32_t>(threadIdx.x); // 0..127
     const int32_t    lane = d & 31;
-    const float *    p    = part + static_cast<int64_t>(bh) * n_split * (k_attn_hd + 2);
+    const int32_t    pstr = k_attn_hd + k_attn_part_pad;
+    const float *    p    = part + static_cast<int64_t>(bh) * n_split * pstr;
 
     float M = -INFINITY;
     for (int32_t s = 0; s < n_split; ++s) {
-        M = fmaxf(M, p[s * (k_attn_hd + 2) + k_attn_hd]);
+        M = fmaxf(M, p[s * pstr + k_attn_hd]);
     }
     float acc = 0.0f, L = 0.0f;
     if (M != -INFINITY) {
         for (int32_t s = 0; s < n_split; ++s) {
-            const float * ps = p + s * (k_attn_hd + 2);
+            const float * ps = p + s * pstr;
             const float   ms = ps[k_attn_hd];
             if (ms == -INFINITY) continue;
             const float f = __expf(ms - M);
@@ -1825,6 +1826,9 @@ __global__ __launch_bounds__(32) void argmax_exchange_kernel(p2p_card p2p, int32
                 __builtin_amdgcn_s_sleep(1);
 #endif
             }
+#ifndef FNFL_HIP
+            __threadfence_system();
+#endif
         }
     }
     seq                   = __shfl_sync(0xffffffffu, seq, 0);
@@ -1847,6 +1851,9 @@ __global__ __launch_bounds__(32) void argmax_exchange_kernel(p2p_card p2p, int32
             __builtin_amdgcn_s_sleep(1);
 #endif
         }
+#ifndef FNFL_HIP
+        __threadfence_system();
+#endif
     }
     __syncthreads();
     if (lane < B) {

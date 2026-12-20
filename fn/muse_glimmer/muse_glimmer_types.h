@@ -216,6 +216,7 @@ constexpr int32_t k_ar_blocks         = 16;
 constexpr int32_t k_flag_stride       = 32;   // 128 B cache-line stride for coherent P2P flags
 constexpr int32_t k_attn_splits_swa   = 8;
 constexpr int32_t k_attn_splits_glob  = 64;
+constexpr int32_t k_attn_part_pad     = 4;     // 128 + 4 = 132 floats (528 B, 16-byte aligned for CUDA float4 stores)
 constexpr float   k_post_norm_eps     = 1e-8f; // upstream muse-glimmer.cpp post_norm_eps
 
 // Target hyperparameters (muse-glimmer.*)

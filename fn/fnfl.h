@@ -137,6 +137,7 @@ struct fnfl_config {
     std::string                                      mmproj;
     // Chinook autoconfig & memory levers
     bool spec_d_explicit     = false; // true when --fnfl-spec-d was explicitly passed on CLI
+    int32_t spec_draft_n_max = -1;    // --spec-draft-n-max (resolved after architecture detection; -1 = unset)
     bool adaptive_d_explicit = false; // true when --fnfl-adaptive-d was explicitly passed on CLI
     bool n_parallel_auto     = false; // true when -np was auto (-1) and defaulted in server.cpp
     bool deterministic       = false; // --fnfl-deterministic: GPU-only expert misses & lone joint router for exact temp=0 repeatability

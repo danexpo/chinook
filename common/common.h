@@ -452,6 +452,7 @@ struct common_params_fnfl {
     bool                 ple_warm = true;        // STALL: --fnfl-ple-warm on|off
     int32_t              spec_d         = 2;     // SP2: the drafts a speculative step proposes, 1..4
     bool                 spec_d_explicit = false; // --fnfl-spec-d given: Chinook's autoconfig keeps spec_d
+    int32_t              spec_draft_n_max = -1;   // --spec-draft-n-max (resolved per-arch after detection)
     bool                 host_embd       = false; // --fnfl-host-embd: untied token_embd in pinned host RAM (qwen35)
     bool                 no_autoconfig   = false; // --fnfl-no-autoconfig: no auto defaults or sibling discovery
     bool                 qsa_cert        = false; // --fnfl-qsa-cert: SYM_INT8 + seeded 16-subset certified exact QSA rejection
