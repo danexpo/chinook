@@ -9,8 +9,8 @@ It is **opt-in** behind the CMake flag `-DCHINOOK_NEMOCHONK=ON` so the default
 Chinook build (Qwen4 FNFL plus `llama-server` auto-dispatching Gemma 4,
 Qwen3.5/3.6-dense & MoE, GLM 4 MoE, BailingMoE3 and Inkling-2) is unchanged.
 
-The engine was originally developed in a dedicated repository by Chris / KD0CQ
-and is ported here from
+The engine was originally developed in a dedicated repository by
+**Chris / KD0CQ - TheMadCatter** and is ported here from
 [`theMadCatter/NemoChonk-Volta@4b42a14`](https://github.com/theMadCatter/NemoChonk-Volta/tree/4b42a140eea1353aebad2158be5a633ad93301f3)
 without numerical changes.
 
@@ -233,9 +233,10 @@ Greedy MTP decode is bit-exact vs MTP-off: 64/64 identical tokens at 8K, 64K and
 
 ## GPU validation checklist
 
-Run on the target host (`defiantic`: 2× Tesla V100 32 GB PCIe, `sm_70`, CUDA 12.x,
-P2P between cards 1 and 2). All commands assume `$NEMOCHONK_MODEL_DIR` points
-to the directory holding the two GGUFs and that the build above exists in
+Run on a host with 2× Tesla V100 32 GB PCIe (`sm_70`, CUDA 12.x, P2P between
+the two cards when available; without P2P the engine falls back to host-staged
+transfers). All commands assume `$NEMOCHONK_MODEL_DIR` points to the directory
+holding the two GGUFs and that the build above exists in
 `build-chinook-nemochonk/`.
 
 ### 1. Single-GPU kernel self-tests
@@ -251,7 +252,7 @@ to the directory holding the two GGUFs and that the build above exists in
 ```bash
 export NEMOCHONK_MODEL_DIR=/path/to/models
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
-export CUDA_VISIBLE_DEVICES=1,2
+export CUDA_VISIBLE_DEVICES=0,1   # the two V100s to use; adjust to your host
 
 ./build-chinook-nemochonk/bin/fnfl-nemochonk-parity \
     --gpus 0,1 --max-ctx 16640 --bench-pp
@@ -318,17 +319,15 @@ sentence. Server-side logs show a `draft_k=3` MTP-accepting decode.
 
 ## Credits
 
-See [NOTICE](../../NOTICE) for the full attribution list that ships with the
-engine. In short:
-
 * The NemoChonk-Volta engine (`fn/nemochonk/`, `tools/fnfl-nemochonk-*`) is by
-  Chris / KD0CQ, Copyright (c) 2026 Defiantic LLC, MIT-licensed.
+  **Chris / KD0CQ - TheMadCatter**.
 * The engine borrows the GGUF reader (`fn/borrowed/`) and Volta groundwork from
   Chinook ([danexpo/chinook](https://github.com/danexpo/chinook)) and
-  FNFL ([bitexploder/fnfl-v100](https://github.com/bitexploder/fnfl-v100)).
+  FNFL ([bitexploder/fnfl-v100](https://github.com/bitexploder/fnfl-v100)),
+  which stay under their original MIT notices.
 * The tokenizer and GGUF CPU library are from
-  [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). The `nemochonk`
-  architecture reference is llama.cpp PR #35028.
+  [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT). The
+  `nemochonk` architecture reference is llama.cpp PR #35028.
 * Tile-plan / dual-stream ideas are inspired by
   [IKISUGI](https://github.com/kuraneko1/IKISUGI) and
   [Strata](https://github.com/Niko1221/Strata).
