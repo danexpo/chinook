@@ -29,6 +29,20 @@
 
 using json = nlohmann::json;
 
+static std::string json_str(const json & obj, const char * key, const std::string & def = "") {
+    if (obj.is_object() && obj.contains(key) && obj[key].is_string()) {
+        return obj[key].get<std::string>();
+    }
+    return def;
+}
+
+static bool json_bool(const json & obj, const char * key, bool def = false) {
+    if (obj.is_object() && obj.contains(key) && obj[key].is_boolean()) {
+        return obj[key].get<bool>();
+    }
+    return def;
+}
+
 // Tekken-num3 special token IDs for Mistral 5 Nano (verified from tekken.json & GGUF)
 static constexpr int32_t TOK_BOS         = 1;  // <s>
 static constexpr int32_t TOK_EOS         = 2;  // </s>
@@ -174,9 +188,9 @@ static bool render_message_content(const json & message, const std::string & rol
     if (c.is_array()) {
         for (const auto & part : c) {
             if (!part.is_object()) continue;
-            std::string ptype = part.value("type", "");
+            std::string ptype = json_str(part, "type");
             if (ptype == "text") {
-                std::string txt = part.value("text", "");
+                std::string txt = json_str(part, "text");
                 if (!txt.empty()) {
                     out += sep;
                     out += txt;
@@ -189,10 +203,10 @@ static bool render_message_content(const json & message, const std::string & rol
                 state_text = false;
             } else if (ptype == "thinking" && role == "assistant") {
                 out += "[THINK]";
-                out += part.value("thinking", "");
+                out += json_str(part, "thinking");
                 sep.clear();
                 state_text = false;
-                bool closed = !part.contains("closed") || part["closed"].get<bool>();
+                bool closed = json_bool(part, "closed", true);
                 if (closed) out += "[/THINK]";
             } else {
                 err = "Unsupported content part type '" + ptype + "' for role '" + role + "'";
@@ -238,13 +252,13 @@ static bool render_mistral_chat_template(const json & req, std::string & prompt_
             std::string s = tc.get<std::string>();
             if (s == "none") include_tools = false;
         } else if (tc.is_object() && tc.contains("function") && tc["function"].is_object()) {
-            forced_fn_name = tc["function"].value("name", "");
+            forced_fn_name = json_str(tc["function"], "name");
         }
     }
     if (include_tools && req.contains("tools") && req["tools"].is_array()) {
         for (const auto & t : req["tools"]) {
             if (!t.is_object() || !t.contains("function") || !t["function"].is_object()) continue;
-            if (!forced_fn_name.empty() && t["function"].value("name", "") != forced_fn_name) continue;
+            if (!forced_fn_name.empty() && json_str(t["function"], "name") != forced_fn_name) continue;
             effective_tools.push_back(t);
         }
         if (effective_tools.empty() && !forced_fn_name.empty()) {
@@ -268,7 +282,7 @@ static bool render_mistral_chat_template(const json & req, std::string & prompt_
     json schema_val = nullptr;
     if (req.contains("response_format") && req["response_format"].is_object()) {
         const auto & rf = req["response_format"];
-        if (rf.value("type", "") == "json_schema" && rf.contains("json_schema") && rf["json_schema"].is_object()) {
+        if (json_str(rf, "type") == "json_schema" && rf.contains("json_schema") && rf["json_schema"].is_object()) {
             if (rf["json_schema"].contains("schema")) {
                 schema_val = rf["json_schema"]["schema"];
             }
@@ -304,7 +318,7 @@ static bool render_mistral_chat_template(const json & req, std::string & prompt_
                     for (size_t ti = 0; ti < effective_tools.size(); ++ti) {
                         const auto & fn = effective_tools[ti]["function"];
                         json spec = {
-                            {"name",        fn.value("name", "")},
+                            {"name",        json_str(fn, "name")},
                             {"description", fn.contains("description") && fn["description"].is_string() ? fn["description"].get<std::string>() : ""},
                             {"parameters",  fn.contains("parameters") && !fn["parameters"].is_null() ? fn["parameters"] : json::object()}
                         };
@@ -346,7 +360,7 @@ static bool render_mistral_chat_template(const json & req, std::string & prompt_
                 for (const auto & call : ns_calls) {
                     if (!call.is_object() || !call.contains("function") || !call["function"].is_object()) continue;
                     const auto & fn = call["function"];
-                    std::string fname = fn.value("name", "");
+                    std::string fname = json_str(fn, "name");
                     std::string args_str = "{}";
                     if (fn.contains("arguments") && !fn["arguments"].is_null()) {
                         if (fn["arguments"].is_string()) {
@@ -441,8 +455,10 @@ static int32_t sample_from_logits(const std::vector<float> & logits, float tempe
         }
     }
 
+    if (cands.empty()) return 0;
     float max_l = cands[0].val;
     for (const auto & c : cands) if (c.val > max_l) max_l = c.val;
+    if (!std::isfinite(max_l)) return cands[0].id;
 
     const float inv_t = 1.0f / temperature;
     double sum = 0.0;
@@ -513,10 +529,12 @@ static bool parse_sampling_params(const json & req, int max_ctx, int prompt_toke
     out.max_tokens = avail;
     if (req.contains("max_completion_tokens") && !req["max_completion_tokens"].is_null()) {
         if (!req["max_completion_tokens"].is_number_integer()) { err = "max_completion_tokens must be an integer"; return false; }
-        out.max_tokens = std::min(avail, std::max(1, req["max_completion_tokens"].get<int>()));
+        int64_t req_mt = req["max_completion_tokens"].get<int64_t>();
+        out.max_tokens = (int) std::min<int64_t>(avail, std::max<int64_t>(1, req_mt));
     } else if (req.contains("max_tokens") && !req["max_tokens"].is_null()) {
         if (!req["max_tokens"].is_number_integer()) { err = "max_tokens must be an integer"; return false; }
-        out.max_tokens = std::min(avail, std::max(1, req["max_tokens"].get<int>()));
+        int64_t req_mt = req["max_tokens"].get<int64_t>();
+        out.max_tokens = (int) std::min<int64_t>(avail, std::max<int64_t>(1, req_mt));
     }
     if (req.contains("seed") && !req["seed"].is_null()) {
         if (!req["seed"].is_number_integer()) { err = "seed must be an integer"; return false; }
@@ -895,7 +913,7 @@ int main(int argc, char ** argv) {
 
         const bool stream = req.contains("stream") && req["stream"].is_boolean() && req["stream"].get<bool>();
         const bool include_usage = req.contains("stream_options") && req["stream_options"].is_object() &&
-                                   req["stream_options"].value("include_usage", false);
+                                   json_bool(req["stream_options"], "include_usage", false);
         const std::string req_id = gen_id("chatcmpl-");
         const int64_t created = unix_now();
         const std::string model_name = ctx.alias;
