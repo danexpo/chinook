@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# Copyright (c) 2026 Chris / KD0CQ - TheMadCatter
+# NemoChonk-Volta tool; see fn/nemochonk/LICENSE for the full MITNC-1.0 text.
 set(TARGET fnfl-nemochonk-server)
 add_executable(${TARGET} fnfl-nemochonk-server.cpp)
 install(TARGETS ${TARGET} RUNTIME)

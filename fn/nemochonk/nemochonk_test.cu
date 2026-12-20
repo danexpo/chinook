@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 Chris / KD0CQ - TheMadCatter
+// NemoChonk-Volta engine for Mistral 5 Nano; see fn/nemochonk/LICENSE for the full MITNC-1.0 text.
 // Milestone 2A GPU 0 unit-test & microbenchmark suite for fn/nemochonk/ (Volta sm_70).
 // Covers: GGUF manifests, MXFP4 (FP32 ref + fast repacked Q8_1/__dp4a), Q8_0 GEMV/embed/argmax,
 // 3-stream static HC + RMSNorm + LayerNorm, 3-step Householder GDP, DeepSeek Lightning Indexer DSA + NoPE MQA

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 Chris / KD0CQ - TheMadCatter
+// NemoChonk-Volta engine for Mistral 5 Nano; see fn/nemochonk/LICENSE for the full MITNC-1.0 text.
 // Standalone 2-GPU TP=2 greedy parity & speed harness for Mistral 5 Nano (nemochonk-volta).
 // Compares greedy output against a greedy reference oracle JSON (--oracle or NEMOCHONK_ORACLE).
 

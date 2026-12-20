@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 Chris / KD0CQ - TheMadCatter
+// NemoChonk-Volta engine for Mistral 5 Nano; see fn/nemochonk/LICENSE for the full MITNC-1.0 text.
 #pragma once
 
 // Volta (sm_70) CUDA kernels for Mistral 5 Nano (nemochonk).
