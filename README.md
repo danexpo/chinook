@@ -5,10 +5,10 @@
 <p align="center">
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-sm__70_Volta_%7C_sm__61_Pascal-5B6E84?style=flat-square&labelColor=171C25&logo=nvidia&logoColor=EDE7DA" alt="NVIDIA CUDA sm_70 Volta and sm_61 Pascal">
   <img src="https://img.shields.io/badge/AMD_ROCm_HIP-gfx1030_RDNA2-D95B32?style=flat-square&labelColor=171C25&logo=amd&logoColor=EDE7DA" alt="AMD ROCm HIP gfx1030">
-  <img src="https://img.shields.io/badge/Models-Qwen4_%7C_Gemma_4_%7C_Qwen3.5--3.8_%7C_Inkling--2_%7C_GLM--4_%7C_Ling--3.2-283140?style=flat-square&labelColor=171C25" alt="Supported Models">
+  <img src="https://img.shields.io/badge/Models-Qwen4_%7C_Muse_1.5_%7C_Gemma_4_%7C_Qwen3.5--3.8_%7C_Inkling--2_%7C_GLM--4_%7C_Ling--3.2-283140?style=flat-square&labelColor=171C25" alt="Supported Models">
   <img src="https://img.shields.io/badge/Parity-100%25_Greedy_Exact-283140?style=flat-square&labelColor=171C25" alt="100% Greedy Parity">
   <a href="https://github.com/danexpo/chinook/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/danexpo/chinook/ci.yml?branch=main&style=flat-square&label=CI&labelColor=171C25" alt="CI Status"></a>
-  <a href="https://github.com/danexpo/chinook/releases/tag/v0.14.0"><img src="https://img.shields.io/badge/Release-v0.14.0-283140?style=flat-square&labelColor=171C25" alt="Release v0.14.0"></a>
+  <a href="https://github.com/danexpo/chinook/releases/tag/v0.15.0"><img src="https://img.shields.io/badge/Release-v0.15.0-283140?style=flat-square&labelColor=171C25" alt="Release v0.15.0"></a>
   <img src="https://img.shields.io/badge/License-MIT-283140?style=flat-square&labelColor=171C25" alt="MIT License">
 </p>
 

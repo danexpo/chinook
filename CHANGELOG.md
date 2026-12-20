@@ -3,6 +3,32 @@
 All notable changes to **Chinook** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-20
+
+### Added
+- **Muse Glimmer 1.5 (30B) engine, DFlash-2 (`B=16`, `d_max=15`) speculative decoding, hybrid KV cache, CPU ViT-G/14 vision, and ATEM chat/tool parser** (`fn/muse_glimmer/`, `fn/dflash2/`, `fn/vision/muse_vision.*`, `common/parsers/muse-glimmer.cpp`) (#50).
+  - Self-contained TP=2 and TP=1 (`--fnfl-single-card`) Muse Glimmer engine across 21 GGUF quant formats, load-time GGUF LoRA merges, `--fnfl-host-embd`, CUDA/HIP graph capture for `B = 1..16`, posted-flag + batched-load P2P all-reduce, and 8-warp x 2-row LDS-staged Q4_K GEMV/SwiGLU kernels for `B = 5..16`.
+  - Hybrid KV cache: FP16 SWA-2048 rings (39 layers) + selectable `fp16` / `q8` (`-ctk q8_0`) / `fwht_q4` (`-ctk q4_1`) Global NoPE KV (13 layers) with 16-byte aligned split-KV partials, batch-invariant splits for exact greedy parity, safe SWA-evicted long-prefix rewind replay, per-slot image identity tracking, and FSB1 v2 RAM / `--fnfl-pc-dir` NVMe state blobs with a 16-token SWA rewind cushion.
+  - Native DFlash-2 GGUF loader (`general.architecture == "dflash"`), widened `max_draft_out = 15` (`B=16`), BF16 selector codebooks, GPU greedy selector, `softcap_post` handling, lossless rejection sampling at `T > 0`, adaptive depth control, shared greedy/sampled graph replay, and sanitized slot KV ring persistence.
+  - Host-CPU 50-layer ViT-G/14 vision encoder keeping quantized `mmproj` weights in host RAM (0 MiB VRAM) with sparse 32x32 window + global attention, 2D NORM RoPE, 2x2 pixel-shuffle, 3-layer MLP projector, and `vision_embedding_cache` LRU reuse.
+  - Drop-in CLI and chat support: registered `LLM_ARCH_MUSE_GLIMMER` and `LLM_ARCH_DFLASH`, added `--spec-type draft-dflash`, per-architecture `--spec-draft-n-max`, `--cache-type-k-swa` / `--cache-type-v-swa`, sibling `dflash-*.gguf` / `mmproj-*.gguf` auto-discovery, ATEM tool-call parser with required/optional parameter rules, Jinja `| unique` array filter, `reasoning_effort: "none"` normalization, and multi-token forced-close tails for `--reasoning-budget`.
+- **Runtime `--fnfl-prompt-chunk` flag for VRAM headroom on `qwen4exp`** (`--fnfl-prompt-chunk <N>` / `CHINOOK_PROMPT_CHUNK`, `0` for build default or `512..8192` in multiples of 256) (#48; refs #47, thanks to @hermannroettger-hash). Sizes PF1 staging, PB1 prefill arena, MU1 other-reader lane, and VIS1 vision lane buffers at startup without recompiling (e.g., `4096` frees ~0.49 GiB/card and `2048` frees ~0.74 GiB/card on 2x 16 GiB GPUs), fixes `vision_params::lane_rows[0]` for arbitrary chunk sizes, hashes `prompt_chunk_rows` into FSB1 v2 fingerprints, and adds CPU unit test target `fnfl-prompt-chunk-test`.
+
+### Documentation
+- **Refreshed `v0.14.0` README numbers, graphics, hardware matrix, and configuration guide** (#46).
+
+### Verification and compatibility
+- **Muse Glimmer 1.5 + DFlash-2 on AMD ROCm HIP (`gfx1030`, 2x RX 6900 XT 16GB, headless):**
+  - Target-only TP=2 (`d=0`, 128K Q8 KV): `44.3 t/s` code / `44.4 t/s` prose (`0.48 GiB/card` KV, `7.63 / 7.63 GiB` free).
+  - DFlash-2 Q4_K `d=7` / `d=15` / `adaptive+lookup` (128K Q8 KV): `162.5 / 203.0 / 157.5 t/s` code refactor (`205.8 t/s` with Q8_0 drafter); `58.6 / 38.6 / 55.3 t/s` prose; `157.9 t/s` code at 256K FWHT-Q4 KV (`0.50 GiB/card` KV); `101.8 t/s` sampled (`T=1.0, top_p=0.95, top_k=64`).
+  - 18K-token NIAH recall passed on both 128K Q8 (`573.5 t/s` prefill) and 256K FWHT-Q4 (`569.9 t/s` prefill); CPU ViT-G/14 vision measured `2.67 s` cold -> `0.38 s` LRU cache hit; NVMe FSB1 v2 cold-restart adoption restored 3,549 cached tokens in `0.691 s` (28 new tokens processed, 100% verbatim match).
+  - Live `--fnfl-check-state` regression suite passed for SWA-evicted long-prefix rewind, greedy/sampled graph switching, alternating identical-grid images, and `enable_thinking=false` + `tool_choice=required` ATEM tool calls.
+- **Muse Glimmer 1.5 + DFlash-2 on NVIDIA CUDA 12.9 (`sm_70`, Tesla V100 32GB, TP=2 and TP=1):**
+  - 100% verbatim greedy parity across `TP=2 target == TP=2 DFlash-2 d=15 == TP=2 DFlash-2 d=7`: target-only `46.2 t/s` (code & math), DFlash-2 Q4_K `d=15` up to `82.2 t/s` math (16K FP16), `80.5 t/s` (128K Q8), and `91.6 t/s` math / `59.6 t/s` code `T=1.0` (256K FWHT-Q4); single-card TP=1 (`--fnfl-single-card 0`, no `--fnfl-host-embd`) reached `54.6 t/s` math / `40.6 t/s` code `T=1.0`.
+  - Full CUDA TP=2 regression suite (including `0.702 s` NVMe FSB1 v2 restart adoption) and `compute-sanitizer --tool memcheck` at `B=16` (`d=15`) passed with 0 errors.
+- **Unit & boundary checks:** `fnfl-host-decode-test`, `fnfl-lora-test`, `fnfl-symbolic-draft-test`, `fnfl-vision-cache-test`, `python3 fn/tools/check-includes.py .`, and `lint-and-hygiene` CI all pass.
+- Physical runtime verification on NVIDIA Pascal (`sm_61` Tesla P40 24 GB and GTX 1080 Ti for Muse Glimmer), Turing/Ampere/Ada (`sm_75..sm_89`), and AMD RDNA3/3.5/4 (`gfx11xx`/`gfx12xx`) remains **experimental**.
+
 ## [0.14.0] - 2026-12-14
 
 ### Added
