@@ -1279,3 +1279,65 @@ if (FNFL_HIP)
 endif()
 target_link_libraries(fnfl-qsa-bench PRIVATE fnfl-kernels-qsa fnfl-quant fnfl-gpu-rt)
 add_dependencies(fnfl-qsa-bench fnfl-check-includes)
+
+# ------------------------------------------------------------------------------------------------
+# CHINOOK_NEMOCHONK (optional): the dedicated NemoChonk-Volta engine for Mistral 5 Nano
+# (NemoChonk-Nano-95B-A7B-Preview). Volta-only (sm_70 Tensor Cores: mma.sync.m8n8k4), MXFP4 experts
+# plus Q8_0 trunk plus a depth-3 MTP draft head. Self-contained under fn/nemochonk/ and built as
+# fnfl-nemochonk + fnfl-nemochonk-test; the server/parity tools under tools/ link this library.
+#
+# The existing engines (qwen4 / gemma4 / qwen35[moe] / glm4moe / bailingmoe3 / inkling2) and the
+# default llama-server dispatch (fn/glue/) are not touched: NemoChonk uses an incompatible engine
+# API and its own binaries, so it rides alongside rather than through fn/fnfl.h's fnfl_engine seam.
+if (CHINOOK_NEMOCHONK)
+    if (FNFL_HIP)
+        message(FATAL_ERROR
+            "CHINOOK_NEMOCHONK=ON with FNFL_HIP=ON is not supported: the NemoChonk-Volta kernels are "
+            "pure CUDA and assume Volta mma.sync.m8n8k4 Tensor Cores (sm_70). Build NemoChonk on a "
+            "CUDA toolchain separately from the ROCm/HIP build of Chinook.")
+    endif()
+    # Warn - not error - when sm_70 is not in the arch list. We still compile for whatever archs the
+    # user asked for so CI / developers without V100s can at least verify the build is well-formed;
+    # actually running the engine requires Volta.
+    set(_fnfl_has_sm70 OFF)
+    foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+        if (_arch MATCHES "^70(-real|-virtual)?$")
+            set(_fnfl_has_sm70 ON)
+        endif()
+    endforeach()
+    if (NOT _fnfl_has_sm70)
+        message(WARNING
+            "CHINOOK_NEMOCHONK=ON but CMAKE_CUDA_ARCHITECTURES (${CMAKE_CUDA_ARCHITECTURES}) does not "
+            "include 70 (Volta). The engine will still compile for the listed arches so the build is "
+            "verifiable, but running the kernels needs Tesla V100 / Quadro GV100 (sm_70). "
+            "Build with -DCMAKE_CUDA_ARCHITECTURES=70 for the intended NemoChonk-Volta target.")
+    endif()
+    message(STATUS "CHINOOK_NEMOCHONK: NemoChonk-Volta engine ON (Mistral 5 Nano, sm_70)")
+
+    # The NemoChonk engine itself: trunk + MTP kernels, Tensor Core prefill, GDP/DSA attention,
+    # LatentMoE routing, loader, greedy + lossless speculative-rejection sampling step APIs.
+    add_library(fnfl-nemochonk STATIC
+        nemochonk/nemochonk.h
+        nemochonk/nemochonk_types.h
+        nemochonk/nemochonk_kernels.cuh
+        nemochonk/nemochonk_kernels.cu
+        nemochonk/nemochonk_prefill.cuh
+        nemochonk/nemochonk_prefill.cu
+        nemochonk/nemochonk_mtp.cuh
+        nemochonk/nemochonk_mtp.cu
+        nemochonk/nemochonk_loader.cpp
+        nemochonk/nemochonk_engine.cpp)
+    fnfl_target_flags(fnfl-nemochonk)
+    target_compile_options(fnfl-nemochonk PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+    target_link_libraries(fnfl-nemochonk PUBLIC fnfl-borrowed fnfl-gpu-rt fnfl-gpu-blas)
+    add_dependencies(fnfl-nemochonk fnfl-check-includes)
+
+    # Single-GPU kernel tests and microbenchmarks for the NemoChonk kernels. EXCLUDE_FROM_ALL so the
+    # default build stays the same; built explicitly as `cmake --build DIR --target fnfl-nemochonk-test`.
+    add_executable(fnfl-nemochonk-test EXCLUDE_FROM_ALL
+        nemochonk/nemochonk_test.cu)
+    fnfl_target_flags(fnfl-nemochonk-test)
+    target_compile_options(fnfl-nemochonk-test PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+    target_link_libraries(fnfl-nemochonk-test PRIVATE fnfl-nemochonk fnfl-borrowed fnfl-gpu-rt)
+    add_dependencies(fnfl-nemochonk-test fnfl-check-includes)
+endif()

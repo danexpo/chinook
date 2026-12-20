@@ -632,3 +632,11 @@ int64_t         fnfl_pc_store_adopt_best(fnfl_pc_store * store, fnfl_engine * en
                                          int64_t & out_bytes, double & out_verify_ms,
                                          double & out_adopt_ms, std::string & err);
 bool            fnfl_pc_store_stats_get(const fnfl_pc_store * store, fnfl_pc_store_stats & out);
+
+// CHINOOK_NEMOCHONK: the optional NemoChonk-Volta engine (Mistral 5 Nano, 2x V100 sm_70) has its
+// own API surface (fn::nemochonk::NemochonkEngine) rather than the fnfl_engine seam above - its
+// server/parity tools link it directly. This header is included unconditionally so callers outside
+// fn/ comply with fn/tools/check-includes.py ("only fn/fnfl.h may be included from outside fn/");
+// nemochonk.h itself is CUDA-free (just std::string / std::vector / int32_t) so it never pulls
+// CUDA into fn/fnfl.h. The library itself is only built when CHINOOK_NEMOCHONK=ON.
+#include "fn/nemochonk/nemochonk.h"
