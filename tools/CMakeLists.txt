@@ -21,3 +21,11 @@ if (LLAMA_BUILD_SERVER)
     add_subdirectory(fnfl-queue-check)
     add_subdirectory(fnfl-splice-test)
 endif()
+
+# CHINOOK_NEMOCHONK: the NemoChonk-Volta OpenAI-compatible server and the lossless parity /
+# benchmark driver. They link directly to fnfl-nemochonk (no fnfl_engine indirection) plus llama
+# (for the GGUF tokenizer / chat template) and the vendored cpp-httplib + nlohmann/json.
+if (CHINOOK_NEMOCHONK)
+    add_subdirectory(fnfl-nemochonk-parity)
+    add_subdirectory(fnfl-nemochonk-server)
+endif()
