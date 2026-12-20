@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Chris / KD0CQ - TheMadCatter
-// NemoChonk-Volta engine for Mistral 5 Nano; see fn/nemochonk/LICENSE for the full MITNC-1.0 text.
+// NemoChonk-Volta engine for Mistral 5 Nano; contributed under the repo-root MIT LICENSE.
 #include "fn/nemochonk/nemochonk.h"
 
 #include "fn/borrowed/gguf_meta.h"

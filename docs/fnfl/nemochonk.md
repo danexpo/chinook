@@ -12,27 +12,10 @@ Qwen3.5/3.6-dense & MoE, GLM 4 MoE, BailingMoE3 and Inkling-2) is unchanged.
 The engine was originally developed in a dedicated repository by
 **Chris / KD0CQ - TheMadCatter** and is ported here from
 [`theMadCatter/NemoChonk-Volta@4b42a14`](https://github.com/theMadCatter/NemoChonk-Volta/tree/4b42a140eea1353aebad2158be5a633ad93301f3)
-without numerical changes.
-
-### Licensing note
-
-Everything under `fn/nemochonk/` and `tools/fnfl-nemochonk-{parity,server}/`
-is covered by [`fn/nemochonk/LICENSE`](../../fn/nemochonk/LICENSE), the
-**MIT + NO CLAUDE License (MITNC-1.0, SPDX
-`LicenseRef-MITNC-1.0`)** authored by *The Shop* at
-[`the-shop/mitnc`](https://github.com/the-shop/mitnc). MITNC-1.0 keeps MIT
-terms for every person and entity *except* a named Excluded Party
-(Anthropic, PBC, its affiliates, and systems operated for their benefit:
-Claude, Claude Code, ClaudeBot and related crawlers / training pipelines
-are explicitly carved out from the grant, Section 2). The license is
-**source-available, not an OSI-approved open-source licence**. It is
-applied here as a per-directory licence inside an MIT repository — the
-rest of Chinook (including the root `LICENSE`) is unchanged MIT. It is up
-to the upstream maintainer whether Chinook accepts a sub-tree under that
-licence; if not, the engine can stay in its dedicated repository and this
-page can be treated as the integration recipe. Borrowed code under
-`fn/borrowed/` and the rest of the Chinook / ggml / llama.cpp tree keeps
-its MIT notices.
+without numerical changes. The NemoChonk additions in this PR are
+contributed under Chinook's repo-root **MIT** license (every
+NemoChonk-authored source file carries an
+`SPDX-License-Identifier: MIT` header).
 
 ---
 
@@ -341,8 +324,8 @@ sentence. Server-side logs show a `draft_k=3` MTP-accepting decode.
 
 * The NemoChonk-Volta engine (`fn/nemochonk/`, `tools/fnfl-nemochonk-*`) is by
   **Chris / KD0CQ - TheMadCatter**, Copyright (c) 2026 Chris / KD0CQ -
-  TheMadCatter, under the MIT + NO CLAUDE License (MITNC-1.0) in
-  [`fn/nemochonk/LICENSE`](../../fn/nemochonk/LICENSE).
+  TheMadCatter, contributed under Chinook's root MIT
+  [`LICENSE`](../../LICENSE).
 * The engine borrows the GGUF reader (`fn/borrowed/`) and Volta groundwork from
   Chinook ([danexpo/chinook](https://github.com/danexpo/chinook)) and
   FNFL ([bitexploder/fnfl-v100](https://github.com/bitexploder/fnfl-v100)),
