@@ -47,9 +47,15 @@ public:
     // Call sequentially with pos = 0, 1, 2, ... (prefill tokens + decode tokens).
     int32_t step_greedy(int32_t token_id, int pos);
     // Batched Tensor-Core prefill from pos=0 (or continuing at pos0); returns greedy next token after last prompt token.
-    int32_t prefill_batch(const int32_t * tokens, int n_tokens, int pos0 = 0);
+    // Optional progress(done, total, user) callback returns false to cancel between chunks (sets *out_cancelled).
+    using PrefillProgressFn = bool (*)(int done, int total, void * user);
+    int32_t prefill_batch(const int32_t * tokens, int n_tokens, int pos0 = 0,
+                          PrefillProgressFn progress = nullptr, void * user = nullptr,
+                          bool * out_cancelled = nullptr);
     void    enable_prefix_cache(bool on, int checkpoint_stride = 4096);
-    int32_t prefill_cached(const int32_t * tokens, int n_tokens, int * out_reused_tokens = nullptr);
+    int32_t prefill_cached(const int32_t * tokens, int n_tokens, int * out_reused_tokens = nullptr,
+                           PrefillProgressFn progress = nullptr, void * user = nullptr,
+                           bool * out_cancelled = nullptr);
     // Compute full vocab logits [n_vocab] from the last step/prefill normalized hidden state (for stochastic sampling).
     void compute_last_logits(std::vector<float> & out_logits);
 
@@ -59,13 +65,15 @@ public:
 
     // Run one lossless greedy MTP speculative step (draft K in 1..3, bit-exact B=4 verify + GDP snapshot commit).
     // Appends the a+1 newly emitted tokens (a accepted drafts + 1 bonus/correction token) to out_tokens.
-    int step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k, std::vector<int32_t> & out_tokens);
-    // Lossless speculative rejection sampling MTP step for temperature > 0 (Leviathan et al. 2023).
-    // Uses exact same (temperature, top_p, top_k, min_p) filter as server sampling; rng_state is updated in-place.
+    int step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k, std::vector<int32_t> & out_tokens,
+                        int * out_draft_k = nullptr);
+    // Speculative rejection sampling MTP step for temperature > 0 (Leviathan et al. 2023).
+    // Uses the exact same (top_k -> top_p -> min_p -> temperature) distribution as fn::runtime::host_sampler.
     int step_sampled_mtp(int32_t last_tok, int cur_pos, int draft_k,
                          float temperature, float top_p, int top_k, uint64_t & rng_state,
-                         std::vector<int32_t> & out_tokens, float min_p = 0.0f);
-    void set_prompt_lookup(bool on);
+                         std::vector<int32_t> & out_tokens, float min_p = 0.0f,
+                         int * out_draft_k = nullptr);
+    void set_prompt_lookup(bool on, int max_ngram = 16);
     long prompt_lookup_hits() const;
     void set_splitkv(bool on);
     void set_overlap_allreduce(bool on);

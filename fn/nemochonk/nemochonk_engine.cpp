@@ -359,8 +359,21 @@ struct CardContext {
         if (ev_pf_moe_start) { cudaEventDestroy(ev_pf_moe_start); ev_pf_moe_start = nullptr; }
         if (ev_pf_moe_done) { cudaEventDestroy(ev_pf_moe_done); ev_pf_moe_done = nullptr; }
         if (stream_pf_moe) { cudaStreamDestroy(stream_pf_moe); stream_pf_moe = nullptr; }
+        if (ev_side_start) { cudaEventDestroy(ev_side_start); ev_side_start = nullptr; }
+        if (ev_side_done) { cudaEventDestroy(ev_side_done); ev_side_done = nullptr; }
+        if (stream_side) { cudaStreamDestroy(stream_side); stream_side = nullptr; }
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+    }
+};
+
+struct ScopedMmap {
+    void * ptr  = nullptr;
+    size_t size = 0;
+    ~ScopedMmap() {
+        if (ptr != nullptr && ptr != MAP_FAILED) {
+            ::munmap(ptr, size);
+        }
     }
 };
 
@@ -682,6 +695,7 @@ struct NemochonkEngine::Impl {
     int adapt_k = 3;          // current draft depth, 1..3
     int adapt_probe = 0;      // countdown to a forced full-depth probe
     bool pld_on = false;
+    int  pld_max_ngram = 16;
     long pld_hits = 0;
     std::vector<int32_t> tok_hist;   // tokens fed at positions [0, size)
     void hist_record(int32_t tok, int pos) {
@@ -1781,10 +1795,10 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
     struct stat st{};
     if (::fstat(fd, &st) != 0) { ::close(fd); err = "fstat failed"; return false; }
     const size_t file_size = (size_t) st.st_size;
-    void * mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    ScopedMmap mmap_guard{::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0), file_size};
     ::close(fd);
-    if (mapped == MAP_FAILED) { err = "mmap failed"; return false; }
-    const uint8_t * base = (const uint8_t *) mapped;
+    if (mmap_guard.ptr == MAP_FAILED) { err = "mmap failed"; return false; }
+    const uint8_t * base = (const uint8_t *) mmap_guard.ptr;
 
     int devs[2] = {gpu0, gpu1};
     int can01 = 0, can10 = 0;
@@ -1808,7 +1822,6 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
         cudaDeviceCanAccessPeer(&c1k, gpu1, kv_gpu);
         cudaDeviceCanAccessPeer(&ck1, kv_gpu, gpu1);
         if (!c0k || !ck0 || !c1k || !ck1) {
-            ::munmap(mapped, file_size);
             err = "kv_gpu P2P not supported between kv_gpu and compute GPUs";
             return false;
         }
@@ -1820,7 +1833,6 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
             return true;
         };
         if (!en_p2p(gpu0, kv_gpu) || !en_p2p(kv_gpu, gpu0) || !en_p2p(gpu1, kv_gpu) || !en_p2p(kv_gpu, gpu1)) {
-            ::munmap(mapped, file_size);
             err = "failed to enable P2P with kv_gpu";
             return false;
         }
@@ -1887,8 +1899,8 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
         cc.hc_head_read = cc.alloc<float>(3);
         cc.d_step_args  = cc.alloc<int32_t>(2);
 
-        if (!upload_q8_rows(base, tmap["token_embd.weight"]->offset, D, 0, c.n_vocab, cc.tok_embd, err)) { ::munmap(mapped, file_size); return false; }
-        if (!upload_q8_rows_rep(base, tmap["output.weight"]->offset, D, r * V_half, V_half, cc.output_local, 0, err)) { ::munmap(mapped, file_size); return false; }
+        if (!upload_q8_rows(base, tmap["token_embd.weight"]->offset, D, 0, c.n_vocab, cc.tok_embd, err)) return false;
+        if (!upload_q8_rows_rep(base, tmap["output.weight"]->offset, D, r * V_half, V_half, cc.output_local, 0, err)) return false;
         ENGINE_CUDA_CHECK(cudaMemcpy(cc.output_norm,  base + tmap["output_norm.weight"]->offset, D * sizeof(float), cudaMemcpyHostToDevice));
         ENGINE_CUDA_CHECK(cudaMemcpy(cc.hc_head_read, base + tmap["hc_head_read.weight"]->offset, 3 * sizeof(float), cudaMemcpyHostToDevice));
 
@@ -2193,7 +2205,6 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
         ENGINE_CUDA_CHECK(cudaStreamSynchronize(cc.stream));
     }
 
-    ::munmap(mapped, file_size);
     if (!check_alloc_failures("engine load", max_ctx, err)) return false;
     if (impl_->use_kv_gpu) impl_->gpu0_boost.init(kv_gpu);
     reset();
@@ -2266,10 +2277,28 @@ void NemochonkEngine::compute_last_logits(std::vector<float> & out_logits) {
 }
 
 
-int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int pos0) {
+int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int pos0,
+                                       PrefillProgressFn progress, void * user, bool * out_cancelled) {
+    if (out_cancelled) *out_cancelled = false;
     if (n_tokens <= 0) return 0;
     if (pos0 <= (int) impl_->tok_hist.size()) { impl_->tok_hist.resize((size_t) pos0); impl_->tok_hist.insert(impl_->tok_hist.end(), tokens, tokens + n_tokens); }
-    if (n_tokens == 1 && pos0 == 0) return step_greedy(tokens[0], pos0);
+    if (n_tokens == 1 && pos0 == 0) {
+        int32_t nxt = step_greedy(tokens[0], pos0);
+        if (impl_->cards[0].has_mtp) {
+            const int D = impl_->cfg.n_embd;
+            for (int r = 0; r < 2; ++r) {
+                auto & cc = impl_->cards[r];
+                cudaSetDevice(cc.dev_id);
+                cudaMemcpyAsync(cc.d_mtp_pending_h, cc.d_cur, (size_t) D * sizeof(float), cudaMemcpyDeviceToDevice, cc.stream);
+                cudaStreamSynchronize(cc.stream);
+            }
+        }
+        if (progress && !progress(1, 1, user) && out_cancelled) {
+            *out_cancelled = true;
+            return -1;
+        }
+        return nxt;
+    }
 
     Gpu0PrefillBoostScope gpu0_boost_scope(impl_->gpu0_boost);
 
@@ -2604,6 +2633,10 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
             return impl_->read_greedy_result();
         }
         done += B;
+        if (progress && !is_last_chunk && !progress(done, n_tokens, user)) {
+            if (out_cancelled) *out_cancelled = true;
+            return -1;
+        }
     }
     return 0;
 }
@@ -2619,12 +2652,14 @@ void NemochonkEngine::enable_prefix_cache(bool on, int checkpoint_stride) {
     }
 }
 
-int32_t NemochonkEngine::prefill_cached(const int32_t * tokens, int n_tokens, int * out_reused_tokens) {
+int32_t NemochonkEngine::prefill_cached(const int32_t * tokens, int n_tokens, int * out_reused_tokens,
+                                        PrefillProgressFn progress, void * user, bool * out_cancelled) {
     if (out_reused_tokens) *out_reused_tokens = 0;
+    if (out_cancelled) *out_cancelled = false;
     if (n_tokens <= 0) return 0;
     if (!impl_->prefix_cache_enabled) {
         reset();
-        return prefill_batch(tokens, n_tokens, 0);
+        return prefill_batch(tokens, n_tokens, 0, progress, user, out_cancelled);
     }
 
     int lcp = 0;
@@ -2653,7 +2688,13 @@ int32_t NemochonkEngine::prefill_cached(const int32_t * tokens, int n_tokens, in
     }
 
     if (out_reused_tokens) *out_reused_tokens = start_pos;
-    int32_t next_tok = prefill_batch(tokens + start_pos, n_tokens - start_pos, start_pos);
+    bool cancelled = false;
+    int32_t next_tok = prefill_batch(tokens + start_pos, n_tokens - start_pos, start_pos, progress, user, &cancelled);
+    if (cancelled) {
+        if (out_cancelled) *out_cancelled = true;
+        impl_->cached_tokens.clear();
+        return -1;
+    }
     impl_->cached_tokens.assign(tokens, tokens + n_tokens);
     return next_tok;
 }
@@ -2662,8 +2703,16 @@ int32_t NemochonkEngine::prefill_cached(const int32_t * tokens, int n_tokens, in
 bool NemochonkEngine::load_mtp(const std::string & mtp_gguf_path, std::string & err) {
     NemochonkManifest m;
     if (!load_manifest(mtp_gguf_path, m, err)) return false;
-    if (!m.cfg.is_mtp && !m.cfg.has_bundled_mtp) {
-        err = "GGUF does not contain an MTP block: " + mtp_gguf_path;
+    if ((!m.cfg.is_mtp && !m.cfg.has_bundled_mtp) || m.cfg.n_layer_nextn != 1) {
+        err = "GGUF does not contain a supported single-layer MTP block: " + mtp_gguf_path;
+        return false;
+    }
+    const auto & tc = impl_->cfg;
+    if (m.cfg.n_embd != tc.n_embd || m.cfg.n_vocab != tc.n_vocab ||
+        m.cfg.n_head != tc.n_head || m.cfg.d_head != tc.d_head ||
+        m.cfg.n_expert != tc.n_expert || m.cfg.moe_latent_size != tc.moe_latent_size ||
+        m.cfg.indexer_top_k != tc.indexer_top_k) {
+        err = "MTP GGUF configuration does not match loaded trunk: " + mtp_gguf_path;
         return false;
     }
     g_alloc_fail = AllocFailState{};
@@ -2673,11 +2722,11 @@ bool NemochonkEngine::load_mtp(const std::string & mtp_gguf_path, std::string & 
     struct stat st{};
     if (::fstat(fd, &st) != 0) { ::close(fd); err = "fstat failed"; return false; }
     const size_t file_size = (size_t) st.st_size;
-    void * mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    ScopedMmap mmap_guard{::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0), file_size};
     ::close(fd);
-    if (mapped == MAP_FAILED) { err = "mmap failed for MTP GGUF"; return false; }
+    if (mmap_guard.ptr == MAP_FAILED) { err = "mmap failed for MTP GGUF"; return false; }
 
-    const uint8_t * base = (const uint8_t *) mapped;
+    const uint8_t * base = (const uint8_t *) mmap_guard.ptr;
     std::unordered_map<std::string, const NemochonkTensorEntry *> tmap;
     for (const auto & t : m.tensors) tmap[t.name] = &t;
 
@@ -2845,7 +2894,6 @@ bool NemochonkEngine::load_mtp(const std::string & mtp_gguf_path, std::string & 
         ENGINE_CUDA_CHECK(cudaStreamSynchronize(cc.stream));
     }
 
-    ::munmap(mapped, file_size);
     if (!check_alloc_failures("MTP load", impl_->max_ctx, err)) return false;
     return true;
 }
@@ -2854,9 +2902,11 @@ bool NemochonkEngine::mtp_loaded() const { return impl_->cards[0].has_mtp; }
 void NemochonkEngine::reset_mtp_stats() { impl_->mstats = {}; }
 MtpStats NemochonkEngine::mtp_stats() const { return impl_->mstats; }
 
-int NemochonkEngine::step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k, std::vector<int32_t> & out_tokens) {
+int NemochonkEngine::step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k, std::vector<int32_t> & out_tokens,
+                                     int * out_draft_k) {
     Gpu0DecodeBoostScope gpu0_boost_scope(impl_->gpu0_boost);
-    if (!impl_->cards[0].has_mtp || draft_k <= 0 || cur_pos <= 0 || cur_pos + 4 >= impl_->max_ctx) {
+    if (!impl_->cards[0].has_mtp || !impl_->use_p2p || draft_k <= 0 || cur_pos <= 0 || cur_pos + 4 >= impl_->max_ctx) {
+        if (out_draft_k) *out_draft_k = 0;
         int32_t nxt = step_greedy(last_tok, cur_pos);
         out_tokens.push_back(nxt);
         return 1;
@@ -2869,6 +2919,7 @@ int NemochonkEngine::step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k,
             else { K = 3; impl_->adapt_probe = 8; }   // periodic full-depth probe
         }
     }
+    if (out_draft_k) *out_draft_k = K;
     const auto & c = impl_->cfg;
     const int D = c.n_embd;
     impl_->hist_record(last_tok, cur_pos);
@@ -2878,13 +2929,14 @@ int NemochonkEngine::step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k,
     bool pld = false;
     if (impl_->pld_on && std::min(draft_k, 3) == 3) {
         // Prompt-lookup drafting: find the most recent earlier occurrence of the
-        // longest suffix (max 16 tokens, min 2) of the history and propose the
+        // longest suffix (up to pld_max_ngram tokens, min 2) of the history and propose the
         // tokens that followed it. Verification below is unchanged, so the
         // emitted tokens are exactly the trunk's greedy tokens either way.
         const auto & H = impl_->tok_hist;
         const int n = (int) H.size();
+        const int max_L = std::max(2, std::min(impl_->pld_max_ngram, n - 1));
         if (n == cur_pos + 1) {
-            for (int L = std::min(16, n - 1); L >= 2 && !pld; --L) {
+            for (int L = max_L; L >= 2 && !pld; --L) {
                 for (int st = n - 1 - L; st >= 0; --st) {
                     bool m = true;
                     for (int q = 0; q < L; ++q) {
@@ -2948,6 +3000,12 @@ int NemochonkEngine::step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k,
         out_tokens.push_back(pred[i]);
     }
 
+    if (pld) {
+        // MTP drafting was skipped, so replay (last_tok at cur_pos-1) using the previous
+        // d_mtp_pending_h BEFORE overwriting d_mtp_pending_h with the newly verified hidden state.
+        impl_->run_mtp_step(last_tok, impl_->cards[0].d_mtp_pending_h, impl_->cards[1].d_mtp_pending_h, cur_pos - 1, false);
+    }
+
     for (int r = 0; r < 2; ++r) {
         auto & cc = impl_->cards[r];
         cudaSetDevice(cc.dev_id);
@@ -2964,11 +3022,6 @@ int NemochonkEngine::step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k,
                         (size_t) D * sizeof(float), cudaMemcpyDeviceToDevice, cc.stream);
     }
 
-    if (pld) {
-        // MTP drafting was skipped, so its KV for (last_tok at cur_pos-1) was not
-        // written. Replay it, then the accepted drafts, exactly as the MTP path does.
-        impl_->run_mtp_step(last_tok, impl_->cards[0].d_mtp_pending_h, impl_->cards[1].d_mtp_pending_h, cur_pos - 1, false);
-    }
     for (int j = 1; j <= accepted; ++j) {
         impl_->run_mtp_step(drafts[j - 1],
                             impl_->cards[0].d_v4_h_out + (size_t)(j - 1) * D,
@@ -3017,58 +3070,80 @@ static inline double xorshift64_uniform01(uint64_t & state) {
     return (double)((x * 2685821657736338717ULL) >> 11) * (1.0 / 9007199254740992.0);
 }
 
+// Matches fn::runtime::host_sampler (sampling_host.h) exactly:
+// finite-only logits, lower-ID tie-break, unlimited top_k when top_k <= 0,
+// top_p on raw unscaled logits, min_p threshold (peak + log(min_p)), then temperature softmax.
 static void build_filtered_dist(const float * logits, int V, float temperature,
                                 float top_p, int top_k, std::vector<SpecCand> & out, float min_p = 0.0f) {
-    out.clear();
-    float max_l = logits[0];
-    for (int i = 1; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
-    // Tight threshold first: exp(-12) = 6e-6; cap candidates at 512 via nth_element before exp/sort!
-    const float thresh = max_l - 12.0f * temperature;
-    out.reserve(1024);
-    for (int i = 0; i < V; ++i) {
-        if (logits[i] >= thresh) out.push_back({i, logits[i]});
-    }
-    const int cap = (top_k > 0 && top_k < 512) ? top_k : 512;
-    if ((int) out.size() > cap) {
-        std::nth_element(out.begin(), out.begin() + cap, out.end(),
-                         [](const SpecCand & a, const SpecCand & b) { return a.p > b.p; });
-        out.resize((size_t) cap);
-    }
-    const float inv_t = 1.0f / temperature;
-    double sum = 0.0;
-    for (auto & c : out) {
-        c.p = std::exp((c.p - max_l) * inv_t);
-        sum += c.p;
-    }
-    if (sum <= 0.0) { out.resize(1); out[0].p = 1.0f; return; }
-    const float inv_sum = (float)(1.0 / sum);
-    for (auto & c : out) c.p *= inv_sum;
+    struct RawCand { int32_t id; float logit; double w; };
+    const auto better = [](const RawCand & a, const RawCand & b) {
+        return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+    };
 
-    const bool need_sort = ((top_p > 0.0f && top_p < 1.0f) || (min_p > 0.0f)) && out.size() > 1;
-    if (need_sort) {
-        std::sort(out.begin(), out.end(), [](const SpecCand & a, const SpecCand & b) { return a.p > b.p; });
+    out.clear();
+    if (V <= 0 || logits == nullptr) return;
+
+    const int k = (top_k > 0) ? std::min(V, top_k) : V;
+    std::vector<RawCand> kept;
+    kept.reserve(static_cast<size_t>(k));
+    for (int i = 0; i < V; ++i) {
+        const float l = logits[i];
+        if (!std::isfinite(l)) continue;
+        if (static_cast<int>(kept.size()) == k) {
+            if (l <= kept.front().logit) continue; // earlier IDs win ties
+            std::pop_heap(kept.begin(), kept.end(), better);
+            kept.pop_back();
+        }
+        kept.push_back({i, l, 0.0});
+        if (k < V) std::push_heap(kept.begin(), kept.end(), better);
+    }
+    if (kept.empty()) {
+        out.push_back({0, 1.0f});
+        return;
+    }
+    if (k < V) {
+        std::sort_heap(kept.begin(), kept.end(), better);
+    } else {
+        std::sort(kept.begin(), kept.end(), better);
+    }
+
+    if (kept.size() > 1) {
+        const float peak = kept.front().logit;
         if (top_p > 0.0f && top_p < 1.0f) {
-            double cum = 0.0;
-            size_t keep = 0;
-            for (size_t i = 0; i < out.size(); ++i) {
-                cum += out[i].p;
-                keep = i + 1;
-                if (cum >= top_p) break;
+            double mass = 0.0;
+            for (auto & c : kept) {
+                c.w = std::exp(double(c.logit) - peak);
+                mass += c.w;
             }
-            out.resize(keep);
+            const double cutoff = double(top_p) * mass;
+            double sum = 0.0;
+            size_t n = 0;
+            do {
+                sum += kept[n++].w;
+            } while (n < kept.size() && sum < cutoff);
+            kept.resize(n);
         }
-        if (min_p > 0.0f && out.size() > 1) {
-            const float p_cut = out[0].p * min_p;
-            size_t keep = 1;
-            while (keep < out.size() && out[keep].p >= p_cut) ++keep;
-            out.resize(keep);
+        if (min_p > 0.0f) {
+            const float threshold = peak + std::log(min_p);
+            while (kept.size() > 1 && kept.back().logit < threshold) kept.pop_back();
         }
-        double renorm = 0.0;
-        for (const auto & c : out) renorm += c.p;
-        if (renorm > 0.0) {
-            const float inv_r = (float)(1.0 / renorm);
-            for (auto & c : out) c.p *= inv_r;
-        }
+    }
+
+    const float peak = kept.front().logit;
+    const float scaled_peak = peak / temperature;
+    double mass = 0.0;
+    for (auto & c : kept) {
+        c.w = std::exp(double(c.logit / temperature) - scaled_peak);
+        mass += c.w;
+    }
+    if (mass <= 0.0 || !std::isfinite(mass)) {
+        out.push_back({kept.front().id, 1.0f});
+        return;
+    }
+    out.reserve(kept.size());
+    const double inv_mass = 1.0 / mass;
+    for (const auto & c : kept) {
+        out.push_back({c.id, static_cast<float>(c.w * inv_mass)});
     }
     std::sort(out.begin(), out.end(), [](const SpecCand & a, const SpecCand & b) { return a.id < b.id; });
 }
@@ -3121,12 +3196,14 @@ static int32_t sample_residual_dist(const std::vector<SpecCand> & p_dist,
 
 int NemochonkEngine::step_sampled_mtp(int32_t last_tok, int cur_pos, int draft_k,
                                       float temperature, float top_p, int top_k, uint64_t & rng_state,
-                                      std::vector<int32_t> & out_tokens, float min_p) {
+                                      std::vector<int32_t> & out_tokens, float min_p,
+                                      int * out_draft_k) {
     if (temperature <= 0.0f) {
-        return step_greedy_mtp(last_tok, cur_pos, draft_k, out_tokens);
+        return step_greedy_mtp(last_tok, cur_pos, draft_k, out_tokens, out_draft_k);
     }
     Gpu0DecodeBoostScope gpu0_boost_scope(impl_->gpu0_boost);
-    if (!impl_->cards[0].has_mtp || draft_k <= 0 || cur_pos <= 0 || cur_pos + 4 >= impl_->max_ctx) {
+    if (!impl_->cards[0].has_mtp || !impl_->use_p2p || draft_k <= 0 || cur_pos <= 0 || cur_pos + 4 >= impl_->max_ctx) {
+        if (out_draft_k) *out_draft_k = 0;
         step_greedy(last_tok, cur_pos);
         std::vector<float> logits;
         compute_last_logits(logits);
@@ -3138,6 +3215,7 @@ int NemochonkEngine::step_sampled_mtp(int32_t last_tok, int cur_pos, int draft_k
     }
 
     const int K = std::min(draft_k, 3);
+    if (out_draft_k) *out_draft_k = K;
     const auto & c = impl_->cfg;
     const int D = c.n_embd;
     const int V_half = c.n_vocab / 2;
@@ -3276,7 +3354,10 @@ int NemochonkEngine::step_sampled_mtp(int32_t last_tok, int cur_pos, int draft_k
     return accepted + 1;
 }
 
-void NemochonkEngine::set_prompt_lookup(bool on) { impl_->pld_on = on; }
+void NemochonkEngine::set_prompt_lookup(bool on, int max_ngram) {
+    impl_->pld_on = on;
+    impl_->pld_max_ngram = (max_ngram >= 2) ? std::min(max_ngram, 64) : 16;
+}
 long NemochonkEngine::prompt_lookup_hits() const { return impl_->pld_hits; }
 void NemochonkEngine::set_overlap_allreduce(bool on) { impl_->overlap_ar = on; }
 void NemochonkEngine::set_splitkv(bool on) { nemochonk_set_splitkv(on); }

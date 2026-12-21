@@ -19,12 +19,12 @@ carries an `SPDX-License-Identifier: MIT` header).
 Unlike a standalone server binary, NemoChonk runs inside Chinook's unified
 `llama-server` and inherits its full feature set:
 
-- **Zero-flag auto-dispatch:** `llama-server -m <nemochonk.gguf> -c 131072 -np 1 --jinja` detects `general.architecture = "nemochonk"` and loads the Volta engine automatically.
-- **Bundled or separate MTP weights:** Supports both upstream `llama.cpp`'s default bundled-MTP single GGUF (layers `0..39` + `blk.40` in one file) and separate `--no-mtp` trunk + sibling `mtp-*.gguf` files (auto-discovered beside the trunk or passed explicitly via `-md`).
-- **Native tokenizer & parser:** Includes the `tekken-num3` pre-tokenizer (`src/llama-vocab.cpp`) and a dedicated PEG chat/reasoning/tool-call parser (`common/parsers/nemochonk.cpp`) supporting `[MODEL_SETTINGS]`, `[THINK]...[/THINK]` streaming deltas, parallel `[TOOL_CALLS]<name>[ARGS]<json>`, and JSON schema responses.
+- **Zero-flag auto-dispatch:** `llama-server -m <nemochonk.gguf> -c 131072 --jinja` detects `general.architecture = "nemochonk"`, automatically sets `-np 1` when `-np` is omitted, and loads the Volta engine.
+- **Bundled or separate MTP weights:** Supports both upstream `llama.cpp`'s default bundled-MTP single GGUF (layers `0..39` + `blk.40` in one file) and separate `--no-mtp` trunk + sibling `mtp-*.gguf` files (auto-discovered beside the trunk when unambiguous or passed explicitly via `-md`).
+- **Native tokenizer & parser:** Includes the linear-time `tekken-num3` pre-tokenizer (`src/llama-vocab.cpp`) and a dedicated PEG chat/reasoning/tool-call parser (`common/parsers/nemochonk.cpp`) supporting `[MODEL_SETTINGS]`, `[THINK]...[/THINK]` streaming deltas (including unfinished thinking on token limits), and parallel `[TOOL_CALLS]<name>[ARGS]<json>` (note: FNFL does not enforce constrained grammar decoding or `response_format` JSON schemas).
 - **Client-friendly `reasoning_effort`:** Mistral 5 Nano's embedded Jinja template accepts only `"low"`, `"high"`, and `"max"`. Chinook normalizes standard aliases (`"medium" -> "high"`, `"xhigh" -> "max"`, `"none"/"off"/"minimal" -> "low"` with empty `[THINK][/THINK]` prefill) so standard OpenAI clients never trigger template errors.
-- **`--reasoning-budget` & lossless sampled MTP:** Supports Chinook's server-side thinking-budget enforcement (`--reasoning-budget`, `--reasoning-budget-message`) and keeps lossless speculative rejection sampling active with `min_p` (including `llama-server`'s default `--min-p 0.05`).
-- **Single-slot constraint:** The Volta engine currently serves `-np 1` (`1` active slot) with prefix reuse across turns.
+- **`--reasoning-budget` & exact sampled MTP:** Supports Chinook's server-side thinking-budget enforcement (`--reasoning-budget`, `--reasoning-budget-message`) and matches `fn::runtime::host_sampler`'s exact `top_k -> top_p -> min_p -> temperature` distribution inside speculative rejection sampling.
+- **Scope & constraints:** Single-slot (`-np 1`) with prefix checkpoint caching across turns; text-only (image inputs and `--lora` adapters are rejected with clear errors).
 
 ---
 
@@ -74,8 +74,9 @@ MIT license.
 
 - **2x NVIDIA Tesla V100 32 GB** (CUDA compute capability 7.0, `sm_70`). The
   MXFP4 MoE and GDP/DSA kernels are tuned specifically for Volta `sm_70`.
-- PCIe peer-to-peer (P2P) between the two cards is recommended; without P2P
-  the engine falls back to host-staged transfers.
+- PCIe peer-to-peer (P2P) between the two cards is required for MTP speculative
+  decoding and CUDA graphs. Without P2P, Chinook logs a warning, disables MTP,
+  and falls back to host-staged single-token decode and prefill.
 - Optional third V100 for the KV + indexer caches (`fnfl-nemochonk-parity --kv-gpu`)
   enables contexts above ~352K up to 1M tokens.
 
@@ -166,6 +167,10 @@ NemoChonk reads its own env vars; none clash with Chinook's `CHINOOK_*` or
 | `NEMOCHONK_PF_AR_DB=0/1` | follows FP16 | Double-buffered single-barrier all-reduce (on by default only with FP16) |
 | `NEMOCHONK_NEEDLE_DEPTH=<0..100>` | unset | Parity tool only: put the long-context needle at that depth |
 | `NEMOCHONK_GPU0_BOOST=0` | on | Turn off the KV-GPU boost keeper (only used with `--kv-gpu`) |
+| `CHINOOK_NEMOCHONK_KV_GPU=<id>` | `-1` (off) | Optional third Volta GPU index for KV + indexer caches (contexts > 352K up to 1M) |
+| `CHINOOK_NEMOCHONK_GRAPH=0` | on | Disable CUDA graph capture in the `llama-server` adapter |
+| `CHINOOK_NEMOCHONK_PREFIX_CACHE=0` | on | Disable GDP/DSA prefix checkpoint caching in the `llama-server` adapter |
+| `CHINOOK_NEMOCHONK_CP_STRIDE=<N>` | `4096` | Prefix checkpoint stride in tokens (rounded to multiples of 2048) |
 
 The default prefill path (with all three Tensor Core kernels on) is bit-exact
 against the FP32-reduction reference (64/64 at 8K and 64K). `NEMOCHONK_PF_AR_FP16=1`
@@ -227,13 +232,16 @@ and 125K).
 
 ### 2. Parity and MTP benchmarks
 
+`fnfl-nemochonk-parity` expects an oracle JSON file (pass `--oracle /path/to/oracle_greedy.json`,
+generated from reference `llama.cpp`; no oracle file is tracked in this repo):
+
 ```bash
 export NEMOCHONK_MODEL_DIR=/path/to/models
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export CUDA_VISIBLE_DEVICES=0,1
 
-./build-v100/bin/fnfl-nemochonk-parity --gpus 0,1 --max-ctx 16640 --bench-pp
-./build-v100/bin/fnfl-nemochonk-parity --gpus 0,1 --max-ctx 4608 --draft-k 3 --bench-mtp
+./build-v100/bin/fnfl-nemochonk-parity --oracle /path/to/oracle_greedy.json --gpus 0,1 --max-ctx 16640 --bench-pp
+./build-v100/bin/fnfl-nemochonk-parity --oracle /path/to/oracle_greedy.json --gpus 0,1 --max-ctx 4608 --draft-k 3 --bench-mtp
 ```
 
 ### 3. Unified `llama-server` smoke test

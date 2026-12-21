@@ -1,5 +1,8 @@
 #include "parsers.h"
 
+#include <algorithm>
+#include <cctype>
+
 // Mistral 5 Nano (NemoChonk) chat, reasoning, and tool-call parser.
 //
 // Template markers:
@@ -19,17 +22,25 @@ common_chat_params common_chat_params_init_nemochonk(const common_chat_template 
 
     bool disable_thinking = !inputs.enable_thinking;
     autoparser::generation_params eff = inputs;
-    if (eff.extra_context.is_object() && eff.extra_context.contains("reasoning_effort") &&
-        eff.extra_context["reasoning_effort"].is_string()) {
-        const std::string re = eff.extra_context["reasoning_effort"].get<std::string>();
-        if (re == "none" || re == "off" || re == "disabled" || re == "minimal") {
-            disable_thinking = true;
-            eff.extra_context["reasoning_effort"] = "low";
-        } else if (re == "medium") {
-            eff.extra_context["reasoning_effort"] = "high";
-        } else if (re == "xhigh") {
-            eff.extra_context["reasoning_effort"] = "max";
-        } else if (re != "low" && re != "high" && re != "max") {
+    if (eff.extra_context.is_object() && eff.extra_context.contains("reasoning_effort")) {
+        const auto & rv = eff.extra_context["reasoning_effort"];
+        if (rv.is_string()) {
+            std::string re = rv.get<std::string>();
+            std::transform(re.begin(), re.end(), re.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (re == "none" || re == "off" || re == "disabled" || re == "minimal") {
+                disable_thinking = true;
+                eff.extra_context["reasoning_effort"] = "low";
+            } else if (re == "medium") {
+                eff.extra_context["reasoning_effort"] = "high";
+            } else if (re == "xhigh") {
+                eff.extra_context["reasoning_effort"] = "max";
+            } else if (re == "low" || re == "high" || re == "max") {
+                eff.extra_context["reasoning_effort"] = re;
+            } else {
+                eff.extra_context["reasoning_effort"] = "high";
+            }
+        } else if (!rv.is_null()) {
             eff.extra_context["reasoning_effort"] = "high";
         }
     }
@@ -65,6 +76,7 @@ common_chat_params common_chat_params_init_nemochonk(const common_chat_template 
         "[ARGS]",
     };
 
+    bool synthetic_empty_think = false;
     if (eff.has_continuation()) {
         const auto & msg = eff.continue_msg;
         data.generation_prompt = "[THINK]" + msg.reasoning_content;
@@ -73,19 +85,29 @@ common_chat_params common_chat_params_init_nemochonk(const common_chat_template 
         }
         data.prompt.append(data.generation_prompt);
     } else if (disable_thinking && eff.add_generation_prompt) {
+        synthetic_empty_think = true;
         data.generation_prompt += "[THINK][/THINK]";
         data.prompt += "[THINK][/THINK]";
     }
 
     bool include_grammar = true;
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
-        auto generation_prompt = p.eps();
+        // Consume synthetic [THINK][/THINK] prefill outside content even when reasoning_format == NONE.
+        auto generation_prompt = synthetic_empty_think
+            ? p.optional(p.literal("[THINK][/THINK]"))
+            : p.eps();
+
+        auto reasoning_end = p.choice({
+            p.literal("[/THINK]"),
+            p.peek(p.literal("[TOOL_CALLS]")),
+            p.end(),
+        });
         auto reasoning =
             extract_reasoning
                 ? p.optional(
                       "[THINK]" +
                       p.reasoning(p.until_one_of({ "[/THINK]", "[TOOL_CALLS]" })) +
-                      p.choice({ p.literal("[/THINK]"), p.peek(p.literal("[TOOL_CALLS]")) }))
+                      reasoning_end)
                 : p.eps();
 
         if (has_response_format) {
@@ -104,16 +126,23 @@ common_chat_params common_chat_params_init_nemochonk(const common_chat_template 
 
                 tool_choice |= p.rule(
                     "tool-" + std::to_string(tool_index),
-                    p.tool_open(p.tool_name(p.literal(name)) + "[ARGS]") +
-                        p.tool_args(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-schema", schema)));
+                    p.tool(
+                        p.tool_open(p.tool_name(p.literal(name)) + "[ARGS]") +
+                        p.space() +
+                        p.tool_args(p.schema(p.json_object(), "tool-" + std::to_string(tool_index) + "-schema", schema))));
                 ++tool_index;
             });
 
             auto min_calls  = eff.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
             auto max_calls  = eff.parallel_tool_calls ? -1 : 1;
-            auto tool_calls = p.trigger_rule("tool-call", p.repeat("[TOOL_CALLS]" + tool_choice, min_calls, max_calls));
+            auto one_call   = p.space() + "[TOOL_CALLS]" + p.space() + tool_choice;
+            auto tool_calls = p.trigger_rule("tool-call", p.repeat(one_call, min_calls, max_calls));
 
-            return generation_prompt + (reasoning << p.content(p.until("[TOOL_CALLS]")) << tool_calls);
+            if (eff.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO) {
+                return generation_prompt +
+                       (reasoning << p.content(p.until("[TOOL_CALLS]")) << tool_calls << p.optional(p.content(p.rest())));
+            }
+            return generation_prompt + (reasoning << p.content(p.until("[TOOL_CALLS]")) << tool_calls << p.space());
         }
 
         include_grammar = false;

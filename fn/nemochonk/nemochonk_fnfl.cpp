@@ -42,9 +42,34 @@ bool env_off(const char * name) {
     return s == "0" || s == "off" || s == "false" || s == "no";
 }
 
-bool penalties_active(const fnfl_sampling & s) {
-    if (s.penalty_last_n == 0) return false;
-    return (s.penalty_repeat != 1.0f) || (s.penalty_freq != 0.0f) || (s.penalty_present != 0.0f);
+int32_t resolve_lookup_n(int32_t cfg_lookup) {
+    if (cfg_lookup >= 0) return cfg_lookup;
+    const char * ev = std::getenv("FNFL_LOOKUP");
+    if (ev != nullptr && *ev != '\0') {
+        char * end = nullptr;
+        const long v = std::strtol(ev, &end, 10);
+        if (end != ev) return static_cast<int32_t>(std::max<long>(0, v));
+    }
+    return 0;
+}
+
+struct progress_bridge {
+    fnfl_progress cb         = nullptr;
+    void *        user       = nullptr;
+    const int *   reused_ptr = nullptr;
+    int32_t       full       = 0;
+    int32_t       chunk_done = 0;
+};
+
+bool prefill_progress_trampoline(int chunk_done, int /*chunk_total*/, void * opaque) {
+    auto * b = static_cast<progress_bridge *>(opaque);
+    if (b == nullptr) return true;
+    b->chunk_done = chunk_done;
+    const int32_t from = (b->reused_ptr != nullptr) ? *b->reused_ptr : 0;
+    if (b->cb != nullptr) {
+        return b->cb(b->user, from, from + chunk_done, b->full);
+    }
+    return true;
 }
 
 } // namespace
@@ -65,11 +90,12 @@ struct engine::impl {
 
     std::vector<int32_t> tokens;
     std::vector<float>   logits;
-    int32_t              pos         = 0;
-    int32_t              pending     = -1;
-    int32_t              budget      = 0;
-    bool                 bootstrap   = false;
-    bool                 mtp_in_sync = false;
+    int32_t              pos             = 0;
+    int32_t              pending         = -1;
+    int32_t              budget          = 0;
+    bool                 bootstrap       = false;
+    bool                 mtp_in_sync     = false;
+    bool                 physical_desync = false;
     std::string          last_err;
 
     struct read_job {
@@ -79,6 +105,7 @@ struct engine::impl {
         int32_t              from        = 0;
         int32_t              done        = 0;
         int32_t              total       = 0;
+        int32_t              processed   = 0;
         int32_t              steps       = 0;
         double               service_ms  = 0.0;
         double               longest_ms  = 0.0;
@@ -89,24 +116,55 @@ struct engine::impl {
     void reset_slot_state() {
         nc.reset();
         tokens.clear();
-        pos         = 0;
-        pending     = -1;
-        budget      = 0;
-        bootstrap   = false;
-        mtp_in_sync = false;
+        pos             = 0;
+        pending         = -1;
+        budget          = 0;
+        bootstrap       = false;
+        mtp_in_sync     = false;
+        physical_desync = false;
     }
 
     int32_t sample_current_logits(int32_t greedy_tok, const std::vector<int32_t> & hist,
                                   const int32_t * extra = nullptr, int32_t n_extra = 0) {
         const bool greedy_only = (samp.temperature <= 0.0f || samp.top_k == 1 || samp.top_p <= 0.0f) &&
-                                 !penalties_active(samp);
+                                 !fn::runtime::host_penalties_active(samp);
         if (greedy_only) return greedy_tok;
         nc.compute_last_logits(logits);
         const int32_t tok = sampler.sample(logits.data(), cfg.n_vocab, samp, rng, hist, extra, n_extra);
         return tok >= 0 ? tok : greedy_tok;
     }
 
-    fnfl_status run_full_prefill(std::vector<int32_t> && full, int32_t * n_processed, std::string & err) {
+    // Conservative upper bound on how many tokens an MTP verify batch may emit without
+    // any possibility of crossing a forced thinking-budget boundary.
+    int32_t safe_think_room() const {
+        if (!think.active()) return 16;
+        if (think.forced() >= 0) return 0;
+        if (samp.reasoning_loop_detect || think.loop_broken()) return 1;
+        if (think.reasoning()) {
+            const int32_t r = think.room();
+            // Inside the sentence-end wait window, any sentence-ending token immediately forces
+            // the budget message, so fall back to single-token decode there.
+            const int32_t b = think.budget();
+            if (b >= 0 && fn::think::reserve_ok(b, samp.think_message.size())) {
+                if (r <= fn::think::wait_window(b) + 1) return 1;
+            }
+            return std::max(0, r);
+        }
+        // Outside reasoning: an accepted draft could emit the opening [THINK] token on position 0
+        // and immediately need a forced close if remaining budget is tiny (e.g. reasoning_budget == 0).
+        if (!think.has_budget()) return 16;
+        const int32_t b = think.budget();
+        int32_t reserve = static_cast<int32_t>(samp.think_lead.size());
+        if (fn::think::reserve_ok(b, samp.think_message.size())) {
+            reserve += static_cast<int32_t>(samp.think_message.size()) + fn::think::wait_window(b);
+        }
+        const int32_t free_after_open = b - think.counted() - reserve;
+        // Token 0 opens [THINK] (0 counted), tokens 1..K count up to K reasoning tokens.
+        return std::max(1, free_after_open + 1);
+    }
+
+    fnfl_status run_full_prefill(std::vector<int32_t> && full, int32_t * n_processed,
+                                 fnfl_progress progress, void * user, std::string & err) {
         const int32_t total = static_cast<int32_t>(full.size());
         if (total <= 0) {
             err = "nemochonk: empty prompt";
@@ -118,18 +176,43 @@ struct engine::impl {
             return FNFL_NO_CONTEXT;
         }
 
+        if (physical_desync) {
+            nc.reset();
+            physical_desync = false;
+        }
+
         int reused = 0;
-        const int32_t greedy_first = nc.prefill_cached(full.data(), total, &reused);
+        bool cancelled = false;
+        progress_bridge pb{progress, user, &reused, total, 0};
+        const int32_t greedy_first = nc.prefill_cached(
+            full.data(), total, &reused,
+            progress != nullptr ? &prefill_progress_trampoline : nullptr,
+            progress != nullptr ? &pb : nullptr,
+            &cancelled);
+
+        if (cancelled) {
+            const int32_t kept = std::clamp(reused + pb.chunk_done, 0, total);
+            if (n_processed != nullptr) *n_processed = std::max(0, kept - reused);
+            tokens.assign(full.begin(), full.begin() + kept);
+            pos             = kept;
+            pending         = -1;
+            bootstrap       = false;
+            mtp_in_sync     = false;
+            physical_desync = true;
+            return FNFL_CANCELLED;
+        }
+
         if (n_processed != nullptr) {
             *n_processed = std::max(0, total - reused);
         }
 
         const int32_t first_tok = sample_current_logits(greedy_first, full);
-        tokens      = std::move(full);
-        pos         = total;
-        pending     = first_tok;
-        bootstrap   = true;
-        mtp_in_sync = nc.mtp_loaded();
+        tokens          = std::move(full);
+        pos             = total;
+        pending         = first_tok;
+        bootstrap       = true;
+        mtp_in_sync     = nc.mtp_loaded() && nc.p2p_enabled();
+        physical_desync = false;
 
         const int32_t room = std::max(0, n_ctx - pos);
         budget = (samp.max_tokens >= 0) ? std::min(samp.max_tokens, room) : room;
@@ -193,9 +276,14 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         p_->nc.enable_prefix_cache(true, stride);
     }
 
-    // Load MTP draft head unless speculation is explicitly disabled (--fnfl-spec-d 0).
+    // Load MTP draft head unless speculation is explicitly disabled (--fnfl-spec-d 0)
+    // or GPU P2P is unavailable (MTP verify4 kernels require direct peer access).
     const bool spec_off = (params.config.spec_d == 0);
-    if (!spec_off) {
+    if (!spec_off && !p_->nc.p2p_enabled()) {
+        std::fprintf(stderr,
+                     "FNFL nemochonk: GPU P2P unavailable; disabling MTP speculative decoding "
+                     "(host-staged single-token decode only)\n");
+    } else if (!spec_off) {
         std::string mtp_path;
         if (!params.draft_path.empty()) {
             mtp_path = params.draft_path;
@@ -209,14 +297,15 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         }
     }
 
-    if (spec_off || !p_->nc.mtp_loaded()) {
+    if (spec_off || !p_->nc.mtp_loaded() || !p_->nc.p2p_enabled()) {
         p_->draft_k = 0;
     } else {
         int32_t d = params.config.spec_d > 0 ? params.config.spec_d : k_default_spec_d;
         p_->draft_k = std::clamp(d, 1, 3);
     }
 
-    p_->nc.set_prompt_lookup(params.config.lookup != 0);
+    const int32_t lookup_n = resolve_lookup_n(params.config.lookup);
+    p_->nc.set_prompt_lookup(lookup_n > 0, lookup_n >= 2 ? lookup_n : 16);
     p_->nc.set_adaptive_mtp(params.config.adaptive_d);
     p_->nc.set_splitkv(true);
     p_->nc.set_overlap_allreduce(true);
@@ -236,30 +325,30 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     p_->samp.penalty_present = params.penalty_present;
     p_->samp.n_ctx           = p_->n_ctx;
 
-    meta.arch                = gmeta.arch;
-    meta.name                = gmeta.name.empty() ? "nemochonk" : gmeta.name;
-    meta.chat_template       = gmeta.chat_template;
+    meta.arch                   = gmeta.arch;
+    meta.name                   = gmeta.name.empty() ? "nemochonk" : gmeta.name;
+    meta.chat_template          = gmeta.chat_template;
     meta.chat_template_tool_use = gmeta.chat_template_tool_use;
-    meta.format_name         = gmeta.format_name;
-    meta.n_ctx_train         = p_->cfg.n_ctx_train;
-    meta.n_embd              = p_->cfg.n_embd;
-    meta.n_params            = gmeta.n_params;
-    meta.size                = gmeta.size;
-    meta.n_ctx_slot          = p_->n_ctx;
-    meta.n_slots             = 1;
-    meta.pool_cells          = 0;
-    meta.pool_page_cells     = 0;
-    meta.single_resident     = false;
-    meta.adaptive_d          = params.config.adaptive_d && p_->draft_k > 0;
-    meta.full_vocab_sampling = true;
+    meta.format_name            = gmeta.format_name;
+    meta.n_ctx_train            = p_->cfg.n_ctx_train;
+    meta.n_embd                 = p_->cfg.n_embd;
+    meta.n_params               = gmeta.n_params;
+    meta.size                   = gmeta.size;
+    meta.n_ctx_slot             = p_->n_ctx;
+    meta.n_slots                = 1;
+    meta.pool_cells             = 0;
+    meta.pool_page_cells        = 0;
+    meta.single_resident        = false;
+    meta.adaptive_d             = params.config.adaptive_d && p_->draft_k > 0;
+    meta.full_vocab_sampling    = true;
 
     std::fprintf(stderr,
-                 "FNFL nemochonk: ready on 2x Volta (TP=2, P2P=%s, ctx=%d, mtp=%s, draft_k=%d, lookup=%s, adaptive=%s)\n",
+                 "FNFL nemochonk: ready on 2x Volta (TP=2, P2P=%s, ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s)\n",
                  p_->nc.p2p_enabled() ? "ON" : "OFF",
                  p_->n_ctx,
                  p_->nc.mtp_loaded() ? "ON" : "OFF",
                  p_->draft_k,
-                 params.config.lookup != 0 ? "ON" : "OFF",
+                 lookup_n,
                  params.config.adaptive_d ? "ON" : "OFF");
     return true;
 }
@@ -269,8 +358,19 @@ fnfl_status engine::set_sampling(int32_t slot, const fnfl_sampling & params, std
         err = "nemochonk: invalid slot " + std::to_string(slot);
         return FNFL_BAD_REQUEST;
     }
-    if (params.temperature < 0.0f) {
-        err = "nemochonk: negative temperature";
+    if (!std::isfinite(params.temperature) || params.temperature < 0.0f) {
+        err = "nemochonk: temperature must be finite and >= 0";
+        return FNFL_BAD_REQUEST;
+    }
+    if (!std::isfinite(params.top_p) || params.top_p < 0.0f) {
+        err = "nemochonk: top_p must be finite and >= 0";
+        return FNFL_BAD_REQUEST;
+    }
+    if (!std::isfinite(params.min_p) || params.min_p < 0.0f || params.min_p > 1.0f) {
+        err = "nemochonk: min_p must be finite and in [0, 1]";
+        return FNFL_BAD_REQUEST;
+    }
+    if (!fn::runtime::host_penalties_check(params, err)) {
         return FNFL_BAD_REQUEST;
     }
     fn::think::config tc;
@@ -298,24 +398,26 @@ fnfl_status engine::set_sampling(int32_t slot, const fnfl_sampling & params, std
 }
 
 fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
-                            int32_t * n_processed, fnfl_progress /*progress*/, void * /*user*/) {
+                            int32_t * n_processed, fnfl_progress progress, void * user) {
     if (slot != 0) {
         p_->last_err = "nemochonk: invalid slot";
         return FNFL_BAD_REQUEST;
     }
-    if (n_tokens <= 0 || tokens == nullptr || n_reuse < 0 ||
-        n_reuse > static_cast<int32_t>(p_->tokens.size())) {
+    if (n_tokens < 0 || (n_tokens > 0 && tokens == nullptr) || n_reuse < 0 ||
+        n_reuse > static_cast<int32_t>(p_->tokens.size()) || (n_reuse + n_tokens) <= 0) {
         p_->last_err = "nemochonk: invalid prefill arguments";
         return FNFL_BAD_REQUEST;
     }
     std::vector<int32_t> full;
     full.reserve(static_cast<size_t>(n_reuse + n_tokens));
     full.insert(full.end(), p_->tokens.begin(), p_->tokens.begin() + n_reuse);
-    full.insert(full.end(), tokens, tokens + n_tokens);
+    if (n_tokens > 0) {
+        full.insert(full.end(), tokens, tokens + n_tokens);
+    }
 
     std::string perr;
-    const fnfl_status st = p_->run_full_prefill(std::move(full), n_processed, perr);
-    if (st != FNFL_OK) p_->last_err = perr;
+    const fnfl_status st = p_->run_full_prefill(std::move(full), n_processed, progress, user, perr);
+    if (st != FNFL_OK && !perr.empty()) p_->last_err = perr;
     return st;
 }
 
@@ -329,12 +431,12 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         p_->last_err = "nemochonk: step called without active prefill";
         return FNFL_BAD_REQUEST;
     }
-    if (p_->budget <= 0 || p_->pos >= p_->n_ctx - 1) {
+    if (p_->budget <= 0) {
         result.end = true;
         return FNFL_OK;
     }
 
-    // First step emits the post-prefill token (pending is not yet fed into GPU state).
+    // First step emits the already-computed post-prefill token (even if pos == n_ctx - 1).
     if (p_->bootstrap) {
         int32_t tok = p_->pending;
         const int32_t forced = p_->think.active() ? p_->think.forced() : -1;
@@ -344,8 +446,8 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
             result.think_forced |= 1u;
         }
         if (p_->think.tracks()) {
-            const int32_t eb     = p_->think.extra_n();
-            result.think_add[0]  = p_->think.observe(tok);
+            const int32_t eb      = p_->think.extra_n();
+            result.think_add[0]   = p_->think.observe(tok);
             result.think_extra[0] = p_->think.extra_n() - eb;
         }
         result.tokens[0] = tok;
@@ -356,16 +458,25 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         return FNFL_OK;
     }
 
+    if (p_->pos >= p_->n_ctx - 1) {
+        result.end = true;
+        return FNFL_OK;
+    }
+    if (p_->physical_desync) {
+        p_->last_err = "nemochonk: cannot continue stepping after early terminal trim without re-prefill";
+        return FNFL_ERROR;
+    }
+
     const int32_t last_tok = p_->pending;
     const int32_t cur_pos  = p_->pos;
 
     const int32_t forced     = p_->think.active() ? p_->think.forced() : -1;
-    const int32_t think_room = p_->think.active() ? p_->think.room() : 16;
-    const bool    penalties  = penalties_active(p_->samp);
+    const int32_t think_room = p_->safe_think_room();
+    const bool    penalties  = fn::runtime::host_penalties_active(p_->samp);
     const int32_t max_emit   = std::min({ p_->budget, p_->n_ctx - 1 - cur_pos, std::max(1, think_room) });
 
     const bool can_mtp = (forced < 0) && !penalties && p_->mtp_in_sync &&
-                         p_->draft_k >= 1 && max_emit >= 2 &&
+                         p_->nc.p2p_enabled() && p_->draft_k >= 1 && max_emit >= 2 &&
                          cur_pos > 0 && (cur_pos + 4 < p_->n_ctx);
 
     if (can_mtp) {
@@ -373,13 +484,14 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         const long pld_before = p_->nc.prompt_lookup_hits();
         std::vector<int32_t> emitted;
         emitted.reserve(4);
+        int actual_d = 0;
         const bool greedy = (p_->samp.temperature <= 0.0f || p_->samp.top_k == 1 || p_->samp.top_p <= 0.0f);
         if (greedy) {
-            p_->nc.step_greedy_mtp(last_tok, cur_pos, K, emitted);
+            p_->nc.step_greedy_mtp(last_tok, cur_pos, K, emitted, &actual_d);
         } else {
             p_->nc.step_sampled_mtp(last_tok, cur_pos, K,
                                     p_->samp.temperature, p_->samp.top_p, p_->samp.top_k,
-                                    p_->rng_u64, emitted, p_->samp.min_p);
+                                    p_->rng_u64, emitted, p_->samp.min_p, &actual_d);
         }
         const bool used_lookup = (p_->nc.prompt_lookup_hits() > pld_before);
         const int32_t n_raw = static_cast<int32_t>(emitted.size());
@@ -402,8 +514,8 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
             const int32_t tok = emitted[static_cast<size_t>(i)];
             result.tokens[final_n] = tok;
             if (p_->think.tracks()) {
-                const int32_t eb           = p_->think.extra_n();
-                result.think_add[final_n]  = p_->think.observe(tok);
+                const int32_t eb            = p_->think.extra_n();
+                result.think_add[final_n]   = p_->think.observe(tok);
                 result.think_extra[final_n] = p_->think.extra_n() - eb;
             }
             ++final_n;
@@ -412,23 +524,26 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
                 break;
             }
         }
-        // If EOG cut early inside an MTP batch, trim our logical ledger to match emitted tokens.
+        // If EOG or budget cut early inside an MTP batch, keep logical pos/tokens consistent
+        // and flag physical GPU state for checkpoint restore on the next prefill.
         if (final_n < n_raw) {
             p_->tokens.resize(static_cast<size_t>(cur_pos + final_n));
-            p_->pending     = emitted[static_cast<size_t>(final_n - 1)];
-            p_->mtp_in_sync = false;
+            p_->pos             = cur_pos + final_n;
+            p_->pending         = emitted[static_cast<size_t>(final_n - 1)];
+            p_->mtp_in_sync     = false;
+            p_->physical_desync = true;
         }
 
         p_->budget     -= final_n;
         result.n_tokens = final_n;
-        result.d        = K;
-        result.a        = std::max(0, final_n - 1);
+        result.d        = actual_d;
+        result.a        = actual_d > 0 ? std::max(0, final_n - 1) : 0;
         result.lookup   = used_lookup;
         result.end      = ended || p_->budget <= 0 || p_->pos >= p_->n_ctx - 1;
         return FNFL_OK;
     }
 
-    // Single-token fallback (no MTP, penalties active, or thinking budget forced close).
+    // Single-token fallback (no MTP, no P2P, penalties active, or thinking budget close/window).
     const int32_t greedy_nxt = p_->nc.step_greedy(last_tok, cur_pos);
     p_->mtp_in_sync = false;
 
@@ -476,10 +591,11 @@ fnfl_status engine::truncate(int32_t slot, int32_t n_keep) {
         p_->tokens.resize(static_cast<size_t>(n_keep));
     }
     // Recurrent GDP states cannot be arbitrarily sliced; prefill_cached will restore the nearest checkpoint <= n_keep.
-    p_->pos         = static_cast<int32_t>(p_->tokens.size());
-    p_->pending     = -1;
-    p_->bootstrap   = false;
-    p_->mtp_in_sync = false;
+    p_->pos             = static_cast<int32_t>(p_->tokens.size());
+    p_->pending         = -1;
+    p_->bootstrap       = false;
+    p_->mtp_in_sync     = false;
+    p_->physical_desync = false;
     return FNFL_OK;
 }
 
@@ -512,8 +628,12 @@ fnfl_status engine::read_begin(int32_t slot, const int32_t * tokens, int32_t n_t
         err = "nemochonk: invalid slot";
         return FNFL_BAD_REQUEST;
     }
-    if (n_tokens <= 0 || tokens == nullptr || n_reuse < 0 ||
-        n_reuse > static_cast<int32_t>(p_->tokens.size())) {
+    if (p_->rj.active) {
+        err = "nemochonk: read job already active on slot 0";
+        return FNFL_BAD_REQUEST;
+    }
+    if (n_tokens < 0 || (n_tokens > 0 && tokens == nullptr) || n_reuse < 0 ||
+        n_reuse > static_cast<int32_t>(p_->tokens.size()) || (n_reuse + n_tokens) <= 0) {
         err = "nemochonk: invalid read_begin arguments";
         return FNFL_BAD_REQUEST;
     }
@@ -527,7 +647,9 @@ fnfl_status engine::read_begin(int32_t slot, const int32_t * tokens, int32_t n_t
     std::vector<int32_t> full;
     full.reserve(static_cast<size_t>(total));
     full.insert(full.end(), p_->tokens.begin(), p_->tokens.begin() + n_reuse);
-    full.insert(full.end(), tokens, tokens + n_tokens);
+    if (n_tokens > 0) {
+        full.insert(full.end(), tokens, tokens + n_tokens);
+    }
 
     p_->rj            = impl::read_job{};
     p_->rj.active     = true;
@@ -535,7 +657,8 @@ fnfl_status engine::read_begin(int32_t slot, const int32_t * tokens, int32_t n_t
     p_->rj.from       = n_reuse;
     p_->rj.done       = n_reuse;
     p_->rj.total      = total;
-    if (n_processed != nullptr) *n_processed = total - n_reuse;
+    p_->rj.processed  = total - n_reuse;
+    if (n_processed != nullptr) *n_processed = p_->rj.processed;
     return FNFL_OK;
 }
 
@@ -549,13 +672,22 @@ fnfl_read_status engine::read_step(int32_t slot, int32_t /*n_groups*/) {
     const auto ts0 = clk::now();
     std::string perr;
     int32_t proc = 0;
-    const fnfl_status st = p_->run_full_prefill(std::move(p_->rj.full), &proc, perr);
+    auto cancel_cb = [](void * opaque, int32_t /*from*/, int32_t /*done*/, int32_t /*total*/) -> bool {
+        auto * rj = static_cast<impl::read_job *>(opaque);
+        return rj == nullptr || !rj->cancel;
+    };
+    const fnfl_status st = p_->run_full_prefill(std::move(p_->rj.full), &proc, cancel_cb, &p_->rj, perr);
     const double dt = ms_since(ts0);
     p_->rj.steps     += 1;
+    p_->rj.processed  = proc;
     p_->rj.service_ms += dt;
     p_->rj.longest_ms = std::max(p_->rj.longest_ms, dt);
     p_->rj.active     = false;
 
+    if (st == FNFL_CANCELLED) {
+        p_->rj.done = p_->pos;
+        return FNFL_READ_CANCELLED;
+    }
     if (st != FNFL_OK) {
         p_->last_err = perr;
         return FNFL_READ_ERROR;

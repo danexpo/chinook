@@ -7,6 +7,7 @@
 #include "fn/borrowed/gguf_tensors.h"
 
 #include <cstdio>
+#include <sys/stat.h>
 #include <unordered_map>
 
 namespace fn::nemochonk {
@@ -16,9 +17,26 @@ namespace {
 bool require_tensor(
         const std::unordered_map<std::string, const fnfl_gguf_tensor *> & by_name,
         const std::string & name,
+        const char * expected_type,
+        int64_t ne0,
+        int64_t ne1,
+        int64_t ne2,
         std::string & err) {
-    if (by_name.find(name) == by_name.end()) {
+    auto it = by_name.find(name);
+    if (it == by_name.end()) {
         err = "missing expected nemochonk tensor: " + name;
+        return false;
+    }
+    const fnfl_gguf_tensor & t = *it->second;
+    if (expected_type != nullptr && t.type_name != expected_type) {
+        err = "nemochonk tensor '" + name + "' has unsupported type '" + t.type_name +
+              "' (expected '" + expected_type + "')";
+        return false;
+    }
+    if ((ne0 > 0 && t.ne[0] != ne0) || (ne1 > 0 && t.ne[1] != ne1) || (ne2 > 0 && t.ne[2] != ne2)) {
+        err = "nemochonk tensor '" + name + "' has unexpected shape [" +
+              std::to_string(t.ne[0]) + ", " + std::to_string(t.ne[1]) + ", " + std::to_string(t.ne[2]) +
+              "] (expected [" + std::to_string(ne0) + ", " + std::to_string(ne1) + ", " + std::to_string(ne2) + "])";
         return false;
     }
     return true;
@@ -35,6 +53,13 @@ std::string blk_name(int layer, const char * suffix) {
 bool load_manifest(const std::string & gguf_path, NemochonkManifest & out, std::string & err) {
     out = NemochonkManifest{};
     out.path = gguf_path;
+
+    struct stat st{};
+    if (::stat(gguf_path.c_str(), &st) != 0 || st.st_size <= 0) {
+        err = "cannot stat nemochonk GGUF: " + gguf_path;
+        return false;
+    }
+    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
 
     fnfl_gguf_meta meta;
     if (!fnfl_gguf_read_meta(gguf_path, meta, err)) {
@@ -94,9 +119,15 @@ bool load_manifest(const std::string & gguf_path, NemochonkManifest & out, std::
     }
     c.router_bias_on_logits = (bias_space == "logit");
 
-    if (c.n_layer <= 0 || c.n_embd <= 0 || c.ssm_d_state != 128 || c.ssm_conv_k != 4 || c.n_hc != 3 ||
-        c.ssm_d_inner != 64 * c.ssm_n_group) {
-        err = "unsupported nemochonk hyperparameter configuration";
+    // Validate Volta kernel geometry constants so incompatible checkpoints fail cleanly at load time.
+    if (c.n_layer <= 0 || c.n_trunk_layers <= 0 || c.n_layer_nextn > 1 ||
+        c.n_embd != 3072 || c.n_vocab <= 0 || (c.n_vocab % 2) != 0 ||
+        c.n_hc != 3 || c.n_head != 16 || c.d_head != 256 ||
+        c.indexer_n_head != 4 || c.indexer_head_dim != 128 || c.indexer_top_k <= 0 ||
+        c.ssm_n_group != 24 || c.ssm_d_state != 128 || c.ssm_conv_k != 4 ||
+        c.ssm_d_inner != 64 * c.ssm_n_group ||
+        c.n_expert != 512 || c.n_expert_used != 10 || c.moe_latent_size != 768) {
+        err = "unsupported nemochonk hyperparameter configuration for NemoChonk-Volta kernels";
         return false;
     }
 
@@ -122,6 +153,12 @@ bool load_manifest(const std::string & gguf_path, NemochonkManifest & out, std::
     by_name.reserve(dir.tensors.size());
     out.tensors.reserve(dir.tensors.size());
     for (const auto & t : dir.tensors) {
+        if (t.offset > file_size || t.bytes > file_size - t.offset) {
+            err = "nemochonk tensor '" + t.name + "' extends past end of GGUF file (" +
+                  std::to_string(t.offset) + " + " + std::to_string(t.bytes) + " > " +
+                  std::to_string(file_size) + ")";
+            return false;
+        }
         by_name[t.name] = &t;
         NemochonkTensorEntry e;
         e.name = t.name;
@@ -167,60 +204,92 @@ bool load_manifest(const std::string & gguf_path, NemochonkManifest & out, std::
         }
     }
 
-    if (!require_tensor(by_name, "token_embd.weight", err)) return false;
-    if (!require_tensor(by_name, "output.weight", err)) return false;
+    const int64_t D = c.n_embd;
+    const int64_t V = c.n_vocab;
+    const int64_t D_lat = c.moe_latent_size;
+
+    if (!require_tensor(by_name, "token_embd.weight", "q8_0", D, V, 1, err)) return false;
+    if (!require_tensor(by_name, "output.weight", "q8_0", D, V, 1, err)) return false;
     if (!c.is_mtp) {
-        if (!require_tensor(by_name, "output_norm.weight", err)) return false;
-        if (!require_tensor(by_name, "hc_head_read.weight", err)) return false;
+        if (!require_tensor(by_name, "output_norm.weight", "f32", D, 1, 1, err)) return false;
+        if (!require_tensor(by_name, "hc_head_read.weight", "f32", 3, 1, 1, err)) return false;
     }
 
     for (int32_t i = start_layer; i < c.n_layer; ++i) {
-        if (!require_tensor(by_name, blk_name(i, "attn_norm.weight"), err)) return false;
+        if (!require_tensor(by_name, blk_name(i, "attn_norm.weight"), "f32", D, 1, 1, err)) return false;
         const LayerKind kind = c.layer_kind[i];
         if (kind == LayerKind::MTP_DSA_MOE) {
-            if (!require_tensor(by_name, blk_name(i, "nextn.eh_proj.weight"), err)) return false;
-            if (!require_tensor(by_name, blk_name(i, "nextn.enorm.weight"), err)) return false;
-            if (!require_tensor(by_name, blk_name(i, "nextn.hnorm.weight"), err)) return false;
-            if (!require_tensor(by_name, blk_name(i, "nextn.shared_head_norm.weight"), err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "nextn.eh_proj.weight"), "q8_0", 2 * D, D, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "nextn.enorm.weight"), "f32", D, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "nextn.hnorm.weight"), "f32", D, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "nextn.shared_head_norm.weight"), "f32", D, 1, 1, err)) return false;
         } else {
-            if (!require_tensor(by_name, blk_name(i, "hc_attn_read.weight"), err)) return false;
-            if (!require_tensor(by_name, blk_name(i, "hc_attn_write.weight"), err)) return false;
-            if (!require_tensor(by_name, blk_name(i, "hc_attn_mix.weight"), err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "hc_attn_read.weight"), "f32", 3, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "hc_attn_write.weight"), "f32", 3, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "hc_attn_mix.weight"), "f32", 3, 3, 1, err)) return false;
         }
 
         const bool is_gdp = (kind == LayerKind::GDP_DENSE || kind == LayerKind::GDP_ONLY || kind == LayerKind::GDP_MOE);
         if (is_gdp) {
-            for (const char * s : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight",
-                                   "attn_output.weight", "ssm_conv1d.weight", "ssm_alpha.weight", "ssm_beta.weight",
-                                   "ssm_a.weight", "ssm_dt.bias", "ssm_norm.weight"}) {
-                if (!require_tensor(by_name, blk_name(i, s), err)) return false;
-            }
+            if (!require_tensor(by_name, blk_name(i, "attn_q.weight"), "q8_0", D, 3072, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "attn_k.weight"), "q8_0", D, 9216, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "attn_v.weight"), "q8_0", D, 4608, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "attn_gate.weight"), "q8_0", D, 1536, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "attn_output.weight"), "q8_0", 1536, D, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ssm_conv1d.weight"), "f32", 4, 16896, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ssm_alpha.weight"), "q8_0", D, 24, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ssm_beta.weight"), "q8_0", D, 72, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ssm_a.weight"), "f32", 24, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ssm_dt.bias"), "f32", 24, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ssm_norm.weight"), "f32", 1536, 1, 1, err)) return false;
         } else {
-            for (const char * s : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
-                                   "indexer.attn_q_b.weight", "indexer.attn_k.weight", "indexer.proj.weight",
-                                   "indexer.q_norm.weight", "indexer.q_norm.bias",
-                                   "indexer.k_norm.weight", "indexer.k_norm.bias"}) {
-                if (!require_tensor(by_name, blk_name(i, s), err)) return false;
-            }
+            if (!require_tensor(by_name, blk_name(i, "attn_q.weight"), "q8_0", D, 4096, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "attn_k.weight"), "q8_0", D, 256, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "attn_v.weight"), "q8_0", D, 256, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "attn_output.weight"), "q8_0", 4096, D, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "indexer.attn_q_b.weight"), "q8_0", D, 512, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "indexer.attn_k.weight"), "q8_0", D, 128, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "indexer.proj.weight"), "f32", D, 4, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "indexer.q_norm.weight"), "f32", D, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "indexer.q_norm.bias"), "f32", D, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "indexer.k_norm.weight"), "f32", 128, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "indexer.k_norm.bias"), "f32", 128, 1, 1, err)) return false;
         }
 
         if (kind == LayerKind::GDP_DENSE) {
-            for (const char * s : {"ffn_norm.weight", "ffn_up.weight", "ffn_down.weight",
-                                   "hc_ffn_read.weight", "hc_ffn_write.weight", "hc_ffn_mix.weight"}) {
-                if (!require_tensor(by_name, blk_name(i, s), err)) return false;
+            if (c.n_ff[i] != 12288) {
+                err = "unsupported nemochonk dense FFN width at layer " + std::to_string(i) +
+                      ": " + std::to_string(c.n_ff[i]) + " (expected 12288)";
+                return false;
             }
+            if (!require_tensor(by_name, blk_name(i, "ffn_norm.weight"), "f32", D, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ffn_up.weight"), "q8_0", D, 12288, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ffn_down.weight"), "q8_0", 12288, D, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "hc_ffn_read.weight"), "f32", 3, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "hc_ffn_write.weight"), "f32", 3, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "hc_ffn_mix.weight"), "f32", 3, 3, 1, err)) return false;
         } else if (kind == LayerKind::DSA_MOE || kind == LayerKind::GDP_MOE || kind == LayerKind::MTP_DSA_MOE) {
-            for (const char * s : {"ffn_norm.weight", "ffn_gate_inp.weight", "exp_probs_b.bias",
-                                   "ffn_latent_down.weight", "ffn_latent_up.weight", "ffn_routed_norm.weight",
-                                   "ffn_up_exps.weight", "ffn_down_exps.weight",
-                                   "ffn_up_shexp.weight", "ffn_down_shexp.weight"}) {
-                if (!require_tensor(by_name, blk_name(i, s), err)) return false;
+            if (c.n_ff_exp[i] != 4096) {
+                err = "unsupported nemochonk MoE expert FFN width at layer " + std::to_string(i) +
+                      ": " + std::to_string(c.n_ff_exp[i]) + " (expected 4096)";
+                return false;
             }
+            if (!require_tensor(by_name, blk_name(i, "ffn_norm.weight"), "f32", D, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ffn_gate_inp.weight"), "f32", D, c.n_expert, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "exp_probs_b.bias"), "f32", c.n_expert, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ffn_latent_down.weight"), "q8_0", D, D_lat, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ffn_latent_up.weight"), "q8_0", D_lat, D, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ffn_routed_norm.weight"), "f32", D_lat, 1, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ffn_up_exps.weight"), "mxfp4", D_lat, 4096, c.n_expert, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ffn_down_exps.weight"), "mxfp4", 4096, D_lat, c.n_expert, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ffn_up_shexp.weight"), "q8_0", D, 4096, 1, err)) return false;
+            if (!require_tensor(by_name, blk_name(i, "ffn_down_shexp.weight"), "q8_0", 4096, D, 1, err)) return false;
             if (kind != LayerKind::MTP_DSA_MOE) {
-                for (const char * s : {"ffn_pre_exp_norm.weight", "hc_moe_read.weight",
-                                       "hc_ffn_read.weight", "hc_ffn_write.weight", "hc_ffn_mix.weight"}) {
-                    if (!require_tensor(by_name, blk_name(i, s), err)) return false;
-                }
+                if (!require_tensor(by_name, blk_name(i, "ffn_pre_exp_norm.weight"), "f32", D, 1, 1, err)) return false;
+                if (!require_tensor(by_name, blk_name(i, "hc_moe_read.weight"), "f32", 3, 1, 1, err)) return false;
+                if (!require_tensor(by_name, blk_name(i, "hc_ffn_read.weight"), "f32", 3, 1, 1, err)) return false;
+                if (!require_tensor(by_name, blk_name(i, "hc_ffn_write.weight"), "f32", 3, 1, 1, err)) return false;
+                if (!require_tensor(by_name, blk_name(i, "hc_ffn_mix.weight"), "f32", 3, 3, 1, err)) return false;
             }
         }
     }

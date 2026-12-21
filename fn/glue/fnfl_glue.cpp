@@ -699,22 +699,43 @@ std::string find_muse_mmproj(const std::filesystem::path & model) {
     return found.empty() ? std::string() : found.front().string();
 }
 
-// a sibling MTP draft GGUF for NemoChonk: mtp-*nemochonk*.gguf (or mtp-*.gguf with arch "nemochonk") beside the trunk
+// a sibling MTP draft GGUF for NemoChonk: mtp-*.gguf with arch "nemochonk", nextn_predict_layers == 1,
+// and matching embedding_length / vocab_size beside the trunk. Returns empty if ambiguous or none match.
 std::string find_nemochonk_mtp(const std::filesystem::path & model) {
     std::error_code ec;
     std::vector<std::filesystem::path> found;
+    const int64_t trunk_embd  = fnfl_gguf_read_int(model.string(), "nemochonk.embedding_length");
+    const int64_t trunk_vocab = fnfl_gguf_read_int(model.string(), "nemochonk.vocab_size");
     const std::filesystem::path dir = model.parent_path().empty() ? std::filesystem::path(".") : model.parent_path();
     for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = lower(it->path().filename().string());
         if (it->is_regular_file(ec) && name.rfind("mtp-", 0) == 0 && name.size() > 5 &&
             name.compare(name.size() - 5, 5, ".gguf") == 0 && it->path() != model) {
+            const std::string cand = it->path().string();
             std::string arch;
-            if (fnfl_gguf_read_string(it->path().string(), "general.architecture", arch) && arch == "nemochonk") {
-                found.push_back(it->path());
+            if (!fnfl_gguf_read_string(cand, "general.architecture", arch) || arch != "nemochonk") {
+                continue;
             }
+            if (fnfl_gguf_read_int(cand, "nemochonk.nextn_predict_layers") != 1) {
+                continue;
+            }
+            if (trunk_embd > 0 && fnfl_gguf_read_int(cand, "nemochonk.embedding_length") != trunk_embd) {
+                continue;
+            }
+            if (trunk_vocab > 0 && fnfl_gguf_read_int(cand, "nemochonk.vocab_size") != trunk_vocab) {
+                continue;
+            }
+            found.push_back(it->path());
         }
     }
     std::sort(found.begin(), found.end());
+    if (found.size() > 1) {
+        std::fprintf(stderr,
+                     "CHINOOK_PLAN: warning: multiple compatible sibling NemoChonk MTP GGUFs found (%zu); "
+                     "pass -md explicitly to select one\n",
+                     found.size());
+        return std::string();
+    }
     return found.empty() ? std::string() : found.front().string();
 }
 // when a GGUF cannot be read. Terms: every model tensor except host-only tensors (per_layer_token_embd), using each
@@ -1307,6 +1328,10 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
             why += " -md sibling DSpark found;";
         }
     }
+    if (nc && p.n_parallel > 1 && c.n_parallel_auto) {
+        p.n_parallel = 1;
+        why += " n_parallel=1 (auto, single-slot engine);";
+    }
     if (auto_on && !spec_off && nc && p.draft_path.empty() && !env_is("CHINOOK_NO_AUTO_DRAFT", "1")) {
         const int64_t nextn = fnfl_gguf_read_int(p.model_path, "nemochonk.nextn_predict_layers");
         if (nextn <= 0) {
@@ -1831,6 +1856,10 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     }
     if (g.arch == "nemochonk") {
 #ifdef FNFL_HAVE_NEMOCHONK
+        if (!params.lora_adapters.empty()) {
+            err = "nemochonk: --lora adapters are not supported by the NemoChonk-Volta engine";
+            return nullptr;
+        }
         if (params.n_parallel != 1) {
             err = "nemochonk: the NemoChonk-Volta engine serves one slot (-np 1); the slot count is " +
                   std::to_string(params.n_parallel);
@@ -3627,6 +3656,12 @@ static int32_t read_begin_any(fnfl_engine *                                  eng
                               const std::vector<fn::runtime::prompt_image> & im,
                               int32_t *                                      n_processed) {
     if (engine->standalone()) {
+#ifdef FNFL_HAVE_NEMOCHONK
+        if (engine->nc != nullptr && !im.empty()) {
+            engine->glue_err = "nemochonk: image input is not supported";
+            return -1;
+        }
+#endif
         std::string err;
         const fnfl_status st =
             engine->g4 != nullptr   ? engine->g4->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
