@@ -3083,49 +3083,158 @@ static void build_filtered_dist(const float * logits, int V, float temperature,
     out.clear();
     if (V <= 0 || logits == nullptr) return;
 
-    const int k = (top_k > 0) ? std::min(V, top_k) : V;
-    std::vector<RawCand> kept;
-    kept.reserve(static_cast<size_t>(k));
-    for (int i = 0; i < V; ++i) {
-        const float l = logits[i];
-        if (!std::isfinite(l)) continue;
-        if (static_cast<int>(kept.size()) == k) {
-            if (l <= kept.front().logit) continue; // earlier IDs win ties
-            std::pop_heap(kept.begin(), kept.end(), better);
-            kept.pop_back();
-        }
-        kept.push_back({i, l, 0.0});
-        if (k < V) std::push_heap(kept.begin(), kept.end(), better);
-    }
-    if (kept.empty()) {
-        out.push_back({0, 1.0f});
-        return;
-    }
-    if (k < V) {
-        std::sort_heap(kept.begin(), kept.end(), better);
-    } else {
-        std::sort(kept.begin(), kept.end(), better);
-    }
+    const bool has_top_p = (top_p > 0.0f && top_p < 1.0f);
+    const bool has_min_p = (min_p > 0.0f);
 
-    if (kept.size() > 1) {
-        const float peak = kept.front().logit;
-        if (top_p > 0.0f && top_p < 1.0f) {
+    thread_local std::vector<RawCand> kept;
+    kept.clear();
+
+    if (top_k > 0 && top_k < V) {
+        const int k = top_k;
+        kept.reserve(static_cast<size_t>(k));
+        for (int i = 0; i < V; ++i) {
+            const float l = logits[i];
+            if (!std::isfinite(l)) continue;
+            if (static_cast<int>(kept.size()) == k) {
+                if (l <= kept.front().logit) continue; // earlier IDs win ties
+                std::pop_heap(kept.begin(), kept.end(), better);
+                kept.pop_back();
+            }
+            kept.push_back({i, l, 0.0});
+            std::push_heap(kept.begin(), kept.end(), better);
+        }
+        if (kept.empty()) {
+            out.push_back({0, 1.0f});
+            return;
+        }
+        std::sort_heap(kept.begin(), kept.end(), better);
+
+        if (kept.size() > 1) {
+            const float peak = kept.front().logit;
+            if (has_top_p) {
+                double mass = 0.0;
+                for (auto & c : kept) {
+                    c.w = std::exp(double(c.logit) - peak);
+                    mass += c.w;
+                }
+                const double cutoff = double(top_p) * mass;
+                double sum = 0.0;
+                size_t n = 0;
+                do {
+                    sum += kept[n++].w;
+                } while (n < kept.size() && sum < cutoff);
+                kept.resize(n);
+            }
+            if (has_min_p) {
+                const float threshold = peak + std::log(min_p);
+                while (kept.size() > 1 && kept.back().logit < threshold) kept.pop_back();
+            }
+        }
+    } else {
+        // Unlimited top_k: find peak in one linear pass, then prune negligible tail (< exp(-36) ~ 2.3e-16)
+        // before sorting so V=262144 does not sort 262K entries on CPU every step.
+        bool  any_fin = false;
+        float peak    = 0.0f;
+        for (int i = 0; i < V; ++i) {
+            const float l = logits[i];
+            if (std::isfinite(l) && (!any_fin || l > peak)) {
+                peak    = l;
+                any_fin = true;
+            }
+        }
+        if (!any_fin) {
+            out.push_back({0, 1.0f});
+            return;
+        }
+
+        if (!has_top_p && has_min_p) {
+            const float threshold = peak + std::log(min_p);
+            for (int i = 0; i < V; ++i) {
+                const float l = logits[i];
+                if (std::isfinite(l) && l >= threshold) kept.push_back({i, l, 0.0});
+            }
+            // Already sorted by id; compute softmax directly without sorting by logit.
+            const float scaled_peak = peak / temperature;
             double mass = 0.0;
             for (auto & c : kept) {
-                c.w = std::exp(double(c.logit) - peak);
+                c.w = std::exp(double(c.logit / temperature) - scaled_peak);
                 mass += c.w;
             }
-            const double cutoff = double(top_p) * mass;
+            if (mass <= 0.0 || !std::isfinite(mass)) {
+                out.push_back({kept.front().id, 1.0f});
+                return;
+            }
+            out.reserve(kept.size());
+            const double inv_mass = 1.0 / mass;
+            for (const auto & c : kept) {
+                out.push_back({c.id, static_cast<float>(c.w * inv_mass)});
+            }
+            return;
+        }
+
+        if (!has_top_p && !has_min_p) {
+            const double scaled_peak = double(peak) / double(temperature);
+            const float  cut         = peak - 36.0f * temperature;
+            double       mass        = 0.0;
+            for (int i = 0; i < V; ++i) {
+                const float l = logits[i];
+                if (std::isfinite(l) && l >= cut) {
+                    const double w = std::exp(double(l / temperature) - scaled_peak);
+                    kept.push_back({i, l, w});
+                    mass += w;
+                }
+            }
+            if (kept.empty() || mass <= 0.0 || !std::isfinite(mass)) {
+                out.push_back({0, 1.0f});
+                return;
+            }
+            out.reserve(kept.size());
+            const double inv_mass = 1.0 / mass;
+            for (const auto & c : kept) {
+                out.push_back({c.id, static_cast<float>(c.w * inv_mass)});
+            }
+            return;
+        }
+
+        // has_top_p (with optional min_p): accumulate exact raw_mass over entries within 24 nats of peak
+        // (exp(-24) = 3.8e-11), but only push/sort candidates that can survive min_p (or top-12-nat core
+        // with exact fallback if needed), avoiding a 262K CPU sort on every draft/verify position.
+        const bool  full_tail = (top_p > 0.999999f);
+        const float exp_cut   = peak - 24.0f;
+        const float keep_cut  = has_min_p ? (peak + std::log(min_p)) : (peak - 12.0f);
+        double      raw_mass  = 0.0;
+        double      kept_mass = 0.0;
+        for (int i = 0; i < V; ++i) {
+            const float l = logits[i];
+            if (!std::isfinite(l)) continue;
+            if (full_tail || l >= exp_cut) {
+                const double w = std::exp(double(l) - peak);
+                raw_mass += w;
+                if (l >= keep_cut) {
+                    kept.push_back({i, l, w});
+                    kept_mass += w;
+                }
+            }
+        }
+        if (!has_min_p && kept_mass < double(top_p) * raw_mass) {
+            kept.clear();
+            for (int i = 0; i < V; ++i) {
+                const float l = logits[i];
+                if (!std::isfinite(l)) continue;
+                if (full_tail || l >= exp_cut) {
+                    kept.push_back({i, l, std::exp(double(l) - peak)});
+                }
+            }
+        }
+        std::sort(kept.begin(), kept.end(), better);
+        if (kept.size() > 1) {
+            const double cutoff = double(top_p) * raw_mass;
             double sum = 0.0;
             size_t n = 0;
             do {
                 sum += kept[n++].w;
             } while (n < kept.size() && sum < cutoff);
             kept.resize(n);
-        }
-        if (min_p > 0.0f) {
-            const float threshold = peak + std::log(min_p);
-            while (kept.size() > 1 && kept.back().logit < threshold) kept.pop_back();
         }
     }
 
