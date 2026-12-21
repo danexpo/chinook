@@ -1,0 +1,281 @@
+# NemoChonk-Volta Engine (Mistral 5 Nano, 2x V100)
+
+Chinook integrates the **NemoChonk-Volta** engine for **Mistral 5 Nano**
+(`NemoChonk-Nano-95B-A7B-Preview`, 95B total / ~6.7B active parameters)
+directly into `llama-server`. Loading any `general.architecture = "nemochonk"`
+GGUF auto-dispatches into `fn/nemochonk/` through `fnfl_engine` just like
+Qwen4, Gemma 4, Qwen3.5/3.6, Inkling-2, and Muse Glimmer.
+
+The core CUDA engine (`fn/nemochonk/`) and parity/test tools were originally
+developed by **Chris / KD0CQ - TheMadCatter** and ported from
+[`theMadCatter/NemoChonk-Volta@4b42a14`](https://github.com/theMadCatter/NemoChonk-Volta/tree/4b42a140eea1353aebad2158be5a633ad93301f3)
+under Chinook's repo-root **MIT** license (every NemoChonk-authored source file
+carries an `SPDX-License-Identifier: MIT` header).
+
+---
+
+## Native `llama-server` Integration
+
+Unlike a standalone server binary, NemoChonk runs inside Chinook's unified
+`llama-server` and inherits its full feature set:
+
+- **Zero-flag auto-dispatch:** `llama-server -m <nemochonk.gguf> -c 131072 --jinja` detects `general.architecture = "nemochonk"`, automatically sets `-np 1` when `-np` is omitted, and loads the Volta engine.
+- **Bundled or separate MTP weights:** Supports both upstream `llama.cpp`'s default bundled-MTP single GGUF (layers `0..39` + `blk.40` in one file) and separate `--no-mtp` trunk + sibling `mtp-*.gguf` files (auto-discovered beside the trunk when unambiguous or passed explicitly via `-md`).
+- **Native tokenizer & parser:** Includes the linear-time `tekken-num3` pre-tokenizer (`src/llama-vocab.cpp`) and a dedicated PEG chat/reasoning/tool-call parser (`common/parsers/nemochonk.cpp`) supporting `[MODEL_SETTINGS]`, `[THINK]...[/THINK]` streaming deltas (including unfinished thinking on token limits), and parallel `[TOOL_CALLS]<name>[ARGS]<json>` (note: FNFL does not enforce constrained grammar decoding or `response_format` JSON schemas).
+- **Client-friendly `reasoning_effort`:** Mistral 5 Nano's embedded Jinja template accepts only `"low"`, `"high"`, and `"max"`. Chinook normalizes standard aliases (`"medium" -> "high"`, `"xhigh" -> "max"`, `"none"/"off"/"minimal" -> "low"` with empty `[THINK][/THINK]` prefill) so standard OpenAI clients never trigger template errors.
+- **`--reasoning-budget` & exact sampled MTP:** Supports Chinook's server-side thinking-budget enforcement (`--reasoning-budget`, `--reasoning-budget-message`) and matches `fn::runtime::host_sampler`'s exact `top_k -> top_p -> min_p -> temperature` distribution inside speculative rejection sampling.
+- **Scope & constraints:** Single-slot (`-np 1`) with prefix checkpoint caching across turns; text-only (image inputs and `--lora` adapters are rejected with clear errors).
+
+---
+
+## Model
+
+| Property | Value |
+| --- | --- |
+| GGUF `general.architecture` | `nemochonk` |
+| Parameters | 95B total, ~6.7B active per token |
+| Layers (trunk + MTP) | 40 trunk (`0..39`) + 1 MTP block (`40`) |
+| Mix of layers | 32 GDP (Gated Delta Product, 3-step Householder) + 8 DSA MQA (sparse Lightning-Indexer) + 4 dense FFN (layers 0, 1, 38, 39) |
+| Embedding dim | 3,072 |
+| Vocab | 262,144 (`tekken-num3`) |
+| Trained context | 1,048,576 |
+| Experts | 512 routed, top-10 active + 1 shared expert (LatentMoE) |
+| Expert quant | MXFP4 (`ffn_{up,down}_exps`), block-32 E2M1 + UE8M0 scale |
+| Trunk quant | Q8_0 (other quantizable weights) |
+| Static Hyper-Connections | 3 streams |
+| Activation | Soft-capped ReLU^2 (`tanh` cap, `clamp = 16.0`) |
+| Expert gating | Sigmoid, score-space bias, `expert_weights_norm = true`, `expert_weights_scale = 3.16` |
+| MTP (block 40) | DSA MQA + LatentMoE + `nextn.{enorm,hnorm,eh_proj}` + `shared_head_norm` |
+
+Full architecture, tensor inventory, and math specification:
+[NemoChonk-Volta/ARCHITECTURE.md](https://github.com/theMadCatter/NemoChonk-Volta/blob/4b42a140eea1353aebad2158be5a633ad93301f3/ARCHITECTURE.md).
+
+## Weight Files
+
+The engine supports either:
+
+1. **Separate trunk + MTP GGUFs** (converted with `--no-mtp` + `--mtp`):
+
+| File | Size | SHA-256 |
+| --- | ---: | --- |
+| `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-Q8_0.gguf` | 53,382,819,040 B | `188e0f2573a92891b2f8d58adb7a0878ae96839352e162ae42003c08caa4fe67` |
+| `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` | 3,530,486,560 B | `93eb27bb2847894d3fe7763ba2683af3610735c9a413a26b0eaaa3d135a9422a` |
+
+2. **Bundled trunk + MTP single GGUF** (current upstream `llama.cpp` `convert_hf_to_gguf.py` default, containing both layers `0..39` and `blk.40` MTP tensors in one file).
+
+Weights are converted from
+[mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+and fall under the **Mistral 5 Ecosystem Open-Weight License**, not Chinook's
+MIT license.
+
+---
+
+## Supported Hardware
+
+- **2x NVIDIA Tesla V100 32 GB** (CUDA compute capability 7.0, `sm_70`). The
+  MXFP4 MoE and GDP/DSA kernels are tuned specifically for Volta `sm_70`.
+- PCIe peer-to-peer (P2P) between the two cards is required for MTP speculative
+  decoding and CUDA graphs. Without P2P, Chinook logs a warning, disables MTP,
+  and falls back to host-staged single-token decode and prefill.
+- Optional third V100 for the KV + indexer caches (`fnfl-nemochonk-parity --kv-gpu`)
+  enables contexts above ~352K up to 1M tokens.
+
+VRAM headroom (trunk + MTP, TP=2):
+
+| Context | Peak per card | Fits on 2x V100 32 GB? |
+| --- | ---: | --- |
+| 128K | 29.2 GiB | yes |
+| 256K | 30.7 GiB | yes |
+| 352K | 31.7 GiB | tight (~0.05 GiB free) |
+| 368K | - | no, load fails with OOM |
+| 1M | - | needs third-card `--kv-gpu` |
+
+---
+
+## Build
+
+`CHINOOK_NEMOCHONK` defaults to `ON` and automatically enables itself when
+building Chinook for CUDA Volta (`-DFNFL_HIP=OFF -DCMAKE_CUDA_ARCHITECTURES=70`).
+On ROCm HIP (`-DFNFL_HIP=ON`) and non-Volta CUDA builds (such as Pascal `sm_61`
+or Ampere `sm_86`), `fnfl-nemochonk` is skipped cleanly with no build errors;
+attempting to load a `nemochonk` GGUF on those builds returns a clear error
+explaining that a Volta `sm_70` build is required.
+
+```bash
+cmake -S . -B build-v100 \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DFNFL_HIP=OFF \
+    -DCMAKE_CUDA_ARCHITECTURES=70 \
+    -DGGML_CUDA=OFF
+
+cmake --build build-v100 --target llama-server -j"$(nproc)"
+```
+
+To also build the optional kernel self-test and parity/benchmark driver
+(`EXCLUDE_FROM_ALL`):
+
+```bash
+cmake --build build-v100 \
+    --target fnfl-nemochonk-test fnfl-nemochonk-parity \
+    -j"$(nproc)"
+```
+
+Pass `-DCHINOOK_NEMOCHONK=OFF` if you want to omit NemoChonk from a Volta build.
+
+---
+
+## Running `llama-server`
+
+```bash
+export NEMOCHONK_MODEL_DIR=/path/to/models
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export CUDA_VISIBLE_DEVICES=0,1
+
+./build-v100/bin/llama-server \
+    -m "$NEMOCHONK_MODEL_DIR/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-Q8_0.gguf" \
+    -c 131072 -np 1 --jinja \
+    --fnfl-spec-d 3 \
+    --host 127.0.0.1 --port 8080
+```
+
+Notes:
+
+- If a sibling `mtp-*.gguf` with `general.architecture = "nemochonk"` sits in
+  the same directory as the trunk, Chinook discovers it automatically. Pass
+  `-md /path/to/mtp-*.gguf` to specify it explicitly, or `--fnfl-spec-d 0` to
+  disable speculative MTP decoding.
+- If the GGUF already bundles `blk.40` MTP tensors, no separate `-md` file is
+  needed.
+- Use `--reasoning-budget N` (or per-request `reasoning_budget`) to cap
+  thinking tokens cleanly at `[/THINK]`.
+
+---
+
+## Environment Flags
+
+NemoChonk reads its own env vars; none clash with Chinook's `CHINOOK_*` or
+`FNFL_*` names.
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `NEMOCHONK_MOE_WMMA=0` | on | Use the bit-exact MXFP4 MoE prefill kernels instead of the WMMA ones |
+| `NEMOCHONK_GDP_WY=0` | on | Use the earlier GDP Householder prefill instead of the chunkwise WY Tensor Core path |
+| `NEMOCHONK_MQA_WMMA=0` | on | Use the earlier MQA prefill attention instead of the flash-style WMMA kernel |
+| `NEMOCHONK_MOE_MMA=0` | on | Use the earlier WMMA MXFP4 MoE prefill instead of the `mma.sync` kernels with the GPU tile plan |
+| `NEMOCHONK_PF_OVERLAP=0` | on | Run the routed MoE branch in sequence instead of overlapping it with attention/GDP, the attention all-reduce and the shared expert |
+| `NEMOCHONK_PF_AR_FP16=1` | **off** | Opt in to the FP16 P2P all-reduce for prefill (faster, not bit-exact) |
+| `NEMOCHONK_PF_AR_DB=0/1` | follows FP16 | Double-buffered single-barrier all-reduce (on by default only with FP16) |
+| `NEMOCHONK_NEEDLE_DEPTH=<0..100>` | unset | Parity tool only: put the long-context needle at that depth |
+| `NEMOCHONK_GPU0_BOOST=0` | on | Turn off the KV-GPU boost keeper (only used with `--kv-gpu`) |
+| `CHINOOK_NEMOCHONK_KV_GPU=<id>` | `-1` (off) | Optional third Volta GPU index for KV + indexer caches (contexts > 352K up to 1M) |
+| `CHINOOK_NEMOCHONK_GRAPH=0` | on | Disable CUDA graph capture in the `llama-server` adapter |
+| `CHINOOK_NEMOCHONK_PREFIX_CACHE=0` | on | Disable GDP/DSA prefix checkpoint caching in the `llama-server` adapter |
+| `CHINOOK_NEMOCHONK_CP_STRIDE=<N>` | `4096` | Prefix checkpoint stride in tokens (rounded to multiples of 2048) |
+
+The default prefill path (with all three Tensor Core kernels on) is bit-exact
+against the FP32-reduction reference (64/64 at 8K and 64K). `NEMOCHONK_PF_AR_FP16=1`
+is off by default because it is not bit-exact.
+
+---
+
+## Performance (2x V100 32 GB, TP=2)
+
+Measured upstream with `fnfl-nemochonk-parity` at `4b42a14`:
+
+### Prefill
+
+| Test | Default | FP16 all-reduce opt-in |
+| --- | ---: | ---: |
+| pp512 | 2,502 tok/s | 2,742 tok/s |
+| pp4096 | **2,988 tok/s** | **3,315 tok/s** |
+| pp16384 | 2,498 tok/s | 2,748 tok/s |
+| 8K long-context | 2,437 tok/s | 2,654 tok/s |
+| 64K long-context | 2,175 tok/s | 2,365 tok/s |
+
+### Decode (greedy MTP, `tg128`)
+
+| Context | Decode |
+| --- | ---: |
+| 512 | **~124 tok/s** |
+| 4K | ~89 tok/s |
+| 8K | ~118 tok/s |
+| 16K | ~89 tok/s |
+| 64K | ~109 tok/s |
+
+Greedy MTP decode is bit-exact vs MTP-off (64/64 identical tokens at 8K, 64K,
+and 125K).
+
+### Long Context
+
+| Prompt | Setup | Prefill | MTP decode (`tg128`) | Peak free VRAM / compute card | Needle |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 65,536 | 2 GPUs | 2,104 tok/s | 107.5 tok/s | 3.26 GiB | found |
+| 131,072 | 2 GPUs | 1,937 tok/s | 111.8 tok/s | 2.53 GiB | found |
+| 200,000 | 2 GPUs | 1,790 tok/s | 104.1 tok/s | 1.75 GiB | found |
+| 262,144 | 2 GPUs | 1,677 tok/s | 97.3 tok/s | 1.06 GiB | found |
+| 320,000 | 2 GPUs | 1,585 tok/s | 99.3 tok/s | 0.41 GiB | found |
+| 352,000 | 2 GPUs | 1,538 tok/s | 101.3 tok/s | 0.05 GiB | found |
+| 368,000 | 2 GPUs | - | does not fit (OOM on load) | 0 | - |
+| 131,072 | 3 GPUs, `--kv-gpu` | 2,039 tok/s | 90.8 tok/s | 4.06 GiB | found |
+| 524,288 | 3 GPUs, `--kv-gpu` | 1,630 tok/s | 94.4 tok/s | 4.06 GiB | found |
+| 1,000,000 | 3 GPUs, `--kv-gpu` | 1,321 tok/s | 72.5 tok/s | 4.06 GiB | found |
+
+---
+
+## GPU Validation Checklist
+
+### 1. Single-GPU kernel self-tests
+
+```bash
+./build-v100/bin/fnfl-nemochonk-test
+```
+
+### 2. Parity and MTP benchmarks
+
+`fnfl-nemochonk-parity` expects an oracle JSON file (pass `--oracle /path/to/oracle_greedy.json`,
+generated from reference `llama.cpp`; no oracle file is tracked in this repo):
+
+```bash
+export NEMOCHONK_MODEL_DIR=/path/to/models
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export CUDA_VISIBLE_DEVICES=0,1
+
+./build-v100/bin/fnfl-nemochonk-parity --oracle /path/to/oracle_greedy.json --gpus 0,1 --max-ctx 16640 --bench-pp
+./build-v100/bin/fnfl-nemochonk-parity --oracle /path/to/oracle_greedy.json --gpus 0,1 --max-ctx 4608 --draft-k 3 --bench-mtp
+```
+
+### 3. Unified `llama-server` smoke test
+
+```bash
+./build-v100/bin/llama-server \
+    -m "$NEMOCHONK_MODEL_DIR/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-Q8_0.gguf" \
+    -c 131072 -np 1 --jinja --host 127.0.0.1 --port 8080
+
+curl http://127.0.0.1:8080/health
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Say hello in one sentence."}],"max_tokens":64,"temperature":0}'
+```
+
+---
+
+## Credits
+
+- The NemoChonk-Volta engine (`fn/nemochonk/`, `tools/fnfl-nemochonk-parity`)
+  is by **Chris / KD0CQ - TheMadCatter**, Copyright (c) 2026 Chris / KD0CQ -
+  TheMadCatter, contributed under Chinook's root MIT [`LICENSE`](../../LICENSE).
+- The engine borrows the GGUF reader (`fn/borrowed/`) and Volta groundwork from
+  Chinook ([danexpo/chinook](https://github.com/danexpo/chinook)) and
+  FNFL ([bitexploder/fnfl-v100](https://github.com/bitexploder/fnfl-v100)),
+  which stay under their original MIT notices.
+- The tokenizer and GGUF CPU library are from
+  [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT). The
+  `nemochonk` architecture and `tekken-num3` pre-tokenizer reference
+  llama.cpp PR #35028.
+- Tile-plan / dual-stream ideas are inspired by
+  [IKISUGI](https://github.com/kuraneko1/IKISUGI) and
+  [Strata](https://github.com/Niko1221/Strata).
+- Model weights are by **Mistral AI** under the Mistral 5 Ecosystem Open-Weight
+  License.
+
+Upstream engine source and full engineering notes:
+[`theMadCatter/NemoChonk-Volta`](https://github.com/theMadCatter/NemoChonk-Volta).

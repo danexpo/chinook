@@ -3,6 +3,7 @@
 # build otherwise.
 
 option(FNFL_HIP "FNFL: build for AMD ROCm HIP instead of NVIDIA CUDA" OFF)
+option(CHINOOK_NEMOCHONK "Chinook: build the NemoChonk-Volta CUDA sm_70 engine for Mistral 5 Nano (auto-OFF on HIP)" ON)
 option(FNFL_PASCAL "FNFL: Pascal (sm_61) 30-SM / 48 KiB shared-memory mode (auto-ON when CMAKE_CUDA_ARCHITECTURES includes 60 or 61)" OFF)
 option(FNFL_TURING "FNFL: Turing (sm_75) 64 KiB shared-memory mode (auto-ON when CMAKE_CUDA_ARCHITECTURES includes 75)" OFF)
 set(FNFL_MODEL "qwen4" CACHE STRING "FNFL target model: qwen4 (default), flash_next (512-expert IQ3_XXS), flash_next_coder (256-expert IQ1_M)")
@@ -838,9 +839,52 @@ target_compile_options(fnfl-muse-glimmer PRIVATE ${FNFL_GPU_STRICT_FLAGS})
 target_link_libraries(fnfl-muse-glimmer PUBLIC fnfl-borrowed fnfl-dflash2 fnfl-grids fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
 add_dependencies(fnfl-muse-glimmer fnfl-check-includes)
 
+set(FNFL_NEMOCHONK_LIBS "")
+if (CHINOOK_NEMOCHONK AND NOT FNFL_HIP)
+    set(_fnfl_sm70_archs "")
+    foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+        if (_arch MATCHES "^70(-real|-virtual)?$")
+            list(APPEND _fnfl_sm70_archs "${_arch}")
+        endif()
+    endforeach()
+    if (_fnfl_sm70_archs)
+        message(STATUS "CHINOOK_NEMOCHONK: NemoChonk-Volta engine ON (Mistral 5 Nano, CUDA_ARCHITECTURES=${_fnfl_sm70_archs})")
+        add_library(fnfl-nemochonk STATIC
+            nemochonk/nemochonk.h
+            nemochonk/nemochonk_fnfl.h
+            nemochonk/nemochonk_fnfl.cpp
+            nemochonk/nemochonk_types.h
+            nemochonk/nemochonk_kernels.cuh
+            nemochonk/nemochonk_kernels.cu
+            nemochonk/nemochonk_prefill.cuh
+            nemochonk/nemochonk_prefill.cu
+            nemochonk/nemochonk_mtp.cuh
+            nemochonk/nemochonk_mtp.cu
+            nemochonk/nemochonk_loader.cpp
+            nemochonk/nemochonk_engine.cpp)
+        fnfl_target_flags(fnfl-nemochonk)
+        set_target_properties(fnfl-nemochonk PROPERTIES CUDA_ARCHITECTURES "${_fnfl_sm70_archs}")
+        target_compile_options(fnfl-nemochonk PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+        target_link_libraries(fnfl-nemochonk PUBLIC fnfl-borrowed fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
+        add_dependencies(fnfl-nemochonk fnfl-check-includes)
+        set(FNFL_NEMOCHONK_LIBS fnfl-nemochonk)
+        target_compile_definitions(fnfl-glue PRIVATE FNFL_HAVE_NEMOCHONK=1)
+
+        add_executable(fnfl-nemochonk-test EXCLUDE_FROM_ALL
+            nemochonk/nemochonk_test.cu)
+        fnfl_target_flags(fnfl-nemochonk-test)
+        set_target_properties(fnfl-nemochonk-test PROPERTIES CUDA_ARCHITECTURES "${_fnfl_sm70_archs}")
+        target_compile_options(fnfl-nemochonk-test PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+        target_link_libraries(fnfl-nemochonk-test PRIVATE fnfl-nemochonk fnfl-borrowed fnfl-gpu-rt)
+        add_dependencies(fnfl-nemochonk-test fnfl-check-includes)
+    else()
+        message(STATUS "CHINOOK_NEMOCHONK: skipped (Volta sm_70 not in CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES})")
+    endif()
+endif()
+
 fnfl_target_flags(fnfl-glue)
 target_link_libraries(fnfl-glue PUBLIC fnfl-loader fnfl-runtime fnfl-qwen35 fnfl-qwen35moe fnfl-gemma4 fnfl-glm4moe
-    fnfl-bailingmoe3 fnfl-inkling2 fnfl-muse-glimmer fnfl-borrowed fnfl-stamp)
+    fnfl-bailingmoe3 fnfl-inkling2 fnfl-muse-glimmer ${FNFL_NEMOCHONK_LIBS} fnfl-borrowed fnfl-stamp)
 
 add_dependencies(fnfl-runtime  fnfl-check-includes)
 add_dependencies(fnfl-borrowed fnfl-check-includes)

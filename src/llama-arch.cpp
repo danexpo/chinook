@@ -17,6 +17,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_INKLING2_LOOP,    "inkling2_loop"    },
     { LLM_ARCH_MUSE_GLIMMER,     "muse-glimmer"     },
     { LLM_ARCH_DFLASH,           "dflash"           },
+    { LLM_ARCH_NEMOCHONK,        "nemochonk"        },
     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
 };
 

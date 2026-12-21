@@ -25,6 +25,9 @@
 #include "fn/bailingmoe3/bailingmoe3.h"
 #include "fn/inkling2/inkling2.h"
 #include "fn/muse_glimmer/muse_glimmer.h"
+#ifdef FNFL_HAVE_NEMOCHONK
+#include "fn/nemochonk/nemochonk_fnfl.h"
+#endif
 #include "fn/runtime/cartridge_store.h"
 #include "fn/runtime/expert_cache.h"
 #include "fn/runtime/mem_admission.h"
@@ -282,11 +285,18 @@ struct fnfl_engine {
     std::unique_ptr<fn::inkling2::engine>           ink2; // general.architecture "inkling2" / "inkling2_loop" (fn/inkling2/)
     std::unique_ptr<fn::muse_glimmer::engine>       mg;   // general.architecture "muse-glimmer" (fn/muse_glimmer/)
     std::unique_ptr<fn::vision::muse::host_encoder> mg_vision; // host-CPU ViT-G/14 + LRU cache (0 MiB VRAM)
+#ifdef FNFL_HAVE_NEMOCHONK
+    std::unique_ptr<fn::nemochonk::engine>          nc;   // general.architecture "nemochonk" (fn/nemochonk/, Volta sm_70)
+#endif
     std::unique_ptr<fnfl_split_side> split;
 
     bool standalone() const {
         return q35 != nullptr || q35m != nullptr || g4 != nullptr || glm4 != nullptr || bm3 != nullptr ||
-               ink2 != nullptr || mg != nullptr;
+               ink2 != nullptr || mg != nullptr
+#ifdef FNFL_HAVE_NEMOCHONK
+               || nc != nullptr
+#endif
+            ;
     }
     // APF1: the last paced read step's decision (fnfl_pace_last), and when it was taken (the books' clock)
     fn::runtime::pace::decision      last_pace;
@@ -688,6 +698,46 @@ std::string find_muse_mmproj(const std::filesystem::path & model) {
     }
     return found.empty() ? std::string() : found.front().string();
 }
+
+// a sibling MTP draft GGUF for NemoChonk: mtp-*.gguf with arch "nemochonk", nextn_predict_layers == 1,
+// and matching embedding_length / vocab_size beside the trunk. Returns empty if ambiguous or none match.
+std::string find_nemochonk_mtp(const std::filesystem::path & model) {
+    std::error_code ec;
+    std::vector<std::filesystem::path> found;
+    const int64_t trunk_embd  = fnfl_gguf_read_int(model.string(), "nemochonk.embedding_length");
+    const int64_t trunk_vocab = fnfl_gguf_read_int(model.string(), "nemochonk.vocab_size");
+    const std::filesystem::path dir = model.parent_path().empty() ? std::filesystem::path(".") : model.parent_path();
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = lower(it->path().filename().string());
+        if (it->is_regular_file(ec) && name.rfind("mtp-", 0) == 0 && name.size() > 5 &&
+            name.compare(name.size() - 5, 5, ".gguf") == 0 && it->path() != model) {
+            const std::string cand = it->path().string();
+            std::string arch;
+            if (!fnfl_gguf_read_string(cand, "general.architecture", arch) || arch != "nemochonk") {
+                continue;
+            }
+            if (fnfl_gguf_read_int(cand, "nemochonk.nextn_predict_layers") != 1) {
+                continue;
+            }
+            if (trunk_embd > 0 && fnfl_gguf_read_int(cand, "nemochonk.embedding_length") != trunk_embd) {
+                continue;
+            }
+            if (trunk_vocab > 0 && fnfl_gguf_read_int(cand, "nemochonk.vocab_size") != trunk_vocab) {
+                continue;
+            }
+            found.push_back(it->path());
+        }
+    }
+    std::sort(found.begin(), found.end());
+    if (found.size() > 1) {
+        std::fprintf(stderr,
+                     "CHINOOK_PLAN: warning: multiple compatible sibling NemoChonk MTP GGUFs found (%zu); "
+                     "pass -md explicitly to select one\n",
+                     found.size());
+        return std::string();
+    }
+    return found.empty() ? std::string() : found.front().string();
+}
 // when a GGUF cannot be read. Terms: every model tensor except host-only tensors (per_layer_token_embd), using each
 // format's packed device size (matching fn/loader/loader.cpp); a separate draft file as stored; device-side mmproj if
 // not --fnfl-vision-host; the KV cache at the configured context; plus fixed context/graph/workspace/state overhead.
@@ -1068,7 +1118,8 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     const bool glm4 = g.arch == "glm4moe";
     const bool bm3  = g.arch == "bailingmoe3";
     const bool ink2 = g.arch == "inkling2" || g.arch == "inkling2_loop";
-    const bool no_mtp_subset = g4 || glm4 || bm3 || ink2 || mg;
+    const bool nc   = g.arch == "nemochonk";
+    const bool no_mtp_subset = g4 || glm4 || bm3 || ink2 || mg || nc;
     std::string why; // the reasons, for CHINOOK_EXPLAIN
     // host-RAM admission: what the launch asked for itself (explicit features are refused when over budget; the
     // plan's own additions are skipped instead)
@@ -1277,6 +1328,20 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
             why += " -md sibling DSpark found;";
         }
     }
+    if (nc && p.n_parallel > 1 && c.n_parallel_auto) {
+        p.n_parallel = 1;
+        why += " n_parallel=1 (auto, single-slot engine);";
+    }
+    if (auto_on && !spec_off && nc && p.draft_path.empty() && !env_is("CHINOOK_NO_AUTO_DRAFT", "1")) {
+        const int64_t nextn = fnfl_gguf_read_int(p.model_path, "nemochonk.nextn_predict_layers");
+        if (nextn <= 0) {
+            p.draft_path = find_nemochonk_mtp(fs::path(p.model_path));
+            md_auto      = !p.draft_path.empty();
+            if (md_auto) {
+                why += " -md sibling NemoChonk MTP found;";
+            }
+        }
+    }
     // Route -md / --model-draft pointing at a DFlash-2 GGUF (general.architecture == "dflash") into dflash2_path
     if (!spec_off && c.dflash2_path.empty() && !p.draft_path.empty()) {
         std::string darch;
@@ -1336,6 +1401,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
 #else
         const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 3)
                              : (ink2 && !p.draft_path.empty()) ? 4
+                             : nc ? 3
                              : (q35 || q35m) ? 4
                              : (core && fn::n_layer == 40) ? (cached_core ? 2 : 3)
                                              : c.spec_d;
@@ -1351,6 +1417,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     const bool has_spec_draft = !spec_off && (
         (core && (!p.draft_path.empty() || fn::n_layer == 40)) ||
         ((g4 || ink2) && !p.draft_path.empty()) ||
+        (nc && (!p.draft_path.empty() || fnfl_gguf_read_int(p.model_path, "nemochonk.nextn_predict_layers") > 0)) ||
         (mg && !c.dflash2_path.empty()) ||
         q35 || q35m || bm3 || glm4);
     const bool df2_tau_active = !c.dflash2_path.empty() && !c.hybrid && c.dflash2_tau != 0.0f;
@@ -1379,7 +1446,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     bool lookup_auto = false;
     if (spec_off && c.lookup < 0 && !lookup_env) {
         c.lookup = 0;
-    } else if (auto_on && !spec_off && c.lookup < 0 && !lookup_env && (core || q35 || q35m || g4 || glm4 || bm3 || ink2 || mg)) {
+    } else if (auto_on && !spec_off && c.lookup < 0 && !lookup_env && (core || q35 || q35m || g4 || glm4 || bm3 || ink2 || mg || nc)) {
         c.lookup    = 6;
         lookup_auto = true;
     }
@@ -1507,7 +1574,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     // CHINOOK_VRAM_ADMIT=0 turns it off
     std::string vram_txt;
     std::string vram_err;
-    if ((q35 || q35m || g4 || glm4 || bm3 || ink2 || mg) && n_dev > 0 && !env_is("CHINOOK_VRAM_ADMIT", "0")) {
+    if ((q35 || q35m || g4 || glm4 || bm3 || ink2 || mg || nc) && n_dev > 0 && !env_is("CHINOOK_VRAM_ADMIT", "0")) {
         const int32_t n_cards   = c.single_card >= 0 ? 1 : (n_dev >= 2 ? 2 : 1);
         const int32_t first     = c.single_card >= 0 ? c.single_card : 0;
         uint64_t      cap       = 0;
@@ -1567,7 +1634,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     }
 
     const char * engine = q35 ? "qwen35" : q35m ? "qwen35moe" : g4 ? "gemma4" : glm4 ? "glm4moe" :
-                          bm3 ? "bailingmoe3" : ink2 ? g.arch.c_str() : mg ? "muse-glimmer" : !core ? "unsupported" :
+                          bm3 ? "bailingmoe3" : ink2 ? g.arch.c_str() : mg ? "muse-glimmer" : nc ? "nemochonk" : !core ? "unsupported" :
                           c.single_card >= 0 ? (c.single_resident == 1 ? "core single-card resident" : "core single-card") : c.cached_tp ? "core cached-TP" :
                           c.split_layer != 0 ? "core split" : "core resident-TP";
     std::string subset = c.draft_subset;
@@ -1786,6 +1853,30 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             }
         }
         return eng;
+    }
+    if (g.arch == "nemochonk") {
+#ifdef FNFL_HAVE_NEMOCHONK
+        if (!params.lora_adapters.empty()) {
+            err = "nemochonk: --lora adapters are not supported by the NemoChonk-Volta engine";
+            return nullptr;
+        }
+        if (params.n_parallel != 1) {
+            err = "nemochonk: the NemoChonk-Volta engine serves one slot (-np 1); the slot count is " +
+                  std::to_string(params.n_parallel);
+            return nullptr;
+        }
+        auto * eng = new fnfl_engine();
+        eng->nc = std::make_unique<fn::nemochonk::engine>();
+        if (!eng->nc->load(params, meta, err)) {
+            delete eng;
+            return nullptr;
+        }
+        return eng;
+#else
+        err = "nemochonk: this Chinook binary was built without NemoChonk-Volta CUDA sm_70 support "
+              "(rebuild on NVIDIA CUDA with -DCHINOOK_NEMOCHONK=ON -DCMAKE_CUDA_ARCHITECTURES=70)";
+        return nullptr;
+#endif
     }
     // Core Qwen4 / Flash-Next engine checks (split-layer, single-resident, expert-cache, KV format)
     const bool cached_cfg = params.config.single_card >= 0 || params.config.cached_tp || params.config.kv_host;
@@ -2318,6 +2409,9 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
                         e->glm4 != nullptr ? "glm4moe" :
                         e->bm3 != nullptr  ? "bailingmoe3" :
                         e->mg != nullptr   ? "muse-glimmer" :
+#ifdef FNFL_HAVE_NEMOCHONK
+                        e->nc != nullptr   ? "nemochonk" :
+#endif
                                              meta.arch;
         if (e->split != nullptr) {
             e->name += "-split";
@@ -2339,6 +2433,9 @@ fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sam
     if (engine->bm3 != nullptr)  return engine->bm3->set_sampling(slot, params, err);
     if (engine->ink2 != nullptr) return engine->ink2->set_sampling(slot, params, err);
     if (engine->mg != nullptr)   return engine->mg->set_sampling(slot, params, err);
+#ifdef FNFL_HAVE_NEMOCHONK
+    if (engine->nc != nullptr)   return engine->nc->set_sampling(slot, params, err);
+#endif
     fn::runtime::request_options o;
     o.sampling.temp = params.temperature;
     o.sampling.top_k = params.top_k;
@@ -2617,6 +2714,14 @@ fnfl_status fnfl_prefill_images(fnfl_engine *             engine,
         } else {
             st = engine->mg->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
         }
+#ifdef FNFL_HAVE_NEMOCHONK
+    } else if (engine->nc != nullptr) {
+        if (n_images > 0) {
+            engine->glue_err = "nemochonk: image input is not supported yet";
+            return FNFL_BAD_REQUEST;
+        }
+        st = engine->nc->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
+#endif
     } else {
         st = prefill_core(engine, slot, tokens, n_tokens, n_reuse, im, n_processed, progress, user);
     }
@@ -2675,6 +2780,9 @@ int64_t fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & err) 
         if (engine->bm3 != nullptr)  return engine->bm3->state_size(slot, err);
         if (engine->ink2 != nullptr) return engine->ink2->state_size(slot, err);
         if (engine->mg != nullptr)   return engine->mg->state_size(slot, err);
+#ifdef FNFL_HAVE_NEMOCHONK
+        if (engine->nc != nullptr)   { err = "nemochonk: external state blobs not supported (uses internal prefix checkpoints)"; return -1; }
+#endif
     }
     if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots()) {
         err = "state bytes: no such slot";
@@ -2696,6 +2804,9 @@ fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int6
         if (engine->bm3 != nullptr)  return engine->bm3->state_save(slot, dst, bytes, err);
         if (engine->ink2 != nullptr) return engine->ink2->state_save(slot, dst, bytes, err);
         if (engine->mg != nullptr)   return engine->mg->state_dump(slot, dst, bytes, err);
+#ifdef FNFL_HAVE_NEMOCHONK
+        if (engine->nc != nullptr)   { err = "nemochonk: external state blobs not supported"; return FNFL_NOT_BUILT; }
+#endif
     }
     if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots() || dst == nullptr || bytes < 1) {
         err = "state dump: no such slot or buffer";
@@ -2721,6 +2832,9 @@ fnfl_status fnfl_state_adopt(fnfl_engine * engine, int32_t slot, const void * sr
         if (engine->bm3 != nullptr)  return engine->bm3->state_load(slot, src, bytes, pfx, n_pfx, err);
         if (engine->ink2 != nullptr) return engine->ink2->state_load(slot, src, bytes, pfx, n_pfx, err);
         if (engine->mg != nullptr)   return engine->mg->state_adopt(slot, src, bytes, pfx, n_pfx, err);
+#ifdef FNFL_HAVE_NEMOCHONK
+        if (engine->nc != nullptr)   { err = "nemochonk: external state blobs not supported"; return FNFL_NOT_BUILT; }
+#endif
     }
     if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots() || src == nullptr || bytes < 1 ||
         pfx == nullptr || n_pfx < 1) {
@@ -3220,6 +3334,9 @@ fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & res
     if (engine->bm3 != nullptr)  return engine->bm3->step(slot, result);
     if (engine->ink2 != nullptr) return engine->ink2->step(slot, result);
     if (engine->mg != nullptr)   return engine->mg->step(slot, result);
+#ifdef FNFL_HAVE_NEMOCHONK
+    if (engine->nc != nullptr)   return engine->nc->step(slot, result);
+#endif
     if (engine->split != nullptr) {
         // one slot's step on the split: a group of one, synchronous
         fn::runtime::joint_step_out out;
@@ -3269,9 +3386,14 @@ fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t
             } else if (engine->ink2 != nullptr) {
                 status[k] = engine->ink2->step(slots[k], results[k]);
                 errors[k] = status[k] == FNFL_OK ? std::string() : engine->ink2->last_error();
-            } else {
+            } else if (engine->mg != nullptr) {
                 status[k] = engine->mg->step(slots[k], results[k]);
                 errors[k] = status[k] == FNFL_OK ? std::string() : engine->mg->last_error();
+#ifdef FNFL_HAVE_NEMOCHONK
+            } else {
+                status[k] = engine->nc->step(slots[k], results[k]);
+                errors[k] = status[k] == FNFL_OK ? std::string() : engine->nc->last_error();
+#endif
             }
         }
         return FNFL_OK;
@@ -3392,6 +3514,9 @@ fnfl_status fnfl_truncate(fnfl_engine * engine, int32_t slot, int32_t n_keep) {
     if (engine->bm3 != nullptr)  return engine->bm3->truncate(slot, n_keep);
     if (engine->ink2 != nullptr) return engine->ink2->truncate(slot, n_keep);
     if (engine->mg != nullptr)   return engine->mg->truncate(slot, n_keep);
+#ifdef FNFL_HAVE_NEMOCHONK
+    if (engine->nc != nullptr)   return engine->nc->truncate(slot, n_keep);
+#endif
     if (engine->split != nullptr) {
         return to_status(engine->split->pipe->truncate(slot, n_keep));
     }
@@ -3410,6 +3535,9 @@ std::string fnfl_last_error(const fnfl_engine * engine) {
         if (engine->bm3 != nullptr)  return engine->bm3->last_error();
         if (engine->ink2 != nullptr) return engine->ink2->last_error();
         if (engine->mg != nullptr)   return engine->mg->last_error();
+#ifdef FNFL_HAVE_NEMOCHONK
+        if (engine->nc != nullptr)   return engine->nc->last_error();
+#endif
     }
     if (engine != nullptr && engine->split != nullptr) {
         const std::string & e = engine->split->lead.error();
@@ -3430,6 +3558,9 @@ fnfl_status fnfl_slot_tokens(const fnfl_engine * engine, int32_t slot, std::vect
     if (engine->bm3 != nullptr)  return engine->bm3->slot_tokens(slot, tokens, pending);
     if (engine->ink2 != nullptr) return engine->ink2->slot_tokens(slot, tokens, pending);
     if (engine->mg != nullptr)   return engine->mg->slot_tokens(slot, tokens, pending);
+#ifdef FNFL_HAVE_NEMOCHONK
+    if (engine->nc != nullptr)   return engine->nc->slot_tokens(slot, tokens, pending);
+#endif
     if (engine->split != nullptr) {
         // the slot's group in flight ends first (the shell checks between calls)
         engine->split->pipe->settle(slot);
@@ -3525,6 +3656,12 @@ static int32_t read_begin_any(fnfl_engine *                                  eng
                               const std::vector<fn::runtime::prompt_image> & im,
                               int32_t *                                      n_processed) {
     if (engine->standalone()) {
+#ifdef FNFL_HAVE_NEMOCHONK
+        if (engine->nc != nullptr && !im.empty()) {
+            engine->glue_err = "nemochonk: image input is not supported";
+            return -1;
+        }
+#endif
         std::string err;
         const fnfl_status st =
             engine->g4 != nullptr   ? engine->g4->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
@@ -3533,6 +3670,9 @@ static int32_t read_begin_any(fnfl_engine *                                  eng
             engine->glm4 != nullptr ? engine->glm4->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
             engine->bm3 != nullptr  ? engine->bm3->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
             engine->ink2 != nullptr ? engine->ink2->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
+#ifdef FNFL_HAVE_NEMOCHONK
+            engine->nc != nullptr   ? engine->nc->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
+#endif
                                       engine->mg->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err);
         if (st != FNFL_OK && !err.empty()) {
             engine->glue_err = err;
@@ -3593,6 +3733,9 @@ fnfl_read_status fnfl_read_step(fnfl_engine * engine, int32_t slot, int32_t n_gr
     if (engine->bm3 != nullptr)  return engine->bm3->read_step(slot, n_groups);
     if (engine->ink2 != nullptr) return engine->ink2->read_step(slot, n_groups);
     if (engine->mg != nullptr)   return engine->mg->read_step(slot, n_groups);
+#ifdef FNFL_HAVE_NEMOCHONK
+    if (engine->nc != nullptr)   return engine->nc->read_step(slot, n_groups);
+#endif
     const fn::runtime::read_mode m = mode == FNFL_READ_LONE    ? fn::runtime::read_mode::lone :
                                      mode == FNFL_READ_WRITERS ? fn::runtime::read_mode::writers :
                                                                  fn::runtime::read_mode::shared;
@@ -3649,6 +3792,9 @@ fnfl_read_status fnfl_read_step_paced(fnfl_engine * engine, int32_t slot) {
     if (engine->bm3 != nullptr)  return engine->bm3->read_step(slot, 1);
     if (engine->ink2 != nullptr) return engine->ink2->read_step(slot, 1);
     if (engine->mg != nullptr)   return engine->mg->read_step(slot, 1);
+#ifdef FNFL_HAVE_NEMOCHONK
+    if (engine->nc != nullptr)   return engine->nc->read_step(slot, 1);
+#endif
     // the owner's book: the split's front (its pipeline), or resident TP's engine
     pace::pacer &            p = engine->split != nullptr ? engine->split->pipe->pace() : engine->rt.pacer();
     fn::runtime::read_budget b;
@@ -3716,6 +3862,9 @@ void fnfl_read_cancel(fnfl_engine * engine, int32_t slot) {
         if (engine->bm3 != nullptr)  { engine->bm3->read_cancel(slot); return; }
         if (engine->ink2 != nullptr) { engine->ink2->read_cancel(slot); return; }
         if (engine->mg != nullptr)   { engine->mg->read_cancel(slot); return; }
+#ifdef FNFL_HAVE_NEMOCHONK
+        if (engine->nc != nullptr)   { engine->nc->read_cancel(slot); return; }
+#endif
     }
     if (engine != nullptr && engine->split != nullptr) {
         engine->split->lead.read_cancel(slot);
@@ -3734,6 +3883,9 @@ bool fnfl_read_info(const fnfl_engine * engine, int32_t slot, fnfl_read_report &
         if (engine->bm3 != nullptr)  return engine->bm3->read_info(slot, info);
         if (engine->ink2 != nullptr) return engine->ink2->read_info(slot, info);
         if (engine->mg != nullptr)   return engine->mg->read_info(slot, info);
+#ifdef FNFL_HAVE_NEMOCHONK
+        if (engine->nc != nullptr)   return engine->nc->read_info(slot, info);
+#endif
     }
     fn::runtime::read_info r;
     if (engine == nullptr || !engine->rt.get_read_info(slot, r)) {
@@ -3815,6 +3967,9 @@ bool fnfl_resident_tp(const fnfl_engine * engine) {
         if (engine->bm3 != nullptr)  return engine->bm3->resident_tp();
         if (engine->ink2 != nullptr) return engine->ink2->resident_tp();
         if (engine->mg != nullptr)   return engine->mg->resident_tp();
+#ifdef FNFL_HAVE_NEMOCHONK
+        if (engine->nc != nullptr)   return engine->nc->resident_tp();
+#endif
     }
     return engine != nullptr && engine->rt.resident_sched();  // JF2 (PR E): the server's scheduling path
 }
@@ -3844,6 +3999,9 @@ fnfl_status fnfl_release_slot(fnfl_engine * engine, int32_t slot) {
         if (engine->bm3 != nullptr)  return engine->bm3->release_slot(slot);
         if (engine->ink2 != nullptr) return engine->ink2->release_slot(slot);
         if (engine->mg != nullptr)   return engine->mg->release_slot(slot);
+#ifdef FNFL_HAVE_NEMOCHONK
+        if (engine->nc != nullptr)   return engine->nc->release_slot(slot);
+#endif
     }
     if (engine != nullptr && engine->split != nullptr) {
         return to_status(engine->split->pipe->release_slot(slot));
@@ -3868,6 +4026,9 @@ int32_t fnfl_slot_held(const fnfl_engine * engine, int32_t slot) {
         if (engine->bm3 != nullptr)  return engine->bm3->held(slot);
         if (engine->ink2 != nullptr) return engine->ink2->held(slot);
         if (engine->mg != nullptr)   return engine->mg->held(slot);
+#ifdef FNFL_HAVE_NEMOCHONK
+        if (engine->nc != nullptr)   return engine->nc->held(slot);
+#endif
     }
     return engine == nullptr ? 0 : static_cast<int32_t>(engine->rt.held(slot));
 }
@@ -3882,6 +4043,9 @@ bool fnfl_pool(const fnfl_engine * engine, fnfl_pool_report & out) {
         if (engine->bm3 != nullptr)  return engine->bm3->pool(out);
         if (engine->ink2 != nullptr) return engine->ink2->pool(out);
         if (engine->mg != nullptr)   return engine->mg->pool(out);
+#ifdef FNFL_HAVE_NEMOCHONK
+        if (engine->nc != nullptr)   return engine->nc->pool(out);
+#endif
     }
     fn::runtime::pool_info p;
     if (engine == nullptr || !engine->rt.get_pool_info(p)) {

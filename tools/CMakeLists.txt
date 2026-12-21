@@ -21,3 +21,7 @@ if (LLAMA_BUILD_SERVER)
     add_subdirectory(fnfl-queue-check)
     add_subdirectory(fnfl-splice-test)
 endif()
+
+if (TARGET fnfl-nemochonk)
+    add_subdirectory(fnfl-nemochonk-parity)
+endif()

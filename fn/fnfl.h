@@ -642,3 +642,7 @@ int64_t         fnfl_pc_store_adopt_best(fnfl_pc_store * store, fnfl_engine * en
                                          int64_t & out_bytes, double & out_verify_ms,
                                          double & out_adopt_ms, std::string & err);
 bool            fnfl_pc_store_stats_get(const fnfl_pc_store * store, fnfl_pc_store_stats & out);
+
+// Public CUDA-free header for the NemoChonk-Volta engine (used by fnfl-nemochonk-parity;
+// llama-server routes Mistral 5 Nano natively through fnfl_engine above).
+#include "nemochonk/nemochonk.h"
