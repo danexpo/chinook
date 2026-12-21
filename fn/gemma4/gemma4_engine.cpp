@@ -1802,4 +1802,41 @@ bool engine::pool(fnfl_pool_report & out) const {
     return true;
 }
 
+void register_engine() {
+    fn::engine_descriptor desc;
+    desc.arch_names                    = {"gemma4"};
+    desc.err_prefix                    = "gemma4";
+    desc.display_name                  = "Gemma 4";
+    desc.plan_name                     = "gemma4";
+    desc.draft                         = fn::draft_kind::sibling_mtp;
+    desc.auto_draft_why                = " -md sibling MTP found;";
+    desc.default_spec_d_cuda           = 3;
+    desc.default_spec_d_hip            = 4;
+    desc.default_spec_d_requires_draft = true;
+    desc.single_slot_only              = true;
+    desc.supports_lora                 = true;
+    desc.supports_lookup               = true;
+    desc.find_sibling_draft            = [](const std::string & model_path) -> std::string {
+        std::vector<std::string> found;
+        for (const std::string & cand : fn::find_sibling_ggufs(model_path, "mtp-")) {
+            const size_t slash = cand.find_last_of("/\\");
+            const std::string name = fn::ascii_lower(slash == std::string::npos ? cand : cand.substr(slash + 1));
+            if (name.find("gemma") != std::string::npos) {
+                found.push_back(cand);
+            }
+        }
+        for (const std::string & f : found) {
+            const size_t slash = f.find_last_of("/\\");
+            const std::string name = fn::ascii_lower(slash == std::string::npos ? f : f.substr(slash + 1));
+            if (name.find("q8_0") != std::string::npos) {
+                return f;
+            }
+        }
+        return found.empty() ? std::string() : found.front();
+    };
+    desc.has_spec_draft = [](const fnfl_load_params & p) { return !p.draft_path.empty(); };
+    desc.create         = []() { return std::make_unique<engine>(); };
+    fn::register_engine(std::move(desc));
+}
+
 } // namespace fn::gemma4

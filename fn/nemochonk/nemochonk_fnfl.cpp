@@ -4,6 +4,7 @@
 
 #include "fn/nemochonk/nemochonk_fnfl.h"
 #include "fn/nemochonk/nemochonk.h"
+#include "fn/nemochonk/nemochonk_desc.h"
 #include "fn/borrowed/gguf_meta.h"
 #include "fn/runtime/sampling_host.h"
 #include "fn/runtime/think_budget.h"
@@ -718,6 +719,44 @@ bool engine::read_info(int32_t slot, fnfl_read_report & info) const {
     return true;
 }
 
+int64_t engine::state_size(int32_t /*slot*/, std::string & err) const {
+    err = "nemochonk: external state blobs not supported (uses internal prefix checkpoints)";
+    return -1;
+}
+
+fnfl_status engine::state_dump(int32_t /*slot*/, void * /*dst*/, int64_t /*bytes*/, std::string & err) {
+    err = "nemochonk: external state blobs not supported";
+    return FNFL_NOT_BUILT;
+}
+
+fnfl_status engine::state_adopt(int32_t /*slot*/, const void * /*src*/, int64_t /*bytes*/,
+                                const int32_t * /*pfx*/, int64_t /*n_pfx*/, std::string & err) {
+    err = "nemochonk: external state blobs not supported";
+    return FNFL_NOT_BUILT;
+}
+
+fnfl_status engine::prefill_images(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
+                                   const int64_t * /*image_cells*/,
+                                   const std::shared_ptr<const void> * /*image_handles*/, int32_t n_images,
+                                   int32_t * n_processed, fnfl_progress progress, void * user, std::string & err) {
+    if (n_images == 0) {
+        return prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
+    }
+    err = "nemochonk: image input is not supported yet";
+    return FNFL_BAD_REQUEST;
+}
+
+fnfl_status engine::read_begin_images(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
+                                      const int64_t * /*image_cells*/,
+                                      const std::shared_ptr<const void> * /*image_handles*/, int32_t n_images,
+                                      int32_t * n_processed, std::string & err) {
+    if (n_images == 0) {
+        return read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err);
+    }
+    err = "nemochonk: image input is not supported";
+    return FNFL_BAD_REQUEST;
+}
+
 bool engine::pool(fnfl_pool_report & out) const {
     out = fnfl_pool_report{};
     out.on             = false;
@@ -725,6 +764,13 @@ bool engine::pool(fnfl_pool_report & out) const {
     out.mapped[0]      = p_->pos;
     out.busy[0]        = p_->rj.active;
     return true;
+}
+
+void register_engine() {
+    fn::engine_descriptor desc = make_base_descriptor();
+    desc.unsupported_reason.clear();
+    desc.create = []() { return std::make_unique<engine>(); };
+    fn::register_engine(std::move(desc));
 }
 
 } // namespace fn::nemochonk

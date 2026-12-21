@@ -2136,4 +2136,25 @@ bool engine::pool(fnfl_pool_report & out) const {
     return true;
 }
 
+void register_engine() {
+    fn::engine_descriptor desc;
+    desc.arch_names          = {"qwen35"};
+    desc.err_prefix          = "qwen35";
+    desc.display_name        = "Qwen3.5";
+    desc.plan_name           = "qwen35";
+    desc.draft               = fn::draft_kind::bundled_mtp;
+    desc.default_spec_d_cuda = 4;
+    desc.default_spec_d_hip  = 3;
+    desc.dflash2_spec_d      = k_dflash2_spec_d;
+    desc.single_slot_only    = false;
+    desc.supports_lora       = true;
+    desc.supports_lookup     = true;
+    desc.supports_host_embd  = true;
+    desc.supports_rope_cli   = true;
+    desc.uses_draft_subset   = true;
+    desc.has_spec_draft      = [](const fnfl_load_params &) { return true; };
+    desc.create              = []() { return std::make_unique<engine>(); };
+    fn::register_engine(std::move(desc));
+}
+
 } // namespace fn::qwen35

@@ -19,6 +19,7 @@
 #include "fn/runtime/state_blob.h"
 #include "fn/runtime/symbolic_draft.h"
 #include "fn/runtime/think_budget.h"
+#include "fn/vision/muse_vision.h"
 
 #include <algorithm>
 #include <atomic>
@@ -353,7 +354,8 @@ struct engine::impl {
     uint8_t               engine_fp[32] = {};
 
     // DFlash-2 drafter
-    std::unique_ptr<fn::dflash2::engine> df2;
+    std::unique_ptr<fn::dflash2::engine>            df2;
+    std::unique_ptr<fn::vision::muse::host_encoder> vision;
     bool                  use_df2      = false;
     int32_t               df2_card     = 0;
     bool                  df2_selector = true;
@@ -1888,6 +1890,24 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
                  p_->lookup_n, p_->use_symbolic ? "on" : "off",
                  p_->use_host_embd ? "on" : "off",
                  df2_note.c_str());
+
+    if (!params.config.mmproj.empty()) {
+        p_->vision = std::make_unique<fn::vision::muse::host_encoder>();
+        if (!p_->vision->load(params.config.mmproj,
+                              params.config.vision_host_threads,
+                              params.config.vision_host_cpus,
+                              params.config.vision_host_cache_mb,
+                              err)) {
+            p_->vision.reset();
+            return false;
+        }
+        if (p_->vision->proj_dim() != meta.n_embd) {
+            err = "muse_glimmer: mmproj projection_dim (" + std::to_string(p_->vision->proj_dim()) +
+                  ") != target n_embd (" + std::to_string(meta.n_embd) + ")";
+            p_->vision.reset();
+            return false;
+        }
+    }
     return true;
 }
 
@@ -2784,10 +2804,149 @@ fnfl_status engine::state_adopt(int32_t slot, const void * src, int64_t bytes,
     return FNFL_OK;
 }
 
+bool engine::state_adoptable(int32_t slot) const {
+    if (slot != 0) return false;
+    fnfl_pool_report pr;
+    return pool(pr) && !pr.busy[0];
+}
+
 bool engine::state_fingerprint(uint8_t out[32]) const {
     if (out == nullptr || !fn::runtime::ctx_fp_nonzero(p_->engine_fp)) return false;
     std::memcpy(out, p_->engine_fp, 32);
     return true;
+}
+
+bool engine::has_vision() const {
+    return p_->vision != nullptr && p_->vision->ready();
+}
+
+int32_t engine::image_token() const {
+    return fn::vision::muse::k_patch_token_id;
+}
+
+const char * engine::image_start_tag() const {
+    return fn::vision::muse::k_image_start;
+}
+
+const char * engine::image_end_tag() const {
+    return fn::vision::muse::k_image_end;
+}
+
+bool engine::prepare_image(const uint8_t * data, size_t n, const fnfl_image_limits & limits,
+                           fnfl_image_info & info, std::shared_ptr<const void> & out_handle,
+                           std::string & err) const {
+    info = fnfl_image_info();
+    fn::vision::limits lim;
+    lim.max_bytes   = limits.max_bytes;
+    lim.max_decoded = limits.max_decoded;
+    lim.max_side    = limits.max_side;
+    lim.max_images  = limits.max_images;
+    const int32_t max_tok = (p_->vision != nullptr) ? p_->vision->max_tokens() : 1024;
+    auto mp = std::make_shared<fn::vision::muse::prepared_image>();
+    const fn::vision::status s = fn::vision::muse::prepare_image(data, n, lim, max_tok, *mp);
+    if (s != fn::vision::status::ok) {
+        err = fn::vision::status_text(s);
+        return false;
+    }
+    info.nx        = mp->nx;
+    info.ny        = mp->ny;
+    info.width     = mp->src.w;
+    info.height    = mp->src.h;
+    info.resized_w = mp->size.w;
+    info.resized_h = mp->size.h;
+    out_handle     = std::move(mp);
+    return true;
+}
+
+namespace {
+
+bool encode_muse_images(fn::vision::muse::host_encoder * enc,
+                        const int64_t * image_cells,
+                        const std::shared_ptr<const void> * image_handles,
+                        int32_t n_images,
+                        std::vector<int32_t> & offs,
+                        std::vector<int32_t> & ntoks,
+                        std::vector<std::shared_ptr<const std::vector<float>>> & owned,
+                        std::vector<const float *> & ptrs,
+                        fnfl_status & fail_st,
+                        std::string & err) {
+    if (enc == nullptr || !enc->ready()) {
+        err     = "muse_glimmer: image input requires --mmproj";
+        fail_st = FNFL_BAD_REQUEST;
+        return false;
+    }
+    offs.resize(static_cast<size_t>(n_images));
+    ntoks.resize(static_cast<size_t>(n_images));
+    owned.resize(static_cast<size_t>(n_images));
+    ptrs.resize(static_cast<size_t>(n_images));
+    for (int32_t i = 0; i < n_images; ++i) {
+        const auto * mp = static_cast<const fn::vision::muse::prepared_image *>(image_handles[i].get());
+        if (mp == nullptr) {
+            err     = "muse_glimmer: invalid image handle";
+            fail_st = FNFL_BAD_REQUEST;
+            return false;
+        }
+        std::string verr;
+        if (!enc->encode(*mp, owned[static_cast<size_t>(i)], verr)) {
+            err     = verr;
+            fail_st = FNFL_ERROR;
+            return false;
+        }
+        offs[static_cast<size_t>(i)]  = static_cast<int32_t>(image_cells[i]);
+        ntoks[static_cast<size_t>(i)] = mp->nx * mp->ny;
+        const size_t need_el = static_cast<size_t>(ntoks[static_cast<size_t>(i)]) *
+                               static_cast<size_t>(enc->proj_dim());
+        if (owned[static_cast<size_t>(i)] == nullptr || owned[static_cast<size_t>(i)]->size() != need_el) {
+            err     = "muse_glimmer: vision encoder returned mismatched embedding size";
+            fail_st = FNFL_ERROR;
+            return false;
+        }
+        ptrs[static_cast<size_t>(i)] = owned[static_cast<size_t>(i)]->data();
+    }
+    return true;
+}
+
+} // namespace
+
+fnfl_status engine::prefill_images(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
+                                   const int64_t * image_cells, const std::shared_ptr<const void> * image_handles,
+                                   int32_t n_images, int32_t * n_processed, fnfl_progress progress, void * user,
+                                   std::string & err) {
+    if (n_images == 0) {
+        return prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
+    }
+    std::vector<int32_t>                                   offs;
+    std::vector<int32_t>                                   ntoks;
+    std::vector<std::shared_ptr<const std::vector<float>>> owned;
+    std::vector<const float *>                             ptrs;
+    fnfl_status                                            fail_st = FNFL_ERROR;
+    if (!encode_muse_images(p_->vision.get(), image_cells, image_handles, n_images,
+                            offs, ntoks, owned, ptrs, fail_st, err)) {
+        return fail_st;
+    }
+    return prefill_with_embeds(slot, tokens, n_tokens, n_reuse,
+                               offs.data(), ptrs.data(), ntoks.data(), n_images,
+                               n_processed, progress, user);
+}
+
+fnfl_status engine::read_begin_images(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
+                                      const int64_t * image_cells, const std::shared_ptr<const void> * image_handles,
+                                      int32_t n_images, int32_t * n_processed, std::string & err) {
+    if (n_images == 0) {
+        return read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err);
+    }
+    std::vector<int32_t>                                   offs;
+    std::vector<int32_t>                                   ntoks;
+    std::vector<std::shared_ptr<const std::vector<float>>> owned;
+    std::vector<const float *>                             ptrs;
+    fnfl_status                                            fail_st = FNFL_ERROR;
+    if (!encode_muse_images(p_->vision.get(), image_cells, image_handles, n_images,
+                            offs, ntoks, owned, ptrs, fail_st, err)) {
+        return fail_st;
+    }
+    return read_begin_with_embeds(slot, tokens, n_tokens, n_reuse,
+                                  offs.data(), ptrs.data(), ntoks.data(), n_images,
+                                  n_processed, err);
 }
 
 bool engine::pool(fnfl_pool_report & out) const {
@@ -2797,6 +2956,68 @@ bool engine::pool(fnfl_pool_report & out) const {
     out.mapped[0]      = p_->pos;
     out.busy[0]        = p_->rj.active;
     return true;
+}
+
+void register_engine() {
+    fn::engine_descriptor desc;
+    desc.arch_names              = {"muse-glimmer"};
+    desc.err_prefix              = "muse_glimmer";
+    desc.display_name            = "Muse Glimmer";
+    desc.plan_name               = "muse-glimmer";
+    desc.draft                   = fn::draft_kind::sibling_dflash2;
+    desc.auto_draft_why          = " sibling DFlash-2 GGUF found;";
+    desc.auto_mmproj_why         = " sibling mmproj, CPU ViT-G/14 vision;";
+    desc.dflash2_spec_d          = k_dflash2_spec_d;
+    desc.spec_draft_n_max_always = true;
+    desc.single_slot_only        = true;
+    desc.supports_lora           = true;
+    desc.supports_vision         = true;
+    desc.supports_lookup         = true;
+    desc.supports_prompt_chunk   = true;
+    desc.find_sibling_draft      = [](const std::string & model_path) -> std::string {
+        const std::vector<std::string> found = fn::find_sibling_ggufs(model_path, "dflash-");
+        for (const std::string & f : found) {
+            const size_t slash = f.find_last_of("/\\");
+            const std::string name = fn::ascii_lower(slash == std::string::npos ? f : f.substr(slash + 1));
+            if (name.find("q4_k") != std::string::npos) {
+                return f;
+            }
+        }
+        for (const std::string & f : found) {
+            const size_t slash = f.find_last_of("/\\");
+            const std::string name = fn::ascii_lower(slash == std::string::npos ? f : f.substr(slash + 1));
+            if (name.find("q8_0") != std::string::npos) {
+                return f;
+            }
+        }
+        return found.empty() ? std::string() : found.front();
+    };
+    desc.find_sibling_mmproj = [](const std::string & model_path) -> std::string {
+        const std::vector<std::string> found = fn::find_sibling_ggufs(model_path, "mmproj-");
+        for (const std::string & f : found) {
+            const size_t slash = f.find_last_of("/\\");
+            const std::string name = fn::ascii_lower(slash == std::string::npos ? f : f.substr(slash + 1));
+            if (name.find("muse") != std::string::npos) {
+                return f;
+            }
+        }
+        return found.empty() ? std::string() : found.front();
+    };
+    desc.has_spec_draft = [](const fnfl_load_params & p) { return !p.config.dflash2_path.empty(); };
+    desc.autoconfig_hook = [](fnfl_load_params & p, std::string & why) {
+        if (p.config.kv_format.empty() && !p.config.cache_type_k.empty()) {
+            const std::string ctk = fn::ascii_lower(p.config.cache_type_k);
+            if (ctk == "q8_0") {
+                p.config.kv_format = "q8";
+                why += " -ctk q8_0 -> Global KV q8;";
+            } else if (ctk == "q4_0" || ctk == "q4_1") {
+                p.config.kv_format = "fwht_q4";
+                why += " -ctk " + ctk + " -> Global KV fwht_q4;";
+            }
+        }
+    };
+    desc.create = []() { return std::make_unique<engine>(); };
+    fn::register_engine(std::move(desc));
 }
 
 } // namespace fn::muse_glimmer
