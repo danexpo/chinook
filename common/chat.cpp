@@ -1103,6 +1103,14 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         return common_chat_params_init_muse_glimmer(tmpl, params);
     }
 
+    // Mistral 5 Nano (NemoChonk): [MODEL_SETTINGS] + [THINK] + [TOOL_CALLS]<name>[ARGS]<json>
+    if (src.find("[MODEL_SETTINGS]") != std::string::npos &&
+        src.find("[TOOL_CALLS]") != std::string::npos &&
+        src.find("[ARGS]") != std::string::npos) {
+        LOG_DBG("Using specialized template: NemoChonk (Mistral 5)\n");
+        return common_chat_params_init_nemochonk(tmpl, params);
+    }
+
     return std::nullopt;
 }
 

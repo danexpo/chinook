@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Chris / KD0CQ - TheMadCatter
+// NemoChonk-Volta engine for Mistral 5 Nano; contributed under the repo-root MIT LICENSE.
+#pragma once
+
+// Public host-side interface for fn/nemochonk/ (no CUDA headers; obeys fn/tools/check-includes.py).
+
+#include "nemochonk_types.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace fn::nemochonk {
+
+// Read and validate all Nemochonk GGUF hyperparameters and expected tensors (both trunk and MTP GGUFs).
+bool load_manifest(const std::string & gguf_path, NemochonkManifest & out, std::string & err);
+
+// Human-readable one-paragraph summary of a loaded manifest.
+std::string format_manifest_summary(const NemochonkManifest & m);
+
+struct MtpStats {
+    int64_t steps = 0;
+    int64_t total_drafted = 0;
+    int64_t total_accepted = 0;
+    int64_t total_emitted = 0;
+    double  ms_draft = 0.0;
+    double  ms_verify = 0.0;
+    double  ms_commit = 0.0;
+};
+
+// 2-GPU TP=2 Volta (sm_70) Trunk Engine for Mistral 5 Nano (40 layers, MXFP4 LatentMoE + Q8_0 trunk).
+class NemochonkEngine {
+public:
+    NemochonkEngine();
+    ~NemochonkEngine();
+    NemochonkEngine(const NemochonkEngine &) = delete;
+    NemochonkEngine & operator=(const NemochonkEngine &) = delete;
+
+    // Load & TP=2-shard the 40-layer GGUF across CUDA devices gpu0 and gpu1 (with max_ctx KV/indexer budget).
+    bool load(const std::string & gguf_path, int gpu0, int gpu1, int max_ctx, std::string & err, int kv_gpu = -1);
+
+    // Clear all GDP recurrent states, conv states, and KV/indexer caches (position resets to 0).
+    void reset();
+
+    // Run one token through all 40 trunk layers in TP=2 and return the greedy next token ID.
+    // Call sequentially with pos = 0, 1, 2, ... (prefill tokens + decode tokens).
+    int32_t step_greedy(int32_t token_id, int pos);
+    // Batched Tensor-Core prefill from pos=0 (or continuing at pos0); returns greedy next token after last prompt token.
+    int32_t prefill_batch(const int32_t * tokens, int n_tokens, int pos0 = 0);
+    void    enable_prefix_cache(bool on, int checkpoint_stride = 4096);
+    int32_t prefill_cached(const int32_t * tokens, int n_tokens, int * out_reused_tokens = nullptr);
+    // Compute full vocab logits [n_vocab] from the last step/prefill normalized hidden state (for stochastic sampling).
+    void compute_last_logits(std::vector<float> & out_logits);
+
+    // Load & TP=2-shard the depth-1 (rolled K<=3) MTP draft head (blk.40) from its GGUF.
+    bool load_mtp(const std::string & mtp_gguf_path, std::string & err);
+    bool mtp_loaded() const;
+
+    // Run one lossless greedy MTP speculative step (draft K in 1..3, bit-exact B=4 verify + GDP snapshot commit).
+    // Appends the a+1 newly emitted tokens (a accepted drafts + 1 bonus/correction token) to out_tokens.
+    int step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k, std::vector<int32_t> & out_tokens);
+    // Lossless speculative rejection sampling MTP step for temperature > 0 (Leviathan et al. 2023).
+    // Uses exact same (temperature, top_p, top_k, min_p) filter as server sampling; rng_state is updated in-place.
+    int step_sampled_mtp(int32_t last_tok, int cur_pos, int draft_k,
+                         float temperature, float top_p, int top_k, uint64_t & rng_state,
+                         std::vector<int32_t> & out_tokens, float min_p = 0.0f);
+    void set_prompt_lookup(bool on);
+    long prompt_lookup_hits() const;
+    void set_splitkv(bool on);
+    void set_overlap_allreduce(bool on);
+    void set_adaptive_mtp(bool on);
+    void reset_mtp_stats();
+    MtpStats mtp_stats() const;
+
+    const NemochonkConfig & config() const;
+    bool p2p_enabled() const;
+    void enable_profile(bool on);
+    void enable_cuda_graph(bool on);
+    void reset_profile();
+    std::string profile_summary() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace fn::nemochonk
