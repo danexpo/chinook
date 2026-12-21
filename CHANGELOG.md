@@ -3,6 +3,28 @@
 All notable changes to **Chinook** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.1] - 2026-12-21
+
+### Changed
+- **Unified `fn::standalone_engine` interface and static `fn::engine_descriptor` registry** (`fn/runtime/engine_iface.{h,cpp}`, `fn/glue/builtin_engines.{h,cpp}`, `fn/glue/fnfl_glue.cpp`, `fn/CMakeLists.txt`) (#52).
+  - Migrated all 8 standalone engines (`qwen35`, `qwen35moe`, `gemma4`, `glm4moe`, `bailingmoe3`, `inkling2`, `muse_glimmer`, `nemochonk`) behind `fn::standalone_engine`, replacing 8 per-architecture `std::unique_ptr` members and 15+ repeated `if/else` dispatch chains in `fn/glue/fnfl_glue.cpp` with a single `std::unique_ptr<fn::standalone_engine> ext;` (-545 net lines) while leaving core Qwen4 (`rt` / `split`) and all `fn/<arch>/` hot kernels untouched.
+  - Moved Muse Glimmer host-CPU ViT-G/14 vision encoder ownership into `fn::muse_glimmer::engine` behind optional `standalone_engine` vision hooks, with owner-tagged image handles and explicit argument validation.
+  - Removed all `#ifdef FNFL_HAVE_NEMOCHONK` dispatch guards from `fn/glue/fnfl_glue.cpp` via `fnfl-nemochonk-stub` (`fn/nemochonk/nemochonk_stub.cpp`), preserving `CHINOOK_PLAN` recognition and load-time refusal on ROCm HIP and non-Volta CUDA builds.
+  - Published immutable `std::shared_ptr<const fn::engine_descriptor>` entries in the thread-safe registry with atomic cleanup of superseded aliases/entries on replacement.
+
+### Fixed
+- **Zero-flag launches across all single-slot standalone engines:** Running `llama-server -m <model.gguf>` without `-np 1` now auto-clamps unset `-np` (`n_parallel_auto`) to `1` for `qwen35moe`, `gemma4`, `glm4moe`, `bailingmoe3`, `inkling2`, and `muse-glimmer` (previously only `nemochonk` did this). Explicit `-np > 1` is still rejected on single-slot engines (except `qwen35`, which keeps its legacy permissive `-np` behavior).
+- **Consistent `CHINOOK_NO_AUTO_DRAFT=1` and hardened sibling GGUF discovery:** Gemma 4 now respects `CHINOOK_NO_AUTO_DRAFT=1`, and `fn::find_sibling_ggufs()` uses isolated `std::error_code` checks plus `std::filesystem::equivalent()` so bare relative filenames, symlinks to the model itself, and dangling symlinks do not cause false matches or abort scans.
+- **Fail-loud image rejection on text-only standalone engines:** Passing image inputs to standalone engines without vision support now returns `FNFL_BAD_REQUEST` with a clear error message instead of silently ignoring them.
+
+### Documentation
+- Updated `docs/fnfl/engine-registry-plan.md` to document the implemented design and added the new-architecture developer checklist in `docs/fnfl/adding-an-architecture.md` (#52).
+
+### Verification and compatibility
+- **Unit and sanitizer checks:** `python3 fn/tools/check-includes.py .` and `fnfl-engine-iface-test` pass under GCC `-Wall -Wextra -Werror` with both `-fsanitize=thread` and `-fsanitize=address,undefined`; `fnfl-host-decode-test` and `fnfl-splice-test` pass on both backends.
+- **AMD ROCm HIP (`-DFNFL_HIP=ON`, 2x RX 6900 XT `gfx1030`):** Clean `llama-server` build; byte-for-byte identical `CHINOOK_PLAN`/`CHINOOK_EXPLAIN` output across `qwen35`, `qwen35moe`, `gemma4`, `muse-glimmer`, `nemochonk` (including HIP load refusal), and `qwen4exp`; exact greedy parity verified on `qwen35`, `qwen35moe`, `gemma4`, and `muse-glimmer`, plus end-to-end `muse-glimmer` vision smoke and `fn/tools/check-server-budgets.py` on `qwen35`.
+- **NVIDIA CUDA Volta (`sm_70`, 2x Tesla V100 32GB, CUDA 12.9):** Clean `llama-server` and `fnfl-nemochonk-test` build; byte-for-byte identical `CHINOOK_PLAN`/`CHINOOK_EXPLAIN` output for `nemochonk` and `qwen4exp`; exact greedy parity verified on `nemochonk` (zero-flag `-np` auto + sibling MTP) and core `qwen4` (`UD-Q8_K_XL`).
+
 ## [0.16.0] - 2026-12-21
 
 ### Added
