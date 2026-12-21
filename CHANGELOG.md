@@ -3,6 +3,26 @@
 All notable changes to **Chinook** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-21
+
+### Added
+- **Native Mistral 5 Nano (`nemochonk`, 95B-A7B) integration inside unified `llama-server`** (`fn/nemochonk/`, `common/parsers/nemochonk.cpp`, `src/llama-arch.{h,cpp}`, `src/llama-vocab.{h,cpp}`, `fn/glue/fnfl_glue.cpp`) (#51; supersedes #49, core Volta engine contributed under MIT by Chris / KD0CQ - TheMadCatter from `theMadCatter/NemoChonk-Volta`).
+  - Registers `LLM_ARCH_NEMOCHONK` (`"nemochonk"`) and linear-time `LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3` (`"tekken-num3"`, 2-pass `\p{N}+` + `\p{AFMoE_digits}` splitting; 32,000-digit pre-tokenization runs in `3.75 ms`).
+  - Adds dedicated PEG chat, reasoning, and tool-call parser (`common/parsers/nemochonk.cpp`) supporting `[MODEL_SETTINGS]`, `[THINK]...[/THINK]` streaming deltas (including unfinished thinking on length stops), parallel `[TOOL_CALLS]<name>[ARGS]<json>` with whitespace handling and JSON object arguments, and `reasoning_effort` alias normalization (`medium -> high`, `xhigh -> max`, `none/off/minimal -> low` + synthetic `[THINK][/THINK]` consumed outside content).
+  - Wraps `fn::nemochonk::NemochonkEngine` in `fn::nemochonk::engine` (`nemochonk_fnfl.{h,cpp}`) with auto-dispatch, zero-flag `-np 1` autoconfig (`n_parallel_auto`), support for both bundled trunk+MTP single GGUFs and separate `--no-mtp` trunk + sibling `mtp-*.gguf` auto-discovery, exact `fn::runtime::host_sampler` distribution matching (`top_k -> top_p -> min_p -> temperature`, including fast unlimited `top_k=0`), `--reasoning-budget` enforcement (including `reasoning_budget=0`), prefill chunk cancellation, `n_tokens=0` prefix replay, GGUF file/shape/quant/MTP validation, non-P2P safe fallback (disables MTP with warning), and fail-loud rejection of `-np > 1`, `--lora`, and image inputs.
+  - Auto-enables `CHINOOK_NEMOCHONK` on CUDA builds that include `sm_70` (pinning NemoChonk targets to Volta architectures for clean mixed-arch builds) while cleanly skipping on ROCm HIP (`FNFL_HIP=ON`) and non-Volta CUDA builds. Optional `fnfl-nemochonk-test` and `fnfl-nemochonk-parity` targets remain `EXCLUDE_FROM_ALL`.
+
+### Documentation
+- Added native `llama-server` usage, hardware/P2P requirements, and env-var docs in `docs/fnfl/nemochonk.md`, updated `README.md`, and recorded the follow-up `fn::standalone_engine` registry refactor plan in `docs/fnfl/engine-registry-plan.md` (#51).
+
+### Verification and compatibility
+- **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-Q8_0.gguf` + `mtp-*-Q8_0.gguf`) on 2x NVIDIA Tesla V100 32GB (CUDA 12.9 `sm_70`, `-c 131072`, `draft_k=3`, P2P ON):**
+  - `fnfl-nemochonk-test`: **ALL PASS** (trunk/MTP manifests, MXFP4 LatentMoE, Q8_0 GEMV/GEMM4 bit-exact, DSA MQA, 4 layer types, GDP verify4 rollback).
+  - Unified `llama-server` zero-flag verification: **12/12 API checks PASS** (auto-adjusted `n_slots 4 -> 1`, auto-discovered sibling MTP, greedy & sampled `min_p` MTP, `reasoning_effort` normalization, parallel tool calls + `[TOOL_RESULTS]` followup, `reasoning_budget=32` & `0`, unfinished `[THINK]` on length stop, `top_k=0` sampled MTP, SSE streaming, invalid `repeat_penalty=0` HTTP 400).
+  - Head-to-head SSE benchmark vs standalone `NemoChonk-Volta` on identical 2x V100 hardware: **100% character-for-character greedy parity** across short math (`133.2 t/s`), C++20 LRU (`108.9 t/s`), 4.7K prefill (`806.8 pp / 117.0 dec`, exact needle recall), and 19.2K prefill (`1,042.2 pp / 112.9 dec`, exact needle recall); default sampled `top_k=40, min_p=0.05` hit `85.5 t/s` (`+5.8%` vs standalone's `80.8 t/s`); unlimited `top_k=0, min_p=0.05` hit `66.3 t/s` with `0.000e+00` max diff vs `host_sampler`.
+- **AMD ROCm HIP (`-DFNFL_HIP=ON`) & regression checks:** Clean `llama-server` build (NemoChonk cleanly skipped with clear load-time refusal message), `python3 fn/tools/check-includes.py .`, parser + linear `tekken-num3` regression suite, and `lint-and-hygiene` CI all pass.
+- NemoChonk-Volta requires 2x NVIDIA Volta (`sm_70`) GPUs and is currently single-slot (`-np 1`), text-only, and without `--lora`. Non-P2P single-token fallback and bundled single-file GGUF loading are compile/path-verified; physical verification on non-P2P pairs and bundled single-file weights remains **experimental**.
+
 ## [0.15.0] - 2026-12-20
 
 ### Added
