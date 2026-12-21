@@ -233,15 +233,6 @@ add_library(fnfl-engine-iface STATIC
 fnfl_target_flags(fnfl-engine-iface)
 add_dependencies(fnfl-engine-iface fnfl-check-includes)
 
-# CPU-only regression test for fn::standalone_engine defaults and fn::engine_descriptor registry
-add_executable(fnfl-engine-iface-test EXCLUDE_FROM_ALL
-    runtime/engine_iface_test.cpp)
-target_compile_features(fnfl-engine-iface-test PRIVATE cxx_std_17)
-target_include_directories(fnfl-engine-iface-test PRIVATE "${CMAKE_SOURCE_DIR}")
-target_compile_options(fnfl-engine-iface-test PRIVATE ${FNFL_WARNINGS})
-target_link_libraries(fnfl-engine-iface-test PRIVATE fnfl-engine-iface)
-add_dependencies(fnfl-engine-iface-test fnfl-check-includes)
-
 # the runtime: request flow per slot; it holds the loaded model (R1)
 add_library(fnfl-runtime STATIC
     runtime/image_rows.cpp
@@ -332,6 +323,15 @@ add_library(fnfl-link STATIC
 fnfl_target_flags(fnfl-link)
 target_link_libraries(fnfl-link PUBLIC PkgConfig::UCX Threads::Threads)
 add_dependencies(fnfl-link fnfl-check-includes)
+
+# CPU-only regression test for fn::standalone_engine defaults and fn::engine_descriptor registry
+add_executable(fnfl-engine-iface-test EXCLUDE_FROM_ALL
+    runtime/engine_iface_test.cpp)
+target_compile_features(fnfl-engine-iface-test PRIVATE cxx_std_17)
+target_include_directories(fnfl-engine-iface-test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(fnfl-engine-iface-test PRIVATE ${FNFL_WARNINGS})
+target_link_libraries(fnfl-engine-iface-test PRIVATE fnfl-engine-iface Threads::Threads)
+add_dependencies(fnfl-engine-iface-test fnfl-check-includes)
 
 # CPU regression tests for standalone sampling, penalty history and lookup drafting.
 add_executable(fnfl-host-decode-test EXCLUDE_FROM_ALL runtime/host_decode_test.cpp)

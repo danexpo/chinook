@@ -739,6 +739,10 @@ fnfl_status engine::prefill_images(int32_t slot, const int32_t * tokens, int32_t
                                    const int64_t * /*image_cells*/,
                                    const std::shared_ptr<const void> * /*image_handles*/, int32_t n_images,
                                    int32_t * n_processed, fnfl_progress progress, void * user, std::string & err) {
+    if (n_images < 0) {
+        err = "nemochonk: invalid negative image count";
+        return FNFL_BAD_REQUEST;
+    }
     if (n_images == 0) {
         return prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
     }
@@ -750,6 +754,10 @@ fnfl_status engine::read_begin_images(int32_t slot, const int32_t * tokens, int3
                                       const int64_t * /*image_cells*/,
                                       const std::shared_ptr<const void> * /*image_handles*/, int32_t n_images,
                                       int32_t * n_processed, std::string & err) {
+    if (n_images < 0) {
+        err = "nemochonk: invalid negative image count";
+        return FNFL_BAD_REQUEST;
+    }
     if (n_images == 0) {
         return read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err);
     }

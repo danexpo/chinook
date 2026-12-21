@@ -1,14 +1,18 @@
 // CPU-only unit tests for fn::standalone_engine defaults, fn::engine_descriptor registry,
-// unsupported-backend refusal helper, and sibling GGUF discovery.
+// thread-safe immutable descriptor replacement, unsupported-backend refusal, and sibling GGUF discovery.
 
 #include "fn/runtime/engine_iface.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
+
+#include <unistd.h>
 
 namespace {
 
@@ -44,6 +48,27 @@ public:
     bool pool(fnfl_pool_report &) const override { return true; }
 };
 
+struct scoped_temp_dir {
+    std::filesystem::path path;
+
+    scoped_temp_dir() {
+        std::string tmpl = (std::filesystem::temp_directory_path() / "fnfl_engine_iface_test_XXXXXX").string();
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char * created = ::mkdtemp(buf.data());
+        if (created != nullptr) {
+            path = created;
+        }
+    }
+
+    ~scoped_temp_dir() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+};
+
 void test_defaults() {
     dummy_engine e;
     std::string err;
@@ -63,12 +88,19 @@ void test_defaults() {
     check(e.prefill_images(0, nullptr, 0, 0, nullptr, nullptr, 0, nullptr, nullptr, nullptr, err) == FNFL_OK,
           "default prefill_images with 0 images delegates to prefill");
     err.clear();
+    check(e.prefill_images(0, nullptr, 0, 0, nullptr, nullptr, -1, nullptr, nullptr, nullptr, err) == FNFL_BAD_REQUEST &&
+              !err.empty(),
+          "default prefill_images with negative count refuses");
+    err.clear();
     check(e.prefill_images(0, nullptr, 0, 0, nullptr, nullptr, 1, nullptr, nullptr, nullptr, err) == FNFL_BAD_REQUEST &&
               !err.empty(),
           "default prefill_images with >0 images refuses");
     err.clear();
     check(e.read_begin_images(0, nullptr, 0, 0, nullptr, nullptr, 0, nullptr, err) == FNFL_OK,
           "default read_begin_images with 0 images delegates to read_begin");
+    err.clear();
+    check(e.read_begin_images(0, nullptr, 0, 0, nullptr, nullptr, -1, nullptr, err) == FNFL_BAD_REQUEST && !err.empty(),
+          "default read_begin_images with negative count refuses");
     err.clear();
     check(e.read_begin_images(0, nullptr, 0, 0, nullptr, nullptr, 1, nullptr, err) == FNFL_BAD_REQUEST && !err.empty(),
           "default read_begin_images with >0 images refuses");
@@ -88,8 +120,8 @@ void test_registry_and_refusal() {
     d1.create              = []() { return std::make_unique<dummy_engine>(); };
     fn::register_engine(std::move(d1));
 
-    const fn::engine_descriptor * f1 = fn::find_engine("alpha");
-    const fn::engine_descriptor * f2 = fn::find_engine("alpha_loop");
+    const auto f1 = fn::find_engine("alpha");
+    const auto f2 = fn::find_engine("alpha_loop");
     check(f1 != nullptr && f1 == f2, "multi-arch descriptor maps both names to same entry");
     check(f1->default_spec_d(false) == 4 && f1->default_spec_d(true) == 3, "backend-specific default_spec_d");
     check(f1->is_available(), "descriptor with factory is available");
@@ -98,32 +130,44 @@ void test_registry_and_refusal() {
     auto inst = f1->create();
     check(inst != nullptr, "factory creates standalone_engine");
 
-    // Idempotent re-registration replaces in place without growing entry count
-    fn::engine_descriptor d1_upd;
-    d1_upd.arch_names   = {"alpha", "alpha_loop"};
-    d1_upd.err_prefix   = "alpha";
-    d1_upd.display_name = "Alpha v2";
-    d1_upd.create       = []() { return std::make_unique<dummy_engine>(); };
-    fn::register_engine(std::move(d1_upd));
-    check(fn::registered_engines().size() == 1, "re-registration does not duplicate entries");
-    check(fn::find_engine("alpha")->display_name == "Alpha v2", "re-registration updates entry in place");
+    // Replacing across two previously registered descriptors cleans up stale aliases and old entries
+    fn::engine_descriptor db;
+    db.arch_names   = {"beta"};
+    db.err_prefix   = "beta";
+    db.display_name = "Beta Old";
+    db.create       = []() { return std::make_unique<dummy_engine>(); };
+    fn::register_engine(std::move(db));
+    check(fn::registered_engines().size() == 2, "two distinct entries registered");
+
+    fn::engine_descriptor merged;
+    merged.arch_names   = {"alpha", "beta"};
+    merged.err_prefix   = "alpha";
+    merged.display_name = "AlphaBeta v2";
+    merged.create       = []() { return std::make_unique<dummy_engine>(); };
+    fn::register_engine(std::move(merged));
+    check(fn::registered_engines().size() == 1, "merged replacement removes both superseded entries");
+    check(fn::find_engine("alpha_loop") == nullptr, "removed alias no longer resolves");
+    check(fn::find_engine("alpha")->display_name == "AlphaBeta v2", "alpha resolves to replacement");
+    check(fn::find_engine("beta")->display_name == "AlphaBeta v2", "beta resolves to replacement");
+    // Prior snapshot f1 stays immutable and valid
+    check(f1->display_name == "Alpha", "previously acquired snapshot stays immutable");
 
     // Disabled/unsupported backend descriptor with explicit refusal message
     fn::engine_descriptor d2;
-    d2.arch_names         = {"beta"};
-    d2.err_prefix         = "beta";
-    d2.display_name       = "Beta-Volta";
+    d2.arch_names         = {"delta"};
+    d2.err_prefix         = "delta";
+    d2.display_name       = "Delta-Volta";
     d2.cuda_only          = true;
     d2.min_sm             = 70;
     d2.max_sm             = 70;
-    d2.unsupported_reason = "beta: custom refusal";
+    d2.unsupported_reason = "delta: custom refusal";
     d2.create             = nullptr;
     fn::register_engine(std::move(d2));
 
-    const fn::engine_descriptor * fb = fn::find_engine("beta");
-    check(fb != nullptr && !fb->is_available(), "disabled descriptor registered but unavailable");
+    const auto fd = fn::find_engine("delta");
+    check(fd != nullptr && !fd->is_available(), "disabled descriptor registered but unavailable");
     err.clear();
-    check(!fn::check_engine_available(*fb, err) && err == "beta: custom refusal",
+    check(!fn::check_engine_available(*fd, err) && err == "delta: custom refusal",
           "custom unsupported_reason returned verbatim");
 
     // Fallback synthesized refusal message when unsupported_reason is empty
@@ -143,14 +187,52 @@ void test_registry_and_refusal() {
     fn::clear_engine_registry_for_test();
 }
 
+void test_concurrent_replace() {
+    fn::clear_engine_registry_for_test();
+    fn::engine_descriptor init;
+    init.arch_names   = {"conc"};
+    init.display_name = "v0";
+    init.create       = []() { return std::make_unique<dummy_engine>(); };
+    fn::register_engine(std::move(init));
+
+    std::atomic<bool> stop{false};
+    std::thread writer([&]() {
+        for (int i = 1; i <= 200; ++i) {
+            fn::engine_descriptor d;
+            d.arch_names   = {"conc"};
+            d.display_name = "v" + std::to_string(i);
+            d.create       = []() { return std::make_unique<dummy_engine>(); };
+            fn::register_engine(std::move(d));
+        }
+        stop.store(true);
+    });
+    std::thread reader([&]() {
+        while (!stop.load()) {
+            const auto d = fn::find_engine("conc");
+            if (d != nullptr) {
+                (void) d->display_name.size();
+                if (d->create) {
+                    auto eng = d->create();
+                    (void) eng;
+                }
+            }
+        }
+    });
+    writer.join();
+    reader.join();
+    check(fn::find_engine("conc") != nullptr, "concurrent replace keeps descriptor readable");
+    fn::clear_engine_registry_for_test();
+}
+
 void test_sibling_ggufs() {
     namespace fs = std::filesystem;
-    const fs::path tmp = fs::temp_directory_path() / "fnfl_engine_iface_test_dir";
-    std::error_code ec;
-    fs::remove_all(tmp, ec);
-    fs::create_directories(tmp, ec);
+    scoped_temp_dir tmp;
+    check(!tmp.path.empty(), "created unique temp directory");
+    if (tmp.path.empty()) {
+        return;
+    }
     auto touch = [&](const char * name) {
-        std::ofstream f(tmp / name);
+        std::ofstream f(tmp.path / name);
         f << "x";
     };
     touch("model.gguf");
@@ -158,20 +240,25 @@ void test_sibling_ggufs() {
     touch("mtp-alpha-f16.gguf");
     touch("mtp-notgguf.bin");
     touch("other.gguf");
+    std::error_code ec;
+    fs::create_symlink(tmp.path / "mtp-alpha-f16.gguf", tmp.path / "mtp-alpha-link.gguf", ec);
+    fs::create_symlink(tmp.path / "does-not-exist.gguf", tmp.path / "mtp-dangling.gguf", ec);
 
-    const std::vector<std::string> res = fn::find_sibling_ggufs((tmp / "model.gguf").string(), "mtp-");
-    check(res.size() == 2, "finds two case-insensitive sibling mtp-*.gguf files");
-    if (res.size() == 2) {
+    const std::vector<std::string> res = fn::find_sibling_ggufs((tmp.path / "model.gguf").string(), "mtp-");
+    check(res.size() == 3, "finds case-insensitive sibling mtp-*.gguf files and ignores dangling symlink");
+    if (res.size() >= 2) {
         check(fs::path(res[0]).filename().string() == "MTP-Beta-Q8_0.gguf" &&
                   fs::path(res[1]).filename().string() == "mtp-alpha-f16.gguf",
               "sibling list is lexicographically sorted");
     }
-    // Model itself is never returned as its own sibling
-    const std::vector<std::string> self = fn::find_sibling_ggufs((tmp / "mtp-alpha-f16.gguf").string(), "mtp-");
-    check(self.size() == 1 && fs::path(self[0]).filename().string() == "MTP-Beta-Q8_0.gguf",
-          "excludes model_path itself from sibling search");
 
-    fs::remove_all(tmp, ec);
+    // Model itself and symlinks to it are excluded even with a bare relative filename
+    const fs::path prev_cwd = fs::current_path(ec);
+    fs::current_path(tmp.path, ec);
+    const std::vector<std::string> self = fn::find_sibling_ggufs("mtp-alpha-f16.gguf", "mtp-");
+    fs::current_path(prev_cwd, ec);
+    check(self.size() == 1 && fs::path(self[0]).filename().string() == "MTP-Beta-Q8_0.gguf",
+          "excludes bare relative model_path and symlink equivalent to model_path");
 }
 
 } // namespace
@@ -179,6 +266,7 @@ void test_sibling_ggufs() {
 int main() {
     test_defaults();
     test_registry_and_refusal();
+    test_concurrent_replace();
     test_sibling_ggufs();
     if (g_fail != 0) {
         std::fprintf(stderr, "fnfl-engine-iface-test: %d failure(s)\n", g_fail);

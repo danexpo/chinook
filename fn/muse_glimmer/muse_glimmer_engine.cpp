@@ -2912,8 +2912,16 @@ fnfl_status engine::prefill_images(int32_t slot, const int32_t * tokens, int32_t
                                    const int64_t * image_cells, const std::shared_ptr<const void> * image_handles,
                                    int32_t n_images, int32_t * n_processed, fnfl_progress progress, void * user,
                                    std::string & err) {
+    if (n_images < 0) {
+        err = "muse_glimmer: invalid negative image count";
+        return FNFL_BAD_REQUEST;
+    }
     if (n_images == 0) {
         return prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
+    }
+    if (image_cells == nullptr || image_handles == nullptr) {
+        err = "muse_glimmer: null image arrays";
+        return FNFL_BAD_REQUEST;
     }
     std::vector<int32_t>                                   offs;
     std::vector<int32_t>                                   ntoks;
@@ -2932,8 +2940,16 @@ fnfl_status engine::prefill_images(int32_t slot, const int32_t * tokens, int32_t
 fnfl_status engine::read_begin_images(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
                                       const int64_t * image_cells, const std::shared_ptr<const void> * image_handles,
                                       int32_t n_images, int32_t * n_processed, std::string & err) {
+    if (n_images < 0) {
+        err = "muse_glimmer: invalid negative image count";
+        return FNFL_BAD_REQUEST;
+    }
     if (n_images == 0) {
         return read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err);
+    }
+    if (image_cells == nullptr || image_handles == nullptr) {
+        err = "muse_glimmer: null image arrays";
+        return FNFL_BAD_REQUEST;
     }
     std::vector<int32_t>                                   offs;
     std::vector<int32_t>                                   ntoks;

@@ -156,6 +156,10 @@ public:
                                        std::string & err) {
         (void) image_cells;
         (void) image_handles;
+        if (n_images < 0) {
+            err = "invalid negative image count";
+            return FNFL_BAD_REQUEST;
+        }
         if (n_images == 0) {
             return prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
         }
@@ -168,6 +172,10 @@ public:
                                           int32_t n_images, int32_t * n_processed, std::string & err) {
         (void) image_cells;
         (void) image_handles;
+        if (n_images < 0) {
+            err = "invalid negative image count";
+            return FNFL_BAD_REQUEST;
+        }
         if (n_images == 0) {
             return read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err);
         }
@@ -208,8 +216,9 @@ struct engine_descriptor {
     bool                     spec_draft_n_max_always = false;
 
     // Planner and validation capabilities
-    bool                     single_slot_only      = true;
-    bool                     supports_lora         = false;
+    bool                     single_slot_only           = true;
+    bool                     reject_explicit_multi_slot = true; // false: clamp/let load() adjust meta.n_slots=1
+    bool                     supports_lora              = false;
     std::string              lora_refusal;          // optional override for LoRA refusal error text
     bool                     supports_vision       = false;
     bool                     supports_lookup       = true;
@@ -241,14 +250,14 @@ struct engine_descriptor {
     bool is_available() const { return static_cast<bool>(create); }
 };
 
-// Register (or replace) an engine descriptor for all of its arch_names. Thread-safe.
+// Register (or atomically replace) an immutable engine descriptor for all of its arch_names. Thread-safe.
 void register_engine(engine_descriptor desc);
 
-// Look up a descriptor by GGUF general.architecture. Returns nullptr if unknown (core or unsupported).
-const engine_descriptor * find_engine(const std::string & arch);
+// Look up an immutable descriptor by GGUF general.architecture. Returns null if unknown (core or unsupported).
+std::shared_ptr<const engine_descriptor> find_engine(const std::string & arch);
 
-// Return all distinct registered descriptors in registration order.
-std::vector<const engine_descriptor *> registered_engines();
+// Return all distinct registered immutable descriptors in registration order.
+std::vector<std::shared_ptr<const engine_descriptor>> registered_engines();
 
 // Check whether a descriptor has an active factory on this build; populates err on refusal.
 bool check_engine_available(const engine_descriptor & desc, std::string & err);

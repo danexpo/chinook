@@ -2145,9 +2145,10 @@ void register_engine() {
     desc.draft               = fn::draft_kind::bundled_mtp;
     desc.default_spec_d_cuda = 4;
     desc.default_spec_d_hip  = 3;
-    desc.dflash2_spec_d      = k_dflash2_spec_d;
-    desc.single_slot_only    = false;
-    desc.supports_lora       = true;
+    desc.dflash2_spec_d             = k_dflash2_spec_d;
+    desc.single_slot_only           = true;
+    desc.reject_explicit_multi_slot = false;
+    desc.supports_lora              = true;
     desc.supports_lookup     = true;
     desc.supports_host_embd  = true;
     desc.supports_rope_cli   = true;

@@ -6,14 +6,15 @@
 #include <filesystem>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace fn {
 namespace {
 
 struct engine_registry_state {
-    std::mutex                                          mu;
-    std::vector<std::unique_ptr<engine_descriptor>>     entries;
-    std::unordered_map<std::string, engine_descriptor *> by_arch;
+    std::mutex                                                                mu;
+    std::vector<std::shared_ptr<const engine_descriptor>>                     entries;
+    std::unordered_map<std::string, std::shared_ptr<const engine_descriptor>> by_arch;
 };
 
 engine_registry_state & registry() {
@@ -27,51 +28,55 @@ void register_engine(engine_descriptor desc) {
     if (desc.arch_names.empty()) {
         return;
     }
+    auto entry = std::make_shared<const engine_descriptor>(std::move(desc));
     auto & reg = registry();
     std::lock_guard<std::mutex> lk(reg.mu);
 
-    // If any arch is already registered, update the existing entry in place so repeated
-    // registration calls stay idempotent and keep stable pointers.
-    engine_descriptor * existing = nullptr;
-    for (const std::string & a : desc.arch_names) {
+    // Collect every existing descriptor superseded by any arch_name in the new entry,
+    // remove all of their arch aliases and remove the old entries so no stale aliases or
+    // unreachable descriptors survive replacement. Existing callers holding shared_ptr
+    // snapshots remain completely race-free because descriptors are immutable once published.
+    std::unordered_set<const engine_descriptor *> superseded;
+    for (const std::string & a : entry->arch_names) {
         const auto it = reg.by_arch.find(a);
         if (it != reg.by_arch.end()) {
-            existing = it->second;
-            break;
+            superseded.insert(it->second.get());
         }
     }
-    if (existing != nullptr) {
-        *existing = std::move(desc);
-        for (const std::string & a : existing->arch_names) {
-            reg.by_arch[a] = existing;
+    if (!superseded.empty()) {
+        for (const engine_descriptor * old : superseded) {
+            for (const std::string & old_arch : old->arch_names) {
+                const auto it = reg.by_arch.find(old_arch);
+                if (it != reg.by_arch.end() && it->second.get() == old) {
+                    reg.by_arch.erase(it);
+                }
+            }
         }
-        return;
+        reg.entries.erase(
+            std::remove_if(reg.entries.begin(), reg.entries.end(),
+                           [&](const std::shared_ptr<const engine_descriptor> & e) {
+                               return superseded.find(e.get()) != superseded.end();
+                           }),
+            reg.entries.end());
     }
 
-    auto owned = std::make_unique<engine_descriptor>(std::move(desc));
-    engine_descriptor * raw = owned.get();
-    for (const std::string & a : raw->arch_names) {
-        reg.by_arch[a] = raw;
+    for (const std::string & a : entry->arch_names) {
+        reg.by_arch[a] = entry;
     }
-    reg.entries.push_back(std::move(owned));
+    reg.entries.push_back(std::move(entry));
 }
 
-const engine_descriptor * find_engine(const std::string & arch) {
+std::shared_ptr<const engine_descriptor> find_engine(const std::string & arch) {
     auto & reg = registry();
     std::lock_guard<std::mutex> lk(reg.mu);
     const auto it = reg.by_arch.find(arch);
     return it != reg.by_arch.end() ? it->second : nullptr;
 }
 
-std::vector<const engine_descriptor *> registered_engines() {
+std::vector<std::shared_ptr<const engine_descriptor>> registered_engines() {
     auto & reg = registry();
     std::lock_guard<std::mutex> lk(reg.mu);
-    std::vector<const engine_descriptor *> out;
-    out.reserve(reg.entries.size());
-    for (const auto & e : reg.entries) {
-        out.push_back(e.get());
-    }
-    return out;
+    return reg.entries;
 }
 
 bool check_engine_available(const engine_descriptor & desc, std::string & err) {
@@ -116,9 +121,14 @@ std::vector<std::string> find_sibling_ggufs(const std::string & model_path, cons
     const std::string pfx = ascii_lower(prefix);
     const fs::path model(model_path);
     const fs::path dir = model.parent_path().empty() ? fs::path(".") : model.parent_path();
-    std::error_code ec;
-    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_regular_file(ec) || it->path() == model) {
+    std::error_code dir_ec;
+    for (fs::directory_iterator it(dir, dir_ec), end; !dir_ec && it != end; it.increment(dir_ec)) {
+        std::error_code file_ec;
+        if (!it->is_regular_file(file_ec) || file_ec) {
+            continue;
+        }
+        std::error_code eq_ec;
+        if (it->path() == model || (fs::equivalent(it->path(), model, eq_ec) && !eq_ec)) {
             continue;
         }
         const std::string name = ascii_lower(it->path().filename().string());

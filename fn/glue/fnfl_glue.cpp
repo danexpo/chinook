@@ -267,10 +267,10 @@ struct fnfl_split_side {
 };
 
 struct fnfl_engine {
-    fn::runtime::engine                    rt;
-    std::unique_ptr<fn::standalone_engine> ext;
-    const fn::engine_descriptor *          desc = nullptr;
-    std::unique_ptr<fnfl_split_side>       split;
+    fn::runtime::engine                              rt;
+    std::unique_ptr<fn::standalone_engine>           ext;
+    std::shared_ptr<const fn::engine_descriptor>     desc;
+    std::unique_ptr<fnfl_split_side>                 split;
 
     bool standalone() const { return ext != nullptr; }
     // APF1: the last paced read step's decision (fnfl_pace_last), and when it was taken (the books' clock)
@@ -935,7 +935,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         return false;
     }
     const bool core = g.arch == fn::arch;
-    const fn::engine_descriptor * desc = core ? nullptr : fn::find_engine(g.arch);
+    const std::shared_ptr<const fn::engine_descriptor> desc = core ? nullptr : fn::find_engine(g.arch);
     if (c.prompt_chunk_rows != 0) {
         if (!core && !(desc != nullptr && desc->supports_prompt_chunk)) {
             std::fprintf(stderr,
@@ -1537,7 +1537,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             return nullptr;
         }
     }
-    const fn::engine_descriptor * desc = (g.arch == fn::arch) ? nullptr : fn::find_engine(g.arch);
+    const std::shared_ptr<const fn::engine_descriptor> desc = (g.arch == fn::arch) ? nullptr : fn::find_engine(g.arch);
     const bool has_rope_cli = (!params.config.rope_scale.empty() && params.config.rope_scale != "none") ||
                               params.config.rope_factor > 0.0f || params.config.rope_orig_ctx > 0 ||
                               params.config.rope_dca_chunk > 0 || params.config.rope_dca_local >= 0;
@@ -1555,7 +1555,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
                       : (desc->err_prefix + ": LoRA adapters (--lora) are not yet supported on " + desc->err_prefix);
             return nullptr;
         }
-        if (desc->single_slot_only && params.n_parallel != 1) {
+        if (desc->single_slot_only && desc->reject_explicit_multi_slot && params.n_parallel != 1) {
             err = desc->err_prefix + ": the " + desc->display_name +
                   " engine serves one slot (-np 1); the slot count is " + std::to_string(params.n_parallel);
             return nullptr;
@@ -2166,8 +2166,9 @@ fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sam
 }
 
 struct fnfl_image {
-    std::shared_ptr<const fn::vision::prepared> p;
-    std::shared_ptr<const void>                 ext;
+    std::shared_ptr<const fn::vision::prepared>      p;
+    std::shared_ptr<const fn::engine_descriptor>     ext_owner;
+    std::shared_ptr<const void>                      ext;
 };
 
 int32_t fnfl_image_token() {
@@ -2241,8 +2242,9 @@ fnfl_image * fnfl_engine_image_prepare(const fnfl_engine *       engine,
         if (!engine->ext->prepare_image(data, n, limits, info, handle, err)) {
             return nullptr;
         }
-        auto * out = new fnfl_image;
-        out->ext   = std::move(handle);
+        auto * out     = new fnfl_image;
+        out->ext_owner = engine->desc;
+        out->ext       = std::move(handle);
         return out;
     }
     return fnfl_image_prepare(data, n, limits, info, err);
@@ -2352,7 +2354,8 @@ fnfl_status fnfl_prefill_images(fnfl_engine *             engine,
             std::vector<std::shared_ptr<const void>> handles(static_cast<size_t>(n_images));
             for (int32_t i = 0; i < n_images; ++i) {
                 cells[static_cast<size_t>(i)]   = images[i].cell;
-                handles[static_cast<size_t>(i)] = images[i].image->ext;
+                handles[static_cast<size_t>(i)] =
+                    (images[i].image->ext_owner == engine->desc) ? images[i].image->ext : nullptr;
             }
             std::string ierr;
             st = engine->ext->prefill_images(slot, tokens, n_tokens, n_reuse,
@@ -3164,7 +3167,8 @@ int32_t fnfl_read_begin_images(fnfl_engine *             engine,
                     return -1;
                 }
                 cells[static_cast<size_t>(i)]   = images[i].cell;
-                handles[static_cast<size_t>(i)] = images[i].image->ext;
+                handles[static_cast<size_t>(i)] =
+                    (images[i].image->ext_owner == engine->desc) ? images[i].image->ext : nullptr;
             }
             st = engine->ext->read_begin_images(slot, tokens, n_tokens, n_reuse,
                                                 cells.data(), handles.data(), n_images,
