@@ -1,72 +1,71 @@
-# Follow-up Plan: `fn::standalone_engine` Interface and Registry
+# `fn::standalone_engine` Interface and Registry
+
+Status: **Implemented**. See [adding-an-architecture.md](adding-an-architecture.md)
+for the step-by-step developer checklist.
 
 ## Motivation
 
-`fn/glue/fnfl_glue.cpp` has grown past 4,000 lines because each non-Qwen4
+`fn/glue/fnfl_glue.cpp` previously grew past 4,000 lines because each non-Qwen4
 architecture (`qwen35`, `qwen35moe`, `gemma4`, `glm4moe`, `bailingmoe3`,
-`inkling2`, `muse_glimmer`, and `nemochonk`) is wired manually:
+`inkling2`, `muse_glimmer`, and `nemochonk`) was wired manually:
 
-- `struct fnfl_engine` carries a dedicated `std::unique_ptr<...>` per
-  architecture.
+- `struct fnfl_engine` carried a dedicated `std::unique_ptr<...>` per
+  architecture (plus `mg_vision` for Muse Glimmer).
 - Every C API dispatch point (`prefill`, `step`, `truncate`, `slot_tokens`,
   `release_slot`, `held`, `last_error`, `resident_tp`, `read_begin`,
-  `read_step`, `read_cancel`, `read_info`, `pool`, `set_sampling`) repeats an
-  N-way `if (engine->X != nullptr)` chain.
-- `fnfl_plan()` spreads per-architecture capability checks across ad-hoc
-  booleans and duplicated `find_<arch>_<draft>()` sibling-file helpers.
+  `read_step`, `read_cancel`, `read_info`, `pool`, `set_sampling`, state blobs,
+  and vision hooks) repeated an N-way `if (engine->X != nullptr)` chain.
+- `chinook_autoconfig()` spread per-architecture capability checks across ad-hoc
+  booleans and duplicated sibling-file finders.
 - Optional or backend-gated engines (such as Volta-only `CHINOOK_NEMOCHONK`)
-  require `#ifdef` guards at every dispatch site.
+  required `#ifdef FNFL_HAVE_NEMOCHONK` guards at every dispatch site.
 
 Per-architecture engine directories (`fn/<arch>/`) remain the right structure
 for peak decode speed: each model keeps its own hand-fused hot path while
 reusing shared utilities (`fn/borrowed/`, `fn/kernels/`, `fn/dflash2/`,
-`fn/runtime/host_sampler`, `fn/runtime/think_budget`). Only the glue seam
-needs to stop scaling linearly with model count.
+`fn/runtime/sampling_host.h`, `fn/runtime/think_budget.h`). Only the glue seam
+needed to stop scaling linearly with model count.
 
-## Proposed Design (Standalone Follow-up PR)
+## Implemented Architecture
 
-1. **Add `fn/runtime/engine_iface.h` (`fn::standalone_engine`):**
-   Define a minimal virtual interface matching the methods all standalone
-   engines already expose:
-   - `load(const fnfl_load_params &, fnfl_model_meta *, std::string & err)`
-   - `set_sampling(int32_t slot, const fnfl_sampling &)`
-   - `prefill(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_past, fnfl_step_result *)`
-   - `step(int32_t slot, fnfl_step_result *)`
-   - `truncate(int32_t slot, int32_t n_keep)`
-   - `slot_tokens(int32_t slot)`
-   - `release_slot(int32_t slot)`
-   - `held()`
-   - `last_error()`
-   - `resident_tp()`
-   - `read_begin`, `read_step`, `read_cancel`, `read_info`
-   - `pool(fnfl_pool_info *)`
-   - Optional hooks with safe defaults: `set_vision(...)`, `apply_lora(...)`
+1. **`fn/runtime/engine_iface.{h,cpp}` (`fnfl-engine-iface`):**
+   - Pure C++17 host library (zero CUDA/HIP, ggml, or UCX dependencies) defining:
+     - `fn::standalone_engine`: virtual base class covering the common engine
+       contract (`load`, `set_sampling`, `prefill`, `step`, `truncate`,
+       `slot_tokens`, `release_slot`, `held`, `last_error`, `resident_tp`,
+       `read_begin`, `read_step`, `read_cancel`, `read_info`, `pool`) plus safe
+       default optional hooks for state blobs (`state_size`, `state_dump`,
+       `state_adopt`, `state_adoptable`, `state_fingerprint`) and multimodal
+       vision (`has_vision`, `image_token`, `image_start_tag`, `image_end_tag`,
+       `prepare_image`, `prefill_with_embeds`, `read_begin_with_embeds`,
+       `prefill_images`, `read_begin_images`).
+     - `fn::engine_descriptor` and thread-safe registry (`fn::register_engine`,
+       `fn::find_engine`, `fn::registered_engines`, `fn::check_engine_available`,
+       `fn::find_sibling_ggufs`).
+   - Covered by the CPU-only `fnfl-engine-iface-test` target.
 
-2. **Add static `fn::engine_descriptor` registry:**
-   Each architecture registers one small descriptor (linked in via
-   `fn/CMakeLists.txt` only when enabled for the target backend):
-   - `arch_names` (for example `{"inkling2", "inkling2_loop"}` or `{"nemochonk"}`)
-   - `draft_kind` (`none`, `bundled_mtp`, `sibling_mtp`, `sibling_dspark`, `sibling_dflash2`) + optional `find_sibling_draft(model_path)` callback
-   - `default_spec_d`, `max_slots`, `supports_lookup`, `supports_host_embd`
-   - `cuda_only` / `min_sm` / `max_sm` metadata for clear refusal errors on unsupported builds
-   - `create()` factory returning `std::unique_ptr<fn::standalone_engine>`
+2. **Linker-safe registration (`fn/glue/builtin_engines.{h,cpp}`):**
+   - Each standalone engine defines `namespace fn::<arch> { void register_engine(); }`.
+   - `fn::register_builtin_engines()` calls each engine's `register_engine()`
+     once via `std::call_once`, ensuring descriptors are never dead-stripped
+     from static archives (`.a`) by the linker.
+   - When `CHINOOK_NEMOCHONK` is disabled or the build does not target Volta
+     `sm_70` (e.g., ROCm HIP), `fn/CMakeLists.txt` links `fnfl-nemochonk-stub`
+     (`fn/nemochonk/nemochonk_stub.cpp`), which registers the same `nemochonk`
+     descriptor with `create = nullptr` and `unsupported_reason` set.
 
-3. **Simplify `struct fnfl_engine` and `fn/glue/fnfl_glue.cpp`:**
-   - Replace the 8 per-architecture `std::unique_ptr` members with a single
-     `std::unique_ptr<fn::standalone_engine> ext;` (keeping `rt` and `split`
-     for the core Qwen4 multi-slot/pipeline engine).
-   - Collapse all 15+ dispatch functions to `if (engine->ext) return engine->ext->...;`.
-   - Replace `#ifdef FNFL_HAVE_<ARCH>` blocks in `fnfl_glue.cpp` with descriptor
-     lookup, so disabled or hardware-gated engines never pollute the glue file.
-   - Drive draft discovery, `spec_d` defaults, and planner hints in `fnfl_plan()`
-     from the matched `engine_descriptor`.
-
-4. **Migration Plan:**
-   - Ship as a dedicated, zero-behavior-change refactor PR after NemoChonk
-     native integration lands.
-   - Migrate all 8 standalone engines in one pass and verify greedy parity and
-     `CHINOOK_PLAN` output remain identical across CUDA (`sm_70`) and ROCm HIP
-     (`gfx1030`) builds.
-   - Add a brief "Adding a new architecture" checklist referencing the
-     descriptor interface, `src/llama-arch.{h,cpp}`, `common/parsers/`, and
-     `fn/tools/check-includes.py`.
+3. **Simplified `fn/glue/fnfl_glue.cpp`:**
+   - Replaced all 8 per-architecture `std::unique_ptr` members and `mg_vision`
+     with a single `std::unique_ptr<fn::standalone_engine> ext;` and
+     `const fn::engine_descriptor * desc;` (leaving core Qwen4 `rt` and `split`
+     untouched).
+   - Collapsed every dispatch function to a single `if (engine->ext != nullptr)`
+     call and removed all `#ifdef FNFL_HAVE_NEMOCHONK` blocks from
+     `fnfl_glue.cpp`.
+   - Moved Muse Glimmer's host-CPU vision encoder ownership into
+     `fn::muse_glimmer::engine`.
+   - Drove sibling draft/mmproj discovery, `default_spec_d`, `dflash2_spec_d`,
+     `single_slot_only`, `supports_lora`, `supports_host_embd`,
+     `supports_rope_cli`, `supports_prompt_chunk`, and VRAM admission hints in
+     `chinook_autoconfig()` and `fnfl_load_impl()` from the matched
+     `engine_descriptor`.

@@ -1637,4 +1637,19 @@ bool engine::pool(fnfl_pool_report & out) const {
     return true;
 }
 
+void register_engine() {
+    fn::engine_descriptor desc;
+    desc.arch_names       = {"bailingmoe3"};
+    desc.err_prefix       = "bailingmoe3";
+    desc.display_name     = "BailingMoE3";
+    desc.plan_name        = "bailingmoe3";
+    desc.draft            = fn::draft_kind::none;
+    desc.single_slot_only = true;
+    desc.supports_lora    = false;
+    desc.supports_lookup  = true;
+    desc.has_spec_draft   = [](const fnfl_load_params &) { return true; };
+    desc.create           = []() { return std::make_unique<engine>(); };
+    fn::register_engine(std::move(desc));
+}
+
 } // namespace fn::bailingmoe3

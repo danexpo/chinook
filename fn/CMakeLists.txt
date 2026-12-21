@@ -226,6 +226,13 @@ target_compile_options(fnfl-dflash2 PRIVATE
 target_link_libraries(fnfl-dflash2 PUBLIC fnfl-borrowed fnfl-grids fnfl-gpu-rt fnfl-gpu-blas)
 add_dependencies(fnfl-dflash2 fnfl-check-includes)
 
+# Standalone engine virtual interface and static descriptor registry (pure C++17 host code, zero GPU/ggml deps)
+add_library(fnfl-engine-iface STATIC
+    runtime/engine_iface.cpp
+    runtime/engine_iface.h)
+fnfl_target_flags(fnfl-engine-iface)
+add_dependencies(fnfl-engine-iface fnfl-check-includes)
+
 # the runtime: request flow per slot; it holds the loaded model (R1)
 add_library(fnfl-runtime STATIC
     runtime/image_rows.cpp
@@ -270,7 +277,7 @@ add_library(fnfl-runtime STATIC
     runtime/state_blob.cpp
     runtime/state_blob.h)
 fnfl_target_flags(fnfl-runtime)
-target_link_libraries(fnfl-runtime PUBLIC fnfl-model fnfl-dflash2 fnfl-vision fnfl-borrowed fnfl-quant fnfl-kernels-embed fnfl-link
+target_link_libraries(fnfl-runtime PUBLIC fnfl-engine-iface fnfl-model fnfl-dflash2 fnfl-vision fnfl-borrowed fnfl-quant fnfl-kernels-embed fnfl-link
     fnfl-gpu-nvtx)  # TTTS7: the host phases' ranges (header-only NVTX 3)
 
 # borrowed llama.cpp and ggml CPU code, behind plain interfaces: the GGUF reader only. No GPU code
@@ -316,6 +323,15 @@ add_library(fnfl-link STATIC
 fnfl_target_flags(fnfl-link)
 target_link_libraries(fnfl-link PUBLIC PkgConfig::UCX Threads::Threads)
 add_dependencies(fnfl-link fnfl-check-includes)
+
+# CPU-only regression test for fn::standalone_engine defaults and fn::engine_descriptor registry
+add_executable(fnfl-engine-iface-test EXCLUDE_FROM_ALL
+    runtime/engine_iface_test.cpp)
+target_compile_features(fnfl-engine-iface-test PRIVATE cxx_std_17)
+target_include_directories(fnfl-engine-iface-test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(fnfl-engine-iface-test PRIVATE ${FNFL_WARNINGS})
+target_link_libraries(fnfl-engine-iface-test PRIVATE fnfl-engine-iface Threads::Threads)
+add_dependencies(fnfl-engine-iface-test fnfl-check-includes)
 
 # CPU regression tests for standalone sampling, penalty history and lookup drafting.
 add_executable(fnfl-host-decode-test EXCLUDE_FROM_ALL runtime/host_decode_test.cpp)
@@ -742,6 +758,8 @@ add_dependencies(fnfl-stamp fnfl-stamp-gen)
 # the server's adapter to the runtime (fn/fnfl.h)
 add_library(fnfl-glue STATIC
     fnfl.h
+    glue/builtin_engines.h
+    glue/builtin_engines.cpp
     glue/fnfl_glue.cpp)
 # Self-contained Qwen3.5 / Qwen3.8 dense-hybrid engine (GDN + GQA + Dense SwiGLU + bundled MTP)
 add_library(fnfl-qwen35 STATIC
@@ -754,7 +772,7 @@ add_library(fnfl-qwen35 STATIC
     qwen35/qwen35_engine.cpp)
 fnfl_target_flags(fnfl-qwen35)
 target_compile_options(fnfl-qwen35 PRIVATE ${FNFL_GPU_STRICT_FLAGS})
-target_link_libraries(fnfl-qwen35 PUBLIC fnfl-borrowed fnfl-dflash2 fnfl-grids fnfl-gpu-rt fnfl-gpu-blas)
+target_link_libraries(fnfl-qwen35 PUBLIC fnfl-engine-iface fnfl-borrowed fnfl-dflash2 fnfl-grids fnfl-gpu-rt fnfl-gpu-blas)
 add_dependencies(fnfl-qwen35 fnfl-check-includes)
 # Self-contained Qwen3.5 / Qwen3.6 MoE-hybrid engine (general.architecture "qwen35moe": GDN + FullAttn + routed MoE +
 # shared expert + optional bundled MTP / DFlash2); TP=2 or one card
@@ -836,7 +854,7 @@ add_library(fnfl-muse-glimmer STATIC
     muse_glimmer/muse_glimmer_engine.cpp)
 fnfl_target_flags(fnfl-muse-glimmer)
 target_compile_options(fnfl-muse-glimmer PRIVATE ${FNFL_GPU_STRICT_FLAGS})
-target_link_libraries(fnfl-muse-glimmer PUBLIC fnfl-borrowed fnfl-dflash2 fnfl-grids fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
+target_link_libraries(fnfl-muse-glimmer PUBLIC fnfl-borrowed fnfl-dflash2 fnfl-grids fnfl-runtime fnfl-vision-cpu fnfl-gpu-rt fnfl-gpu-blas)
 add_dependencies(fnfl-muse-glimmer fnfl-check-includes)
 
 set(FNFL_NEMOCHONK_LIBS "")
@@ -851,6 +869,7 @@ if (CHINOOK_NEMOCHONK AND NOT FNFL_HIP)
         message(STATUS "CHINOOK_NEMOCHONK: NemoChonk-Volta engine ON (Mistral 5 Nano, CUDA_ARCHITECTURES=${_fnfl_sm70_archs})")
         add_library(fnfl-nemochonk STATIC
             nemochonk/nemochonk.h
+            nemochonk/nemochonk_desc.h
             nemochonk/nemochonk_fnfl.h
             nemochonk/nemochonk_fnfl.cpp
             nemochonk/nemochonk_types.h
@@ -868,7 +887,6 @@ if (CHINOOK_NEMOCHONK AND NOT FNFL_HIP)
         target_link_libraries(fnfl-nemochonk PUBLIC fnfl-borrowed fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
         add_dependencies(fnfl-nemochonk fnfl-check-includes)
         set(FNFL_NEMOCHONK_LIBS fnfl-nemochonk)
-        target_compile_definitions(fnfl-glue PRIVATE FNFL_HAVE_NEMOCHONK=1)
 
         add_executable(fnfl-nemochonk-test EXCLUDE_FROM_ALL
             nemochonk/nemochonk_test.cu)
@@ -881,9 +899,18 @@ if (CHINOOK_NEMOCHONK AND NOT FNFL_HIP)
         message(STATUS "CHINOOK_NEMOCHONK: skipped (Volta sm_70 not in CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES})")
     endif()
 endif()
+if (NOT FNFL_NEMOCHONK_LIBS)
+    add_library(fnfl-nemochonk-stub STATIC
+        nemochonk/nemochonk_desc.h
+        nemochonk/nemochonk_stub.cpp)
+    fnfl_target_flags(fnfl-nemochonk-stub)
+    target_link_libraries(fnfl-nemochonk-stub PUBLIC fnfl-engine-iface fnfl-borrowed)
+    add_dependencies(fnfl-nemochonk-stub fnfl-check-includes)
+    set(FNFL_NEMOCHONK_LIBS fnfl-nemochonk-stub)
+endif()
 
 fnfl_target_flags(fnfl-glue)
-target_link_libraries(fnfl-glue PUBLIC fnfl-loader fnfl-runtime fnfl-qwen35 fnfl-qwen35moe fnfl-gemma4 fnfl-glm4moe
+target_link_libraries(fnfl-glue PUBLIC fnfl-engine-iface fnfl-loader fnfl-runtime fnfl-qwen35 fnfl-qwen35moe fnfl-gemma4 fnfl-glm4moe
     fnfl-bailingmoe3 fnfl-inkling2 fnfl-muse-glimmer ${FNFL_NEMOCHONK_LIBS} fnfl-borrowed fnfl-stamp)
 
 add_dependencies(fnfl-runtime  fnfl-check-includes)

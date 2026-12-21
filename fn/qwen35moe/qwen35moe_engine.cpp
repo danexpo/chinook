@@ -2123,4 +2123,23 @@ bool engine::pool(fnfl_pool_report & out) const {
     return true;
 }
 
+void register_engine() {
+    fn::engine_descriptor desc;
+    desc.arch_names          = {"qwen35moe"};
+    desc.err_prefix          = "qwen35moe";
+    desc.display_name        = "Qwen3.5/3.6 MoE";
+    desc.plan_name           = "qwen35moe";
+    desc.draft               = fn::draft_kind::bundled_mtp;
+    desc.default_spec_d_cuda = 4;
+    desc.default_spec_d_hip  = 3;
+    desc.dflash2_spec_d      = k_dflash2_spec_d;
+    desc.single_slot_only    = true;
+    desc.supports_lora       = true;
+    desc.supports_lookup     = true;
+    desc.uses_draft_subset   = true;
+    desc.has_spec_draft      = [](const fnfl_load_params &) { return true; };
+    desc.create              = []() { return std::make_unique<engine>(); };
+    fn::register_engine(std::move(desc));
+}
+
 } // namespace fn::qwen35moe

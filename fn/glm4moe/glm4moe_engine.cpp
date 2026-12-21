@@ -1396,4 +1396,19 @@ bool engine::pool(fnfl_pool_report & out) const {
     return true;
 }
 
+void register_engine() {
+    fn::engine_descriptor desc;
+    desc.arch_names       = {"glm4moe"};
+    desc.err_prefix       = "glm4moe";
+    desc.display_name     = "GLM-4.5 MoE";
+    desc.plan_name        = "glm4moe";
+    desc.draft            = fn::draft_kind::none;
+    desc.single_slot_only = true;
+    desc.supports_lora    = false;
+    desc.supports_lookup  = true;
+    desc.has_spec_draft   = [](const fnfl_load_params &) { return true; };
+    desc.create           = []() { return std::make_unique<engine>(); };
+    fn::register_engine(std::move(desc));
+}
+
 } // namespace fn::glm4moe
