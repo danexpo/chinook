@@ -59,6 +59,62 @@ void sampling() {
     check(sampler.sample(logits, 4, s, rng, {2}) == 1, "replacement prompt of equal length");
 }
 
+// the filter order before lazy_sorted: every finite candidate sorted, then top-p, min-p and temperature
+int full_sort_sample(const std::vector<float> & logits, const fnfl_sampling & s, std::mt19937_64 & rng) {
+    struct cand { int32_t id; float logit; double w; };
+    std::vector<cand> v;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        if (std::isfinite(logits[i])) v.push_back({int32_t(i), logits[i], 0});
+    }
+    std::sort(v.begin(), v.end(), [](const cand & a, const cand & b) {
+        return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+    });
+    const float peak = v[0].logit;
+    if (s.top_p < 1) {
+        double mass = 0, sum = 0;
+        for (auto & c : v) mass += c.w = std::exp(double(c.logit) - peak);
+        size_t n = 0;
+        do sum += v[n++].w; while (n < v.size() && sum < s.top_p * mass);
+        v.resize(n);
+    }
+    while (s.min_p > 0 && v.size() > 1 && v.back().logit < peak + std::log(s.min_p)) v.pop_back();
+    double mass = 0;
+    for (auto & c : v) mass += c.w = std::exp(double(c.logit / s.temperature) - peak / s.temperature);
+    double draw = std::uniform_real_distribution<double>(0, mass)(rng);
+    for (const auto & c : v) {
+        if ((draw -= c.w) <= 0) return c.id;
+    }
+    return v.back().id;
+}
+
+// top_k 0 picks the token a full sort picks, on peaked, wide, flat and tied rows of a real vocabulary's size
+void full_vocab() {
+    std::mt19937_64 gen(11);
+    fn::runtime::host_sampler sampler;
+    const float spread[] = {12.0f, 3.0f, 0.6f, 0.0f};
+    for (float sd : spread) {
+        std::vector<float> row(202048);
+        std::normal_distribution<float> nd(0, 1);
+        for (auto & l : row) l = std::round(nd(gen) * sd * 64) / 64; // coarse: many exact ties
+        row[17] = -INFINITY;
+        for (float top_p : {0.5f, 0.95f, 1.0f}) {
+            for (float min_p : {0.0f, 0.05f}) {
+                fnfl_sampling s;
+                s.top_k = 0;
+                s.top_p = top_p;
+                s.min_p = min_p;
+                s.temperature = 0.9f;
+                std::mt19937_64 a(5), b(5);
+                for (int i = 0; i < 3; ++i) {
+                    std::vector<float> copy = row;
+                    check(sampler.sample(copy.data(), int32_t(copy.size()), s, a, {}) == full_sort_sample(row, s, b),
+                          "top_k 0 matches a full sort");
+                }
+            }
+        }
+    }
+}
+
 void penalties() {
     fn::runtime::host_penalty_window window;
     fnfl_sampling s;
@@ -130,6 +186,7 @@ void lookup() {
 
 int main() {
     sampling();
+    full_vocab();
     penalties();
     lookup();
     std::puts("host decode tests passed");

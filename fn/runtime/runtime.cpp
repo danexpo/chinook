@@ -1412,10 +1412,10 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
         if (symbolic_out != nullptr) { *symbolic_out = s.symbolic; }
         if (!s.lookup && !s.symbolic) {
             if (c_.hybrid && df2_ != nullptr) {
-                if (!s.joint) {
+                if (!s.joint_d) {
                     x.hpick.observe(s.n_out, s.wall_s);
                 }
-                if (s.joint || x.hpick.last_arm == 1) {
+                if (s.joint_d || x.hpick.last_arm == 1) {
                     if (s.d >= 1 && s.d <= max_spec_d) {
                         ++x.adapt_d.d_used[s.d];
                     }
@@ -1434,6 +1434,13 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
                     }
                 }
             } else if (df2_ != nullptr && c_.dflash2_tau != 0.0f) {
+                if (s.d >= 1 && s.d <= max_spec_d) {
+                    ++x.adapt_d.d_used[s.d];
+                }
+            } else if (s.joint_d) {
+                // a joint round's depth is the membership's and its wall every lane's: neither is this slot's own
+                // economics, so the controller does not learn from it (the hybrid path's rule above), nor from a member
+                // that left the round and verified alone
                 if (s.d >= 1 && s.d <= max_spec_d) {
                     ++x.adapt_d.d_used[s.d];
                 }
@@ -1565,12 +1572,15 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
         const int32_t mtp_base = c_.hybrid ? std::min(c_.spec_d, hybrid_mtp_max_d) : c_.spec_d;
         int32_t dd = model::joint_lane_rows - 1; // J12: shared joint depth capped to joint_lane_rows - 1 (4)
         if (!joint_df2 && mem.size() >= 2) {
-            dd = std::min(dd, 2); // multi-slot MTP joint verify: d=2 avoids MoE verify saturation on 2x V100
+            // multi-slot MTP joint verify: d=2 avoids MoE verify saturation on 2x V100 (and is the fastest of 1 .. 4 on
+            // 2x RX 6900 XT: 224 / 247 / 236 / 221 t/s over two slots)
+            dd = std::min(dd, 2);
         }
         for (size_t i = 0; i < mem.size(); ++i) {
             slot_rt & xm = s_[size_t(slots[mem[i]])];
             dt[i] = xm.t.get();
             s[mem[i]].n_before = dt[i]->slot().n;
+            s[mem[i]].joint_d = true;
             if (!joint_df2) {
                 dd = std::min(dd, xm.adapt_d.depth_or(mtp_base));
             } else {

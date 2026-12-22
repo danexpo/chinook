@@ -282,10 +282,12 @@ bool build_target_distribution(float * logits, int32_t vocab, const fnfl_samplin
         if (k < vocab) std::push_heap(out.begin(), out.end(), better);
     }
     if (out.empty()) return false;
+    // the same lazy order as host_sampler::sample: a full-vocabulary filter reads only the head of the list
+    fn::runtime::lazy_sorted order(out, better);
     if (k < vocab) {
         std::sort_heap(out.begin(), out.end(), better);
     } else {
-        std::sort(out.begin(), out.end(), better);
+        order.ensure(1);
     }
     if (out.size() == 1) {
         out[0].prob = 1.0;
@@ -296,16 +298,27 @@ bool build_target_distribution(float * logits, int32_t vocab, const fnfl_samplin
     if (s.top_p < 1.0f) {
         double mass = 0.0;
         for (auto & c : out) {
-            c.prob = std::exp(static_cast<double>(c.logit) - peak);
+            c.prob = peak - c.logit > fn::runtime::k_negligible_logit_gap
+                         ? 0.0
+                         : std::exp(static_cast<double>(c.logit) - peak);
             mass += c.prob;
         }
         const double cutoff = static_cast<double>(s.top_p) * mass;
         double sum = 0.0;
         size_t n = 0;
         do {
+            if (k == vocab) order.ensure(n + 1);
             sum += out[n++].prob;
         } while (n < out.size() && sum < cutoff);
         out.resize(n);
+    } else if (k == vocab) {
+        if (s.min_p > 0.0f) {
+            const float threshold = peak + std::log(s.min_p);
+            out.erase(std::remove_if(out.begin() + 1, out.end(),
+                                     [&](const dist_entry & c) { return c.logit < threshold; }),
+                      out.end());
+        }
+        std::sort(out.begin(), out.end(), better);
     }
     if (s.min_p > 0.0f) {
         const float threshold = peak + std::log(s.min_p);
@@ -1673,8 +1686,10 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
 
     int32_t n_ctx = params.n_ctx > 0 ? params.n_ctx : 131072;
+    // --fnfl-prompt-chunk, else a -ub other than llama.cpp's own default (512, which is no request), else the engine's
+    const bool ub_set = params.n_ubatch > 0 && params.n_ubatch != 512;
     int32_t pchunk = params.config.prompt_chunk_rows > 0 ? params.config.prompt_chunk_rows
-                                                         : (params.n_ubatch > 0 ? params.n_ubatch : k_def_prefill_chunk);
+                                                         : (ub_set ? params.n_ubatch : k_def_prefill_chunk);
     pchunk = std::max(256, std::min(k_max_prefill_chunk, pchunk));
     const bool want_host_embd = params.config.host_embd || env_switch("CHINOOK_HOST_EMBD") == 1;
 

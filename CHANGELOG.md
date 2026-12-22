@@ -3,6 +3,20 @@
 All notable changes to **Chinook** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Performance
+- **Muse Glimmer decode +9.5% on 2x RX 6900 XT: the DFlash-2 drafter runs only the block rows a draft needs** (`fn/dflash2/dflash2.cu`). A draft now runs its anchor and masks rounded up to the kernels' next row class (8 or 16) instead of the whole 16-row trained block, which averaged about 3 drafts a step. Greedy text is unchanged (6 of 6 prompts); 256-token greedy `69.2 -> 75.8 t/s`, 512-token sampled (`T=1.0`, `top_p 0.95`, `top_k 64`) `60.8 -> 66.6 t/s`. `CHINOOK_DFLASH2_BLOCK_MIN=16` restores the full block. Drafters trained at `block_size` 8 (Qwen4, Qwen3.8) already ran 8 rows and are unaffected.
+- **Muse Glimmer prefill +3-6% on ROCm HIP, +14% on a 700-token prompt** (`fn/kernels/common/blas_prefill.cuh`, `fn/muse_glimmer/`). A prefill GEMM too large for the FP16 staging buffer now runs as equal 512-row calls instead of one large tile and a slow remainder (832 + 192 rows at `M = 9984`), and the default prompt chunk on HIP is 1024 rows (was 512): `595 -> 676 t/s` at 700 tokens, `626 -> 647 t/s` at 4K, and `596 -> 633 t/s` at 12K, for 0.2 GiB more VRAM a card. `--fnfl-prompt-chunk 512` restores the old size. Prompt states saved to RAM or disk at the old size are not reused (the ring size is part of their identity): the first turn after the upgrade reads its prompt again. A different chunk size rounds differently, so greedy text can part at a near-tie.
+- **Host sampling without a top-k sorts only the candidates it needs** (`fn/runtime/sampling_host.h`, `fn/muse_glimmer/muse_glimmer_engine.cpp`): over a 202,048-token vocabulary `top_p 0.95` takes `5.6 ms` a row (was `13.2`) and `min_p 0.05` takes `1.2 ms` (was `12.4`), with the same pick in every tested row. Applies to the engines that serve `top_k 0`.
+
+### Fixed
+- **Two-slot rounds no longer train the single-slot depth controller** (`fn/runtime/runtime.cpp`). A joint round is capped at depth 2, but with `--fnfl-mtp-tau ev` it was recorded as a deeper draft whose last rows all missed, so a conversation drafted too shallow for a while after its neighbour finished. The same holds for a member that leaves the round and verifies alone, including under `--fnfl-hybrid`. Qwen4 on 2x RX 6900 XT with `--fnfl-deterministic` (same text before and after): `192.1 -> 196.3 t/s` over the solo tail, about +8% in its first second.
+
+### Verification and compatibility
+- **AMD ROCm HIP (2x RX 6900 XT `gfx1030`):** clean `llama-server` build; `fnfl-adaptive-test`, `fnfl-host-decode-test`, `fnfl-lora-test`, and `fnfl-ple-host-test` pass; single-slot Qwen4 greedy and sampled text identical before and after.
+- **NVIDIA CUDA Volta (`sm_70`, 2x Tesla V100 32GB, CUDA 12.9):** clean `llama-server` build; `fnfl-adaptive-test` and `fnfl-host-decode-test` pass; Qwen4 `UD-Q8_K_XL` with `-np 4` gives identical single-slot greedy and sampled text before and after, and identical two-slot text with `--fnfl-deterministic` (solo tail `248.5 -> 251.4 t/s`). Muse Glimmer was not run on CUDA: its 8-row drafts are **experimental** there. The prompt chunk default and the GEMM tiling do not change on CUDA.
+
 ## [0.16.1] - 2026-12-21
 
 ### Changed

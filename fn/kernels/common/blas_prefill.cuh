@@ -4,7 +4,7 @@
 //
 // - On AMD ROCm HIP (RDNA2/3/4): hipblasGemmEx with HIP_R_32F output (HSS) falls off a 2.5-3.9x
 //   rocBLAS Tensile cliff vs HIP_R_16F output + HIPBLAS_COMPUTE_32F (HSH). We stage FP16 output
-//   in a shared 8 MiB per-device buffer with exact power-of-2 alpha=1/8 pre-scaling (covering
+//   in a shared 16 MiB per-device buffer with exact power-of-2 alpha=1/8 pre-scaling (covering
 //   |y| <= 524,032 without FP16 overflow or mantissa loss for normals) and fuse FP16->F32 widen
 //   with optional per-row a_scale rescaling into one pass. Set FNFL_HIP_HSH=0 to force HSS.
 // - On NVIDIA CUDA (sm_70+): cublasGemmEx with CUDA_R_32F output and CUBLAS_GEMM_DEFAULT_TENSOR_OP
@@ -61,6 +61,7 @@ static __global__ void rescale_f32_heads_kernel(float * __restrict__ y, int32_t 
 #ifdef FNFL_HIP
 
 constexpr int32_t k_hsh_tmp_elems = 8 * 1024 * 1024; // 16 MiB per device (fits M<=16384 x T=512 in 1 call)
+constexpr int32_t k_hsh_tile      = 512;             // rows a call when T does not fit the staging
 constexpr float   k_hsh_alpha     = 0.125f;          // 2^-3: exact exponent shift, finite up to |y| <= 524,032
 constexpr float   k_hsh_inv_alpha = 8.0f;
 
@@ -411,7 +412,11 @@ inline void gemm_f16_to_f32(cublasHandle_t blas, const uint16_t * w_f16, const u
         if (cudaGetDevice(&dev) == cudaSuccess) {
             uint16_t * const tmp16  = detail::hsh_tmp_buf(dev);
             int32_t          tile_r = tmp16 != nullptr ? std::min(T, detail::k_hsh_tmp_elems / M) : 0;
-            if (tile_r < T && tile_r >= 64) {
+            if (tile_r < T && tile_r >= detail::k_hsh_tile) {
+                // a T past the staging runs as k_hsh_tile-row calls, not one large tile and a short, slow remainder
+                // (832 + 192 at M = 9984, T = 1024): a chunk of n * k_hsh_tile rows makes the calls n chunks make
+                tile_r = detail::k_hsh_tile;
+            } else if (tile_r < T && tile_r >= 64) {
                 tile_r &= ~63; // keep tiled Tensile N a multiple of 64 to avoid unaligned HSH cliffs
             }
             if (tile_r >= 16) {
