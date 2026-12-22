@@ -15,7 +15,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Verification and compatibility
 - **AMD ROCm HIP (2x RX 6900 XT `gfx1030`):** clean `llama-server` build; `fnfl-adaptive-test`, `fnfl-host-decode-test`, `fnfl-lora-test`, and `fnfl-ple-host-test` pass; single-slot Qwen4 greedy and sampled text identical before and after.
-- **NVIDIA CUDA:** not built or run for these changes; the drafter rows (Muse Glimmer) and the depth-controller fix are **experimental** there until verified. The prompt chunk default and the GEMM tiling do not change on CUDA.
+- **NVIDIA CUDA Volta (`sm_70`, 2x Tesla V100 32GB, CUDA 12.9):** clean `llama-server` build; `fnfl-adaptive-test` and `fnfl-host-decode-test` pass; Qwen4 `UD-Q8_K_XL` with `-np 4` gives identical single-slot greedy and sampled text before and after, and identical two-slot text with `--fnfl-deterministic` (solo tail `248.5 -> 251.4 t/s`). Muse Glimmer was not run on CUDA: its 8-row drafts are **experimental** there. The prompt chunk default and the GEMM tiling do not change on CUDA.
 
 ## [0.16.1] - 2026-12-21
 
