@@ -72,6 +72,7 @@ struct step_info {
     // catch-up; bootstrap and generate: their one round
     double to_draft_s = -1, to_verify_s = -1, to_catchup_s = -1, to_one_s = -1;
     bool joint = false; // FMU2: the verify round was a joint round's lane (step_joint)
+    bool joint_d = false; // the depth was chosen for a joint round, whether or not the slot then verified in one
     bool lookup = false; // --fnfl-lookup: the proposals came from the context (no draft step), not the draft head
     bool symbolic = false; // --fnfl-symbolic-draft: the proposals came from CPU symbolic refactor drafter
     // TTTS1 (engine_config::record_hash): the step's decision hash (the sampler record's, fn/kernels/samp/samp.h)

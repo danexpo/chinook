@@ -3852,10 +3852,10 @@ struct engine::impl {
 static int32_t block_rows_for(int32_t d_want, int32_t block_size) {
     static const int32_t floor_rows = [] {
         const char * e = std::getenv("CHINOOK_DFLASH2_BLOCK_MIN");
-        return e != nullptr && *e != '\0' ? std::max(4, std::atoi(e)) : 8;
+        return e != nullptr && *e != '\0' ? int32_t(std::min(std::max(std::strtol(e, nullptr, 10), 4L), long(max_block))) : 8;
     }();
     int32_t rows = 4;
-    while (rows < d_want + 1 || rows < floor_rows) rows *= 2;
+    while (rows < block_size && (rows < d_want + 1 || rows < floor_rows)) rows *= 2;
     return std::min(rows, block_size);
 }
 
