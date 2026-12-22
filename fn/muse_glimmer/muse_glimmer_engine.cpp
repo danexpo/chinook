@@ -1673,8 +1673,10 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
 
     int32_t n_ctx = params.n_ctx > 0 ? params.n_ctx : 131072;
+    // --fnfl-prompt-chunk, else a -ub other than llama.cpp's own default (512, which is no request), else the engine's
+    const bool ub_set = params.n_ubatch > 0 && params.n_ubatch != 512;
     int32_t pchunk = params.config.prompt_chunk_rows > 0 ? params.config.prompt_chunk_rows
-                                                         : (params.n_ubatch > 0 ? params.n_ubatch : k_def_prefill_chunk);
+                                                         : (ub_set ? params.n_ubatch : k_def_prefill_chunk);
     pchunk = std::max(256, std::min(k_max_prefill_chunk, pchunk));
     const bool want_host_embd = params.config.host_embd || env_switch("CHINOOK_HOST_EMBD") == 1;
 

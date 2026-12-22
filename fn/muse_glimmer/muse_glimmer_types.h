@@ -210,7 +210,11 @@ constexpr int32_t k_max_layers        = 128;
 constexpr int32_t k_max_b             = 16;   // decode / verify rows: 1 anchor + up to 15 DFlash-2 proposals
 constexpr int32_t k_max_spec_d        = 15;   // max draft proposals per step
 constexpr int32_t k_max_embd          = 8192; // D=6656 <= 8192 (7 float4s/thread at 256 threads)
+#ifdef FNFL_HIP
+constexpr int32_t k_def_prefill_chunk = 1024; // 3-6% faster than 512 on 2x RX 6900 XT, for 0.2 GiB a card
+#else
 constexpr int32_t k_def_prefill_chunk = 512;
+#endif
 constexpr int32_t k_max_prefill_chunk = 2048;
 constexpr int32_t k_ar_blocks         = 16;
 constexpr int32_t k_flag_stride       = 32;   // 128 B cache-line stride for coherent P2P flags
