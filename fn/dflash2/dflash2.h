@@ -255,6 +255,7 @@ public:
                              std::string & err);
 
     // Run the 5-layer b=block_size parallel DFlash2 block on Card 0 for anchor at `pos`.
+    // Only the rows the draft needs run (block_rows_for in dflash2.cu), at most block_size.
     // Writes:
     //   out_hidden_f32: [d_want][hidden_size] F32 on Card 0 (rows 1..d_want after final RMSNorm)
     //   out_hp_host:    [d_want][selector_rank] F32 on host (out_hidden @ hidden_projection.T)

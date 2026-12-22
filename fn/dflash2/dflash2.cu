@@ -3843,6 +3843,22 @@ struct engine::impl {
 
 };
 
+// The block rows a draft of d_want tokens runs: the anchor and d_want masks, filled up to the block kernels' next row
+// class (4, 8, 16; a class costs the same however full), at most the trained block. Masks past d_want only inform the
+// drafted rows through the block's attention: dropping them changes which tokens are proposed, never what the verify
+// accepts. A function of d_want alone, so the graphs keyed by d_want stay valid.
+// CHINOOK_DFLASH2_BLOCK_MIN: the fewest rows run (4 .. the trained block; default 8. 4 drafts faster still but loses
+// more in acceptance than it saves; 16 runs the whole trained block every draft).
+static int32_t block_rows_for(int32_t d_want, int32_t block_size) {
+    static const int32_t floor_rows = [] {
+        const char * e = std::getenv("CHINOOK_DFLASH2_BLOCK_MIN");
+        return e != nullptr && *e != '\0' ? std::max(4, std::atoi(e)) : 8;
+    }();
+    int32_t rows = 4;
+    while (rows < d_want + 1 || rows < floor_rows) rows *= 2;
+    return std::min(rows, block_size);
+}
+
 // Shared block forward. Block input: block_rows_f32 ([B][D] F32 on dev0) when non-null, else [anchor, mask, ...].
 bool engine::impl::run_block_any(int32_t slot, int64_t pos, const float * anchor_embd_f32, const float * mask_embd_f32,
                                  const float * block_rows_f32, int32_t d_want, float * out_hidden_f32,
@@ -3850,7 +3866,10 @@ bool engine::impl::run_block_any(int32_t slot, int64_t pos, const float * anchor
     impl & I = *this;
     if (!I.ok) return fail(err, "dflash2: not initialized");
     if (slot < 0 || slot >= I.n_slots) return fail(err, "dflash2: run_block invalid slot");
-    const int32_t B   = I.cfg.block_size;
+    if (d_want < 1 || d_want >= I.cfg.block_size || d_want > max_draft_out) {
+        return fail(err, "dflash2: d_want outside 1..min(block_size-1, max_draft_out)");
+    }
+    const int32_t B   = block_rows_for(d_want, I.cfg.block_size);
     const int32_t D   = I.cfg.hidden_size;
     const int32_t FFN = I.cfg.intermediate;
     const int32_t NQ  = I.cfg.n_q_heads;
@@ -3860,9 +3879,6 @@ bool engine::impl::run_block_any(int32_t slot, int64_t pos, const float * anchor
     const int32_t R   = I.cfg.selector_rank;
     const int32_t QD  = NQ * 128;
     const int32_t conv_out = 2 * I.cfg.conv_kernel * (D / I.cfg.conv_group);
-    if (d_want < 1 || d_want >= B || d_want > max_draft_out) {
-        return fail(err, "dflash2: d_want outside 1..min(block_size-1, max_draft_out)");
-    }
     if (!cu_ok(cudaSetDevice(I.dev), "setDevice", err)) return false;
     cudaStream_t s = static_cast<cudaStream_t>(stream);
 
