@@ -141,6 +141,10 @@ Build explicitly for your architecture with `./tools/install.sh --cuda --arch <7
 - **Certified exact QSA (`--fnfl-qsa-cert`):** Opt-in (`CHINOOK_QSA_CERT=1`, default OFF). Uses `SYM_INT8` coarse summaries + exact 16-subset rejection with automatic FP32 fallback (up to `2.54x` at 1M ctx on RX 6900 XT, `1.37x` on V100; break-even below ~128K on V100).
 - **Qwen3.8-27B / Qwen3.5 (`qwen35`):** Use `--fnfl-kv-format fwht_q4` (or `fwht_q3`) paired with `--fnfl-rope-scale yarn --fnfl-rope-factor 2.0 --fnfl-rope-orig-ctx 65536 -c 131072` to fit 128K context with large VRAM headroom and boost long-context decode (+95% at 22.5K on 2x 6900 XT; up to 2.90x on 2x V100).
 
+### Muse Glimmer 1.5 (`muse-glimmer`)
+- **Prompt chunk:** `--fnfl-prompt-chunk <N>` (`512..2048` for this engine). The default is 1024 on ROCm HIP and 512 on CUDA; `512` saves about 0.2 GiB a card, and 2048 is no faster than 1024 on 2x RX 6900 XT.
+- **DFlash-2 block rows:** a draft runs 8 rows, or 16 when it proposes more than 7 tokens. `CHINOOK_DFLASH2_BLOCK_MIN=16` always runs the whole trained block: slightly better acceptance, slower drafts.
+
 ### Load-Time LoRA Adapters & External BF16 PLE
 - **LoRA merging:** `--lora /path/to/adapter.gguf` or `--lora-scaled /path/to/adapter.gguf 0.75` (repeatable for stacked adapters). Merges at load time with zero decode/prefill regression and full graph/MTP/DFlash2 compatibility. Supported on `qwen4exp`, `qwen35`, `inkling2`, and experimentally wired on `gemma4` and `qwen35moe`. Refused on split-box launches and unwired engines (`glm4moe`, `bailingmoe3`).
 - **External BF16 PLE shard (Qwen4):** `--fnfl-ple-gguf /path/to/ple-bf16.gguf` pairs any `qwen4exp` quant with a standalone BF16 PLE table mapped in-place (`--fnfl-ple-table lazy`, optional `--fnfl-ple-warm on|off`).
