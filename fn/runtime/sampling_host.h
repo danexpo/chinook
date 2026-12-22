@@ -2,9 +2,40 @@
 
 #include "fn/runtime/penalty_host.h"
 
+#include <algorithm>
+#include <cmath>
 #include <random>
+#include <vector>
 
 namespace fn::runtime {
+
+// Sorts a candidate list best first only as far as it is read. A full-vocabulary filter (top_k 0) usually keeps a few
+// hundred of ~200,000 candidates, so sorting all of them for every verified row dominated the step.
+template <class T, class Better>
+class lazy_sorted {
+    std::vector<T> & v_;
+    Better better_;
+    size_t sorted_ = 0;
+
+public:
+    lazy_sorted(std::vector<T> & v, Better better) : v_(v), better_(better) {}
+
+    // v[0 .. n) are final after this
+    void ensure(size_t n) {
+        n = std::min(n, v_.size());
+        while (sorted_ < n) {
+            const size_t next = std::min(v_.size(), std::max<size_t>(256, sorted_ * 4));
+            if (next < v_.size()) {
+                std::nth_element(v_.begin() + sorted_, v_.begin() + next, v_.end(), better_);
+            }
+            std::sort(v_.begin() + sorted_, v_.begin() + next, better_);
+            sorted_ = next;
+        }
+    }
+};
+
+// exp(-x) below half an ulp of 1: added to a sum that already holds the peak's weight 1, such a term changes nothing
+inline constexpr float k_negligible_logit_gap = 37.0f;
 
 // Standalone engines share the candidate order and filters of fn::samp::ref_distribution.
 // Keep only top-k candidates on the common path and reuse the scratch across rows.
@@ -49,10 +80,11 @@ public:
             if (k < vocab) std::push_heap(kept_.begin(), kept_.end(), better);
         }
         if (kept_.empty()) return -1;
+        lazy_sorted order(kept_, better);
         if (k < vocab) {
             std::sort_heap(kept_.begin(), kept_.end(), better);
         } else {
-            std::sort(kept_.begin(), kept_.end(), better);
+            order.ensure(1);
         }
         if (kept_.size() == 1) return kept_.front().id;
 
@@ -60,16 +92,25 @@ public:
         if (s.top_p < 1) {
             double mass = 0;
             for (auto & c : kept_) {
-                c.weight = std::exp(double(c.logit) - peak);
+                c.weight = peak - c.logit > k_negligible_logit_gap ? 0.0 : std::exp(double(c.logit) - peak);
                 mass += c.weight;
             }
             const double cutoff = s.top_p * mass;
             double sum = 0;
             size_t n = 0;
             do {
+                if (k == vocab) order.ensure(n + 1);
                 sum += kept_[n++].weight;
             } while (n < kept_.size() && sum < cutoff);
             kept_.resize(n);
+        } else if (k == vocab) {
+            if (s.min_p > 0) {
+                const float threshold = peak + std::log(s.min_p);
+                kept_.erase(std::remove_if(kept_.begin() + 1, kept_.end(),
+                                           [&](const candidate & c) { return c.logit < threshold; }),
+                            kept_.end());
+            }
+            std::sort(kept_.begin(), kept_.end(), better);
         }
         if (s.min_p > 0) {
             const float threshold = peak + std::log(s.min_p);
