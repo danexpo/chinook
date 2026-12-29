@@ -73,10 +73,16 @@ MIT license.
 ## Supported Hardware
 
 - **2x NVIDIA Tesla V100 32 GB** (CUDA compute capability 7.0, `sm_70`). The
-  MXFP4 MoE and GDP/DSA kernels are tuned specifically for Volta `sm_70`.
-- PCIe peer-to-peer (P2P) between the two cards is required for MTP speculative
-  decoding and CUDA graphs. Without P2P, Chinook logs a warning, disables MTP,
-  and falls back to host-staged single-token decode and prefill.
+  MXFP4 MoE and GDP/DSA kernels are tuned for Volta `sm_70`.
+- **AMD ROCm HIP Wave32 (`gfx1030`, experimental):** `fn/nemochonk/` now builds
+  natively with `-DFNFL_HIP=ON` using Wave32 coherent P2P rings/staging,
+  hardware `v_perm_b32` MXFP4 decode, and `fnfl_hip_mma884` grouped MoE prefill.
+  Full 95B resident serving still requires ~28 GiB/card; host-RAM expert offload
+  for 2x 16 GB cards (e.g. 2x RX 6900 XT) is planned for Phase 2a. On RDNA2,
+  set `HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0`.
+- PCIe peer-to-peer (P2P) between the two cards is used when available, with an
+  automatic coherent mapped-host P2P fallback when direct PCIe P2P is
+  unavailable (override via `CHINOOK_NEMOCHONK_P2P=direct|mapped|off`).
 - Optional third V100 for the KV + indexer caches (`fnfl-nemochonk-parity --kv-gpu`)
   enables contexts above ~352K up to 1M tokens.
 
@@ -95,11 +101,11 @@ VRAM headroom (trunk + MTP, TP=2):
 ## Build
 
 `CHINOOK_NEMOCHONK` defaults to `ON` and automatically enables itself when
-building Chinook for CUDA Volta (`-DFNFL_HIP=OFF -DCMAKE_CUDA_ARCHITECTURES=70`).
-On ROCm HIP (`-DFNFL_HIP=ON`) and non-Volta CUDA builds (such as Pascal `sm_61`
-or Ampere `sm_86`), `fnfl-nemochonk` is skipped cleanly with no build errors;
-attempting to load a `nemochonk` GGUF on those builds returns a clear error
-explaining that a Volta `sm_70` build is required.
+building Chinook for CUDA Volta (`-DFNFL_HIP=OFF -DCMAKE_CUDA_ARCHITECTURES=70`)
+or AMD ROCm HIP Wave32 (`-DFNFL_HIP=ON`, experimental). On non-Volta CUDA builds
+(such as Pascal `sm_61` or Ampere `sm_86`), `fnfl-nemochonk` is skipped cleanly
+with no build errors; attempting to load a `nemochonk` GGUF on those builds
+returns a clear error.
 
 ```bash
 cmake -S . -B build-v100 \
@@ -168,7 +174,8 @@ NemoChonk reads its own env vars; none clash with Chinook's `CHINOOK_*` or
 | `NEMOCHONK_NEEDLE_DEPTH=<0..100>` | unset | Parity tool only: put the long-context needle at that depth |
 | `NEMOCHONK_GPU0_BOOST=0` | on | Turn off the KV-GPU boost keeper (only used with `--kv-gpu`) |
 | `CHINOOK_NEMOCHONK_KV_GPU=<id>` | `-1` (off) | Optional third Volta GPU index for KV + indexer caches (contexts > 352K up to 1M) |
-| `CHINOOK_NEMOCHONK_GRAPH=0` | on | Disable CUDA graph capture in the `llama-server` adapter |
+| `CHINOOK_NEMOCHONK_P2P=direct\|mapped\|off` | auto | Select TP=2 P2P transport (defaults to `direct`, falling back to coherent `mapped-host`) |
+| `CHINOOK_NEMOCHONK_GRAPH=0` | on | Disable CUDA/HIP graph capture in the `llama-server` adapter |
 | `CHINOOK_NEMOCHONK_PREFIX_CACHE=0` | on | Disable GDP/DSA prefix checkpoint caching in the `llama-server` adapter |
 | `CHINOOK_NEMOCHONK_CP_STRIDE=<N>` | `4096` | Prefix checkpoint stride in tokens (rounded to multiples of 2048) |
 

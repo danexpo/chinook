@@ -966,6 +966,26 @@ __global__ void k_p2p_greedy_sync4(
     uint32_t ib = (uint32_t) mi;
     if (ib == P2P_SENTINEL_U32) ib = 0u;
 
+#ifdef FNFL_HIP
+    fnfl_hip_store_u32_coherent(&peer_recv_slot[t * 2 + 0], vb);
+    fnfl_hip_store_u32_coherent(&peer_recv_slot[t * 2 + 1], ib);
+
+    uint32_t pvb, pib;
+    const uint32_t * own0 = const_cast<const uint32_t *>(own_recv_slot + t * 2 + 0);
+    const uint32_t * own1 = const_cast<const uint32_t *>(own_recv_slot + t * 2 + 1);
+    for (;;) {
+        pvb = fnfl_hip_load_u32_coherent(own0);
+        if (pvb != P2P_SENTINEL_U32) break;
+        __nanosleep(1);
+    }
+    for (;;) {
+        pib = fnfl_hip_load_u32_coherent(own1);
+        if (pib != P2P_SENTINEL_U32) break;
+        __nanosleep(1);
+    }
+    fnfl_hip_store_u32_coherent(const_cast<uint32_t *>(own_recv_slot + t * 2 + 0), P2P_SENTINEL_U32);
+    fnfl_hip_store_u32_coherent(const_cast<uint32_t *>(own_recv_slot + t * 2 + 1), P2P_SENTINEL_U32);
+#else
     peer_recv_slot[t * 2 + 0] = vb;
     peer_recv_slot[t * 2 + 1] = ib;
 
@@ -974,6 +994,7 @@ __global__ void k_p2p_greedy_sync4(
     do { pib = own_recv_slot[t * 2 + 1]; } while (pib == P2P_SENTINEL_U32);
     own_recv_slot[t * 2 + 0] = P2P_SENTINEL_U32;
     own_recv_slot[t * 2 + 1] = P2P_SENTINEL_U32;
+#endif
 
     float pv = __uint_as_float(pvb);
     int32_t pi = (int32_t) pib;
@@ -1453,10 +1474,15 @@ void launch_q8_0_repacked_vocab_argmax4_preq(
 // =============================================================================
 __device__ __forceinline__ int32_t decode_4_mxfp4_lo_v4(uint32_t w) {
     uint32_t m = w & 0x07070707u;
+#ifdef FNFL_HIP
+    uint32_t pos4 = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, m);
+    uint32_t neg4 = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, m);
+#else
     uint32_t sel = (m | (m >> 4)) & 0x00FF00FFu;
     sel = (sel | (sel >> 8)) & 0x0000FFFFu;
     uint32_t pos4 = __byte_perm(0x03020100u, 0x0C080604u, sel);
     uint32_t neg4 = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, sel);
+#endif
     uint32_t s = (w & 0x08080808u) >> 3;
     uint32_t mask = s * 0xFFu;
     return (int32_t)((pos4 & ~mask) | (neg4 & mask));

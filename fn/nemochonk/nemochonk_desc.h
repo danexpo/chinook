@@ -17,23 +17,23 @@ inline fn::engine_descriptor make_base_descriptor() {
     fn::engine_descriptor desc;
     desc.arch_names          = {"nemochonk"};
     desc.err_prefix          = "nemochonk";
-    desc.display_name        = "NemoChonk-Volta";
+    desc.display_name        = "NemoChonk";
     desc.plan_name           = "nemochonk";
     desc.draft               = fn::draft_kind::sibling_mtp;
     desc.auto_draft_why      = " -md sibling NemoChonk MTP found;";
     desc.default_spec_d_cuda = 3;
-    desc.default_spec_d_hip  = 0;
+    desc.default_spec_d_hip  = 3;
     desc.single_slot_only    = true;
     desc.supports_lora       = false;
-    desc.lora_refusal        = "nemochonk: --lora adapters are not supported by the NemoChonk-Volta engine";
+    desc.lora_refusal        = "nemochonk: --lora adapters are not supported by the NemoChonk engine";
     desc.supports_vision     = false;
     desc.supports_lookup     = true;
-    desc.cuda_only           = true;
+    desc.cuda_only           = false;
     desc.min_sm              = 70;
     desc.max_sm              = 70;
     desc.unsupported_reason =
-        "nemochonk: this Chinook binary was built without NemoChonk-Volta CUDA sm_70 support "
-        "(rebuild on NVIDIA CUDA with -DCHINOOK_NEMOCHONK=ON -DCMAKE_CUDA_ARCHITECTURES=70)";
+        "nemochonk: this Chinook binary was built without NemoChonk support "
+        "(rebuild with -DCHINOOK_NEMOCHONK=ON on NVIDIA CUDA sm_70 or AMD ROCm HIP Wave32)";
     desc.find_sibling_draft = [](const std::string & model_path) -> std::string {
         const int64_t nextn = fnfl_gguf_read_int(model_path, "nemochonk.nextn_predict_layers");
         if (nextn > 0) {

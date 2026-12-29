@@ -20,7 +20,11 @@ __device__ __forceinline__ float e8m0_to_fp32_half(uint8_t e) {
 }
 
 __device__ __forceinline__ float decode_e2m1_doubled(uint32_t code) {
+#ifdef FNFL_HIP
+    uint32_t mag = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, code & 7u) & 0xFFu;
+#else
     uint32_t mag = __byte_perm(0x03020100u, 0x0C080604u, code & 7u) & 0xFFu;
+#endif
     float f = __uint2float_rn(mag);
     uint32_t bits = __float_as_uint(f) | ((code & 8u) << 28);
     return __uint_as_float(bits);
@@ -29,10 +33,15 @@ __device__ __forceinline__ float decode_e2m1_doubled(uint32_t code) {
 // Decode 4 low nibbles of uint32_t w (bits 0..3, 8..11, 16..19, 24..27) into packed int8x4 for __dp4a
 __device__ __forceinline__ int32_t decode_4_mxfp4_lo(uint32_t w) {
     uint32_t m = w & 0x07070707u;
+#ifdef FNFL_HIP
+    uint32_t pos4 = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, m);
+    uint32_t neg4 = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, m);
+#else
     uint32_t sel = (m | (m >> 4)) & 0x00FF00FFu;
     sel = (sel | (sel >> 8)) & 0x0000FFFFu;
     uint32_t pos4 = __byte_perm(0x03020100u, 0x0C080604u, sel);
     uint32_t neg4 = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, sel);
+#endif
     uint32_t s = (w & 0x08080808u) >> 3;
     uint32_t mask = s * 0xFFu;
     return (int32_t)((pos4 & ~mask) | (neg4 & mask));
@@ -1233,7 +1242,13 @@ __global__ void k_nope_mqa_decode(
 // =============================================================================
 __global__ void k_p2p_sentinel_init(uint32_t * ring, int n_words) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_words) ring[i] = P2P_SENTINEL_U32;
+    if (i < n_words) {
+#ifdef FNFL_HIP
+        fnfl_hip_store_u32_coherent(&ring[i], P2P_SENTINEL_U32);
+#else
+        ring[i] = P2P_SENTINEL_U32;
+#endif
+    }
 }
 
 __global__ void k_p2p_allreduce_sum_f32(
@@ -1248,6 +1263,17 @@ __global__ void k_p2p_allreduce_sum_f32(
     uint32_t bits = __float_as_uint(mine);
     if (bits == P2P_SENTINEL_U32) bits = 0x7FC00000u; // canonical NaN if ever hit
 
+#ifdef FNFL_HIP
+    fnfl_hip_store_u32_coherent(&peer_recv_slot[i], bits);
+    uint32_t peer_bits;
+    const uint32_t * own_ptr = const_cast<const uint32_t *>(own_recv_slot + i);
+    for (;;) {
+        peer_bits = fnfl_hip_load_u32_coherent(own_ptr);
+        if (peer_bits != P2P_SENTINEL_U32) break;
+        __nanosleep(1);
+    }
+    fnfl_hip_store_u32_coherent(const_cast<uint32_t *>(own_recv_slot + i), P2P_SENTINEL_U32);
+#else
     // 1. Write local word into peer's receive slot (weak global store over PCIe/NVLink)
     peer_recv_slot[i] = bits;
 
@@ -1259,6 +1285,7 @@ __global__ void k_p2p_allreduce_sum_f32(
 
     // 3. Reset own slot to sentinel for next rotation & add peer value
     own_recv_slot[i] = P2P_SENTINEL_U32;
+#endif
     local_buf[i] = mine + __uint_as_float(peer_bits);
 }
 
@@ -1275,6 +1302,25 @@ __global__ void k_p2p_greedy_sync(
     uint32_t ib = (uint32_t) mi;
     if (ib == P2P_SENTINEL_U32) ib = 0u;
 
+#ifdef FNFL_HIP
+    fnfl_hip_store_u32_coherent(&peer_recv_slot[0], vb);
+    fnfl_hip_store_u32_coherent(&peer_recv_slot[1], ib);
+    uint32_t pvb, pib;
+    const uint32_t * own0 = const_cast<const uint32_t *>(own_recv_slot + 0);
+    const uint32_t * own1 = const_cast<const uint32_t *>(own_recv_slot + 1);
+    for (;;) {
+        pvb = fnfl_hip_load_u32_coherent(own0);
+        if (pvb != P2P_SENTINEL_U32) break;
+        __nanosleep(1);
+    }
+    for (;;) {
+        pib = fnfl_hip_load_u32_coherent(own1);
+        if (pib != P2P_SENTINEL_U32) break;
+        __nanosleep(1);
+    }
+    fnfl_hip_store_u32_coherent(const_cast<uint32_t *>(own_recv_slot + 0), P2P_SENTINEL_U32);
+    fnfl_hip_store_u32_coherent(const_cast<uint32_t *>(own_recv_slot + 1), P2P_SENTINEL_U32);
+#else
     peer_recv_slot[0] = vb;
     peer_recv_slot[1] = ib;
 
@@ -1283,6 +1329,7 @@ __global__ void k_p2p_greedy_sync(
     do { pib = own_recv_slot[1]; } while (pib == P2P_SENTINEL_U32);
     own_recv_slot[0] = P2P_SENTINEL_U32;
     own_recv_slot[1] = P2P_SENTINEL_U32;
+#endif
 
     float pv = __uint_as_float(pvb);
     int32_t pi = (int32_t) pib;

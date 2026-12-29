@@ -226,21 +226,37 @@ engine::~engine() = default;
 
 bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::string & err) {
     if (params.n_parallel != 1) {
-        err = "nemochonk: the NemoChonk-Volta engine serves one slot (-np 1); got " +
+        err = "nemochonk: the NemoChonk engine serves one slot (-np 1); got " +
               std::to_string(params.n_parallel);
         return false;
     }
     if (params.config.single_card >= 0) {
-        err = "nemochonk: requires 2x NVIDIA Volta (sm_70) GPUs in TP=2; --fnfl-single-card is not supported";
+#ifdef FNFL_HIP
+        err = "nemochonk: requires 2x ROCm HIP Wave32 GPUs in TP=2; --fnfl-single-card is not supported yet";
+#else
+        err = "nemochonk: requires 2x NVIDIA Volta (sm_70) GPUs in TP=2; --fnfl-single-card is not supported yet";
+#endif
         return false;
     }
 
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 2) {
+#ifdef FNFL_HIP
+        err = "nemochonk: requires at least 2 ROCm HIP Wave32 GPUs in TP=2; found " + std::to_string(n_dev);
+#else
         err = "nemochonk: requires at least 2 CUDA GPUs (Volta sm_70, 32 GB each); found " + std::to_string(n_dev);
+#endif
         return false;
     }
     for (int d = 0; d < 2; ++d) {
+#ifdef FNFL_HIP
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, d) != cudaSuccess || prop.warpSize != 32) {
+            err = "nemochonk: HIP GPU " + std::to_string(d) +
+                  " does not support Wave32 execution (warpSize=" + std::to_string(prop.warpSize) + ")";
+            return false;
+        }
+#else
         int maj = 0, min = 0;
         cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d);
         cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, d);
@@ -250,6 +266,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
                   ", but NemoChonk-Volta kernels require NVIDIA Volta sm_70 (Tesla V100 / Quadro GV100)";
             return false;
         }
+#endif
     }
 
     fnfl_gguf_meta gmeta;
@@ -278,7 +295,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
 
     // Load MTP draft head unless speculation is explicitly disabled (--fnfl-spec-d 0)
-    // or GPU P2P is unavailable (MTP verify4 kernels require direct peer access).
+    // or GPU-to-GPU P2P transport (direct or coherent mapped-host) is unavailable.
     const bool spec_off = (params.config.spec_d == 0);
     if (!spec_off && !p_->nc.p2p_enabled()) {
         std::fprintf(stderr,
@@ -345,8 +362,12 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     meta.full_vocab_sampling    = true;
 
     std::fprintf(stderr,
+#ifdef FNFL_HIP
+                 "FNFL nemochonk: ready on 2x HIP Wave32 (TP=2, P2P=%s, ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s)\n",
+#else
                  "FNFL nemochonk: ready on 2x Volta (TP=2, P2P=%s, ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s)\n",
-                 p_->nc.p2p_enabled() ? "ON" : "OFF",
+#endif
+                 p_->nc.p2p_mode_name(),
                  p_->n_ctx,
                  p_->nc.mtp_loaded() ? "ON" : "OFF",
                  p_->draft_k,

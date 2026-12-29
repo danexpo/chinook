@@ -147,17 +147,17 @@ void launch_dsa_prefill_sparse(
 void launch_p2p_allreduce_batch_f32(
     float * local_buf, float * peer_staging, float * own_staging,
     uint32_t * peer_flag, uint32_t * own_flag, uint32_t epoch,
-    int64_t n_floats, cudaStream_t stream);
+    int64_t n_floats, cudaStream_t stream, int peer_dev = -1, int own_dev = -1);
 
 void launch_p2p_allreduce_batch_f32_db(
     float * local_buf, float * peer_staging, float * own_staging,
     uint32_t * peer_flag, uint32_t * own_flag, uint32_t epoch,
-    int64_t n_floats, cudaStream_t stream);
+    int64_t n_floats, cudaStream_t stream, int peer_dev = -1, int own_dev = -1);
 
 void launch_p2p_allreduce_batch_f16_db(
     float * local_buf, half * own_send_f16, half * peer_staging_f16, half * own_staging_f16,
     uint32_t * peer_flag, uint32_t * own_flag, uint32_t epoch,
-    int64_t n_floats, cudaStream_t stream);
+    int64_t n_floats, cudaStream_t stream, int peer_dev = -1, int own_dev = -1);
 
 // GPU 0 boost keep-alive (see nemochonk_engine.cpp): busy kernel on its own low-priority stream and private buffer.
 void launch_gpu0_boost_keepalive(float * buf, int n, long long iters, cudaStream_t stream);

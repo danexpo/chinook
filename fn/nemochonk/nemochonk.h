@@ -83,6 +83,7 @@ public:
 
     const NemochonkConfig & config() const;
     bool p2p_enabled() const;
+    const char * p2p_mode_name() const;
     void enable_profile(bool on);
     void enable_cuda_graph(bool on);
     void reset_profile();
