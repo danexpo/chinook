@@ -1840,9 +1840,131 @@ __global__ void k_nope_mqa_decode_split_merge(
     out[(size_t) h * 256 + tid] = (l_global > 0.0f) ? (o_global / l_global) : 0.0f;
 }
 
+
+// Two-stage bit-exact MQA decode: stage 1 computes every attention score in parallel
+// across the GPU; stage 2 runs the original per-stripe online softmax in the same order.
+// Per-device scratch: callers must issue these launches on a single stream per device.
+__device__ float g_mqaf_scores[4 * 16 * 2048];
+
+struct mqafArgs {
+    const float * Q; const half * k_cache; const half * v_cache;
+    const int32_t * top_pos; const int32_t * d_args; float * out;
+    int n_head; int q_stride; int n_attend_arg; int mode; int top_k;
+};
+__device__ __forceinline__ void mqaf_range(const mqafArgs & a, int b, int & n_attend, const int32_t * & tp) {
+    if (a.mode == 0) { n_attend = a.d_args ? (a.d_args[1] + 1) : a.n_attend_arg; tp = a.top_pos; }
+    else if (a.mode == 1) { n_attend = a.d_args[4] + b + 1; tp = nullptr; }
+    else { int n_kv = a.d_args[4] + b + 1; bool u = n_kv > a.top_k; n_attend = u ? a.top_k : n_kv; tp = u ? a.top_pos + (size_t) b * a.top_k : nullptr; }
+}
+__global__ void k_mqaf_score(mqafArgs a) {
+    const int b = blockIdx.z;
+    const int h0 = blockIdx.y * 4;
+    int n_attend; const int32_t * tp; mqaf_range(a, b, n_attend, tp);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int idx = blockIdx.x * 8 + warp;
+    if (idx >= n_attend) return;
+    const int pos = tp ? tp[idx] : idx;
+    const uint4 ku = __ldg((const uint4 *)(a.k_cache + (size_t) pos * 256 + lane * 8));
+    float2 k0 = __half22float2(*reinterpret_cast<const half2 *>(&ku.x));
+    float2 k1 = __half22float2(*reinterpret_cast<const half2 *>(&ku.y));
+    float2 k2 = __half22float2(*reinterpret_cast<const half2 *>(&ku.z));
+    float2 k3 = __half22float2(*reinterpret_cast<const half2 *>(&ku.w));
+    const float scale = rsqrtf(256.0f);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int h = h0 + j;
+        const float * qp = a.Q + (size_t) b * a.q_stride + (size_t) h * 256;
+        float4 q0 = __ldg((const float4 *)(qp + lane * 8));
+        float4 q1 = __ldg((const float4 *)(qp + lane * 8 + 4));
+        q0.x *= scale; q0.y *= scale; q0.z *= scale; q0.w *= scale;
+        q1.x *= scale; q1.y *= scale; q1.z *= scale; q1.w *= scale;
+        float dot = __fmul_rn(q0.x, k0.x);
+        dot = __fmaf_rn(q0.y, k0.y, dot); dot = __fmaf_rn(q0.z, k1.x, dot); dot = __fmaf_rn(q0.w, k1.y, dot);
+        dot = __fmaf_rn(q1.x, k2.x, dot); dot = __fmaf_rn(q1.y, k2.y, dot); dot = __fmaf_rn(q1.z, k3.x, dot);
+        dot = __fmaf_rn(q1.w, k3.y, dot);
+        dot = warp_sum(dot);
+        if (lane == 0) g_mqaf_scores[((size_t) b * 16 + h) * 2048 + idx] = dot;
+    }
+}
+__global__ void k_mqaf_accum(mqafArgs a) {
+    const int h = blockIdx.x, b = blockIdx.y;
+    int n_attend; const int32_t * tp; mqaf_range(a, b, n_attend, tp);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ float s_sc[2048];
+    __shared__ int32_t s_pos[2048];
+    const float * sc = g_mqaf_scores + ((size_t) b * 16 + h) * 2048;
+    for (int i = tid; i < n_attend; i += 256) { s_sc[i] = sc[i]; s_pos[i] = tp ? tp[i] : i; }
+    __syncthreads();
+    // Running max is a prefix maximum over each stripe; compute it and the
+    // alpha/p weights in parallel, then keep only the accumulations serial.
+    __shared__ float s_al[2048];
+    __shared__ float s_p[2048];
+    const int n_st = (n_attend - warp + 7) / 8;
+    float carry = -1e38f;
+    for (int base = 0; base < n_st; base += 32) {
+        const int j = base + lane;
+        float v = (j < n_st) ? s_sc[warp + j * 8] : -1e38f;
+        float pm = v;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) { float t = __shfl_up_sync(0xFFFFFFFFu, pm, off); if (lane >= off) pm = fmaxf(pm, t); }
+        pm = fmaxf(pm, carry);
+        float prev = __shfl_up_sync(0xFFFFFFFFu, pm, 1);
+        if (lane == 0) prev = carry;
+        if (j < n_st) {
+            s_al[warp + j * 8] = (prev > -1e30f) ? expf(prev - pm) : 0.0f;
+            s_p[warp + j * 8] = expf(v - pm);
+        }
+        carry = __shfl_sync(0xFFFFFFFFu, pm, 31);
+    }
+    __syncwarp();
+    float o[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float l_i = 0.0f;
+    const float m_i = carry;
+    uint4 vn = make_uint4(0, 0, 0, 0);
+    if (warp < n_attend) vn = __ldg((const uint4 *)(a.v_cache + (size_t) s_pos[warp] * 256 + lane * 8));
+    for (int idx = warp; idx < n_attend; idx += 8) {
+        const uint4 vu = vn;
+        if (idx + 8 < n_attend) vn = __ldg((const uint4 *)(a.v_cache + (size_t) s_pos[idx + 8] * 256 + lane * 8));
+        const float alpha = s_al[idx];
+        const float p = s_p[idx];
+        l_i = l_i * alpha + p;
+        float2 v0 = __half22float2(*reinterpret_cast<const half2 *>(&vu.x));
+        float2 v1 = __half22float2(*reinterpret_cast<const half2 *>(&vu.y));
+        float2 v2 = __half22float2(*reinterpret_cast<const half2 *>(&vu.z));
+        float2 v3 = __half22float2(*reinterpret_cast<const half2 *>(&vu.w));
+        o[0] = __fmaf_rn(o[0], alpha, __fmul_rn(p, v0.x)); o[1] = __fmaf_rn(o[1], alpha, __fmul_rn(p, v0.y));
+        o[2] = __fmaf_rn(o[2], alpha, __fmul_rn(p, v1.x)); o[3] = __fmaf_rn(o[3], alpha, __fmul_rn(p, v1.y));
+        o[4] = __fmaf_rn(o[4], alpha, __fmul_rn(p, v2.x)); o[5] = __fmaf_rn(o[5], alpha, __fmul_rn(p, v2.y));
+        o[6] = __fmaf_rn(o[6], alpha, __fmul_rn(p, v3.x)); o[7] = __fmaf_rn(o[7], alpha, __fmul_rn(p, v3.y));
+    }
+    __shared__ float s_m[8], s_l[8], s_o[8][256];
+    if (lane == 0) { s_m[warp] = m_i; s_l[warp] = l_i; }
+    #pragma unroll
+    for (int g = 0; g < 8; ++g) s_o[warp][lane * 8 + g] = o[g];
+    __syncthreads();
+    float m_max = -1e38f;
+    for (int w = 0; w < 8; ++w) m_max = fmaxf(m_max, s_m[w]);
+    float l_tot = 0.0f, o_tot = 0.0f;
+    for (int w = 0; w < 8; ++w) {
+        if (s_l[w] > 0.0f) {
+            float f = expf(s_m[w] - m_max);
+            l_tot = __fmaf_rn(s_l[w], f, l_tot); o_tot = __fmaf_rn(s_o[w][tid], f, o_tot);
+        }
+    }
+    a.out[(size_t) b * (a.n_head * 256) + (size_t) h * 256 + tid] = (l_tot > 0.0f) ? (o_tot / l_tot) : 0.0f;
+}
+static void mqaf_launch(mqafArgs a, int B, int max_att, cudaStream_t stream) {
+    k_mqaf_score<<<dim3((max_att + 7) / 8, a.n_head / 4, B), 256, 0, stream>>>(a);
+    k_mqaf_accum<<<dim3(a.n_head, B), 256, 0, stream>>>(a);
+}
+
 void launch_nope_mqa_decode(
         const float * Q, const half * k_cache, const half * v_cache,
         const int32_t * top_pos, float * out, int n_head_local, int d_head, int n_attend, cudaStream_t stream) {
+    if (d_head == 256 && n_head_local % 4 == 0 && n_head_local <= 16 && n_attend > 0 && n_attend <= 2048) {
+        mqaf_launch(mqafArgs{Q, k_cache, v_cache, top_pos, nullptr, out, n_head_local, 0, n_attend, 0, 0}, 1, n_attend, stream);
+        return;
+    }
     k_nope_mqa_decode<<<n_head_local, 256, 0, stream>>>(Q, k_cache, v_cache, top_pos, nullptr, out, d_head, n_attend);
 }
 
@@ -1852,7 +1974,7 @@ void launch_nope_mqa_decode_splitkv(
         const float * Q, const half * k_cache, const half * v_cache,
         const int32_t * top_pos, float * out, float * partial, int n_head_local, int n_attend, cudaStream_t stream) {
     if (!g_splitkv || partial == nullptr) {
-        k_nope_mqa_decode<<<n_head_local, 256, 0, stream>>>(Q, k_cache, v_cache, top_pos, nullptr, out, 256, n_attend);
+        launch_nope_mqa_decode(Q, k_cache, v_cache, top_pos, out, n_head_local, 256, n_attend, stream);
         return;
     }
     k_nope_mqa_decode_split<<<dim3(n_head_local, 8), 32, 0, stream>>>(Q, k_cache, v_cache, top_pos, nullptr, partial, 256, n_attend);
@@ -2304,6 +2426,11 @@ void launch_indexer_topk_mblk_dev(
 void launch_nope_mqa_decode_dev(
         const float * Q, const half * k_cache, const half * v_cache,
         const int32_t * d_step_args, float * out, int n_head_local, int d_head, cudaStream_t stream) {
+    // Dense device-args path is only used while n_attend <= 2048 (indexer top-k).
+    if (d_head == 256 && n_head_local % 4 == 0 && n_head_local <= 16) {
+        mqaf_launch(mqafArgs{Q, k_cache, v_cache, nullptr, d_step_args, out, n_head_local, 0, 0, 0, 0}, 1, 2048, stream);
+        return;
+    }
     k_nope_mqa_decode<<<n_head_local, 256, 0, stream>>>(Q, k_cache, v_cache, nullptr, d_step_args, out, d_head, 0);
 }
 
