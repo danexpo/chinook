@@ -2085,6 +2085,9 @@ __global__ void k_topk_mblk_hist(
     for (int j = tid; j < n_bins; j += 256) out_h[j] = s_hist[j];
 }
 
+// Parallel, exact replacement for the single-thread histogram scan: each thread owns
+// a run of bins, a block-wide suffix sum finds the run holding the k-th element, and
+// only that thread walks its few bins. Same integer result as the serial scan.
 __global__ void k_topk_mblk_reduce(
         const int32_t * __restrict__ d_args,
         const uint32_t * __restrict__ d_hist,
@@ -2096,21 +2099,33 @@ __global__ void k_topk_mblk_reduce(
     if (n_kv <= top_k) return;
 
     __shared__ uint32_t s_tot[2048];
+    __shared__ int32_t s_scan[256];
+    const uint32_t * hb = d_hist + (size_t) tok * TOPK_MBLK_G * 2048u;
     for (int bin = tid; bin < n_bins; bin += 256) {
         uint32_t sum = 0u;
-        #pragma unroll 4
-        for (int g = 0; g < TOPK_MBLK_G; ++g) {
-            sum += d_hist[((size_t)(tok * TOPK_MBLK_G + g) * 2048u) + bin];
-        }
+        #pragma unroll 8
+        for (int g = 0; g < TOPK_MBLK_G; ++g) sum += __ldg(hb + g * 2048 + bin);
         s_tot[bin] = sum;
     }
     __syncthreads();
-
-    if (tid == 0) {
-        const uint32_t pref = (pass == 0) ? 0u : d_state[tok * 4 + 0];
-        const int32_t  rem  = (pass == 0) ? top_k : (int32_t) d_state[tok * 4 + 1];
-        int32_t acc = 0;
-        for (int bin = n_bins - 1; bin >= 0; --bin) {
+    const uint32_t pref = (pass == 0) ? 0u : d_state[tok * 4 + 0];
+    const int32_t  rem  = (pass == 0) ? top_k : (int32_t) d_state[tok * 4 + 1];
+    const int per = n_bins / 256;
+    const int hi = n_bins - 1 - tid * per;
+    int32_t mine = 0;
+    for (int j = 0; j < per; ++j) mine += (int32_t) s_tot[hi - j];
+    s_scan[tid] = mine;
+    __syncthreads();
+    for (int off = 1; off < 256; off <<= 1) {
+        int32_t v = s_scan[tid] + (tid >= off ? s_scan[tid - off] : 0);
+        __syncthreads();
+        s_scan[tid] = v;
+        __syncthreads();
+    }
+    int32_t acc = s_scan[tid] - mine;
+    if (acc < rem && s_scan[tid] >= rem) {
+        for (int j = 0; j < per; ++j) {
+            const int bin = hi - j;
             const int32_t c = (int32_t) s_tot[bin];
             if (acc + c >= rem) {
                 d_state[tok * 4 + 0] = pref | ((uint32_t) bin << shift);
