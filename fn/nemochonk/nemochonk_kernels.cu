@@ -2029,7 +2029,6 @@ __global__ void k_lightning_indexer_scores_dev(
     const int n_kv = d_step_args[1] + 1;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int t = blockIdx.x * 8 + warp;
     if (blockIdx.x * 8 >= n_kv) return;
 
     __shared__ float s_q[512];
@@ -2039,7 +2038,7 @@ __global__ void k_lightning_indexer_scores_dev(
     s_q[tid + 256] = idx_q[tid + 256];
     if (tid < 4) s_w[tid] = idx_weights[tid] * rsqrtf((float)(n_idx_heads * d_idx));
     __syncthreads();
-    if (t >= n_kv) return;
+    for (int t = blockIdx.x * 8 + warp; t < n_kv; t += gridDim.x * 8) {
 
     const half * kt = idx_k_cache + (size_t) t * d_idx;
     // Chinook-inspired vectorized LDG.64 (uint2) load: 4 contiguous FP16 elements per lane
@@ -2059,6 +2058,7 @@ __global__ void k_lightning_indexer_scores_dev(
         if (lane == 0) total = __fmaf_rn(fmaxf(dot, 0.0f), s_w[h], total);
     }
     if (lane == 0) scores_out[t] = total;
+    }
 }
 
 __global__ void k_indexer_topk_radix_dev(
@@ -2153,7 +2153,11 @@ void launch_lightning_indexer_scores_dev(
         const float * idx_q, const half * idx_k_cache, const float * idx_weights,
         float * scores_out, const int32_t * d_step_args, int max_ctx,
         int n_idx_heads, int d_idx, cudaStream_t stream) {
-    k_lightning_indexer_scores_dev<<<(max_ctx + 7) / 8, 256, 0, stream>>>(
+    // Cap the grid and stride over positions so a large max_ctx does not launch
+    // tens of thousands of empty blocks on every decode step.
+    int nbk = (max_ctx + 7) / 8;
+    if (nbk > 1024) nbk = 1024;
+    k_lightning_indexer_scores_dev<<<nbk, 256, 0, stream>>>(
         idx_q, idx_k_cache, idx_weights, scores_out, d_step_args, n_idx_heads, d_idx);
 }
 
