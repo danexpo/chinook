@@ -150,6 +150,19 @@ void launch_hc_write(
     int D,
     cudaStream_t stream);
 
+// Opt-in directional ablation of the 3-stream Hyper-Connection residual [B, 3, D].
+// mode == 0 (per-stream): dir is unit-norm [D]; s_k <- s_k - scale * dot(s_k, dir) * dir for k=0..2.
+// mode == 1 (joint wide residual): dir is unit-norm [3*D]; S <- S - scale * dot(S, dir) * dir.
+// Uses a fixed 256-thread block per token so B=1, B=4, and prefill produce bitwise identical outputs.
+void launch_hc_ablate_streams_batch(
+    float * streams,
+    const float * dir,
+    int B,
+    int D,
+    float scale,
+    int mode,
+    cudaStream_t stream);
+
 void launch_rmsnorm_f32(
     const float * x, const float * w, float * out, int D, float eps, cudaStream_t stream);
 

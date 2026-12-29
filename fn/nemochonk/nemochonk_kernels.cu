@@ -811,6 +811,81 @@ __global__ void k_hc_write(
     streams[2 * D + i] = hc_mix[6]*s0 + hc_mix[7]*s1 + hc_mix[8]*s2 + hc_write[2]*u;
 }
 
+__global__ void k_hc_ablate_streams_batch(
+        float * __restrict__ streams,
+        const float * __restrict__ dir,
+        int B, int D, float scale, int mode) {
+    const int t = blockIdx.x;
+    if (t >= B) return;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    float * s = streams + (size_t) t * 3 * (size_t) D;
+
+    __shared__ float s_red[3][8];
+
+    if (mode == 0) {
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+        for (int i = tid; i < D; i += 256) {
+            const float ri = dir[i];
+            d0 = __fmaf_rn(s[i],         ri, d0);
+            d1 = __fmaf_rn(s[D + i],     ri, d1);
+            d2 = __fmaf_rn(s[2 * D + i], ri, d2);
+        }
+        d0 = warp_sum(d0);
+        d1 = warp_sum(d1);
+        d2 = warp_sum(d2);
+        if (lane == 0) {
+            s_red[0][warp] = d0;
+            s_red[1][warp] = d1;
+            s_red[2][warp] = d2;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float v0 = (lane < 8) ? s_red[0][lane] : 0.0f;
+            float v1 = (lane < 8) ? s_red[1][lane] : 0.0f;
+            float v2 = (lane < 8) ? s_red[2][lane] : 0.0f;
+            v0 = warp_sum(v0);
+            v1 = warp_sum(v1);
+            v2 = warp_sum(v2);
+            if (lane == 0) {
+                s_red[0][0] = __fmul_rn(scale, v0);
+                s_red[1][0] = __fmul_rn(scale, v1);
+                s_red[2][0] = __fmul_rn(scale, v2);
+            }
+        }
+        __syncthreads();
+        const float c0 = s_red[0][0];
+        const float c1 = s_red[1][0];
+        const float c2 = s_red[2][0];
+        for (int i = tid; i < D; i += 256) {
+            const float ri = dir[i];
+            s[i]         = __fmaf_rn(-c0, ri, s[i]);
+            s[D + i]     = __fmaf_rn(-c1, ri, s[D + i]);
+            s[2 * D + i] = __fmaf_rn(-c2, ri, s[2 * D + i]);
+        }
+    } else {
+        const int N3 = 3 * D;
+        float d = 0.0f;
+        for (int j = tid; j < N3; j += 256) {
+            d = __fmaf_rn(s[j], dir[j], d);
+        }
+        d = warp_sum(d);
+        if (lane == 0) s_red[0][warp] = d;
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < 8) ? s_red[0][lane] : 0.0f;
+            v = warp_sum(v);
+            if (lane == 0) s_red[0][0] = __fmul_rn(scale, v);
+        }
+        __syncthreads();
+        const float c = s_red[0][0];
+        for (int j = tid; j < N3; j += 256) {
+            s[j] = __fmaf_rn(-c, dir[j], s[j]);
+        }
+    }
+}
+
 __global__ void k_rmsnorm_f32(
         const float * __restrict__ x, const float * __restrict__ w,
         float * __restrict__ out, int D, float eps) {
@@ -1774,6 +1849,12 @@ void launch_hc_write(
         float * streams, const float * hc_mix, const float * hc_write,
         const float * update, int D, cudaStream_t stream) {
     k_hc_write<<<(D + 255) / 256, 256, 0, stream>>>(streams, hc_mix, hc_write, update, D);
+}
+
+void launch_hc_ablate_streams_batch(
+        float * streams, const float * dir, int B, int D, float scale, int mode, cudaStream_t stream) {
+    if (B <= 0 || D <= 0 || dir == nullptr || scale == 0.0f) return;
+    k_hc_ablate_streams_batch<<<B, 256, 0, stream>>>(streams, dir, B, D, scale, mode);
 }
 
 void launch_rmsnorm_f32(const float * x, const float * w, float * out, int D, float eps, cudaStream_t stream) {

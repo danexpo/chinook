@@ -8,7 +8,10 @@
 #include "llama.h"
 #include "nlohmann/json.hpp"
 
+#include <cerrno>
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
@@ -20,7 +23,9 @@
 static void print_usage() {
     std::fprintf(stderr,
         "Usage: fnfl-nemochonk-parity --model <gguf> --oracle <oracle_greedy.json> "
-        "[--gpus <g0[,g1]> | --single-card <id>] [--max-ctx 4096] [--max-tokens 700] [--prompt <name>] [--profile]\n");
+        "[--gpus <g0[,g1]> | --single-card <id>] [--max-ctx 4096] [--max-tokens 700] "
+        "[--ablate-dir <path> [--ablate-scale <f>] [--ablate-layers <L|L0-L1>]] "
+        "[--prompt <name>] [--profile]\n");
 }
 
 int main(int argc, char ** argv) {
@@ -49,6 +54,31 @@ int main(int argc, char ** argv) {
     int bench_longctx = 0;
     bool longctx_lossless = false;
     std::string mtp_path = model_dir + "/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf";
+    std::string ablate_dir;
+    float ablate_scale = 1.0f;
+    std::string ablate_layers;
+    auto parse_nonneg_int = [](const char * s, const char * end_limit, int & out) -> bool {
+        if (s == nullptr || s >= end_limit || *s < '0' || *s > '9') return false;
+        std::string tok(s, static_cast<size_t>(end_limit - s));
+        errno = 0;
+        char * end = nullptr;
+        long v = std::strtol(tok.c_str(), &end, 10);
+        if (errno == ERANGE || end != tok.c_str() + tok.size() || v < 0 || v > INT_MAX) return false;
+        out = static_cast<int>(v);
+        return true;
+    };
+    if (const char * ev = std::getenv("CHINOOK_NEMOCHONK_ABLATE_DIR"); ev && *ev) ablate_dir = ev;
+    if (const char * ev = std::getenv("CHINOOK_NEMOCHONK_ABLATE_SCALE"); ev && *ev) {
+        errno = 0;
+        char * end = nullptr;
+        float v = std::strtof(ev, &end);
+        if (errno == ERANGE || end == ev || *end != '\0' || !std::isfinite(v)) {
+            std::fprintf(stderr, "Invalid CHINOOK_NEMOCHONK_ABLATE_SCALE: %s\n", ev);
+            return 1;
+        }
+        ablate_scale = v;
+    }
+    if (const char * ev = std::getenv("CHINOOK_NEMOCHONK_ABLATE_LAYERS"); ev && *ev) ablate_layers = ev;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
@@ -67,7 +97,11 @@ int main(int argc, char ** argv) {
             }
         }
         else if (std::strcmp(argv[i], "--single-card") == 0 && i + 1 < argc) {
-            gpu0 = std::atoi(argv[++i]);
+            const char * spec = argv[++i];
+            if (!parse_nonneg_int(spec, spec + std::strlen(spec), gpu0)) {
+                print_usage();
+                return 1;
+            }
             gpu1 = -1;
             gpu_explicit = true;
         }
@@ -88,6 +122,18 @@ int main(int argc, char ** argv) {
         else if (std::strcmp(argv[i], "--draft-k") == 0 && i + 1 < argc) draft_k = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--bench-longctx") == 0 && i + 1 < argc) bench_longctx = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--longctx-lossless") == 0) longctx_lossless = true;
+        else if (std::strcmp(argv[i], "--ablate-dir") == 0 && i + 1 < argc) ablate_dir = argv[++i];
+        else if (std::strcmp(argv[i], "--ablate-scale") == 0 && i + 1 < argc) {
+            const char * sv = argv[++i];
+            errno = 0;
+            char * end = nullptr;
+            ablate_scale = std::strtof(sv, &end);
+            if (errno == ERANGE || end == sv || *end != '\0' || !std::isfinite(ablate_scale)) {
+                std::fprintf(stderr, "Invalid --ablate-scale: %s\n", sv);
+                return 1;
+            }
+        }
+        else if (std::strcmp(argv[i], "--ablate-layers") == 0 && i + 1 < argc) ablate_layers = argv[++i];
         else { print_usage(); return 1; }
     }
 
@@ -122,9 +168,37 @@ int main(int argc, char ** argv) {
         return 1;
     }
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+    if (!ablate_dir.empty()) {
+        int l0 = 0, l1 = -1;
+        if (!ablate_layers.empty()) {
+            const char * lv = ablate_layers.c_str();
+            const char * dash = std::strchr(lv, '-');
+            const char * lend = lv + ablate_layers.size();
+            bool ok = false;
+            if (dash != nullptr) {
+                ok = parse_nonneg_int(lv, dash, l0) &&
+                     parse_nonneg_int(dash + 1, lend, l1) &&
+                     l1 >= l0;
+            } else {
+                ok = parse_nonneg_int(lv, lend, l0);
+                l1 = l0;
+            }
+            if (!ok) {
+                std::fprintf(stderr, "Invalid --ablate-layers (expected L or L0-L1): %s\n", lv);
+                llama_vocab_free(vocab);
+                return 1;
+            }
+        }
+        if (!engine.load_ablation(ablate_dir, ablate_scale, l0, l1, err)) {
+            std::fprintf(stderr, "Ablation load failed: %s\n", err.c_str());
+            llama_vocab_free(vocab);
+            return 1;
+        }
+    }
     engine.enable_cuda_graph(use_graph);
-    std::printf("Loaded in %.2f s (P2P=%s, CUDAGraph=%s, %s)\n\n",
+    std::printf("Loaded in %.2f s (P2P=%s, CUDAGraph=%s, Ablate=%s, %s)\n\n",
                 load_s, engine.p2p_mode_name(), use_graph ? "ON" : "OFF",
+                engine.ablation_summary().c_str(),
                 engine.residency_summary().c_str());
     if (use_mtp) {
         auto tm0 = std::chrono::steady_clock::now();

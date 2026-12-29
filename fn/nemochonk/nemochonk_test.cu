@@ -3132,6 +3132,162 @@ int main() {
         cudaFree(d_emb); cudaFree(d_e1); cudaFree(d_e2);
     }
     all = all && test_pr55_58_bitexact();
+
+    // [12] Phase 5: 3-stream Hyper-Connection directional ablation kernel parity & determinism
+    {
+        std::printf("\n[12] Phase 5 3-Stream Directional Ablation (mode 0 [D] & mode 1 [3*D])\n");
+        const int D = 3072;
+        const int B_max = 64;
+        std::mt19937 rng(202605);
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+
+        std::vector<float> h_in((size_t) B_max * 3 * D);
+        for (float & v : h_in) v = dist(rng);
+
+        auto make_unit = [&](int n) {
+            std::vector<float> r(n);
+            double sq = 0.0;
+            for (int i = 0; i < n; ++i) { r[i] = dist(rng); sq += (double) r[i] * r[i]; }
+            double inv = 1.0 / std::sqrt(sq);
+            for (int i = 0; i < n; ++i) r[i] = (float)((double) r[i] * inv);
+            return r;
+        };
+        std::vector<float> r_d  = make_unit(D);
+        std::vector<float> r_3d = make_unit(3 * D);
+
+        float * d_s64 = nullptr, * d_s4 = nullptr, * d_s1 = nullptr;
+        float * d_rd = nullptr, * d_r3d = nullptr;
+        cudaMalloc(&d_s64, h_in.size() * sizeof(float));
+        cudaMalloc(&d_s4,  (size_t) 4 * 3 * D * sizeof(float));
+        cudaMalloc(&d_s1,  (size_t) 1 * 3 * D * sizeof(float));
+        cudaMalloc(&d_rd,  (size_t) D * sizeof(float));
+        cudaMalloc(&d_r3d, (size_t) 3 * D * sizeof(float));
+        cudaMemcpy(d_rd,  r_d.data(),  (size_t) D * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_r3d, r_3d.data(), (size_t) 3 * D * sizeof(float), cudaMemcpyHostToDevice);
+
+        bool p5_ok = true;
+        for (int mode = 0; mode <= 1; ++mode) {
+            const float * d_dir = (mode == 0) ? d_rd : d_r3d;
+            const auto &  h_dir = (mode == 0) ? r_d  : r_3d;
+
+            // (a) scale=0.0 must be a bitwise no-op
+            cudaMemcpy(d_s64, h_in.data(), h_in.size() * sizeof(float), cudaMemcpyHostToDevice);
+            launch_hc_ablate_streams_batch(d_s64, d_dir, B_max, D, 0.0f, mode, 0);
+            cudaDeviceSynchronize();
+            std::vector<float> h_noop(h_in.size());
+            cudaMemcpy(h_noop.data(), d_s64, h_in.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            const bool noop_exact = (std::memcmp(h_noop.data(), h_in.data(), h_in.size() * sizeof(float)) == 0);
+
+            // (b) scale=1.0: orthogonality + FP64 reference + bitwise B=1 == B=4 == B=64
+            cudaMemcpy(d_s64, h_in.data(), h_in.size() * sizeof(float), cudaMemcpyHostToDevice);
+            launch_hc_ablate_streams_batch(d_s64, d_dir, B_max, D, 1.0f, mode, 0);
+            cudaDeviceSynchronize();
+            std::vector<float> h_out64(h_in.size());
+            cudaMemcpy(h_out64.data(), d_s64, h_in.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+            bool all_finite = true;
+            for (float v : h_out64) { if (!std::isfinite(v)) all_finite = false; }
+            double max_ortho = 0.0;
+            double max_ref_err = 0.0;
+            for (int t = 0; t < B_max; ++t) {
+                const float * in_t  = h_in.data() + (size_t) t * 3 * D;
+                const float * out_t = h_out64.data() + (size_t) t * 3 * D;
+                if (mode == 0) {
+                    for (int k = 0; k < 3; ++k) {
+                        double dot_in = 0.0, dot_out = 0.0;
+                        for (int i = 0; i < D; ++i) {
+                            dot_in  += (double) in_t[k * D + i]  * (double) h_dir[i];
+                            dot_out += (double) out_t[k * D + i] * (double) h_dir[i];
+                        }
+                        max_ortho = std::max(max_ortho, std::fabs(dot_out));
+                        for (int i = 0; i < D; ++i) {
+                            double ref = (double) in_t[k * D + i] - dot_in * (double) h_dir[i];
+                            max_ref_err = std::max(max_ref_err, std::fabs((double) out_t[k * D + i] - ref));
+                        }
+                    }
+                } else {
+                    double dot_in = 0.0, dot_out = 0.0;
+                    for (int j = 0; j < 3 * D; ++j) {
+                        dot_in  += (double) in_t[j]  * (double) h_dir[j];
+                        dot_out += (double) out_t[j] * (double) h_dir[j];
+                    }
+                    max_ortho = std::max(max_ortho, std::fabs(dot_out));
+                    for (int j = 0; j < 3 * D; ++j) {
+                        double ref = (double) in_t[j] - dot_in * (double) h_dir[j];
+                        max_ref_err = std::max(max_ref_err, std::fabs((double) out_t[j] - ref));
+                    }
+                }
+            }
+
+            // B=4 and B=1 bitwise parity against B=64 rows
+            bool b4_exact = true, b1_exact = true;
+            std::vector<float> h_out4((size_t) 4 * 3 * D);
+            std::vector<float> h_out1((size_t) 3 * D);
+            for (int base_t = 0; base_t < 16; base_t += 4) {
+                cudaMemcpy(d_s4, h_in.data() + (size_t) base_t * 3 * D,
+                           (size_t) 4 * 3 * D * sizeof(float), cudaMemcpyHostToDevice);
+                launch_hc_ablate_streams_batch(d_s4, d_dir, 4, D, 1.0f, mode, 0);
+                cudaDeviceSynchronize();
+                cudaMemcpy(h_out4.data(), d_s4, (size_t) 4 * 3 * D * sizeof(float), cudaMemcpyDeviceToHost);
+                if (std::memcmp(h_out4.data(), h_out64.data() + (size_t) base_t * 3 * D,
+                                (size_t) 4 * 3 * D * sizeof(float)) != 0) {
+                    b4_exact = false;
+                }
+            }
+            for (int t = 0; t < 8; ++t) {
+                cudaMemcpy(d_s1, h_in.data() + (size_t) t * 3 * D,
+                           (size_t) 3 * D * sizeof(float), cudaMemcpyHostToDevice);
+                launch_hc_ablate_streams_batch(d_s1, d_dir, 1, D, 1.0f, mode, 0);
+                cudaDeviceSynchronize();
+                cudaMemcpy(h_out1.data(), d_s1, (size_t) 3 * D * sizeof(float), cudaMemcpyDeviceToHost);
+                if (std::memcmp(h_out1.data(), h_out64.data() + (size_t) t * 3 * D,
+                                (size_t) 3 * D * sizeof(float)) != 0) {
+                    b1_exact = false;
+                }
+            }
+
+            // (c) partial scale=0.7 vs FP64 reference
+            cudaMemcpy(d_s1, h_in.data(), (size_t) 3 * D * sizeof(float), cudaMemcpyHostToDevice);
+            launch_hc_ablate_streams_batch(d_s1, d_dir, 1, D, 0.7f, mode, 0);
+            cudaDeviceSynchronize();
+            cudaMemcpy(h_out1.data(), d_s1, (size_t) 3 * D * sizeof(float), cudaMemcpyDeviceToHost);
+            for (float v : h_out1) { if (!std::isfinite(v)) all_finite = false; }
+            double max_s07_err = 0.0;
+            if (mode == 0) {
+                for (int k = 0; k < 3; ++k) {
+                    double dot_in = 0.0;
+                    for (int i = 0; i < D; ++i) dot_in += (double) h_in[k * D + i] * (double) h_dir[i];
+                    for (int i = 0; i < D; ++i) {
+                        double ref = (double) h_in[k * D + i] - 0.7 * dot_in * (double) h_dir[i];
+                        max_s07_err = std::max(max_s07_err, std::fabs((double) h_out1[k * D + i] - ref));
+                    }
+                }
+            } else {
+                double dot_in = 0.0;
+                for (int j = 0; j < 3 * D; ++j) dot_in += (double) h_in[j] * (double) h_dir[j];
+                for (int j = 0; j < 3 * D; ++j) {
+                    double ref = (double) h_in[j] - 0.7 * dot_in * (double) h_dir[j];
+                    max_s07_err = std::max(max_s07_err, std::fabs((double) h_out1[j] - ref));
+                }
+            }
+
+            const bool mode_ok = all_finite && noop_exact && b4_exact && b1_exact &&
+                                 std::isfinite(max_ortho) && max_ortho < 1e-4 &&
+                                 std::isfinite(max_ref_err) && max_ref_err < 1e-4 &&
+                                 std::isfinite(max_s07_err) && max_s07_err < 1e-4;
+            std::printf("  [12.%d] mode=%s: ortho=%.2e ref=%.2e s0.7=%.2e noop=%d b1==b4==b64=%d [%s]\n",
+                        mode, mode == 0 ? "D   " : "3*D ",
+                        max_ortho, max_ref_err, max_s07_err,
+                        noop_exact ? 1 : 0, (b1_exact && b4_exact) ? 1 : 0,
+                        mode_ok ? "BIT-EXACT PASS" : "FAIL");
+            p5_ok = p5_ok && mode_ok;
+        }
+
+        cudaFree(d_s64); cudaFree(d_s4); cudaFree(d_s1);
+        cudaFree(d_rd); cudaFree(d_r3d);
+        all = all && p5_ok;
+    }
+
     std::printf("\n=== OVERALL MILESTONE 2A GPU 0 SUITE: %s ===\n", all ? "ALL PASS" : "FAILED");
     return all ? 0 : 1;
 }

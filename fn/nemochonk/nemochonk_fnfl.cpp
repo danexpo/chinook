@@ -12,6 +12,7 @@
 #include "fn/vision/pixtral_vision.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -575,6 +576,55 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         }
     }
 
+    if (const char * ab_path = std::getenv("CHINOOK_NEMOCHONK_ABLATE_DIR"); ab_path != nullptr && *ab_path != '\0') {
+        auto parse_nonneg_int = [](const char * s, const char * end_limit, int & out) -> bool {
+            if (s == nullptr || s >= end_limit || *s < '0' || *s > '9') return false;
+            std::string tok(s, static_cast<size_t>(end_limit - s));
+            errno = 0;
+            char * end = nullptr;
+            long v = std::strtol(tok.c_str(), &end, 10);
+            if (errno == ERANGE || end != tok.c_str() + tok.size() || v < 0 || v > INT_MAX) return false;
+            out = static_cast<int>(v);
+            return true;
+        };
+        float ab_scale = 1.0f;
+        if (const char * sv = std::getenv("CHINOOK_NEMOCHONK_ABLATE_SCALE"); sv != nullptr && *sv != '\0') {
+            errno = 0;
+            char * end = nullptr;
+            ab_scale = std::strtof(sv, &end);
+            if (errno == ERANGE || end == sv || *end != '\0' || !std::isfinite(ab_scale)) {
+                err = std::string("nemochonk: invalid CHINOOK_NEMOCHONK_ABLATE_SCALE: ") + sv;
+                return false;
+            }
+        }
+        int ab_l0 = 0;
+        int ab_l1 = -1;
+        if (const char * lv = std::getenv("CHINOOK_NEMOCHONK_ABLATE_LAYERS"); lv != nullptr && *lv != '\0') {
+            const char * dash = std::strchr(lv, '-');
+            const char * lend = lv + std::strlen(lv);
+            bool ok = false;
+            if (dash != nullptr) {
+                ok = parse_nonneg_int(lv, dash, ab_l0) &&
+                     parse_nonneg_int(dash + 1, lend, ab_l1) &&
+                     ab_l1 >= ab_l0;
+            } else {
+                ok = parse_nonneg_int(lv, lend, ab_l0);
+                ab_l1 = ab_l0;
+            }
+            if (!ok) {
+                err = std::string("nemochonk: invalid CHINOOK_NEMOCHONK_ABLATE_LAYERS (expected L or L0-L1): ") + lv;
+                return false;
+            }
+        }
+        if (!p_->nc.load_ablation(ab_path, ab_scale, ab_l0, ab_l1, err)) {
+            err = "nemochonk: " + err;
+            return false;
+        }
+    } else if ((std::getenv("CHINOOK_NEMOCHONK_ABLATE_SCALE") != nullptr && *std::getenv("CHINOOK_NEMOCHONK_ABLATE_SCALE") != '\0') ||
+               (std::getenv("CHINOOK_NEMOCHONK_ABLATE_LAYERS") != nullptr && *std::getenv("CHINOOK_NEMOCHONK_ABLATE_LAYERS") != '\0')) {
+        std::fprintf(stderr, "FNFL nemochonk: warning: CHINOOK_NEMOCHONK_ABLATE_SCALE/LAYERS ignored because CHINOOK_NEMOCHONK_ABLATE_DIR is unset\n");
+    }
+
     p_->eog.clear();
     for (int32_t id : params.eog_ids) p_->eog.insert(id);
     for (int32_t id : params.config.test_eog) p_->eog.insert(id);
@@ -612,9 +662,9 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
 
     std::fprintf(stderr,
 #ifdef FNFL_HIP
-                 "FNFL nemochonk: ready on %dx HIP Wave32 (TP=%d, P2P=%s, slots=%d, ctx_slot=%d, total_ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s, vision=%s, %s)\n",
+                 "FNFL nemochonk: ready on %dx HIP Wave32 (TP=%d, P2P=%s, slots=%d, ctx_slot=%d, total_ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s, vision=%s, ablate=%s, %s)\n",
 #else
-                 "FNFL nemochonk: ready on %dx Volta (TP=%d, P2P=%s, slots=%d, ctx_slot=%d, total_ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s, vision=%s, %s)\n",
+                 "FNFL nemochonk: ready on %dx Volta (TP=%d, P2P=%s, slots=%d, ctx_slot=%d, total_ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s, vision=%s, ablate=%s, %s)\n",
 #endif
                  p_->nc.num_cards(),
                  p_->nc.num_cards(),
@@ -627,6 +677,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
                  lookup_n,
                  params.config.adaptive_d ? "ON" : "OFF",
                  has_vision() ? "ON" : "OFF",
+                 p_->nc.ablation_summary().c_str(),
                  p_->nc.residency_summary().c_str());
     return true;
 }

@@ -21,6 +21,7 @@
 #include "fn/nemochonk/nemochonk_kernels.cuh"
 #include "fn/nemochonk/nemochonk_prefill.cuh"
 #include "fn/nemochonk/nemochonk_mtp.cuh"
+#include "fn/borrowed/gguf_tensors.h"
 #include "fn/quant/decode.h"
 #include "fn/runtime/expert_policy.h"
 #include "fn/runtime/graph_launch.h"
@@ -433,6 +434,11 @@ struct CardContext {
     int32_t * d_route_trace = nullptr;          // [n_moe_layers * 4 * top_k] (card 0 only)
     int32_t * d_pf_exp_counts = nullptr;        // [n_moe_layers * n_expert] accumulated across prefill chunks (card 0 only)
 
+    // Phase 5: Opt-in 3-stream Hyper-Connection directional ablation buffers (managed separately
+    // from allocs so load_ablation()/clear_ablation() can swap or release cleanly).
+    float * d_ablate_dirs = nullptr;
+    std::vector<const float *> ablate_dir_layer; // [n_layer], nullptr when layer is not ablated
+
     void * alloc_host_readonly(size_t bytes, void ** out_dev_ptr) {
         void * p = nullptr;
         if (bytes == 0) bytes = 256;
@@ -537,6 +543,8 @@ struct CardContext {
             if (ss.graph_v4_sparse)           { cudaGraphDestroy(ss.graph_v4_sparse);               ss.graph_v4_sparse = nullptr; }
         }
         slot_states.clear();
+        if (d_ablate_dirs) { cudaFree(d_ablate_dirs); d_ablate_dirs = nullptr; }
+        ablate_dir_layer.clear();
         for (void * p : allocs) cudaFree(p);
         allocs.clear();
         for (void * p : host_allocs) cudaFreeHost(p);
@@ -1334,6 +1342,48 @@ struct NemochonkEngine::Impl {
     int cur_slot_id = 0;
     int max_checkpoints_per_slot = 8;
     std::vector<SlotHostState> host_slots;
+
+    // Phase 5: Opt-in 3-stream Hyper-Connection residual directional ablation
+    bool  ablate_loaded    = false;
+    bool  ablate_active    = false; // ablate_loaded && ablate_scale != 0.0f
+    bool  ablate_per_layer = false;
+    int   ablate_mode      = 0;     // 0: per-stream [D], 1: joint wide residual [3*D]
+    float ablate_scale     = 0.0f;
+    int   ablate_l0        = 0;
+    int   ablate_l1        = -1;
+
+    void destroy_all_slot_graphs() {
+        for (int r = 0; r < n_cards; ++r) {
+            auto & cc = cards[r];
+            if (cc.dev_id < 0) continue;
+            cudaSetDevice(cc.dev_id);
+            if (cc.stream) cudaStreamSynchronize(cc.stream);
+            for (auto & ss : cc.slot_states) {
+                if (ss.graph_exec_dense)          { cudaGraphExecDestroy(ss.graph_exec_dense);          ss.graph_exec_dense = nullptr; }
+                if (ss.graph_dense)               { cudaGraphDestroy(ss.graph_dense);                   ss.graph_dense = nullptr; }
+                if (ss.graph_exec_sparse)         { cudaGraphExecDestroy(ss.graph_exec_sparse);         ss.graph_exec_sparse = nullptr; }
+                if (ss.graph_sparse)              { cudaGraphDestroy(ss.graph_sparse);                  ss.graph_sparse = nullptr; }
+                if (ss.graph_exec_mtp_dense_tok)  { cudaGraphExecDestroy(ss.graph_exec_mtp_dense_tok);  ss.graph_exec_mtp_dense_tok = nullptr; }
+                if (ss.graph_mtp_dense_tok)       { cudaGraphDestroy(ss.graph_mtp_dense_tok);           ss.graph_mtp_dense_tok = nullptr; }
+                if (ss.graph_exec_mtp_sparse_tok) { cudaGraphExecDestroy(ss.graph_exec_mtp_sparse_tok); ss.graph_exec_mtp_sparse_tok = nullptr; }
+                if (ss.graph_mtp_sparse_tok)      { cudaGraphDestroy(ss.graph_mtp_sparse_tok);          ss.graph_mtp_sparse_tok = nullptr; }
+                if (ss.graph_exec_mtp_dense_kv)   { cudaGraphExecDestroy(ss.graph_exec_mtp_dense_kv);   ss.graph_exec_mtp_dense_kv = nullptr; }
+                if (ss.graph_mtp_dense_kv)        { cudaGraphDestroy(ss.graph_mtp_dense_kv);            ss.graph_mtp_dense_kv = nullptr; }
+                if (ss.graph_exec_mtp_sparse_kv)  { cudaGraphExecDestroy(ss.graph_exec_mtp_sparse_kv);  ss.graph_exec_mtp_sparse_kv = nullptr; }
+                if (ss.graph_mtp_sparse_kv)       { cudaGraphDestroy(ss.graph_mtp_sparse_kv);           ss.graph_mtp_sparse_kv = nullptr; }
+                if (ss.graph_exec_v4_dense)       { cudaGraphExecDestroy(ss.graph_exec_v4_dense);       ss.graph_exec_v4_dense = nullptr; }
+                if (ss.graph_v4_dense)            { cudaGraphDestroy(ss.graph_v4_dense);                ss.graph_v4_dense = nullptr; }
+                if (ss.graph_exec_v4_sparse)      { cudaGraphExecDestroy(ss.graph_exec_v4_sparse);      ss.graph_exec_v4_sparse = nullptr; }
+                if (ss.graph_v4_sparse)           { cudaGraphDestroy(ss.graph_v4_sparse);               ss.graph_v4_sparse = nullptr; }
+            }
+        }
+        for (auto & hs : host_slots) {
+            hs.dense_graph_failed = false;
+            hs.sparse_graph_failed = false;
+            for (int i = 0; i < 4; ++i) hs.mtp_graph_failed[i] = false;
+            for (int i = 0; i < 2; ++i) hs.v4_graph_failed[i] = false;
+        }
+    }
     SlotHostState & hslot() { return host_slots[(size_t) cur_slot_id]; }
     const SlotHostState & hslot() const { return host_slots[(size_t) cur_slot_id]; }
     SlotHostState & hslot(int s) { return host_slots[(size_t) s]; }
@@ -2107,6 +2157,10 @@ struct NemochonkEngine::Impl {
                 const auto & lw = cc.layers[il];
                 cudaSetDevice(cc.dev_id);
                 launch_hc_write(cc.d_streams, lw.hc_attn_mix, lw.hc_attn_write, cc.d_sub_out, D, cc.stream);
+                if (ablate_active && cc.ablate_dir_layer[il] != nullptr) {
+                    launch_hc_ablate_streams_batch(cc.d_streams, cc.ablate_dir_layer[il], 1, D,
+                                                   ablate_scale, ablate_mode, cc.stream);
+                }
             }
             prof_mark(ms_allreduce);
 
@@ -2128,6 +2182,10 @@ struct NemochonkEngine::Impl {
                     const auto & lw = cc.layers[il];
                     cudaSetDevice(cc.dev_id);
                     launch_hc_write(cc.d_streams, lw.hc_ffn_mix, lw.hc_ffn_write, cc.d_sub_out, D, cc.stream);
+                    if (ablate_active && cc.ablate_dir_layer[il] != nullptr) {
+                        launch_hc_ablate_streams_batch(cc.d_streams, cc.ablate_dir_layer[il], 1, D,
+                                                       ablate_scale, ablate_mode, cc.stream);
+                    }
                 }
                 prof_mark(ms_allreduce);
             } else {
@@ -2191,6 +2249,10 @@ struct NemochonkEngine::Impl {
                     launch_rmsnorm_f32(cc.d_moe_lat_out, lw.ffn_routed_norm, cc.d_moe_lat, D_lat, c.rms_eps, cc.stream);
                     launch_q8_0_repacked_gemv_f32(lw.moe_lat_up.qs2, lw.moe_lat_up.d, cc.d_moe_lat, cc.d_sub_out, D, D_lat, 0.0f, true, cc.stream);
                     launch_hc_write(cc.d_streams, lw.hc_ffn_mix, lw.hc_ffn_write, cc.d_sub_out, D, cc.stream);
+                    if (ablate_active && cc.ablate_dir_layer[il] != nullptr) {
+                        launch_hc_ablate_streams_batch(cc.d_streams, cc.ablate_dir_layer[il], 1, D,
+                                                       ablate_scale, ablate_mode, cc.stream);
+                    }
                 }
                 prof_mark(ms_moe_shared);
             }
@@ -2692,6 +2754,10 @@ struct NemochonkEngine::Impl {
                 const auto & lw = cc.layers[il];
                 cudaSetDevice(cc.dev_id);
                 launch_hc_write_batch(cc.d_pf_streams, lw.hc_attn_mix, lw.hc_attn_write, cc.d_pf_ar_buf, B, D, cc.stream);
+                if (ablate_active && cc.ablate_dir_layer[il] != nullptr) {
+                    launch_hc_ablate_streams_batch(cc.d_pf_streams, cc.ablate_dir_layer[il], B, D,
+                                                   ablate_scale, ablate_mode, cc.stream);
+                }
             }
 
             if (kind == LayerKind::GDP_ONLY) {
@@ -2713,6 +2779,10 @@ struct NemochonkEngine::Impl {
                     const auto & lw = cc.layers[il];
                     cudaSetDevice(cc.dev_id);
                     launch_hc_write_batch(cc.d_pf_streams, lw.hc_ffn_mix, lw.hc_ffn_write, cc.d_pf_ar_buf, B, D, cc.stream);
+                    if (ablate_active && cc.ablate_dir_layer[il] != nullptr) {
+                        launch_hc_ablate_streams_batch(cc.d_pf_streams, cc.ablate_dir_layer[il], B, D,
+                                                       ablate_scale, ablate_mode, cc.stream);
+                    }
                 }
             } else {
                 const size_t lat_elems = (size_t) B * D_lat;
@@ -2761,6 +2831,10 @@ struct NemochonkEngine::Impl {
                     launch_rmsnorm_batch(cc.d_pf_ar_buf, lw.ffn_routed_norm, cc.d_pf_moe_lat, B, D_lat, c.rms_eps, cc.stream);
                     gemm4(cc, lw.moe_lat_up, cc.d_pf_moe_lat, cc.d_pf_ar_buf + lat_elems, D, D_lat, 0.0f, true);
                     launch_hc_write_batch(cc.d_pf_streams, lw.hc_ffn_mix, lw.hc_ffn_write, cc.d_pf_ar_buf + lat_elems, B, D, cc.stream);
+                    if (ablate_active && cc.ablate_dir_layer[il] != nullptr) {
+                        launch_hc_ablate_streams_batch(cc.d_pf_streams, cc.ablate_dir_layer[il], B, D,
+                                                       ablate_scale, ablate_mode, cc.stream);
+                    }
                 }
             }
         }
@@ -3461,6 +3535,7 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
 
 
         cc.layers.resize(c.n_layer);
+        cc.ablate_dir_layer.assign(c.n_layer, nullptr);
         for (int s = 0; s < n_slots; ++s) {
             cc.slot(s).states.resize(c.n_layer);
         }
@@ -4275,6 +4350,10 @@ int32_t NemochonkEngine::prefill_chunk(const int32_t * tokens, int B, int cur_po
                 const auto & lw = cc.layers[il];
                 cudaSetDevice(cc.dev_id);
                 launch_hc_write_batch(cc.d_pf_streams, lw.hc_attn_mix, lw.hc_attn_write, cc.d_pf_ar_attn, B, D, cc.stream);
+                if (impl_->ablate_active && cc.ablate_dir_layer[il] != nullptr) {
+                    launch_hc_ablate_streams_batch(cc.d_pf_streams, cc.ablate_dir_layer[il], B, D,
+                                                   impl_->ablate_scale, impl_->ablate_mode, cc.stream);
+                }
             }
 
             if (kind == LayerKind::GDP_ONLY) continue;
@@ -4295,6 +4374,10 @@ int32_t NemochonkEngine::prefill_chunk(const int32_t * tokens, int B, int cur_po
                     const auto & lw = cc.layers[il];
                     cudaSetDevice(cc.dev_id);
                     launch_hc_write_batch(cc.d_pf_streams, lw.hc_ffn_mix, lw.hc_ffn_write, cc.d_pf_ar_buf, B, D, cc.stream);
+                    if (impl_->ablate_active && cc.ablate_dir_layer[il] != nullptr) {
+                        launch_hc_ablate_streams_batch(cc.d_pf_streams, cc.ablate_dir_layer[il], B, D,
+                                                       impl_->ablate_scale, impl_->ablate_mode, cc.stream);
+                    }
                 }
             } else {
                 // Batched LatentMoE: FP16 TC router + expert-grouped MXFP4/IQ/K + TC shared expert!
@@ -4373,6 +4456,10 @@ int32_t NemochonkEngine::prefill_chunk(const int32_t * tokens, int B, int cur_po
                     // Add latent_up * y_lat directly into d_pf_ar_buf + lat_elems (beta = 1.0f!)
                     impl_->gemm_q8_tc(cc, lw.moe_lat_up, cc.d_pf_moe_lat, cc.d_pf_ar_buf + lat_elems, B, D, D_lat, 1.0f);
                     launch_hc_write_batch(cc.d_pf_streams, lw.hc_ffn_mix, lw.hc_ffn_write, cc.d_pf_ar_buf + lat_elems, B, D, cc.stream);
+                    if (impl_->ablate_active && cc.ablate_dir_layer[il] != nullptr) {
+                        launch_hc_ablate_streams_batch(cc.d_pf_streams, cc.ablate_dir_layer[il], B, D,
+                                                       impl_->ablate_scale, impl_->ablate_mode, cc.stream);
+                    }
                 }
             }
         }
@@ -5500,6 +5587,311 @@ void NemochonkEngine::set_adaptive_mtp(bool on) {
         hs.adapt_k = 3;
         hs.adapt_probe = 0;
     }
+}
+
+bool NemochonkEngine::load_ablation(const std::string & path, float scale,
+                                    int layer_start, int layer_end, std::string & err) {
+    const auto & c = impl_->cfg;
+    if (c.n_layer <= 0 || c.n_embd <= 0 || impl_->n_cards <= 0) {
+        err = "Cannot load ablation before model is loaded";
+        return false;
+    }
+    if (path.empty()) {
+        err = "Ablation direction file path is empty";
+        return false;
+    }
+    if (!std::isfinite(scale)) {
+        err = "Ablation scale must be finite";
+        return false;
+    }
+    if (layer_end < 0) layer_end = c.n_layer - 1;
+    if (layer_start < 0 || layer_start > layer_end || layer_end >= c.n_layer) {
+        err = "Invalid ablation layer range [" + std::to_string(layer_start) + ", " +
+              std::to_string(layer_end) + "] for n_layer=" + std::to_string(c.n_layer);
+        return false;
+    }
+
+    const int D = c.n_embd;
+    const int L = c.n_layer;
+
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        err = "Failed to open ablation file: " + path;
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        ::close(fd);
+        err = "Ablation path is not a non-empty regular file: " + path;
+        return false;
+    }
+    const size_t file_size = static_cast<size_t>(st.st_size);
+    ScopedMmap mm;
+    mm.size = file_size;
+    mm.ptr = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (mm.ptr == MAP_FAILED) {
+        mm.ptr = nullptr;
+        err = "mmap failed for ablation file: " + path;
+        return false;
+    }
+    const uint8_t * base = static_cast<const uint8_t *>(mm.ptr);
+
+    auto decode_f32_tensor = [&](const fnfl_gguf_tensor & t, size_t n_elems,
+                                 std::vector<float> & dst, std::string & eout) -> bool {
+        const std::string tn = t.type_name;
+        size_t elem_bytes = 0;
+        int kind = 0; // 0=f32, 1=f16, 2=bf16
+        if (tn == "f32" || tn == "F32") { elem_bytes = 4; kind = 0; }
+        else if (tn == "f16" || tn == "F16") { elem_bytes = 2; kind = 1; }
+        else if (tn == "bf16" || tn == "BF16") { elem_bytes = 2; kind = 2; }
+        else {
+            eout = "Unsupported ablation tensor type '" + tn + "' for " + t.name + " (expected f32/f16/bf16)";
+            return false;
+        }
+        const uint64_t expected_bytes = static_cast<uint64_t>(n_elems) * elem_bytes;
+        if (t.bytes != expected_bytes || t.offset > file_size || expected_bytes > file_size - t.offset) {
+            eout = "Truncated or malformed GGUF tensor " + t.name + " in " + path;
+            return false;
+        }
+        const uint8_t * src = base + t.offset;
+        dst.resize(n_elems);
+        if (kind == 0) {
+            std::memcpy(dst.data(), src, static_cast<size_t>(expected_bytes));
+        } else if (kind == 1) {
+            for (size_t i = 0; i < n_elems; ++i) {
+                const uint16_t bits = static_cast<uint16_t>(src[2 * i] | (static_cast<uint16_t>(src[2 * i + 1]) << 8));
+                dst[i] = fn::quant::f16_to_f32(bits);
+            }
+        } else {
+            for (size_t i = 0; i < n_elems; ++i) {
+                const uint16_t bits = static_cast<uint16_t>(src[2 * i] | (static_cast<uint16_t>(src[2 * i + 1]) << 8));
+                dst[i] = fn::quant::bf16_to_f32(bits);
+            }
+        }
+        return true;
+    };
+
+    int mode = 0;        // 0=[D], 1=[3*D]
+    bool per_layer = false;
+    std::vector<float> host_dirs; // [vec_len] if !per_layer, else [L * vec_len]
+
+    const bool is_gguf = (file_size >= 4 && std::memcmp(base, "GGUF", 4) == 0);
+    if (is_gguf) {
+        fnfl_gguf_dir gdir;
+        if (!fnfl_gguf_read_dir(path, gdir, err)) {
+            return false;
+        }
+        std::unordered_map<std::string, const fnfl_gguf_tensor *> by_name;
+        for (const auto & t : gdir.tensors) by_name[t.name] = &t;
+
+        auto it_global = by_name.find("ablate.direction");
+        if (it_global != by_name.end()) {
+            const auto & t = *it_global->second;
+            const int64_t ne0 = t.ne[0], ne1 = t.ne[1], ne2 = t.ne[2], ne3 = t.ne[3];
+            if (ne2 != 1 || ne3 != 1) {
+                err = "Unsupported ablation tensor rank for ablate.direction in " + path;
+                return false;
+            }
+            if (ne0 == D && ne1 == 1) {
+                mode = 0; per_layer = false;
+                if (!decode_f32_tensor(t, static_cast<size_t>(D), host_dirs, err)) return false;
+            } else if ((ne0 == 3 * D && ne1 == 1) || (ne0 == D && ne1 == 3)) {
+                mode = 1; per_layer = false;
+                if (!decode_f32_tensor(t, static_cast<size_t>(3 * D), host_dirs, err)) return false;
+            } else if (ne0 == D && ne1 == L) {
+                mode = 0; per_layer = true;
+                if (!decode_f32_tensor(t, static_cast<size_t>(L) * D, host_dirs, err)) return false;
+            } else if (ne0 == 3 * D && ne1 == L) {
+                mode = 1; per_layer = true;
+                if (!decode_f32_tensor(t, static_cast<size_t>(L) * 3 * D, host_dirs, err)) return false;
+            } else {
+                err = "Unexpected shape [" + std::to_string(ne0) + ", " + std::to_string(ne1) +
+                      "] for ablate.direction (expected [D], [3*D], [D,3], [D,n_layer], or [3*D,n_layer])";
+                return false;
+            }
+        } else {
+            per_layer = true;
+            int inferred_mode = -1;
+            std::vector<float> tmp;
+            for (int il = layer_start; il <= layer_end; ++il) {
+                const std::string tname = "blk." + std::to_string(il) + ".ablate.direction";
+                auto it = by_name.find(tname);
+                if (it == by_name.end()) {
+                    err = "GGUF ablation file missing 'ablate.direction' and '" + tname + "': " + path;
+                    return false;
+                }
+                const auto & t = *it->second;
+                if (t.ne[2] != 1 || t.ne[3] != 1) {
+                    err = "Unsupported tensor rank for " + tname;
+                    return false;
+                }
+                int lm = -1;
+                if (t.ne[0] == D && t.ne[1] == 1) lm = 0;
+                else if ((t.ne[0] == 3 * D && t.ne[1] == 1) || (t.ne[0] == D && t.ne[1] == 3)) lm = 1;
+                else {
+                    err = "Unexpected shape [" + std::to_string(t.ne[0]) + ", " + std::to_string(t.ne[1]) +
+                          "] for " + tname;
+                    return false;
+                }
+                if (inferred_mode < 0) {
+                    inferred_mode = lm;
+                    mode = lm;
+                    host_dirs.assign(static_cast<size_t>(L) * (mode == 1 ? 3 * D : D), 0.0f);
+                } else if (lm != inferred_mode) {
+                    err = "Inconsistent ablation direction shape at " + tname;
+                    return false;
+                }
+                const size_t vlen = static_cast<size_t>(mode == 1 ? 3 * D : D);
+                if (!decode_f32_tensor(t, vlen, tmp, err)) return false;
+                std::memcpy(host_dirs.data() + static_cast<size_t>(il) * vlen, tmp.data(), vlen * sizeof(float));
+            }
+        }
+    } else {
+        const size_t sz_d    = static_cast<size_t>(D) * sizeof(float);
+        const size_t sz_3d   = static_cast<size_t>(3 * D) * sizeof(float);
+        const size_t sz_ld   = static_cast<size_t>(L) * sz_d;
+        const size_t sz_l3d  = static_cast<size_t>(L) * sz_3d;
+        if (file_size == sz_d) {
+            mode = 0; per_layer = false;
+        } else if (file_size == sz_3d) {
+            mode = 1; per_layer = false;
+        } else if (file_size == sz_ld) {
+            mode = 0; per_layer = true;
+        } else if (file_size == sz_l3d) {
+            mode = 1; per_layer = true;
+        } else {
+            err = "Unexpected raw float32 ablation file size (" + std::to_string(file_size) +
+                  " B); expected " + std::to_string(sz_d) + " ([D]), " + std::to_string(sz_3d) +
+                  " ([3*D]), " + std::to_string(sz_ld) + " ([n_layer,D]), or " +
+                  std::to_string(sz_l3d) + " ([n_layer,3*D])";
+            return false;
+        }
+        host_dirs.resize(file_size / sizeof(float));
+        std::memcpy(host_dirs.data(), base, file_size);
+    }
+
+    const size_t vec_len = static_cast<size_t>(mode == 1 ? 3 * D : D);
+    auto normalize_vec = [&](float * v, const std::string & label) -> bool {
+        double sq = 0.0;
+        for (size_t i = 0; i < vec_len; ++i) {
+            if (!std::isfinite(v[i])) {
+                err = "Non-finite value in ablation direction " + label;
+                return false;
+            }
+            sq += static_cast<double>(v[i]) * static_cast<double>(v[i]);
+        }
+        const double norm = std::sqrt(sq);
+        if (!std::isfinite(norm) || norm < 1e-8) {
+            err = "Zero or near-zero norm in ablation direction " + label;
+            return false;
+        }
+        const double inv = 1.0 / norm;
+        for (size_t i = 0; i < vec_len; ++i) {
+            v[i] = static_cast<float>(static_cast<double>(v[i]) * inv);
+        }
+        return true;
+    };
+
+    if (!per_layer) {
+        if (!normalize_vec(host_dirs.data(), "(shared)")) return false;
+    } else {
+        for (int il = layer_start; il <= layer_end; ++il) {
+            if (!normalize_vec(host_dirs.data() + static_cast<size_t>(il) * vec_len,
+                               "layer " + std::to_string(il))) {
+                return false;
+            }
+        }
+    }
+
+    // Allocate and upload onto all compute cards before mutating active state.
+    const size_t upload_bytes = host_dirs.size() * sizeof(float);
+    float * new_bufs[2] = {nullptr, nullptr};
+    for (int r = 0; r < impl_->n_cards; ++r) {
+        auto & cc = impl_->cards[r];
+        cudaSetDevice(cc.dev_id);
+        cudaError_t e = cudaMalloc(&new_bufs[r], upload_bytes);
+        if (e != cudaSuccess || new_bufs[r] == nullptr) {
+            err = "cudaMalloc failed for ablation direction buffer on GPU " +
+                  std::to_string(cc.dev_id) + ": " + cudaGetErrorString(e);
+            for (int j = 0; j < r; ++j) {
+                cudaSetDevice(impl_->cards[j].dev_id);
+                cudaFree(new_bufs[j]);
+            }
+            return false;
+        }
+        e = cudaMemcpy(new_bufs[r], host_dirs.data(), upload_bytes, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) {
+            err = "cudaMemcpy failed for ablation direction buffer on GPU " +
+                  std::to_string(cc.dev_id) + ": " + cudaGetErrorString(e);
+            for (int j = 0; j <= r; ++j) {
+                cudaSetDevice(impl_->cards[j].dev_id);
+                cudaFree(new_bufs[j]);
+            }
+            return false;
+        }
+    }
+
+    // Synchronize, invalidate captured graphs, swap buffers, and clear slot caches.
+    impl_->destroy_all_slot_graphs();
+    for (int r = 0; r < impl_->n_cards; ++r) {
+        auto & cc = impl_->cards[r];
+        cudaSetDevice(cc.dev_id);
+        if (cc.d_ablate_dirs) cudaFree(cc.d_ablate_dirs);
+        cc.d_ablate_dirs = new_bufs[r];
+        cc.ablate_dir_layer.assign(L, nullptr);
+        for (int il = layer_start; il <= layer_end; ++il) {
+            cc.ablate_dir_layer[il] = cc.d_ablate_dirs + (per_layer ? static_cast<size_t>(il) * vec_len : 0u);
+        }
+    }
+    impl_->ablate_loaded    = true;
+    impl_->ablate_mode      = mode;
+    impl_->ablate_per_layer = per_layer;
+    impl_->ablate_scale     = scale;
+    impl_->ablate_l0        = layer_start;
+    impl_->ablate_l1        = layer_end;
+    impl_->ablate_active    = (scale != 0.0f);
+    for (int s = 0; s < impl_->n_slots; ++s) reset_slot(s);
+    return true;
+}
+
+void NemochonkEngine::clear_ablation() {
+    if (!impl_->ablate_loaded) return;
+    impl_->destroy_all_slot_graphs();
+    for (int r = 0; r < impl_->n_cards; ++r) {
+        auto & cc = impl_->cards[r];
+        if (cc.dev_id >= 0) cudaSetDevice(cc.dev_id);
+        if (cc.d_ablate_dirs) {
+            cudaFree(cc.d_ablate_dirs);
+            cc.d_ablate_dirs = nullptr;
+        }
+        std::fill(cc.ablate_dir_layer.begin(), cc.ablate_dir_layer.end(), nullptr);
+    }
+    impl_->ablate_loaded    = false;
+    impl_->ablate_active    = false;
+    impl_->ablate_per_layer = false;
+    impl_->ablate_mode      = 0;
+    impl_->ablate_scale     = 0.0f;
+    impl_->ablate_l0        = 0;
+    impl_->ablate_l1        = -1;
+    for (int s = 0; s < impl_->n_slots; ++s) reset_slot(s);
+}
+
+bool NemochonkEngine::ablation_enabled() const {
+    return impl_->ablate_active;
+}
+
+std::string NemochonkEngine::ablation_summary() const {
+    if (!impl_->ablate_loaded) return "OFF";
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "%s(%s,%s,scale=%.3g,L=%d..%d)",
+                  impl_->ablate_active ? "ON" : "NOOP",
+                  impl_->ablate_mode == 1 ? "3*D" : "D",
+                  impl_->ablate_per_layer ? "per-layer" : "shared",
+                  impl_->ablate_scale,
+                  impl_->ablate_l0,
+                  impl_->ablate_l1);
+    return buf;
 }
 
 } // namespace fn::nemochonk

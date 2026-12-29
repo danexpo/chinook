@@ -26,6 +26,7 @@ Unlike a standalone server binary, NemoChonk runs inside Chinook's unified
 - **`--reasoning-budget` & exact sampled MTP:** Supports Chinook's server-side thinking-budget enforcement (`--reasoning-budget`, `--reasoning-budget-message`) and matches `fn::runtime::host_sampler`'s exact `top_k -> top_p -> min_p -> temperature` distribution inside speculative rejection sampling.
 - **Multi-slot serving (`-np 1..4`):** Defaults to `-np 1` when `-np` is omitted; passing `-np 2`..`-np 4` partitions `-c` into fixed per-slot contexts (`n_ctx_slot = n_ctx / np`) with isolated per-slot GDP/KV/MTP states, bounded prefix checkpoints (`CHINOOK_NEMOCHONK_MAX_CP`, default unlimited for `-np 1` and `8`/slot for `-np > 1`), lazy per-slot CUDA/HIP graphs, and resumable chunked `read_step` interleaving (one `pf_max_b` chunk per turn between writer decode steps; tune chunk latency with `CHINOOK_NEMOCHONK_PF_MAX_B`).
 - **Host-CPU Pixtral vision (`--mmproj`):** Loads compatible `clip.projector_type = "pixtral"` projector GGUFs (such as `mmproj-BF16.gguf`) in host RAM (0 MiB VRAM) with an LRU embedding cache (`--fnfl-vision-host-threads`, `--fnfl-vision-host-cache-mb`), automatic sibling `mmproj-*.gguf` discovery, Tekken `[IMG]` / `[IMG_BREAK]` / `[IMG_END]` alignment, per-slot image digest validation for prefix checkpoints, and full `-np 1..4` multimodal prefill + MTP continuity. Vision encoding runs synchronously on admission and defaults to a `1024`-merged-token cap (`CHINOOK_NEMOCHONK_VISION_MAX_TOKENS`, `0` for uncapped `1540` longest edge) to keep cold CPU encode latency bounded under `-np > 1`.
+- **Opt-in 3-stream directional ablation:** Disabled by default (zero runtime overhead). Setting `CHINOOK_NEMOCHONK_ABLATE_DIR=<path>` (or `--ablate-dir` in `fnfl-nemochonk-parity`) loads a unit-normalized direction vector (raw little-endian float32 `[D]`, `[3*D]`, `[n_layer, D]`, `[n_layer, 3*D]` or GGUF `ablate.direction` / `blk.{il}.ablate.direction` in `F32`/`F16`/`BF16`) and applies `S <- S - scale * (S . r) * r` after each attention/GDP and FFN/MoE `hc_write` across the selected trunk layers, preserving CUDA/HIP Graph capture and bit-exact greedy MTP parity.
 - **Scope & constraints:** `--lora` adapters are not supported and return a clear refusal error.
 
 ---
@@ -223,6 +224,9 @@ NemoChonk reads its own env vars; none clash with Chinook's `CHINOOK_*` or
 | `CHINOOK_NEMOCHONK_ADAPT_EVERY=<N>` | `4` | Decode steps between heat-ranked hot-expert swaps (`0` = disable dynamic swaps and trace D2H) |
 | `CHINOOK_NEMOCHONK_ADAPT_MAX_SWAPS=<N>` | `16` (decode) / auto up to `128` (prefill warmup) | Maximum hot-expert VRAM swaps per round (when set explicitly, caps both decode and prefill warmup) |
 | `CHINOOK_NEMOCHONK_VISION_MAX_TOKENS=<N>` | `1024` | Max merged vision tokens per image for host-CPU Pixtral encoding (`0` = full `preproc_image_size` edge) |
+| `CHINOOK_NEMOCHONK_ABLATE_DIR=<path>` | unset (off) | Opt-in 3-stream wide residual ablation direction file (raw F32 `[D]`/`[3*D]`/`[L,D]`/`[L,3*D]` or GGUF `ablate.direction` / `blk.{il}.ablate.direction`) |
+| `CHINOOK_NEMOCHONK_ABLATE_SCALE=<float>` | `1.0` | Projection scale `alpha` for `S <- S - alpha * (S . r) * r` (`0` = no-op) |
+| `CHINOOK_NEMOCHONK_ABLATE_LAYERS=<L\|L0-L1>` | unset (`0-39`) | Inclusive trunk layer range to ablate (default: all trunk layers) |
 
 The default prefill path (with all three Tensor Core kernels on) is bit-exact
 against the FP32-reduction reference (64/64 at 8K and 64K). `NEMOCHONK_PF_AR_FP16=1`

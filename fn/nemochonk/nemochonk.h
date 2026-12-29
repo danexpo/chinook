@@ -126,6 +126,19 @@ public:
     void reset_mtp_stats();
     MtpStats mtp_stats() const;
 
+    // Opt-in 3-stream Hyper-Connection residual directional ablation (disabled by default;
+    // zero overhead when off). Loads unit-normalized direction vector(s) from either a raw
+    // little-endian float32 file of shape [D], [3*D], [n_layer, D], or [n_layer, 3*D], or a
+    // GGUF file containing F32/F16/BF16 tensor "ablate.direction" or per-layer
+    // "blk.{il}.ablate.direction" ([D] or [3*D]). Applies S <- S - scale * (S . r) * r after
+    // attention/GDP and FFN/MoE hc_write on trunk layers [layer_start, layer_end] (inclusive;
+    // layer_end < 0 defaults to n_layer - 1). Invalidates captured graphs and slot caches.
+    bool load_ablation(const std::string & path, float scale, int layer_start, int layer_end,
+                       std::string & err);
+    void clear_ablation();
+    bool ablation_enabled() const;
+    std::string ablation_summary() const;
+
     const NemochonkConfig & config() const;
     int num_cards() const;
     bool mtp_eligible() const;
