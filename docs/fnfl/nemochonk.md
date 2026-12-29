@@ -24,7 +24,8 @@ Unlike a standalone server binary, NemoChonk runs inside Chinook's unified
 - **Native tokenizer & parser:** Includes the linear-time `tekken-num3` pre-tokenizer (`src/llama-vocab.cpp`) and a dedicated PEG chat/reasoning/tool-call parser (`common/parsers/nemochonk.cpp`) supporting `[MODEL_SETTINGS]`, `[THINK]...[/THINK]` streaming deltas (including unfinished thinking on token limits), and parallel `[TOOL_CALLS]<name>[ARGS]<json>` (note: FNFL does not enforce constrained grammar decoding or `response_format` JSON schemas).
 - **Client-friendly `reasoning_effort`:** Mistral 5 Nano's embedded Jinja template accepts only `"low"`, `"high"`, and `"max"`. Chinook normalizes standard aliases (`"medium" -> "high"`, `"xhigh" -> "max"`, `"none"/"off"/"minimal" -> "low"` with empty `[THINK][/THINK]` prefill) so standard OpenAI clients never trigger template errors.
 - **`--reasoning-budget` & exact sampled MTP:** Supports Chinook's server-side thinking-budget enforcement (`--reasoning-budget`, `--reasoning-budget-message`) and matches `fn::runtime::host_sampler`'s exact `top_k -> top_p -> min_p -> temperature` distribution inside speculative rejection sampling.
-- **Scope & constraints:** Single-slot (`-np 1`) with prefix checkpoint caching across turns; text-only (image inputs and `--lora` adapters are rejected with clear errors).
+- **Multi-slot serving (`-np 1..4`):** Defaults to `-np 1` when `-np` is omitted; passing `-np 2`..`-np 4` partitions `-c` into fixed per-slot contexts (`n_ctx_slot = n_ctx / np`) with isolated per-slot GDP/KV/MTP states, bounded prefix checkpoints (`CHINOOK_NEMOCHONK_MAX_CP`, default unlimited for `-np 1` and `8`/slot for `-np > 1`), lazy per-slot CUDA/HIP graphs, and resumable chunked `read_step` interleaving (one `pf_max_b` chunk per turn between writer decode steps; tune chunk latency with `CHINOOK_NEMOCHONK_PF_MAX_B`).
+- **Scope & constraints:** Text-only (image inputs and `--lora` adapters are rejected with clear errors).
 
 ---
 
@@ -207,6 +208,7 @@ NemoChonk reads its own env vars; none clash with Chinook's `CHINOOK_*` or
 | `CHINOOK_NEMOCHONK_GRAPH=0` | on | Disable CUDA/HIP graph capture in the `llama-server` adapter |
 | `CHINOOK_NEMOCHONK_PREFIX_CACHE=0` | on | Disable GDP/DSA prefix checkpoint caching in the `llama-server` adapter |
 | `CHINOOK_NEMOCHONK_CP_STRIDE=<N>` | `4096` | Prefix checkpoint stride in tokens (rounded to multiples of `pf_max_b`) |
+| `CHINOOK_NEMOCHONK_MAX_CP=<N>` | `0` (`-np 1`) / `8` (`-np > 1`) | Max host prefix checkpoints retained per slot (`0` = unlimited) |
 | `CHINOOK_NEMOCHONK_OFFLOAD=1` | auto | Force host-RAM expert offload + hot-VRAM pool even when experts fit in VRAM |
 | `CHINOOK_NEMOCHONK_EXPERT_CACHE_MIB=<N>` | auto | Cap per-card hot-expert VRAM pool in MiB (any value `>= 0` forces offload; `0` = all experts in mapped host RAM) |
 | `CHINOOK_NEMOCHONK_PF_MAX_B=<N>` | `2048` resident / `512` offload | Override prefill chunk batch size (`[64, 2048]`, multiple of 64) |

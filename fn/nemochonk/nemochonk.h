@@ -37,6 +37,7 @@ struct NemochonkLoadOptions {
     int64_t expert_cache_mib = -1;    // Per-card hot-expert VRAM pool cap in MiB (-1 = auto, >=0 forces offload)
     int32_t device_cap_mib   = -1;    // Per-GPU total VRAM ceiling in MiB (-1 = uncapped, matches --fnfl-device-cap-mib)
     int     pf_max_b         = 0;     // Prefill batch size (0 = auto: 2048 resident / 512 offload)
+    int     n_slots          = 1;     // Number of independent serving slots (1..4; max_ctx is per-slot)
     std::string mtp_path_hint;        // Optional path to external MTP GGUF for exact VRAM reservation
 };
 
@@ -57,22 +58,38 @@ public:
         return load(gguf_path, gpu0, gpu1, max_ctx, opt, err);
     }
 
-    // Clear all GDP recurrent states, conv states, and KV/indexer caches (position resets to 0).
+    // Clear all GDP recurrent states, conv states, and KV/indexer caches on the active slot (or a specific slot).
     void reset();
+    void reset_slot(int slot_id);
+    int  num_slots() const;
+    int  active_slot() const;
+    void set_active_slot(int slot_id);
+    int  prefill_chunk_size() const;
+
+    // Resumable chunked prefill helpers for multi-slot interleaving (operate on the active slot).
+    // prepare_prefill_cached restores the deepest valid prefix checkpoint (< n_tokens) or resets the slot,
+    // returning start_pos. prefill_chunk runs a single chunk (<= prefill_chunk_size()) at pos0; when is_final
+    // is true, returns the greedy next token (and populates last logits state for compute_last_logits).
+    int     prepare_prefill_cached(const int32_t * tokens, int n_tokens);
+    int32_t prefill_chunk(const int32_t * tokens, int n_tokens, int pos0, bool is_final,
+                          bool * out_error = nullptr, bool save_cp_if_full = false);
+    void    commit_prefill_tokens(const int32_t * tokens, int n_tokens);
+    void    abort_prefill_cache();
 
     // Run one token through all 40 trunk layers and return the greedy next token ID.
     // Call sequentially with pos = 0, 1, 2, ... (prefill tokens + decode tokens).
     int32_t step_greedy(int32_t token_id, int pos);
     // Batched Tensor-Core prefill from pos=0 (or continuing at pos0); returns greedy next token after last prompt token.
     // Optional progress(done, total, user) callback returns false to cancel between chunks (sets *out_cancelled).
+    // Real GPU/BLAS failures set *out_error (when non-null) and return -1 without setting *out_cancelled.
     using PrefillProgressFn = bool (*)(int done, int total, void * user);
     int32_t prefill_batch(const int32_t * tokens, int n_tokens, int pos0 = 0,
                           PrefillProgressFn progress = nullptr, void * user = nullptr,
-                          bool * out_cancelled = nullptr);
+                          bool * out_cancelled = nullptr, bool * out_error = nullptr);
     void    enable_prefix_cache(bool on, int checkpoint_stride = 4096);
     int32_t prefill_cached(const int32_t * tokens, int n_tokens, int * out_reused_tokens = nullptr,
                            PrefillProgressFn progress = nullptr, void * user = nullptr,
-                           bool * out_cancelled = nullptr);
+                           bool * out_cancelled = nullptr, bool * out_error = nullptr);
     // Compute full vocab logits [n_vocab] from the last step/prefill normalized hidden state (for stochastic sampling).
     void compute_last_logits(std::vector<float> & out_logits);
 

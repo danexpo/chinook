@@ -23,7 +23,8 @@ inline fn::engine_descriptor make_base_descriptor() {
     desc.auto_draft_why      = " -md sibling NemoChonk MTP found;";
     desc.default_spec_d_cuda = 3;
     desc.default_spec_d_hip  = 3;
-    desc.single_slot_only    = true;
+    desc.single_slot_only           = true;  // keep auto -np at 1 when omitted
+    desc.reject_explicit_multi_slot = false; // allow explicit -np 2..4 in engine::load()
     desc.supports_lora       = false;
     desc.lora_refusal        = "nemochonk: --lora adapters are not supported by the NemoChonk engine";
     desc.supports_vision     = false;

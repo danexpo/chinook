@@ -248,6 +248,28 @@ struct MtpWeights {
 };
 
 struct CardContext {
+    struct SlotState {
+        std::vector<LayerState> states;
+        LayerState mtp_state;
+        float * d_mtp_pending_h = nullptr;
+        cudaGraph_t     graph_dense = nullptr;
+        cudaGraphExec_t graph_exec_dense = nullptr;
+        cudaGraph_t     graph_sparse = nullptr;
+        cudaGraphExec_t graph_exec_sparse = nullptr;
+        cudaGraph_t     graph_mtp_dense_tok = nullptr;
+        cudaGraphExec_t graph_exec_mtp_dense_tok = nullptr;
+        cudaGraph_t     graph_mtp_sparse_tok = nullptr;
+        cudaGraphExec_t graph_exec_mtp_sparse_tok = nullptr;
+        cudaGraph_t     graph_mtp_dense_kv = nullptr;
+        cudaGraphExec_t graph_exec_mtp_dense_kv = nullptr;
+        cudaGraph_t     graph_mtp_sparse_kv = nullptr;
+        cudaGraphExec_t graph_exec_mtp_sparse_kv = nullptr;
+        cudaGraph_t     graph_v4_dense = nullptr;
+        cudaGraphExec_t graph_exec_v4_dense = nullptr;
+        cudaGraph_t     graph_v4_sparse = nullptr;
+        cudaGraphExec_t graph_exec_v4_sparse = nullptr;
+    };
+
     int dev_id = 0;
     int rank = 0;
     cudaStream_t stream = nullptr;
@@ -261,14 +283,14 @@ struct CardContext {
     float * hc_head_read = nullptr;
 
     std::vector<LayerWeights> layers;
-    std::vector<LayerState> states;
+    std::vector<SlotState> slot_states;
+    int active_slot = 0;
+    SlotState & slot() { return slot_states[(size_t) active_slot]; }
+    const SlotState & slot() const { return slot_states[(size_t) active_slot]; }
+    SlotState & slot(int s) { return slot_states[(size_t) s]; }
 
     // Device step args for CUDA Graph capture: [0]=token_id, [1]=pos
     int32_t * d_step_args = nullptr;
-    cudaGraph_t graph_dense = nullptr;
-    cudaGraphExec_t graph_exec_dense = nullptr;
-    cudaGraph_t graph_sparse = nullptr;
-    cudaGraphExec_t graph_exec_sparse = nullptr;
 
     // Scratch buffers
     float * d_streams = nullptr;         // [3, 3072]
@@ -373,12 +395,10 @@ struct CardContext {
     half  * d_pf_p2p_send_f16 = nullptr;  // [PF_MAX_B * 3840] FP16 pack buffer for P2P
     uint32_t * d_pf_p2p_flag = nullptr;   // [1]
 
-    // Phase 3B: MTP draft head (blk.40) + B=4 Verify buffers & CUDA Graphs
+    // Phase 3B: MTP draft head (blk.40) + B=4 Verify buffers
     bool has_mtp = false;
     MtpWeights mtp;
-    LayerState mtp_state;
     int32_t * d_mtp_args = nullptr;
-    float   * d_mtp_pending_h = nullptr;
     float   * d_mtp_h_in = nullptr;
     float   * d_mtp_eh = nullptr;
     float   * d_mtp_x = nullptr;
@@ -386,14 +406,6 @@ struct CardContext {
     float   * d_pf_mtp_eh = nullptr;
     float   * d_pf_mtp_x = nullptr;
     float   * d_pf_mtp_res = nullptr;
-    cudaGraph_t     graph_mtp_dense_tok = nullptr;
-    cudaGraphExec_t graph_exec_mtp_dense_tok = nullptr;
-    cudaGraph_t     graph_mtp_sparse_tok = nullptr;
-    cudaGraphExec_t graph_exec_mtp_sparse_tok = nullptr;
-    cudaGraph_t     graph_mtp_dense_kv = nullptr;
-    cudaGraphExec_t graph_exec_mtp_dense_kv = nullptr;
-    cudaGraph_t     graph_mtp_sparse_kv = nullptr;
-    cudaGraphExec_t graph_exec_mtp_sparse_kv = nullptr;
 
     int32_t   * d_v4_args = nullptr;
     BlockQ8_1 * d_v4_qx = nullptr;
@@ -406,10 +418,6 @@ struct CardContext {
     uint32_t  * d_v4_p2p_greedy = nullptr;
     std::vector<float *> v4_conv_snaps;
     std::vector<float *> v4_ssm_snaps;
-    cudaGraph_t     graph_v4_dense = nullptr;
-    cudaGraphExec_t graph_exec_v4_dense = nullptr;
-    cudaGraph_t     graph_v4_sparse = nullptr;
-    cudaGraphExec_t graph_exec_v4_sparse = nullptr;
 
     std::vector<void *> allocs;
     std::vector<void *> host_allocs;
@@ -510,22 +518,25 @@ struct CardContext {
 
     void free_all() {
         if (dev_id >= 0) cudaSetDevice(dev_id);
-        if (graph_exec_dense)  { cudaGraphExecDestroy(graph_exec_dense);  graph_exec_dense = nullptr; }
-        if (graph_dense)       { cudaGraphDestroy(graph_dense);           graph_dense = nullptr; }
-        if (graph_exec_sparse) { cudaGraphExecDestroy(graph_exec_sparse); graph_exec_sparse = nullptr; }
-        if (graph_sparse)      { cudaGraphDestroy(graph_sparse);          graph_sparse = nullptr; }
-        if (graph_exec_mtp_dense_tok)  { cudaGraphExecDestroy(graph_exec_mtp_dense_tok);  graph_exec_mtp_dense_tok = nullptr; }
-        if (graph_mtp_dense_tok)       { cudaGraphDestroy(graph_mtp_dense_tok);           graph_mtp_dense_tok = nullptr; }
-        if (graph_exec_mtp_sparse_tok) { cudaGraphExecDestroy(graph_exec_mtp_sparse_tok); graph_exec_mtp_sparse_tok = nullptr; }
-        if (graph_mtp_sparse_tok)      { cudaGraphDestroy(graph_mtp_sparse_tok);          graph_mtp_sparse_tok = nullptr; }
-        if (graph_exec_mtp_dense_kv)   { cudaGraphExecDestroy(graph_exec_mtp_dense_kv);   graph_exec_mtp_dense_kv = nullptr; }
-        if (graph_mtp_dense_kv)        { cudaGraphDestroy(graph_mtp_dense_kv);            graph_mtp_dense_kv = nullptr; }
-        if (graph_exec_mtp_sparse_kv)  { cudaGraphExecDestroy(graph_exec_mtp_sparse_kv);  graph_exec_mtp_sparse_kv = nullptr; }
-        if (graph_mtp_sparse_kv)       { cudaGraphDestroy(graph_mtp_sparse_kv);           graph_mtp_sparse_kv = nullptr; }
-        if (graph_exec_v4_dense)       { cudaGraphExecDestroy(graph_exec_v4_dense);       graph_exec_v4_dense = nullptr; }
-        if (graph_v4_dense)            { cudaGraphDestroy(graph_v4_dense);                graph_v4_dense = nullptr; }
-        if (graph_exec_v4_sparse)      { cudaGraphExecDestroy(graph_exec_v4_sparse);      graph_exec_v4_sparse = nullptr; }
-        if (graph_v4_sparse)           { cudaGraphDestroy(graph_v4_sparse);               graph_v4_sparse = nullptr; }
+        for (auto & ss : slot_states) {
+            if (ss.graph_exec_dense)          { cudaGraphExecDestroy(ss.graph_exec_dense);          ss.graph_exec_dense = nullptr; }
+            if (ss.graph_dense)               { cudaGraphDestroy(ss.graph_dense);                   ss.graph_dense = nullptr; }
+            if (ss.graph_exec_sparse)         { cudaGraphExecDestroy(ss.graph_exec_sparse);         ss.graph_exec_sparse = nullptr; }
+            if (ss.graph_sparse)              { cudaGraphDestroy(ss.graph_sparse);                  ss.graph_sparse = nullptr; }
+            if (ss.graph_exec_mtp_dense_tok)  { cudaGraphExecDestroy(ss.graph_exec_mtp_dense_tok);  ss.graph_exec_mtp_dense_tok = nullptr; }
+            if (ss.graph_mtp_dense_tok)       { cudaGraphDestroy(ss.graph_mtp_dense_tok);           ss.graph_mtp_dense_tok = nullptr; }
+            if (ss.graph_exec_mtp_sparse_tok) { cudaGraphExecDestroy(ss.graph_exec_mtp_sparse_tok); ss.graph_exec_mtp_sparse_tok = nullptr; }
+            if (ss.graph_mtp_sparse_tok)      { cudaGraphDestroy(ss.graph_mtp_sparse_tok);          ss.graph_mtp_sparse_tok = nullptr; }
+            if (ss.graph_exec_mtp_dense_kv)   { cudaGraphExecDestroy(ss.graph_exec_mtp_dense_kv);   ss.graph_exec_mtp_dense_kv = nullptr; }
+            if (ss.graph_mtp_dense_kv)        { cudaGraphDestroy(ss.graph_mtp_dense_kv);            ss.graph_mtp_dense_kv = nullptr; }
+            if (ss.graph_exec_mtp_sparse_kv)  { cudaGraphExecDestroy(ss.graph_exec_mtp_sparse_kv);  ss.graph_exec_mtp_sparse_kv = nullptr; }
+            if (ss.graph_mtp_sparse_kv)       { cudaGraphDestroy(ss.graph_mtp_sparse_kv);           ss.graph_mtp_sparse_kv = nullptr; }
+            if (ss.graph_exec_v4_dense)       { cudaGraphExecDestroy(ss.graph_exec_v4_dense);       ss.graph_exec_v4_dense = nullptr; }
+            if (ss.graph_v4_dense)            { cudaGraphDestroy(ss.graph_v4_dense);                ss.graph_v4_dense = nullptr; }
+            if (ss.graph_exec_v4_sparse)      { cudaGraphExecDestroy(ss.graph_exec_v4_sparse);      ss.graph_exec_v4_sparse = nullptr; }
+            if (ss.graph_v4_sparse)           { cudaGraphDestroy(ss.graph_v4_sparse);               ss.graph_v4_sparse = nullptr; }
+        }
+        slot_states.clear();
         for (void * p : allocs) cudaFree(p);
         allocs.clear();
         for (void * p : host_allocs) cudaFreeHost(p);
@@ -911,6 +922,14 @@ void copy_raw_expert_dn_shard(const uint8_t * src_dn, ExpertFmt fmt, int e, int 
 
 
 struct KvCardContext {
+    struct KvSlotState {
+        std::vector<half *> k_cache;
+        std::vector<half *> v_cache;
+        std::vector<half *> idx_k_cache;
+        half * mtp_k_cache = nullptr;
+        half * mtp_v_cache = nullptr;
+        half * mtp_idx_k_cache = nullptr;
+    };
     int dev_id = -1;
     cudaStream_t stream = nullptr;
     cudaEvent_t ev_kv_done = nullptr;
@@ -918,12 +937,10 @@ struct KvCardContext {
     int c_dev[2] = {-1, -1};
     std::vector<void *> allocs;
 
-    std::vector<half *> k_cache;
-    std::vector<half *> v_cache;
-    std::vector<half *> idx_k_cache;
-    half * mtp_k_cache = nullptr;
-    half * mtp_v_cache = nullptr;
-    half * mtp_idx_k_cache = nullptr;
+    std::vector<KvSlotState> slot_states;
+    int active_slot = 0;
+    KvSlotState & slot() { return slot_states[(size_t) active_slot]; }
+    KvSlotState & slot(int s) { return slot_states[(size_t) s]; }
 
     float    * d_idx_scores    = nullptr;
     int32_t  * d_idx_top       = nullptr;
@@ -1300,22 +1317,49 @@ struct NemochonkEngine::Impl {
         int pos = 0;
         std::vector<float> data;
     };
+    struct SlotHostState {
+        bool dense_graph_failed = false;
+        bool sparse_graph_failed = false;
+        bool mtp_graph_failed[4] = {false, false, false, false};
+        bool v4_graph_failed[2] = {false, false};
+        int adapt_k = 3;          // current draft depth, 1..3
+        int adapt_probe = 0;      // countdown to a forced full-depth probe
+        std::vector<int32_t> tok_hist;        // tokens fed at positions [0, size)
+        std::vector<int32_t> cached_tokens;
+        std::vector<RecurrentCheckpoint> checkpoints;
+        std::vector<int32_t> pf_exp_counts_acc;
+    };
+    int n_slots = 1;
+    int cur_slot_id = 0;
+    int max_checkpoints_per_slot = 8;
+    std::vector<SlotHostState> host_slots;
+    SlotHostState & hslot() { return host_slots[(size_t) cur_slot_id]; }
+    const SlotHostState & hslot() const { return host_slots[(size_t) cur_slot_id]; }
+    SlotHostState & hslot(int s) { return host_slots[(size_t) s]; }
+
+    void select_slot(int s) {
+        if (s < 0 || s >= n_slots) {
+            std::fprintf(stderr, "[nemochonk] FATAL: invalid slot_id %d (n_slots=%d)\n", s, n_slots);
+            std::abort();
+        }
+        cur_slot_id = s;
+        cards[0].active_slot = s;
+        cards[1].active_slot = s;
+        kv.active_slot = s;
+    }
+
     bool prefix_cache_enabled = false;
     bool adapt_on = false;
-    int adapt_k = 3;          // current draft depth, 1..3
-    int adapt_probe = 0;      // countdown to a forced full-depth probe
     bool pld_on = false;
     int  pld_max_ngram = 16;
     long pld_hits = 0;
-    std::vector<int32_t> tok_hist;   // tokens fed at positions [0, size)
     void hist_record(int32_t tok, int pos) {
-        if ((int) tok_hist.size() == pos) tok_hist.push_back(tok);
-        else if (pos < (int) tok_hist.size()) { tok_hist.resize((size_t) pos); tok_hist.push_back(tok); }
-        else tok_hist.clear();
+        auto & th = hslot().tok_hist;
+        if ((int) th.size() == pos) th.push_back(tok);
+        else if (pos < (int) th.size()) { th.resize((size_t) pos); th.push_back(tok); }
+        else th.clear();
     }
     int  cp_stride = 4096;
-    std::vector<int32_t> cached_tokens;
-    std::vector<RecurrentCheckpoint> checkpoints;
 
     size_t checkpoint_floats_per_card() const {
         size_t n_gdp = 0;
@@ -1334,19 +1378,20 @@ struct NemochonkEngine::Impl {
         cp.data.resize((size_t) n_cards * per_card);
         for (int r = 0; r < n_cards; ++r) {
             auto & cc = cards[r];
+            auto & ss = cc.slot();
             cudaSetDevice(cc.dev_id);
             float * dst = cp.data.data() + (size_t) r * per_card;
             for (int il = 0; il < cfg.n_layer; ++il) {
                 if (cfg.layer_kind[il] != LayerKind::DSA_MOE) {
-                    auto & ls = cc.states[il];
+                    auto & ls = ss.states[il];
                     cudaMemcpyAsync(dst, ls.conv_state, conv_floats * sizeof(float), cudaMemcpyDeviceToHost, cc.stream);
                     dst += conv_floats;
                     cudaMemcpyAsync(dst, ls.ssm_state, ssm_floats * sizeof(float), cudaMemcpyDeviceToHost, cc.stream);
                     dst += ssm_floats;
                 }
             }
-            if (cc.has_mtp && cc.d_mtp_pending_h) {
-                cudaMemcpyAsync(dst, cc.d_mtp_pending_h, (size_t) cfg.n_embd * sizeof(float), cudaMemcpyDeviceToHost, cc.stream);
+            if (cc.has_mtp && ss.d_mtp_pending_h) {
+                cudaMemcpyAsync(dst, ss.d_mtp_pending_h, (size_t) cfg.n_embd * sizeof(float), cudaMemcpyDeviceToHost, cc.stream);
             } else {
                 std::memset(dst, 0, (size_t) cfg.n_embd * sizeof(float));
             }
@@ -1355,15 +1400,20 @@ struct NemochonkEngine::Impl {
             cudaSetDevice(cards[r].dev_id);
             cudaStreamSynchronize(cards[r].stream);
         }
+        auto & cps = hslot().checkpoints;
         if (pos % cp_stride != 0) {
-            while (!checkpoints.empty() && checkpoints.back().pos % cp_stride != 0) {
-                checkpoints.pop_back();
+            while (!cps.empty() && cps.back().pos % cp_stride != 0) {
+                cps.pop_back();
             }
         }
-        if (!checkpoints.empty() && checkpoints.back().pos == pos) {
-            checkpoints.back() = std::move(cp);
+        if (!cps.empty() && cps.back().pos == pos) {
+            cps.back() = std::move(cp);
         } else {
-            checkpoints.push_back(std::move(cp));
+            if (max_checkpoints_per_slot > 0 && (int) cps.size() >= max_checkpoints_per_slot) {
+                // Evict oldest interior checkpoint so both earliest reusable prefix and recent points survive.
+                cps.erase(cps.begin() + (cps.size() >= 2 ? 1 : 0));
+            }
+            cps.push_back(std::move(cp));
         }
     }
 
@@ -1373,19 +1423,20 @@ struct NemochonkEngine::Impl {
         const size_t ssm_floats  = (size_t) gdp_h_loc() * 64u * 128u;
         for (int r = 0; r < n_cards; ++r) {
             auto & cc = cards[r];
+            auto & ss = cc.slot();
             cudaSetDevice(cc.dev_id);
             const float * src = cp.data.data() + (size_t) r * per_card;
             for (int il = 0; il < cfg.n_layer; ++il) {
                 if (cfg.layer_kind[il] != LayerKind::DSA_MOE) {
-                    auto & ls = cc.states[il];
+                    auto & ls = ss.states[il];
                     cudaMemcpyAsync(ls.conv_state, src, conv_floats * sizeof(float), cudaMemcpyHostToDevice, cc.stream);
                     src += conv_floats;
                     cudaMemcpyAsync(ls.ssm_state, src, ssm_floats * sizeof(float), cudaMemcpyHostToDevice, cc.stream);
                     src += ssm_floats;
                 }
             }
-            if (cc.has_mtp && cc.d_mtp_pending_h) {
-                cudaMemcpyAsync(cc.d_mtp_pending_h, src, (size_t) cfg.n_embd * sizeof(float), cudaMemcpyHostToDevice, cc.stream);
+            if (cc.has_mtp && ss.d_mtp_pending_h) {
+                cudaMemcpyAsync(ss.d_mtp_pending_h, src, (size_t) cfg.n_embd * sizeof(float), cudaMemcpyHostToDevice, cc.stream);
             }
         }
         for (int r = 0; r < n_cards; ++r) {
@@ -1543,13 +1594,15 @@ struct NemochonkEngine::Impl {
         apply_expert_swaps(swaps);
     }
 
-    // Called right after prefill_batch synchronizes to warm the hot-expert VRAM pool from all chunks.
-    void warmup_experts_from_prefill() {
+    // Accumulate routing counts from the just-completed prefill chunk into this slot's host accumulator.
+    void accumulate_pf_exp_counts() {
         if (!offload_mode || cards[0].hot_n_slots <= 0 || !cards[0].d_pf_exp_counts || adapt_every <= 0) return;
         const int n_moe = (int) moe_layer_idx.size();
         const int E = cfg.n_expert;
         const size_t total_elems = (size_t) n_moe * (size_t) E;
         if (h_pf_exp_counts.size() < total_elems) h_pf_exp_counts.resize(total_elems);
+        auto & acc = hslot().pf_exp_counts_acc;
+        if (acc.size() < total_elems) acc.assign(total_elems, 0);
 
         cudaSetDevice(cards[0].dev_id);
         if (cudaMemcpy(h_pf_exp_counts.data(), cards[0].d_pf_exp_counts,
@@ -1557,13 +1610,28 @@ struct NemochonkEngine::Impl {
             (void) cudaGetLastError();
             return;
         }
+        for (size_t i = 0; i < total_elems; ++i) {
+            acc[i] += h_pf_exp_counts[i];
+        }
+    }
+
+    // Called right after the final prefill chunk synchronizes to warm the hot-expert VRAM pool from all chunks.
+    void warmup_experts_from_prefill() {
+        if (!offload_mode || cards[0].hot_n_slots <= 0 || !cards[0].d_pf_exp_counts || adapt_every <= 0) return;
+        const int n_moe = (int) moe_layer_idx.size();
+        const int E = cfg.n_expert;
+        const size_t total_elems = (size_t) n_moe * (size_t) E;
+        auto & acc = hslot().pf_exp_counts_acc;
+        if (acc.size() < total_elems) return;
+
         for (int ml = 0; ml < n_moe; ++ml) {
-            const int32_t * cnts = h_pf_exp_counts.data() + (size_t) ml * (size_t) E;
+            const int32_t * cnts = acc.data() + (size_t) ml * (size_t) E;
             const size_t base = (size_t) ml * (size_t) E;
             for (int e = 0; e < E; ++e) {
                 if (cnts[e] > 0) exp_usage[base + (size_t) e] += (float) cnts[e];
             }
         }
+        std::fill(acc.begin(), acc.end(), 0);
         fn::runtime::policy::adapt_options ao;
         ao.min_use   = 2.0f;
         ao.min_gain  = 1.0f;
@@ -1892,7 +1960,7 @@ struct NemochonkEngine::Impl {
             for (int r = 0; r < n_cards; ++r) {
                 auto & cc = cards[r];
                 const auto & lw = cc.layers[il];
-                auto & ls = cc.states[il];
+                auto & ls = cc.slot().states[il];
                 cudaSetDevice(cc.dev_id);
 
                 launch_hc_read_rmsnorm(cc.d_streams, lw.hc_attn_read, lw.attn_norm, cc.d_cur, D, c.rms_eps, cc.stream);
@@ -2002,19 +2070,20 @@ struct NemochonkEngine::Impl {
                     cudaMemcpyPeerAsync(kv.d_pf_dsa_proj[1], kv.dev_id, cards[1].d_dsa_proj, cards[1].dev_id, (size_t) dsa_q * sizeof(float), kv.stream);
                 }
                 cudaMemcpyPeerAsync(kv.d_pf_idx_k, kv.dev_id, cards[0].d_idx_k, cards[0].dev_id, 128 * sizeof(float), kv.stream);
+                auto & kvs = kv.slot();
                 launch_kv_cache_append_f16(kv.d_pf_dsa_proj[0] + dsa_q, kv.d_pf_dsa_proj[0] + dsa_q + 256, kv.d_pf_idx_k,
-                                           kv.k_cache[il], kv.v_cache[il], kv.idx_k_cache[il], pos, 256, 128, kv.stream);
+                                           kvs.k_cache[il], kvs.v_cache[il], kvs.idx_k_cache[il], pos, 256, 128, kv.stream);
                 if (n_kv <= c.indexer_top_k) {
                     for (int r = 0; r < n_cards; ++r) {
-                        launch_nope_mqa_decode_splitkv(kv.d_pf_dsa_proj[r], kv.k_cache[il], kv.v_cache[il], nullptr, kv.d_pf_mqa_out[r], kv.d_splitkv_partial[r], H_mqa, n_kv, kv.stream);
+                        launch_nope_mqa_decode_splitkv(kv.d_pf_dsa_proj[r], kvs.k_cache[il], kvs.v_cache[il], nullptr, kv.d_pf_mqa_out[r], kv.d_splitkv_partial[r], H_mqa, n_kv, kv.stream);
                     }
                 } else {
                     cudaMemcpyPeerAsync(kv.d_pf_idx_q, kv.dev_id, cards[0].d_idx_q, cards[0].dev_id, 512 * sizeof(float), kv.stream);
                     cudaMemcpyPeerAsync(kv.d_pf_idx_proj, kv.dev_id, cards[0].d_idx_proj, cards[0].dev_id, 4 * sizeof(float), kv.stream);
-                    launch_lightning_indexer_scores(kv.d_pf_idx_q, kv.idx_k_cache[il], kv.d_pf_idx_proj, kv.d_idx_scores, n_kv, 4, 128, kv.stream);
+                    launch_lightning_indexer_scores(kv.d_pf_idx_q, kvs.idx_k_cache[il], kv.d_pf_idx_proj, kv.d_idx_scores, n_kv, 4, 128, kv.stream);
                     launch_indexer_topk_mblk_dev(kv.d_idx_scores, kv.d_idx_top, kv.d_step_args, kv.d_topk_scratch, 1, max_ctx, c.indexer_top_k, 1, 1, kv.stream);
                     for (int r = 0; r < n_cards; ++r) {
-                        launch_nope_mqa_decode_splitkv(kv.d_pf_dsa_proj[r], kv.k_cache[il], kv.v_cache[il], kv.d_idx_top, kv.d_pf_mqa_out[r], kv.d_splitkv_partial[r], H_mqa, c.indexer_top_k, kv.stream);
+                        launch_nope_mqa_decode_splitkv(kv.d_pf_dsa_proj[r], kvs.k_cache[il], kvs.v_cache[il], kv.d_idx_top, kv.d_pf_mqa_out[r], kv.d_splitkv_partial[r], H_mqa, c.indexer_top_k, kv.stream);
                     }
                 }
                 for (int r = 0; r < n_cards; ++r) {
@@ -2142,44 +2211,51 @@ struct NemochonkEngine::Impl {
         }
     }
 
-    int32_t read_greedy_result() {
+    int32_t read_greedy_result(bool * out_error = nullptr) {
+        if (out_error) *out_error = false;
+        auto check = [&](int r, cudaError_t e) -> bool {
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "[nemochonk] read_greedy_result failed on rank %d: %s\n",
+                             r, cudaGetErrorString(e));
+                if (out_error) *out_error = true;
+                return false;
+            }
+            return true;
+        };
         if (n_cards == 1) {
             int32_t tok = 0;
-            cudaSetDevice(cards[0].dev_id);
-            cudaMemcpyAsync(&tok, cards[0].d_arg_id, sizeof(int32_t), cudaMemcpyDeviceToHost, cards[0].stream);
-            cudaStreamSynchronize(cards[0].stream);
+            if (!check(0, cudaSetDevice(cards[0].dev_id))) return -1;
+            if (!check(0, cudaMemcpyAsync(&tok, cards[0].d_arg_id, sizeof(int32_t), cudaMemcpyDeviceToHost, cards[0].stream))) return -1;
+            if (!check(0, cudaStreamSynchronize(cards[0].stream))) return -1;
             prof_mark(ms_lm_head);
             return tok;
         }
         if (use_p2p) {
             int32_t tok = 0;
-            cudaSetDevice(cards[0].dev_id);
-            cudaMemcpyAsync(&tok, cards[0].d_arg_id, sizeof(int32_t), cudaMemcpyDeviceToHost, cards[0].stream);
-            cudaStreamSynchronize(cards[0].stream);
-            cudaSetDevice(cards[1].dev_id);
-            cudaStreamSynchronize(cards[1].stream);
+            if (!check(0, cudaSetDevice(cards[0].dev_id))) return -1;
+            if (!check(0, cudaMemcpyAsync(&tok, cards[0].d_arg_id, sizeof(int32_t), cudaMemcpyDeviceToHost, cards[0].stream))) return -1;
+            if (!check(0, cudaStreamSynchronize(cards[0].stream))) return -1;
+            if (!check(1, cudaSetDevice(cards[1].dev_id))) return -1;
+            if (!check(1, cudaStreamSynchronize(cards[1].stream))) return -1;
             prof_mark(ms_lm_head);
             return tok;
         } else {
             float v0 = -1e38f, v1 = -1e38f;
             int32_t id0 = 0, id1 = 0;
-            cudaSetDevice(cards[0].dev_id);
-            cudaMemcpyAsync(&v0, cards[0].d_arg_val, sizeof(float), cudaMemcpyDeviceToHost, cards[0].stream);
-            cudaMemcpyAsync(&id0, cards[0].d_arg_id, sizeof(int32_t), cudaMemcpyDeviceToHost, cards[0].stream);
-            cudaSetDevice(cards[1].dev_id);
-            cudaMemcpyAsync(&v1, cards[1].d_arg_val, sizeof(float), cudaMemcpyDeviceToHost, cards[1].stream);
-            cudaMemcpyAsync(&id1, cards[1].d_arg_id, sizeof(int32_t), cudaMemcpyDeviceToHost, cards[1].stream);
-            cudaSetDevice(cards[0].dev_id); cudaStreamSynchronize(cards[0].stream);
-            cudaSetDevice(cards[1].dev_id); cudaStreamSynchronize(cards[1].stream);
+            if (!check(0, cudaSetDevice(cards[0].dev_id))) return -1;
+            if (!check(0, cudaMemcpyAsync(&v0, cards[0].d_arg_val, sizeof(float), cudaMemcpyDeviceToHost, cards[0].stream))) return -1;
+            if (!check(0, cudaMemcpyAsync(&id0, cards[0].d_arg_id, sizeof(int32_t), cudaMemcpyDeviceToHost, cards[0].stream))) return -1;
+            if (!check(1, cudaSetDevice(cards[1].dev_id))) return -1;
+            if (!check(1, cudaMemcpyAsync(&v1, cards[1].d_arg_val, sizeof(float), cudaMemcpyDeviceToHost, cards[1].stream))) return -1;
+            if (!check(1, cudaMemcpyAsync(&id1, cards[1].d_arg_id, sizeof(int32_t), cudaMemcpyDeviceToHost, cards[1].stream))) return -1;
+            if (!check(0, cudaSetDevice(cards[0].dev_id))) return -1;
+            if (!check(0, cudaStreamSynchronize(cards[0].stream))) return -1;
+            if (!check(1, cudaSetDevice(cards[1].dev_id))) return -1;
+            if (!check(1, cudaStreamSynchronize(cards[1].stream))) return -1;
             prof_mark(ms_lm_head);
             return (v1 > v0 || (v1 == v0 && id1 < id0)) ? id1 : id0;
         }
     }
-
-    bool dense_graph_failed = false;
-    bool sparse_graph_failed = false;
-    bool mtp_graph_failed[4] = {false, false, false, false};
-    bool v4_graph_failed[2] = {false, false};
 
     static void destroy_graph_pair(int dev0, int dev1,
                                    cudaGraph_t & g0, cudaGraph_t & g1,
@@ -2255,9 +2331,9 @@ struct NemochonkEngine::Impl {
     }
 
     bool ensure_sparse_graph() {
-        return capture_graph_pair("sparse_graph", sparse_graph_failed,
-                                  cards[0].graph_sparse, cards[1].graph_sparse,
-                                  cards[0].graph_exec_sparse, cards[1].graph_exec_sparse,
+        return capture_graph_pair("sparse_graph", hslot().sparse_graph_failed,
+                                  cards[0].slot().graph_sparse, cards[1].slot().graph_sparse,
+                                  cards[0].slot().graph_exec_sparse, cards[1].slot().graph_exec_sparse,
                                   [&]() {
                                       p2p_slot = 0;
                                       enqueue_step_body(0, cfg.indexer_top_k, true);
@@ -2265,9 +2341,9 @@ struct NemochonkEngine::Impl {
     }
 
     bool ensure_dense_graph() {
-        return capture_graph_pair("dense_graph", dense_graph_failed,
-                                  cards[0].graph_dense, cards[1].graph_dense,
-                                  cards[0].graph_exec_dense, cards[1].graph_exec_dense,
+        return capture_graph_pair("dense_graph", hslot().dense_graph_failed,
+                                  cards[0].slot().graph_dense, cards[1].slot().graph_dense,
+                                  cards[0].slot().graph_exec_dense, cards[1].slot().graph_exec_dense,
                                   [&]() {
                                       p2p_slot = 0;
                                       enqueue_step_body(0, 0, true);
@@ -2299,7 +2375,7 @@ struct NemochonkEngine::Impl {
             auto & cc = cards[r];
             const auto & mw = cc.mtp;
             const auto & lw = mw.lw;
-            auto & ls = cc.mtp_state;
+            auto & ls = cc.slot().mtp_state;
             cudaSetDevice(cc.dev_id);
 
             launch_mtp_enorm_hnorm_concat_dev(cc.tok_embd, cc.d_mtp_args, cc.d_mtp_h_in,
@@ -2345,8 +2421,9 @@ struct NemochonkEngine::Impl {
             if (need_tok && n_cards > 1) cudaStreamWaitEvent(kv.stream, kv.ev_c_ready[1], 0);
             cudaMemcpyPeerAsync(kv.d_pf_dsa_proj[0], kv.dev_id, cards[0].d_dsa_proj, cards[0].dev_id, (size_t) dsa_rows * sizeof(float), kv.stream);
             cudaMemcpyPeerAsync(kv.d_pf_idx_k, kv.dev_id, cards[0].d_idx_k, cards[0].dev_id, 128 * sizeof(float), kv.stream);
+            auto & kvs = kv.slot();
             launch_kv_cache_append_f16_dev(kv.d_pf_dsa_proj[0] + dsa_q, kv.d_pf_dsa_proj[0] + dsa_q + 256, kv.d_pf_idx_k,
-                                           kv.mtp_k_cache, kv.mtp_v_cache, kv.mtp_idx_k_cache, kv.d_mtp_args, 256, 128, kv.stream);
+                                           kvs.mtp_k_cache, kvs.mtp_v_cache, kvs.mtp_idx_k_cache, kv.d_mtp_args, 256, 128, kv.stream);
             if (!need_tok) {
                 cudaEventRecord(kv.ev_kv_done, kv.stream);
                 cudaSetDevice(cards[0].dev_id);
@@ -2358,15 +2435,15 @@ struct NemochonkEngine::Impl {
             }
             if (!sparse) {
                 for (int r = 0; r < n_cards; ++r) {
-                    launch_nope_mqa_decode_dev(kv.d_pf_dsa_proj[r], kv.mtp_k_cache, kv.mtp_v_cache, kv.d_mtp_args, kv.d_pf_mqa_out[r], H_mqa, 256, kv.stream);
+                    launch_nope_mqa_decode_dev(kv.d_pf_dsa_proj[r], kvs.mtp_k_cache, kvs.mtp_v_cache, kv.d_mtp_args, kv.d_pf_mqa_out[r], H_mqa, 256, kv.stream);
                 }
             } else {
                 cudaMemcpyPeerAsync(kv.d_pf_idx_q, kv.dev_id, cards[0].d_idx_q, cards[0].dev_id, 512 * sizeof(float), kv.stream);
                 cudaMemcpyPeerAsync(kv.d_pf_idx_proj, kv.dev_id, cards[0].d_idx_proj, cards[0].dev_id, 4 * sizeof(float), kv.stream);
-                launch_lightning_indexer_scores_dev(kv.d_pf_idx_q, kv.mtp_idx_k_cache, kv.d_pf_idx_proj, kv.d_idx_scores, kv.d_mtp_args, max_ctx, 4, 128, kv.stream);
+                launch_lightning_indexer_scores_dev(kv.d_pf_idx_q, kvs.mtp_idx_k_cache, kv.d_pf_idx_proj, kv.d_idx_scores, kv.d_mtp_args, max_ctx, 4, 128, kv.stream);
                 launch_indexer_topk_mblk_dev(kv.d_idx_scores, kv.d_idx_top, kv.d_mtp_args, kv.d_topk_scratch, 1, max_ctx, c.indexer_top_k, 1, 1, kv.stream);
                 for (int r = 0; r < n_cards; ++r) {
-                    launch_nope_mqa_decode_splitkv(kv.d_pf_dsa_proj[r], kv.mtp_k_cache, kv.mtp_v_cache, kv.d_idx_top, kv.d_pf_mqa_out[r], kv.d_splitkv_partial[r], H_mqa, c.indexer_top_k, kv.stream);
+                    launch_nope_mqa_decode_splitkv(kv.d_pf_dsa_proj[r], kvs.mtp_k_cache, kvs.mtp_v_cache, kv.d_idx_top, kv.d_pf_mqa_out[r], kv.d_splitkv_partial[r], H_mqa, c.indexer_top_k, kv.stream);
                 }
             }
             for (int r = 0; r < n_cards; ++r) {
@@ -2436,15 +2513,17 @@ struct NemochonkEngine::Impl {
 
     bool ensure_mtp_graph(bool sparse, bool need_tok) {
         const int idx = (sparse ? 2 : 0) + (need_tok ? 1 : 0);
-        auto & g0  = sparse ? (need_tok ? cards[0].graph_mtp_sparse_tok      : cards[0].graph_mtp_sparse_kv)
-                            : (need_tok ? cards[0].graph_mtp_dense_tok       : cards[0].graph_mtp_dense_kv);
-        auto & g1  = sparse ? (need_tok ? cards[1].graph_mtp_sparse_tok      : cards[1].graph_mtp_sparse_kv)
-                            : (need_tok ? cards[1].graph_mtp_dense_tok       : cards[1].graph_mtp_dense_kv);
-        auto & ge0 = sparse ? (need_tok ? cards[0].graph_exec_mtp_sparse_tok : cards[0].graph_exec_mtp_sparse_kv)
-                            : (need_tok ? cards[0].graph_exec_mtp_dense_tok  : cards[0].graph_exec_mtp_dense_kv);
-        auto & ge1 = sparse ? (need_tok ? cards[1].graph_exec_mtp_sparse_tok : cards[1].graph_exec_mtp_sparse_kv)
-                            : (need_tok ? cards[1].graph_exec_mtp_dense_tok  : cards[1].graph_exec_mtp_dense_kv);
-        return capture_graph_pair("mtp_graph", mtp_graph_failed[idx], g0, g1, ge0, ge1, [&]() {
+        auto & s0 = cards[0].slot();
+        auto & s1 = cards[1].slot();
+        auto & g0  = sparse ? (need_tok ? s0.graph_mtp_sparse_tok      : s0.graph_mtp_sparse_kv)
+                            : (need_tok ? s0.graph_mtp_dense_tok       : s0.graph_mtp_dense_kv);
+        auto & g1  = sparse ? (need_tok ? s1.graph_mtp_sparse_tok      : s1.graph_mtp_sparse_kv)
+                            : (need_tok ? s1.graph_mtp_dense_tok       : s1.graph_mtp_dense_kv);
+        auto & ge0 = sparse ? (need_tok ? s0.graph_exec_mtp_sparse_tok : s0.graph_exec_mtp_sparse_kv)
+                            : (need_tok ? s0.graph_exec_mtp_dense_tok  : s0.graph_exec_mtp_dense_kv);
+        auto & ge1 = sparse ? (need_tok ? s1.graph_exec_mtp_sparse_tok : s1.graph_exec_mtp_sparse_kv)
+                            : (need_tok ? s1.graph_exec_mtp_dense_tok  : s1.graph_exec_mtp_dense_kv);
+        return capture_graph_pair("mtp_graph", hslot().mtp_graph_failed[idx], g0, g1, ge0, ge1, [&]() {
             p2p_slot = 0;
             enqueue_mtp_step_body(sparse, need_tok);
         });
@@ -2465,10 +2544,12 @@ struct NemochonkEngine::Impl {
             cudaMemcpyAsync(kv.d_mtp_args, h_args, sizeof(h_args), cudaMemcpyHostToDevice, kv.stream);
         }
         if (use_cuda_graph && can_graph_mtp() && ensure_mtp_graph(sparse, need_tok)) {
-            auto ge0 = sparse ? (need_tok ? cards[0].graph_exec_mtp_sparse_tok : cards[0].graph_exec_mtp_sparse_kv)
-                              : (need_tok ? cards[0].graph_exec_mtp_dense_tok  : cards[0].graph_exec_mtp_dense_kv);
-            auto ge1 = sparse ? (need_tok ? cards[1].graph_exec_mtp_sparse_tok : cards[1].graph_exec_mtp_sparse_kv)
-                              : (need_tok ? cards[1].graph_exec_mtp_dense_tok  : cards[1].graph_exec_mtp_dense_kv);
+            auto & s0 = cards[0].slot();
+            auto & s1 = cards[1].slot();
+            auto ge0 = sparse ? (need_tok ? s0.graph_exec_mtp_sparse_tok : s0.graph_exec_mtp_sparse_kv)
+                              : (need_tok ? s0.graph_exec_mtp_dense_tok  : s0.graph_exec_mtp_dense_kv);
+            auto ge1 = sparse ? (need_tok ? s1.graph_exec_mtp_sparse_tok : s1.graph_exec_mtp_sparse_kv)
+                              : (need_tok ? s1.graph_exec_mtp_dense_tok  : s1.graph_exec_mtp_dense_kv);
             if (!launch_graph_checked("mtp", ge0, ge1)) {
                 p2p_slot = 0;
                 enqueue_mtp_step_body(sparse, need_tok);
@@ -2514,7 +2595,7 @@ struct NemochonkEngine::Impl {
             for (int r = 0; r < n_cards; ++r) {
                 auto & cc = cards[r];
                 const auto & lw = cc.layers[il];
-                auto & ls = cc.states[il];
+                auto & ls = cc.slot().states[il];
                 cudaSetDevice(cc.dev_id);
 
                 launch_hc_read_rmsnorm_batch(cc.d_pf_streams, lw.hc_attn_read, lw.attn_norm, cc.d_pf_cur, B, D, c.rms_eps, cc.stream);
@@ -2573,20 +2654,21 @@ struct NemochonkEngine::Impl {
                     cudaMemcpyPeerAsync(kv.d_pf_dsa_proj[r], kv.dev_id, cards[r].d_pf_dsa_proj, cards[r].dev_id, (size_t) B * dsa_rows * sizeof(float), kv.stream);
                 }
                 cudaMemcpyPeerAsync(kv.d_pf_idx_k, kv.dev_id, cards[0].d_pf_idx_k, cards[0].dev_id, (size_t) B * 128 * sizeof(float), kv.stream);
+                auto & kvs = kv.slot();
                 launch_kv_cache_append4_f16_dev(kv.d_pf_dsa_proj[0], kv.d_pf_idx_k,
-                                                kv.k_cache[il], kv.v_cache[il], kv.idx_k_cache[il], kv.d_v4_args, 256, 128, kv.stream, H_mqa);
+                                                kvs.k_cache[il], kvs.v_cache[il], kvs.idx_k_cache[il], kv.d_v4_args, 256, 128, kv.stream, H_mqa);
                 if (!sparse) {
                     for (int r = 0; r < n_cards; ++r) {
-                        launch_nope_mqa_verify4_dense_dev(kv.d_pf_dsa_proj[r], kv.k_cache[il], kv.v_cache[il], kv.d_v4_args, kv.d_pf_mqa_out[r], H_mqa, 256, kv.stream);
+                        launch_nope_mqa_verify4_dense_dev(kv.d_pf_dsa_proj[r], kvs.k_cache[il], kvs.v_cache[il], kv.d_v4_args, kv.d_pf_mqa_out[r], H_mqa, 256, kv.stream);
                     }
                 } else {
                     cudaMemcpyPeerAsync(kv.d_pf_idx_q, kv.dev_id, cards[0].d_pf_idx_q, cards[0].dev_id, (size_t) B * 512 * sizeof(float), kv.stream);
                     cudaMemcpyPeerAsync(kv.d_pf_idx_proj, kv.dev_id, cards[0].d_pf_idx_proj, cards[0].dev_id, (size_t) B * 4 * sizeof(float), kv.stream);
                     launch_idx_scores_topk4_dev(kv.d_pf_idx_q, kv.d_pf_idx_proj,
-                                                kv.idx_k_cache[il], kv.d_pf_idx_scores, kv.d_pf_idx_topk,
+                                                kvs.idx_k_cache[il], kv.d_pf_idx_scores, kv.d_pf_idx_topk,
                                                 kv.d_topk_scratch, kv.d_v4_args, 4, 128, c.indexer_top_k, max_ctx, kv.stream);
                     for (int r = 0; r < n_cards; ++r) {
-                        launch_nope_mqa_verify4_sparse_dev(kv.d_pf_dsa_proj[r], kv.k_cache[il], kv.v_cache[il],
+                        launch_nope_mqa_verify4_sparse_dev(kv.d_pf_dsa_proj[r], kvs.k_cache[il], kvs.v_cache[il],
                                                            kv.d_pf_idx_topk, kv.d_v4_args, kv.d_pf_mqa_out[r], H_mqa, 256, c.indexer_top_k, kv.stream);
                     }
                 }
@@ -2700,11 +2782,13 @@ struct NemochonkEngine::Impl {
     }
 
     bool ensure_v4_graph(bool sparse) {
-        auto & g0  = sparse ? cards[0].graph_v4_sparse      : cards[0].graph_v4_dense;
-        auto & g1  = sparse ? cards[1].graph_v4_sparse      : cards[1].graph_v4_dense;
-        auto & ge0 = sparse ? cards[0].graph_exec_v4_sparse : cards[0].graph_exec_v4_dense;
-        auto & ge1 = sparse ? cards[1].graph_exec_v4_sparse : cards[1].graph_exec_v4_dense;
-        return capture_graph_pair("v4_graph", v4_graph_failed[sparse ? 1 : 0], g0, g1, ge0, ge1, [&]() {
+        auto & s0 = cards[0].slot();
+        auto & s1 = cards[1].slot();
+        auto & g0  = sparse ? s0.graph_v4_sparse      : s0.graph_v4_dense;
+        auto & g1  = sparse ? s1.graph_v4_sparse      : s1.graph_v4_dense;
+        auto & ge0 = sparse ? s0.graph_exec_v4_sparse : s0.graph_exec_v4_dense;
+        auto & ge1 = sparse ? s1.graph_exec_v4_sparse : s1.graph_exec_v4_dense;
+        return capture_graph_pair("v4_graph", hslot().v4_graph_failed[sparse ? 1 : 0], g0, g1, ge0, ge1, [&]() {
             p2p_v4_slot = 0;
             enqueue_verify4_body(sparse);
         });
@@ -2843,6 +2927,20 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
     const char * env_max_swaps = std::getenv("CHINOOK_NEMOCHONK_ADAPT_MAX_SWAPS");
     impl_->adapt_max_swaps_explicit = (env_max_swaps && env_max_swaps[0] != '\0');
     impl_->adapt_max_swaps = std::max(1, (int) env_ll("CHINOOK_NEMOCHONK_ADAPT_MAX_SWAPS", 16));
+    if (opt.n_slots < 1 || opt.n_slots > 4) {
+        err = "nemochonk: invalid n_slots=" + std::to_string(opt.n_slots) + " (supported: 1..4)";
+        return false;
+    }
+    // Keep -np 1 checkpoints unlimited by default (preserving pre-multi-slot behavior);
+    // bound host RAM per slot to 8 when n_slots > 1. CHINOOK_NEMOCHONK_MAX_CP=0 explicitly disables the cap.
+    const long long default_max_cp = (opt.n_slots > 1) ? 8 : 0;
+    impl_->max_checkpoints_per_slot = std::max(0, (int) env_ll("CHINOOK_NEMOCHONK_MAX_CP", default_max_cp));
+    impl_->n_slots = opt.n_slots;
+    impl_->host_slots.assign((size_t) opt.n_slots, Impl::SlotHostState{});
+    impl_->cards[0].slot_states.assign((size_t) opt.n_slots, CardContext::SlotState{});
+    impl_->cards[1].slot_states.assign((size_t) opt.n_slots, CardContext::SlotState{});
+    impl_->kv.slot_states.assign((size_t) opt.n_slots, KvCardContext::KvSlotState{});
+    impl_->select_slot(0);
 
     impl_->n_cards = (gpu1 < 0 || gpu1 == gpu0) ? 1 : 2;
     const int n_cards = impl_->n_cards;
@@ -2970,14 +3068,15 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
     }
     impl_->use_p2p = impl_->has_direct_p2p || impl_->has_mapped_p2p;
     const bool plan_mtp = opt.reserve_for_mtp && impl_->can_graph_mtp();
+    const int n_slots = impl_->n_slots;
     auto est_mtp_vram = [&](int pfb) -> size_t {
         if (!plan_mtp) return 0u;
         // blk.40 non-expert weights + 3-slot GDP snapshots + v4/misc (~134 MiB TP=2, ~216 MiB TP=1),
-        // plus actual blk.40 routed experts + MTP prefill scratch (pfb * 4 * D * 4 B) + MTP KV (max_ctx * 1280 B).
+        // plus actual blk.40 routed experts + MTP prefill scratch (pfb * 4 * D * 4 B) + MTP KV (n_slots * max_ctx * 1280 B).
         const size_t mtp_fixed = (n_cards == 1 ? 216ull : 134ull) << 20;
         return mtp_exp_bytes_per_card + mtp_fixed +
                (size_t) pfb * 4u * (size_t) impl_->cfg.n_embd * sizeof(float) +
-               (kv_gpu < 0 ? (size_t) max_ctx * 1280u : 0u);
+               (kv_gpu < 0 ? (size_t) n_slots * (size_t) max_ctx * 1280u : 0u);
     };
 
     // Memory planner: decide 100%-VRAM resident path vs host-RAM expert offload + hot-VRAM pool,
@@ -2995,10 +3094,10 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
             const LayerKind lk = pc.layer_kind[il];
             if (lk != LayerKind::DSA_MOE) {
                 non_exp_bytes += ((size_t) gdp_rows * (D_sz / 32u) + D_sz * ((size_t) impl_->gdp_out_dim() / 32u)) * q8_b;
-                non_exp_bytes += ((size_t) gdp_ch * 3u + (size_t) H_gdp_loc * 64u * 128u) * 4u;
+                non_exp_bytes += (size_t) n_slots * ((size_t) gdp_ch * 3u + (size_t) H_gdp_loc * 64u * 128u) * 4u;
             } else {
                 non_exp_bytes += (((size_t) dsa_rows + 512u) * (D_sz / 32u) + D_sz * ((size_t) dsa_q / 32u)) * q8_b;
-                if (kv_gpu < 0) kv_bytes += (size_t) max_ctx * (256u + 256u + 128u) * 2u;
+                if (kv_gpu < 0) kv_bytes += (size_t) n_slots * (size_t) max_ctx * (256u + 256u + 128u) * 2u;
             }
             if (lk == LayerKind::GDP_DENSE) {
                 non_exp_bytes += ((size_t) F_dense_loc * (D_sz / 32u) + D_sz * ((size_t) F_dense_loc / 32u)) * q8_b;
@@ -3009,6 +3108,8 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
                 non_exp_bytes += (size_t) pc.n_expert * D_sz * 2u; // FP16 router
             }
         }
+        const size_t extra_slot_graph_bytes = (n_slots > 1) ? ((size_t)(n_slots - 1) * (16ull << 20)) : 0u;
+        non_exp_bytes += extra_slot_graph_bytes;
         auto est_scratch = [&](int pfb) -> size_t {
             // Prefill scratch: ~450 KiB/tok + 72 MiB (TP=2), or ~568 KiB/tok + 128 MiB HIP / 228 MiB CUDA (TP=1)
             const size_t per_tok = (n_cards == 1) ? (568u * 1024u) : (450u * 1024u);
@@ -3127,14 +3228,17 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
             ENGINE_CUDA_CHECK(cudaEventCreateWithFlags(&kv.ev_c_ready[r], cudaEventDisableTiming));
         }
         ENGINE_CUDA_CHECK(cudaSetDevice(kv.dev_id));
-        kv.k_cache.assign(impl_->cfg.n_layer, nullptr);
-        kv.v_cache.assign(impl_->cfg.n_layer, nullptr);
-        kv.idx_k_cache.assign(impl_->cfg.n_layer, nullptr);
-        for (int il = 0; il < impl_->cfg.n_layer; ++il) {
-            if (impl_->cfg.layer_kind[il] == LayerKind::DSA_MOE) {
-                kv.k_cache[il]     = kv.alloc<half>((size_t) max_ctx * 256);
-                kv.v_cache[il]     = kv.alloc<half>((size_t) max_ctx * 256);
-                kv.idx_k_cache[il] = kv.alloc<half>((size_t) max_ctx * 128);
+        for (int s = 0; s < n_slots; ++s) {
+            auto & kvs = kv.slot(s);
+            kvs.k_cache.assign(impl_->cfg.n_layer, nullptr);
+            kvs.v_cache.assign(impl_->cfg.n_layer, nullptr);
+            kvs.idx_k_cache.assign(impl_->cfg.n_layer, nullptr);
+            for (int il = 0; il < impl_->cfg.n_layer; ++il) {
+                if (impl_->cfg.layer_kind[il] == LayerKind::DSA_MOE) {
+                    kvs.k_cache[il]     = kv.alloc<half>((size_t) max_ctx * 256);
+                    kvs.v_cache[il]     = kv.alloc<half>((size_t) max_ctx * 256);
+                    kvs.idx_k_cache[il] = kv.alloc<half>((size_t) max_ctx * 128);
+                }
             }
         }
         kv.d_idx_scores    = kv.alloc<float>(max_ctx);
@@ -3356,7 +3460,9 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
 
 
         cc.layers.resize(c.n_layer);
-        cc.states.resize(c.n_layer);
+        for (int s = 0; s < n_slots; ++s) {
+            cc.slot(s).states.resize(c.n_layer);
+        }
 
         auto get_ent = [&](int il, const char * suf) -> const NemochonkTensorEntry & {
             char buf[128];
@@ -3373,7 +3479,6 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
 
         for (int il = 0; il < c.n_layer; ++il) {
             auto & lw = cc.layers[il];
-            auto & ls = cc.states[il];
             lw.kind = c.layer_kind[il];
 
             lw.hc_attn_read  = cc.alloc<float>(3);
@@ -3440,8 +3545,10 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
                 ENGINE_CUDA_CHECK(cudaMemcpy(lw.gdp_dt_b, base + get_off(il, "ssm_dt.bias") + h0 * 4,  H_loc * 4, cudaMemcpyHostToDevice));
                 ENGINE_CUDA_CHECK(cudaMemcpy(lw.gdp_norm, base + get_off(il, "ssm_norm.weight") + h0 * 64 * 4, H_loc * 64 * 4, cudaMemcpyHostToDevice));
 
-                ls.conv_state = cc.alloc<float>((size_t) gdp_ch * 3);
-                ls.ssm_state  = cc.alloc<float>((size_t) H_loc * 64 * 128);
+                for (int s = 0; s < n_slots; ++s) {
+                    cc.slot(s).states[il].conv_state = cc.alloc<float>((size_t) gdp_ch * 3);
+                    cc.slot(s).states[il].ssm_state  = cc.alloc<float>((size_t) H_loc * 64 * 128);
+                }
             } else {
                 const int H_loc = H_mqa_loc, h0 = r * H_loc;
                 const size_t blk_per_row = (size_t)(D / 32);
@@ -3469,9 +3576,12 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
                 ENGINE_CUDA_CHECK(cudaMemcpy(lw.idx_k_norm_b, base + get_off(il, "indexer.k_norm.bias"),   128 * 4,   cudaMemcpyHostToDevice));
 
                 if (!impl_->use_kv_gpu) {
-                    ls.k_cache     = cc.alloc<half>((size_t) max_ctx * 256);
-                    ls.v_cache     = cc.alloc<half>((size_t) max_ctx * 256);
-                    ls.idx_k_cache = cc.alloc<half>((size_t) max_ctx * 128);
+                    for (int s = 0; s < n_slots; ++s) {
+                        auto & sls = cc.slot(s).states[il];
+                        sls.k_cache     = cc.alloc<half>((size_t) max_ctx * 256);
+                        sls.v_cache     = cc.alloc<half>((size_t) max_ctx * 256);
+                        sls.idx_k_cache = cc.alloc<half>((size_t) max_ctx * 128);
+                    }
                 }
             }
 
@@ -3676,9 +3786,10 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
         size_t min_free_vram = 0, min_total_vram = 0;
         if (!query_effective_vram(devs, n_cards, opt.device_cap_mib, min_free_vram, min_total_vram, err)) return false;
         (void) min_total_vram;
-        // Reserve VRAM for pinned blk.40 MTP (only when eligible) + graph/driver headroom.
+        // Reserve VRAM for pinned blk.40 MTP (only when eligible) + graph/driver headroom + extra multi-slot graphs.
         const size_t mtp_kv_est = est_mtp_vram(impl_->pf_max_b);
-        const size_t reserve_b = mtp_kv_est + (420ull << 20);
+        const size_t extra_slot_graph_bytes = (n_slots > 1) ? ((size_t)(n_slots - 1) * (16ull << 20)) : 0u;
+        const size_t reserve_b = mtp_kv_est + (420ull << 20) + extra_slot_graph_bytes;
         size_t budget_b = (min_free_vram > reserve_b) ? (min_free_vram - reserve_b) : 0u;
         if (opt.expert_cache_mib >= 0) {
             const size_t cap_b = (size_t) opt.expert_cache_mib << 20;
@@ -3783,31 +3894,50 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
 
     if (!check_alloc_failures("engine load", max_ctx, err)) return false;
     if (impl_->use_kv_gpu) impl_->gpu0_boost.init(kv_gpu);
-    reset();
+    for (int s = 0; s < n_slots; ++s) reset_slot(s);
+    set_active_slot(0);
     return true;
+}
+
+int NemochonkEngine::num_slots() const { return impl_->n_slots; }
+int NemochonkEngine::active_slot() const { return impl_->cur_slot_id; }
+void NemochonkEngine::set_active_slot(int slot_id) { impl_->select_slot(slot_id); }
+int NemochonkEngine::prefill_chunk_size() const { return impl_->pf_max_b; }
+
+void NemochonkEngine::reset_slot(int slot_id) {
+    if (slot_id < 0 || slot_id >= impl_->n_slots) {
+        std::fprintf(stderr, "[nemochonk] FATAL: reset_slot invalid slot_id %d (n_slots=%d)\n", slot_id, impl_->n_slots);
+        std::abort();
+    }
+    const size_t conv_floats = (size_t) impl_->gdp_channels() * 3u;
+    const size_t ssm_floats  = (size_t) impl_->gdp_h_loc() * 64u * 128u;
+    for (int r = 0; r < impl_->n_cards; ++r) {
+        auto & cc = impl_->cards[r];
+        auto & ss = cc.slot(slot_id);
+        cudaSetDevice(cc.dev_id);
+        for (int il = 0; il < impl_->cfg.n_layer; ++il) {
+            auto & ls = ss.states[il];
+            if (ls.conv_state) cudaMemsetAsync(ls.conv_state, 0, conv_floats * sizeof(float), cc.stream);
+            if (ls.ssm_state)  cudaMemsetAsync(ls.ssm_state,  0, ssm_floats * sizeof(float), cc.stream);
+        }
+        if (cc.has_mtp && ss.d_mtp_pending_h) {
+            cudaMemsetAsync(ss.d_mtp_pending_h, 0, (size_t) impl_->cfg.n_embd * sizeof(float), cc.stream);
+        }
+        cudaStreamSynchronize(cc.stream);
+    }
+    auto & hs = impl_->hslot(slot_id);
+    hs.cached_tokens.clear();
+    hs.checkpoints.clear();
+    hs.tok_hist.clear();
+    hs.pf_exp_counts_acc.clear();
+    hs.adapt_k = 3;
+    hs.adapt_probe = 0;
 }
 
 void NemochonkEngine::reset() {
     impl_->p2p_slot = 0;
     impl_->p2p_v4_slot = 0;
-    const size_t conv_floats = (size_t) impl_->gdp_channels() * 3u;
-    const size_t ssm_floats  = (size_t) impl_->gdp_h_loc() * 64u * 128u;
-    for (int r = 0; r < impl_->n_cards; ++r) {
-        auto & cc = impl_->cards[r];
-        cudaSetDevice(cc.dev_id);
-        for (int il = 0; il < impl_->cfg.n_layer; ++il) {
-            auto & ls = cc.states[il];
-            if (ls.conv_state) cudaMemsetAsync(ls.conv_state, 0, conv_floats * sizeof(float), cc.stream);
-            if (ls.ssm_state)  cudaMemsetAsync(ls.ssm_state,  0, ssm_floats * sizeof(float), cc.stream);
-        }
-        if (cc.has_mtp && cc.d_mtp_pending_h) {
-            cudaMemsetAsync(cc.d_mtp_pending_h, 0, (size_t) impl_->cfg.n_embd * sizeof(float), cc.stream);
-        }
-        cudaStreamSynchronize(cc.stream);
-    }
-    impl_->cached_tokens.clear();
-    impl_->checkpoints.clear();
-    impl_->tok_hist.clear();
+    reset_slot(impl_->cur_slot_id);
 }
 
 int32_t NemochonkEngine::step_greedy(int32_t token_id, int pos) {
@@ -3817,8 +3947,10 @@ int32_t NemochonkEngine::step_greedy(int32_t token_id, int pos) {
         const bool want_sparse = (pos >= impl_->cfg.indexer_top_k);
         if (want_sparse ? impl_->ensure_sparse_graph() : impl_->ensure_dense_graph()) {
             int32_t h_args[2] = {token_id, pos};
-            auto ge0 = want_sparse ? impl_->cards[0].graph_exec_sparse : impl_->cards[0].graph_exec_dense;
-            auto ge1 = want_sparse ? impl_->cards[1].graph_exec_sparse : impl_->cards[1].graph_exec_dense;
+            auto & s0 = impl_->cards[0].slot();
+            auto & s1 = impl_->cards[1].slot();
+            auto ge0 = want_sparse ? s0.graph_exec_sparse : s0.graph_exec_dense;
+            auto ge1 = want_sparse ? s1.graph_exec_sparse : s1.graph_exec_dense;
             if (impl_->launch_graph_checked(want_sparse ? "sparse" : "dense", ge0, ge1, h_args, sizeof(h_args))) {
                 const int32_t tok = impl_->read_greedy_result();
                 impl_->record_and_adapt_experts(1, 1);
@@ -3857,26 +3989,39 @@ void NemochonkEngine::compute_last_logits(std::vector<float> & out_logits) {
 }
 
 
-int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int pos0,
-                                       PrefillProgressFn progress, void * user, bool * out_cancelled) {
-    if (out_cancelled) *out_cancelled = false;
-    if (n_tokens <= 0) return 0;
-    if (pos0 <= (int) impl_->tok_hist.size()) { impl_->tok_hist.resize((size_t) pos0); impl_->tok_hist.insert(impl_->tok_hist.end(), tokens, tokens + n_tokens); }
+int32_t NemochonkEngine::prefill_chunk(const int32_t * tokens, int B, int cur_pos0, bool is_final,
+                                       bool * out_error, bool save_cp_if_full) {
+    if (out_error) *out_error = false;
+    if (B <= 0) return 0;
+    if (B > impl_->pf_max_b) {
+        if (out_error) *out_error = true;
+        return -1;
+    }
+    auto & th = impl_->hslot().tok_hist;
+    if (cur_pos0 <= (int) th.size()) {
+        th.resize((size_t) cur_pos0);
+        th.insert(th.end(), tokens, tokens + B);
+    }
     const int n_cards = impl_->n_cards;
-    if (n_tokens == 1 && pos0 == 0) {
-        int32_t nxt = step_greedy(tokens[0], pos0);
-        if (impl_->cards[0].has_mtp) {
-            const int D = impl_->cfg.n_embd;
-            for (int r = 0; r < n_cards; ++r) {
-                auto & cc = impl_->cards[r];
-                cudaSetDevice(cc.dev_id);
-                cudaMemcpyAsync(cc.d_mtp_pending_h, cc.d_cur, (size_t) D * sizeof(float), cudaMemcpyDeviceToDevice, cc.stream);
-                cudaStreamSynchronize(cc.stream);
-            }
-        }
-        if (progress && !progress(1, 1, user) && out_cancelled) {
-            *out_cancelled = true;
+    if (B == 1 && cur_pos0 == 0 && is_final) {
+        int32_t nxt = step_greedy(tokens[0], cur_pos0);
+        if (nxt < 0) {
+            if (out_error) *out_error = true;
             return -1;
+        }
+        for (int r = 0; r < n_cards; ++r) {
+            auto & cc = impl_->cards[r];
+            cudaError_t e = cudaSetDevice(cc.dev_id);
+            if (e == cudaSuccess && cc.has_mtp) {
+                const int D = impl_->cfg.n_embd;
+                e = cudaMemcpyAsync(cc.slot().d_mtp_pending_h, cc.d_cur, (size_t) D * sizeof(float), cudaMemcpyDeviceToDevice, cc.stream);
+            }
+            if (e == cudaSuccess) e = cudaStreamSynchronize(cc.stream);
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "[nemochonk] prefill_chunk B=1 sync failed on rank %d: %s\n", r, cudaGetErrorString(e));
+                if (out_error) *out_error = true;
+                return -1;
+            }
         }
         return nxt;
     }
@@ -3905,23 +4050,17 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
                         impl_->cards[0].stream);
     }
 
-    int done = 0;
-    while (done < n_tokens) {
-        const int B = std::min(impl_->pf_max_b, n_tokens - done);
-        const int cur_pos0 = pos0 + done;
-        const bool is_last_chunk = (done + B == n_tokens);
+    // 1. Upload tokens + batched embed + 3-stream static HC init
+    for (int r = 0; r < n_cards; ++r) {
+        auto & cc = impl_->cards[r];
+        cudaSetDevice(cc.dev_id);
+        cudaMemcpyAsync(cc.d_pf_tokens, tokens, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, cc.stream);
+        launch_q8_0_embed_lookup_batch(cc.tok_embd, cc.d_pf_tokens, cc.d_pf_cur, B, D, cc.stream);
+        launch_hc_init_streams_batch(cc.d_pf_cur, cc.d_pf_streams, B, D, cc.stream);
+    }
 
-        // 1. Upload tokens + batched embed + 3-stream static HC init
-        for (int r = 0; r < n_cards; ++r) {
-            auto & cc = impl_->cards[r];
-            cudaSetDevice(cc.dev_id);
-            cudaMemcpyAsync(cc.d_pf_tokens, tokens + done, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, cc.stream);
-            launch_q8_0_embed_lookup_batch(cc.tok_embd, cc.d_pf_tokens, cc.d_pf_cur, B, D, cc.stream);
-            launch_hc_init_streams_batch(cc.d_pf_cur, cc.d_pf_streams, B, D, cc.stream);
-        }
-
-        // 2. 40 trunk layers in batched Tensor-Core mode (TP=1 or TP=2)
-        for (int il = 0; il < c.n_layer; ++il) {
+    // 2. 40 trunk layers in batched Tensor-Core mode (TP=1 or TP=2)
+    for (int il = 0; il < c.n_layer; ++il) {
             const LayerKind kind = c.layer_kind[il];
             const bool is_gdp = (kind != LayerKind::DSA_MOE);
             const bool is_moe = (kind == LayerKind::DSA_MOE || kind == LayerKind::GDP_MOE);
@@ -3934,7 +4073,7 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
             for (int r = 0; r < n_cards; ++r) {
                 auto & cc = impl_->cards[r];
                 const auto & lw = cc.layers[il];
-                auto & ls = cc.states[il];
+                auto & ls = cc.slot().states[il];
                 cudaSetDevice(cc.dev_id);
 
                 launch_hc_read_rmsnorm_batch(cc.d_pf_streams, lw.hc_attn_read, lw.attn_norm, cc.d_pf_cur, B, D, c.rms_eps, cc.stream);
@@ -4038,6 +4177,7 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
             }
             if (!is_gdp && impl_->use_kv_gpu) {
                 auto & kv = impl_->kv;
+                auto & kvs = kv.slot();
                 cudaSetDevice(kv.dev_id);
                 for (int r = 0; r < n_cards; ++r) cudaStreamWaitEvent(kv.stream, kv.ev_c_ready[r], 0);
                 for (int r = 0; r < n_cards; ++r) {
@@ -4045,18 +4185,18 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
                 }
                 cudaMemcpyPeerAsync(kv.d_pf_idx_k, kv.dev_id, impl_->cards[0].d_pf_idx_k, impl_->cards[0].dev_id, (size_t) B * 128 * sizeof(float), kv.stream);
                 launch_kv_cache_append_f16_batch(kv.d_pf_dsa_proj[0], kv.d_pf_idx_k,
-                                                 kv.k_cache[il], kv.v_cache[il], kv.idx_k_cache[il], cur_pos0, B, 256, 128, kv.stream, H_mqa);
+                                                 kvs.k_cache[il], kvs.v_cache[il], kvs.idx_k_cache[il], cur_pos0, B, 256, 128, kv.stream, H_mqa);
                 if (cur_pos0 + B <= c.indexer_top_k) {
                     for (int r = 0; r < n_cards; ++r) {
-                        launch_nope_mqa_prefill_dense(kv.d_pf_dsa_proj[r], kv.k_cache[il], kv.v_cache[il], kv.d_pf_mqa_out[r], cur_pos0, B, H_mqa, 256, kv.stream);
+                        launch_nope_mqa_prefill_dense(kv.d_pf_dsa_proj[r], kvs.k_cache[il], kvs.v_cache[il], kv.d_pf_mqa_out[r], cur_pos0, B, H_mqa, 256, kv.stream);
                     }
                 } else {
                     cudaMemcpyPeerAsync(kv.d_pf_idx_q, kv.dev_id, impl_->cards[0].d_pf_idx_q, impl_->cards[0].dev_id, (size_t) B * 512 * sizeof(float), kv.stream);
                     cudaMemcpyPeerAsync(kv.d_pf_idx_proj, kv.dev_id, impl_->cards[0].d_pf_idx_proj, impl_->cards[0].dev_id, (size_t) B * 4 * sizeof(float), kv.stream);
-                    launch_idx_scores_topk_prefill(kv.d_pf_idx_q, kv.d_pf_idx_proj, kv.idx_k_cache[il],
+                    launch_idx_scores_topk_prefill(kv.d_pf_idx_q, kv.d_pf_idx_proj, kvs.idx_k_cache[il],
                                                    kv.d_pf_idx_scores, kv.d_pf_idx_topk, cur_pos0, B, 4, 128, c.indexer_top_k, impl_->max_ctx, kv.stream);
                     for (int r = 0; r < n_cards; ++r) {
-                        launch_nope_mqa_prefill_sparse(kv.d_pf_dsa_proj[r], kv.k_cache[il], kv.v_cache[il], kv.d_pf_idx_topk, kv.d_pf_mqa_out[r],
+                        launch_nope_mqa_prefill_sparse(kv.d_pf_dsa_proj[r], kvs.k_cache[il], kvs.v_cache[il], kv.d_pf_idx_topk, kv.d_pf_mqa_out[r],
                                                        cur_pos0, B, H_mqa, 256, dsa_rows, c.indexer_top_k, kv.stream);
                     }
                 }
@@ -4192,12 +4332,13 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
                 auto & cc = impl_->cards[r];
                 const auto & mw = cc.mtp;
                 const auto & lw = mw.lw;
-                auto & ls = cc.mtp_state;
+                auto & ss = cc.slot();
+                auto & ls = ss.mtp_state;
                 cudaSetDevice(cc.dev_id);
                 launch_hc_read_rmsnorm_batch(cc.d_pf_streams, cc.hc_head_read, cc.output_norm, cc.d_pf_cur, B, D, c.rms_eps, cc.stream);
                 if (B_mtp > 0) {
                     const int32_t * toks_mtp = skip_bos ? (cc.d_pf_tokens + 1) : cc.d_pf_tokens;
-                    const float * pend_h     = skip_bos ? cc.d_pf_cur : cc.d_mtp_pending_h;
+                    const float * pend_h     = skip_bos ? cc.d_pf_cur : ss.d_mtp_pending_h;
                     const float * trunk_h    = skip_bos ? (cc.d_pf_cur + D) : cc.d_pf_cur;
                     launch_mtp_enorm_hnorm_concat_batch(cc.tok_embd, toks_mtp, pend_h, trunk_h,
                                                         mw.enorm, mw.hnorm, cc.d_pf_mtp_eh, B_mtp, D, c.rms_eps, cc.stream);
@@ -4211,19 +4352,20 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
                                                          ls.k_cache, ls.v_cache, ls.idx_k_cache, mtp_pos0, B_mtp, 256, 128, cc.stream, H_mqa);
                     } else if (r == 0) {
                         auto & kv = impl_->kv;
+                        auto & kvs = kv.slot();
                         cudaEventRecord(kv.ev_c_ready[0], cc.stream);
                         cudaSetDevice(kv.dev_id);
                         cudaStreamWaitEvent(kv.stream, kv.ev_c_ready[0], 0);
                         cudaMemcpyPeerAsync(kv.d_pf_dsa_proj[0], kv.dev_id, cc.d_pf_dsa_proj, cc.dev_id, (size_t) B_mtp * dsa_rows * sizeof(float), kv.stream);
                         cudaMemcpyPeerAsync(kv.d_pf_idx_k, kv.dev_id, cc.d_pf_idx_k, cc.dev_id, (size_t) B_mtp * 128 * sizeof(float), kv.stream);
                         launch_kv_cache_append_f16_batch(kv.d_pf_dsa_proj[0], kv.d_pf_idx_k,
-                                                         kv.mtp_k_cache, kv.mtp_v_cache, kv.mtp_idx_k_cache, mtp_pos0, B_mtp, 256, 128, kv.stream, H_mqa);
+                                                         kvs.mtp_k_cache, kvs.mtp_v_cache, kvs.mtp_idx_k_cache, mtp_pos0, B_mtp, 256, 128, kv.stream, H_mqa);
                         cudaEventRecord(kv.ev_kv_done, kv.stream);
                         cudaSetDevice(cc.dev_id);
                         cudaStreamWaitEvent(cc.stream, kv.ev_kv_done, 0);
                     }
                 }
-                cudaMemcpyAsync(cc.d_mtp_pending_h, cc.d_pf_cur + (size_t)(B - 1) * D,
+                cudaMemcpyAsync(ss.d_mtp_pending_h, cc.d_pf_cur + (size_t)(B - 1) * D,
                                 (size_t) D * sizeof(float), cudaMemcpyDeviceToDevice, cc.stream);
             }
         }
@@ -4232,18 +4374,17 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
                 cudaSetDevice(impl_->cards[r].dev_id);
                 cudaStreamSynchronize(impl_->cards[r].stream);
             }
-            if (out_cancelled) *out_cancelled = true;
+            if (out_error) *out_error = true;
             return -1;
         }
         if (impl_->prefix_cache_enabled && B == impl_->pf_max_b) {
             const int end_pos = cur_pos0 + B;
             const bool on_stride = (end_pos % impl_->cp_stride == 0);
-            const bool is_last_full = (done + B + impl_->pf_max_b > n_tokens);
-            if (on_stride || is_last_full) {
+            if (on_stride || save_cp_if_full || is_final) {
                 impl_->save_checkpoint(end_pos);
             }
         }
-        if (is_last_chunk) {
+        if (is_final) {
             for (int r = 0; r < n_cards; ++r) {
                 auto & cc = impl_->cards[r];
                 cudaSetDevice(cc.dev_id);
@@ -4259,15 +4400,62 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
                     else        launch_p2p_greedy_sync(impl_->cards[1].d_arg_val, impl_->cards[1].d_arg_id, impl_->cards[0].d_p2p_greedy, impl_->cards[1].d_p2p_greedy, impl_->cards[1].stream);
                 });
             }
-            if (impl_->prefix_cache_enabled && pos0 == (int) impl_->cached_tokens.size()) {
-                impl_->cached_tokens.insert(impl_->cached_tokens.end(), tokens, tokens + n_tokens);
+            bool sync_err = false;
+            const int32_t tok = impl_->read_greedy_result(&sync_err);
+            if (sync_err) {
+                if (out_error) *out_error = true;
+                return -1;
             }
-            const int32_t tok = impl_->read_greedy_result();
+            impl_->accumulate_pf_exp_counts();
             impl_->warmup_experts_from_prefill();
             return tok;
         }
+        for (int r = 0; r < n_cards; ++r) {
+            cudaError_t e = cudaSetDevice(impl_->cards[r].dev_id);
+            if (e == cudaSuccess) e = cudaStreamSynchronize(impl_->cards[r].stream);
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "[nemochonk] prefill_chunk sync failed on rank %d: %s\n", r, cudaGetErrorString(e));
+                if (out_error) *out_error = true;
+                return -1;
+            }
+        }
+        impl_->accumulate_pf_exp_counts();
+        return 0;
+}
+
+int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int pos0,
+                                       PrefillProgressFn progress, void * user,
+                                       bool * out_cancelled, bool * out_error) {
+    if (out_cancelled) *out_cancelled = false;
+    if (out_error) *out_error = false;
+    if (n_tokens <= 0) return 0;
+    impl_->hslot().pf_exp_counts_acc.clear();
+
+    int done = 0;
+    while (done < n_tokens) {
+        const int B = std::min(impl_->pf_max_b, n_tokens - done);
+        const int cur_pos0 = pos0 + done;
+        const bool is_last_chunk = (done + B == n_tokens);
+        const bool is_last_full = (done + B + impl_->pf_max_b > n_tokens);
+        bool chunk_err = false;
+        const int32_t tok = prefill_chunk(tokens + done, B, cur_pos0, is_last_chunk, &chunk_err, is_last_full);
+        if (chunk_err) {
+            if (out_error) *out_error = true;
+            return -1;
+        }
+        if (is_last_chunk) {
+            auto & ct = impl_->hslot().cached_tokens;
+            if (impl_->prefix_cache_enabled && pos0 == (int) ct.size()) {
+                ct.insert(ct.end(), tokens, tokens + n_tokens);
+            }
+            return tok;
+        }
         done += B;
-        if (progress && !is_last_chunk && !progress(done, n_tokens, user)) {
+        if (progress && !progress(done, n_tokens, user)) {
+            auto & ct = impl_->hslot().cached_tokens;
+            if (impl_->prefix_cache_enabled && pos0 == (int) ct.size()) {
+                ct.insert(ct.end(), tokens, tokens + done);
+            }
             if (out_cancelled) *out_cancelled = true;
             return -1;
         }
@@ -4282,55 +4470,85 @@ void NemochonkEngine::enable_prefix_cache(bool on, int checkpoint_stride) {
     if (st < pfb) st = pfb;
     impl_->cp_stride = st;
     if (!on) {
-        impl_->cached_tokens.clear();
-        impl_->checkpoints.clear();
+        for (auto & hs : impl_->host_slots) {
+            hs.cached_tokens.clear();
+            hs.checkpoints.clear();
+        }
     }
 }
 
-int32_t NemochonkEngine::prefill_cached(const int32_t * tokens, int n_tokens, int * out_reused_tokens,
-                                        PrefillProgressFn progress, void * user, bool * out_cancelled) {
-    if (out_reused_tokens) *out_reused_tokens = 0;
-    if (out_cancelled) *out_cancelled = false;
+int NemochonkEngine::prepare_prefill_cached(const int32_t * tokens, int n_tokens) {
     if (n_tokens <= 0) return 0;
+    auto & hs = impl_->hslot();
+    hs.pf_exp_counts_acc.clear();
     if (!impl_->prefix_cache_enabled) {
         reset();
-        return prefill_batch(tokens, n_tokens, 0, progress, user, out_cancelled);
+        return 0;
     }
 
     int lcp = 0;
-    const int max_lcp = std::min(n_tokens, (int) impl_->cached_tokens.size());
-    while (lcp < max_lcp && impl_->cached_tokens[(size_t) lcp] == tokens[lcp]) {
+    const int max_lcp = std::min(n_tokens, (int) hs.cached_tokens.size());
+    while (lcp < max_lcp && hs.cached_tokens[(size_t) lcp] == tokens[lcp]) {
         ++lcp;
     }
 
     int best_idx = -1;
-    for (int i = (int) impl_->checkpoints.size() - 1; i >= 0; --i) {
-        const int cp_pos = impl_->checkpoints[(size_t) i].pos;
+    for (int i = (int) hs.checkpoints.size() - 1; i >= 0; --i) {
+        const int cp_pos = hs.checkpoints[(size_t) i].pos;
         if (cp_pos <= lcp && cp_pos < n_tokens) {
             best_idx = i;
             break;
         }
     }
 
-    int start_pos = 0;
     if (best_idx >= 0) {
-        start_pos = impl_->checkpoints[(size_t) best_idx].pos;
-        impl_->restore_checkpoint(impl_->checkpoints[(size_t) best_idx]);
-        impl_->checkpoints.resize((size_t) best_idx + 1);
-    } else {
-        reset();
-        start_pos = 0;
+        const int start_pos = hs.checkpoints[(size_t) best_idx].pos;
+        impl_->restore_checkpoint(hs.checkpoints[(size_t) best_idx]);
+        hs.checkpoints.resize((size_t) best_idx + 1);
+        hs.cached_tokens.resize((size_t) start_pos);
+        return start_pos;
     }
+    reset();
+    return 0;
+}
 
+void NemochonkEngine::commit_prefill_tokens(const int32_t * tokens, int n_tokens) {
+    if (!impl_->prefix_cache_enabled || tokens == nullptr || n_tokens <= 0) return;
+    impl_->hslot().cached_tokens.assign(tokens, tokens + n_tokens);
+}
+
+void NemochonkEngine::abort_prefill_cache() {
+    auto & hs = impl_->hslot();
+    hs.cached_tokens.clear();
+    hs.checkpoints.clear();
+    hs.pf_exp_counts_acc.clear();
+}
+
+int32_t NemochonkEngine::prefill_cached(const int32_t * tokens, int n_tokens, int * out_reused_tokens,
+                                        PrefillProgressFn progress, void * user,
+                                        bool * out_cancelled, bool * out_error) {
+    if (out_reused_tokens) *out_reused_tokens = 0;
+    if (out_cancelled) *out_cancelled = false;
+    if (out_error) *out_error = false;
+    if (n_tokens <= 0) return 0;
+
+    const int start_pos = prepare_prefill_cached(tokens, n_tokens);
     if (out_reused_tokens) *out_reused_tokens = start_pos;
     bool cancelled = false;
-    int32_t next_tok = prefill_batch(tokens + start_pos, n_tokens - start_pos, start_pos, progress, user, &cancelled);
-    if (cancelled) {
-        if (out_cancelled) *out_cancelled = true;
-        impl_->cached_tokens.clear();
+    bool batch_err = false;
+    int32_t next_tok = prefill_batch(tokens + start_pos, n_tokens - start_pos, start_pos,
+                                     progress, user, &cancelled, &batch_err);
+    if (batch_err) {
+        if (out_error) *out_error = true;
+        abort_prefill_cache();
         return -1;
     }
-    impl_->cached_tokens.assign(tokens, tokens + n_tokens);
+    if (cancelled) {
+        if (out_cancelled) *out_cancelled = true;
+        // Completed chunks and their checkpoints up to cached_tokens.size() remain valid for retry.
+        return -1;
+    }
+    commit_prefill_tokens(tokens, n_tokens);
     return next_tok;
 }
 
@@ -4405,7 +4623,7 @@ bool NemochonkEngine::load_mtp(const std::string & mtp_gguf_path, std::string & 
 
         auto & mw = cc.mtp;
         auto & lw = mw.lw;
-        auto & ls = cc.mtp_state;
+        const int n_slots = impl_->n_slots;
         lw.kind = LayerKind::MTP_DSA_MOE;
         lw.moe_up_fmt = mtp_lay.up_fmt;
         lw.moe_dn_fmt = mtp_lay.dn_fmt;
@@ -4451,15 +4669,21 @@ bool NemochonkEngine::load_mtp(const std::string & mtp_gguf_path, std::string & 
         ENGINE_CUDA_CHECK(cudaMemcpy(lw.idx_k_norm_b, base + get_off("indexer.k_norm.bias"),   128 * 4,   cudaMemcpyHostToDevice));
 
         if (!impl_->use_kv_gpu) {
-            ls.k_cache     = cc.alloc<half>((size_t) impl_->max_ctx * 256);
-            ls.v_cache     = cc.alloc<half>((size_t) impl_->max_ctx * 256);
-            ls.idx_k_cache = cc.alloc<half>((size_t) impl_->max_ctx * 128);
+            for (int s = 0; s < n_slots; ++s) {
+                auto & mls = cc.slot(s).mtp_state;
+                mls.k_cache     = cc.alloc<half>((size_t) impl_->max_ctx * 256);
+                mls.v_cache     = cc.alloc<half>((size_t) impl_->max_ctx * 256);
+                mls.idx_k_cache = cc.alloc<half>((size_t) impl_->max_ctx * 128);
+            }
         } else if (r == 0) {
             auto & kv = impl_->kv;
             ENGINE_CUDA_CHECK(cudaSetDevice(kv.dev_id));
-            kv.mtp_k_cache     = kv.alloc<half>((size_t) impl_->max_ctx * 256);
-            kv.mtp_v_cache     = kv.alloc<half>((size_t) impl_->max_ctx * 256);
-            kv.mtp_idx_k_cache = kv.alloc<half>((size_t) impl_->max_ctx * 128);
+            for (int s = 0; s < n_slots; ++s) {
+                auto & kvs = kv.slot(s);
+                kvs.mtp_k_cache     = kv.alloc<half>((size_t) impl_->max_ctx * 256);
+                kvs.mtp_v_cache     = kv.alloc<half>((size_t) impl_->max_ctx * 256);
+                kvs.mtp_idx_k_cache = kv.alloc<half>((size_t) impl_->max_ctx * 128);
+            }
             ENGINE_CUDA_CHECK(cudaSetDevice(cc.dev_id));
         }
 
@@ -4536,7 +4760,9 @@ bool NemochonkEngine::load_mtp(const std::string & mtp_gguf_path, std::string & 
         }
 
         cc.d_mtp_args      = cc.alloc<int32_t>(2);
-        cc.d_mtp_pending_h = cc.alloc<float>(D);
+        for (int s = 0; s < n_slots; ++s) {
+            cc.slot(s).d_mtp_pending_h = cc.alloc<float>(D);
+        }
         cc.d_mtp_h_in      = cc.alloc<float>(D);
         cc.d_mtp_eh        = cc.alloc<float>(2 * D);
         cc.d_mtp_x         = cc.alloc<float>(D);
@@ -4573,7 +4799,9 @@ bool NemochonkEngine::load_mtp(const std::string & mtp_gguf_path, std::string & 
         }
         if (!check_alloc_failures("MTP load (verify4 snaps)", impl_->max_ctx, err)) return false;
 
-        cudaMemsetAsync(cc.d_mtp_pending_h, 0, (size_t) D * sizeof(float), cc.stream);
+        for (int s = 0; s < n_slots; ++s) {
+            cudaMemsetAsync(cc.slot(s).d_mtp_pending_h, 0, (size_t) D * sizeof(float), cc.stream);
+        }
         ENGINE_CUDA_CHECK(cudaStreamSynchronize(cc.stream));
     }
 
@@ -4595,12 +4823,13 @@ int NemochonkEngine::step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k,
         out_tokens.push_back(nxt);
         return 1;
     }
+    auto & hs = impl_->hslot();
     int K = std::min(draft_k, 3);
     if (impl_->adapt_on && K == 3) {
-        K = impl_->adapt_k;
+        K = hs.adapt_k;
         if (K < 3) {
-            if (impl_->adapt_probe > 0) --impl_->adapt_probe;
-            else { K = 3; impl_->adapt_probe = 8; }   // periodic full-depth probe
+            if (hs.adapt_probe > 0) --hs.adapt_probe;
+            else { K = 3; hs.adapt_probe = 8; }   // periodic full-depth probe
         }
     }
     if (out_draft_k) *out_draft_k = K;
@@ -4619,7 +4848,7 @@ int NemochonkEngine::step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k,
         // longest suffix (up to pld_max_ngram tokens, min 2) of the history and propose the
         // tokens that followed it. Verification below is unchanged, so the
         // emitted tokens are exactly the trunk's greedy tokens either way.
-        const auto & H = impl_->tok_hist;
+        const auto & H = hs.tok_hist;
         const int n = (int) H.size();
         const int max_L = std::max(2, std::min(impl_->pld_max_ngram, n - 1));
         if (n == cur_pos + 1) {
@@ -4642,7 +4871,7 @@ int NemochonkEngine::step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k,
         }
     }
     if (!pld) {
-        drafts[0] = impl_->run_mtp_step(last_tok, impl_->cards[0].d_mtp_pending_h, impl_->cards[1].d_mtp_pending_h, cur_pos - 1, true);
+        drafts[0] = impl_->run_mtp_step(last_tok, impl_->cards[0].slot().d_mtp_pending_h, impl_->cards[1].slot().d_mtp_pending_h, cur_pos - 1, true);
         for (int j = 1; j < K; ++j) {
             drafts[j] = impl_->run_mtp_step(drafts[j - 1], impl_->cards[0].d_mtp_h_out, impl_->cards[1].d_mtp_h_out, cur_pos - 1 + j, true);
         }
@@ -4661,8 +4890,10 @@ int NemochonkEngine::step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k,
         cudaMemcpyAsync(impl_->kv.d_v4_args, v_args, sizeof(v_args), cudaMemcpyHostToDevice, impl_->kv.stream);
     }
     if (impl_->use_cuda_graph && impl_->can_graph_mtp() && impl_->ensure_v4_graph(sparse)) {
-        auto ge0 = sparse ? impl_->cards[0].graph_exec_v4_sparse : impl_->cards[0].graph_exec_v4_dense;
-        auto ge1 = sparse ? impl_->cards[1].graph_exec_v4_sparse : impl_->cards[1].graph_exec_v4_dense;
+        auto & s0 = impl_->cards[0].slot();
+        auto & s1 = impl_->cards[1].slot();
+        auto ge0 = sparse ? s0.graph_exec_v4_sparse : s0.graph_exec_v4_dense;
+        auto ge1 = sparse ? s1.graph_exec_v4_sparse : s1.graph_exec_v4_dense;
         if (!impl_->launch_graph_checked(sparse ? "v4_sparse" : "v4_dense", ge0, ge1)) {
             impl_->p2p_v4_slot = 0;
             impl_->enqueue_verify4_body(sparse);
@@ -4693,22 +4924,23 @@ int NemochonkEngine::step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k,
     if (pld) {
         // MTP drafting was skipped, so replay (last_tok at cur_pos-1) using the previous
         // d_mtp_pending_h BEFORE overwriting d_mtp_pending_h with the newly verified hidden state.
-        impl_->run_mtp_step(last_tok, impl_->cards[0].d_mtp_pending_h, impl_->cards[1].d_mtp_pending_h, cur_pos - 1, false);
+        impl_->run_mtp_step(last_tok, impl_->cards[0].slot().d_mtp_pending_h, impl_->cards[1].slot().d_mtp_pending_h, cur_pos - 1, false);
     }
 
     for (int r = 0; r < n_cards; ++r) {
         auto & cc = impl_->cards[r];
+        auto & ss = cc.slot();
         cudaSetDevice(cc.dev_id);
         if (accepted < 3) {
             for (int l = 0; l < c.n_layer; ++l) {
                 if (cc.v4_conv_snaps[l]) {
-                    launch_gdp_commit_snapshot(cc.v4_conv_snaps[l], cc.states[l].conv_state,
-                                               cc.v4_ssm_snaps[l],  cc.states[l].ssm_state,
+                    launch_gdp_commit_snapshot(cc.v4_conv_snaps[l], ss.states[l].conv_state,
+                                               cc.v4_ssm_snaps[l],  ss.states[l].ssm_state,
                                                accepted, conv_floats, ssm_floats, cc.stream);
                 }
             }
         }
-        cudaMemcpyAsync(cc.d_mtp_pending_h, cc.d_v4_h_out + (size_t) accepted * D,
+        cudaMemcpyAsync(ss.d_mtp_pending_h, cc.d_v4_h_out + (size_t) accepted * D,
                         (size_t) D * sizeof(float), cudaMemcpyDeviceToDevice, cc.stream);
     }
 
@@ -4731,13 +4963,13 @@ int NemochonkEngine::step_greedy_mtp(int32_t last_tok, int cur_pos, int draft_k,
     if (impl_->adapt_on && !pld) {
         // Depth only limits how many drafts are proposed; verification and commit
         // are unchanged, so emitted tokens stay the trunk's greedy tokens.
-        if (K == 3 && accepted < 3) impl_->adapt_k = std::max(1, accepted + 1);
-        else if (accepted >= K && K < 3) impl_->adapt_k = std::min(3, K + 1);
-        else if (K < 3) impl_->adapt_k = K;
+        if (K == 3 && accepted < 3) hs.adapt_k = std::max(1, accepted + 1);
+        else if (accepted >= K && K < 3) hs.adapt_k = std::min(3, K + 1);
+        else if (K < 3) hs.adapt_k = K;
         // While depth is reduced, force a full-depth step every 8 steps so the
         // depth can climb back when acceptance recovers.
-        if (impl_->adapt_k == 3) impl_->adapt_probe = 0;
-        else if (K == 3 || impl_->adapt_probe == 0) impl_->adapt_probe = 8;
+        if (hs.adapt_k == 3) hs.adapt_probe = 0;
+        else if (K == 3 || hs.adapt_probe == 0) hs.adapt_probe = 8;
     }
     impl_->mstats.steps += 1;
     impl_->mstats.total_drafted += K;
@@ -5056,8 +5288,8 @@ int NemochonkEngine::step_sampled_mtp(int32_t last_tok, int cur_pos, int draft_k
 
     for (int j = 0; j < K; ++j) {
         const int32_t in_tok = (j == 0) ? last_tok : drafts[j - 1];
-        const float * h0 = (j == 0) ? impl_->cards[0].d_mtp_pending_h : impl_->cards[0].d_mtp_h_out;
-        const float * h1 = (j == 0) ? impl_->cards[1].d_mtp_pending_h : impl_->cards[1].d_mtp_h_out;
+        const float * h0 = (j == 0) ? impl_->cards[0].slot().d_mtp_pending_h : impl_->cards[0].d_mtp_h_out;
+        const float * h1 = (j == 0) ? impl_->cards[1].slot().d_mtp_pending_h : impl_->cards[1].d_mtp_h_out;
         impl_->run_mtp_step(in_tok, h0, h1, cur_pos - 1 + j, true);
         const float * ql = compute_logits_h(impl_->cards[0].d_mtp_h_out, impl_->cards[1].d_mtp_h_out);
         build_filtered_dist(ql, c.n_vocab, temperature, top_p, top_k, q_dists[j], min_p);
@@ -5077,8 +5309,10 @@ int NemochonkEngine::step_sampled_mtp(int32_t last_tok, int cur_pos, int draft_k
         cudaMemcpyAsync(impl_->kv.d_v4_args, v_args, sizeof(v_args), cudaMemcpyHostToDevice, impl_->kv.stream);
     }
     if (impl_->use_cuda_graph && impl_->can_graph_mtp() && impl_->ensure_v4_graph(sparse)) {
-        auto ge0 = sparse ? impl_->cards[0].graph_exec_v4_sparse : impl_->cards[0].graph_exec_v4_dense;
-        auto ge1 = sparse ? impl_->cards[1].graph_exec_v4_sparse : impl_->cards[1].graph_exec_v4_dense;
+        auto & s0 = impl_->cards[0].slot();
+        auto & s1 = impl_->cards[1].slot();
+        auto ge0 = sparse ? s0.graph_exec_v4_sparse : s0.graph_exec_v4_dense;
+        auto ge1 = sparse ? s1.graph_exec_v4_sparse : s1.graph_exec_v4_dense;
         if (!impl_->launch_graph_checked(sparse ? "v4_sparse" : "v4_dense", ge0, ge1)) {
             impl_->p2p_v4_slot = 0;
             impl_->enqueue_verify4_body(sparse);
@@ -5123,17 +5357,18 @@ int NemochonkEngine::step_sampled_mtp(int32_t last_tok, int cur_pos, int draft_k
     // Commit GDP snapshots + MTP pending hidden state + replay accepted drafts into MTP KV
     for (int r = 0; r < n_cards; ++r) {
         auto & cc = impl_->cards[r];
+        auto & ss = cc.slot();
         cudaSetDevice(cc.dev_id);
         if (accepted < 3) {
             for (int l = 0; l < c.n_layer; ++l) {
                 if (cc.v4_conv_snaps[l]) {
-                    launch_gdp_commit_snapshot(cc.v4_conv_snaps[l], cc.states[l].conv_state,
-                                               cc.v4_ssm_snaps[l],  cc.states[l].ssm_state,
+                    launch_gdp_commit_snapshot(cc.v4_conv_snaps[l], ss.states[l].conv_state,
+                                               cc.v4_ssm_snaps[l],  ss.states[l].ssm_state,
                                                accepted, conv_floats, ssm_floats, cc.stream);
                 }
             }
         }
-        cudaMemcpyAsync(cc.d_mtp_pending_h, cc.d_v4_h_out + (size_t) accepted * D,
+        cudaMemcpyAsync(ss.d_mtp_pending_h, cc.d_v4_h_out + (size_t) accepted * D,
                         (size_t) D * sizeof(float), cudaMemcpyDeviceToDevice, cc.stream);
     }
     for (int j = 1; j <= accepted; ++j) {
@@ -5168,6 +5403,12 @@ void NemochonkEngine::set_prompt_lookup(bool on, int max_ngram) {
 long NemochonkEngine::prompt_lookup_hits() const { return impl_->pld_hits; }
 void NemochonkEngine::set_overlap_allreduce(bool on) { impl_->overlap_ar = on; }
 void NemochonkEngine::set_splitkv(bool on) { nemochonk_set_splitkv(on); }
-void NemochonkEngine::set_adaptive_mtp(bool on) { impl_->adapt_on = on; impl_->adapt_k = 3; impl_->adapt_probe = 0; }
+void NemochonkEngine::set_adaptive_mtp(bool on) {
+    impl_->adapt_on = on;
+    for (auto & hs : impl_->host_slots) {
+        hs.adapt_k = 3;
+        hs.adapt_probe = 0;
+    }
+}
 
 } // namespace fn::nemochonk
