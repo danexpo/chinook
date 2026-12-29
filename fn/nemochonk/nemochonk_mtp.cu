@@ -755,29 +755,28 @@ __global__ void k_idx_scores4_dev(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     for (int t = t0 + warp; t <= max_pos; t += gridDim.x * 8) {
+        const half * kt = idx_k_cache + (size_t) t * d_idx;
+        const uint2 ku = __ldg((const uint2 *)(kt + lane * 4));
+        const float2 k01 = __half22float2(*reinterpret_cast<const half2 *>(&ku.x));
+        const float2 k23 = __half22float2(*reinterpret_cast<const half2 *>(&ku.y));
 
-    const half * kt = idx_k_cache + (size_t) t * d_idx;
-    const uint2 ku = __ldg((const uint2 *)(kt + lane * 4));
-    const float2 k01 = __half22float2(*reinterpret_cast<const half2 *>(&ku.x));
-    const float2 k23 = __half22float2(*reinterpret_cast<const half2 *>(&ku.y));
-
-    #pragma unroll
-    for (int b = 0; b < 4; ++b) {
-        if (t <= pos0 + b) {
-            float total = 0.0f;
-            #pragma unroll
-            for (int h = 0; h < 4; ++h) {
-                const float * qh = s_q[b] + h * 128 + lane * 4;
-                float dot = __fmul_rn(qh[0], k01.x);
-                dot = __fmaf_rn(qh[1], k01.y, dot);
-                dot = __fmaf_rn(qh[2], k23.x, dot);
-                dot = __fmaf_rn(qh[3], k23.y, dot);
-                dot = warp_sum(dot);
-                if (lane == 0) total = __fmaf_rn(fmaxf(dot, 0.0f), s_w[b][h], total);
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            if (t <= pos0 + b) {
+                float total = 0.0f;
+                #pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const float * qh = s_q[b] + h * 128 + lane * 4;
+                    float dot = __fmul_rn(qh[0], k01.x);
+                    dot = __fmaf_rn(qh[1], k01.y, dot);
+                    dot = __fmaf_rn(qh[2], k23.x, dot);
+                    dot = __fmaf_rn(qh[3], k23.y, dot);
+                    dot = warp_sum(dot);
+                    if (lane == 0) total = __fmaf_rn(fmaxf(dot, 0.0f), s_w[b][h], total);
+                }
+                if (lane == 0) scores_batch[(size_t) b * max_ctx + t] = total;
             }
-            if (lane == 0) scores_batch[(size_t) b * max_ctx + t] = total;
         }
-    }
     }
 }
 
@@ -1211,9 +1210,10 @@ static void mqav_launch(mqavArgs a, int B, int max_att, cudaStream_t stream) {
 void launch_nope_mqa_verify4_dense_dev(
         const float * dsa_proj_batch, const half * k_cache, const half * v_cache,
         const int32_t * d_verify_args, float * out_batch, int n_head_local, int d_head, cudaStream_t stream) {
-    // Dense device-args path is only used while n_attend <= 2048 (indexer top-k).
-    if (d_head == 256 && n_head_local % 4 == 0 && n_head_local <= 16) {
-        mqav_launch(mqavArgs{dsa_proj_batch, k_cache, v_cache, nullptr, d_verify_args, out_batch, n_head_local, 2688, 0, 1, 0}, 4, 2048, stream);
+    // Dense device-args path is only used while n_attend <= 2048 (enforced by indexer_top_k <= 2048).
+    if (nemochonk_get_mqa_two_stage() && d_head == 256 && n_head_local > 0 && n_head_local % 4 == 0 && n_head_local <= 16) {
+        const int q_stride = n_head_local * 256 + 640;
+        mqav_launch(mqavArgs{dsa_proj_batch, k_cache, v_cache, nullptr, d_verify_args, out_batch, n_head_local, q_stride, 0, 1, 0}, 4, 2048, stream);
         return;
     }
     k_nope_mqa_verify4_dense_dev<<<dim3(n_head_local, 4), 256, 0, stream>>>(
@@ -1236,8 +1236,9 @@ void launch_nope_mqa_verify4_sparse_dev(
         const float * dsa_proj_batch, const half * k_cache, const half * v_cache,
         const int32_t * topk_batch, const int32_t * d_verify_args,
         float * out_batch, int n_head_local, int d_head, int top_k, cudaStream_t stream) {
-    if (d_head == 256 && n_head_local % 4 == 0 && n_head_local <= 16 && top_k <= 2048) {
-        mqav_launch(mqavArgs{dsa_proj_batch, k_cache, v_cache, topk_batch, d_verify_args, out_batch, n_head_local, 2688, 0, 2, top_k}, 4, top_k, stream);
+    if (nemochonk_get_mqa_two_stage() && d_head == 256 && n_head_local > 0 && n_head_local % 4 == 0 && n_head_local <= 16 && top_k > 0 && top_k <= 2048) {
+        const int q_stride = n_head_local * 256 + 640;
+        mqav_launch(mqavArgs{dsa_proj_batch, k_cache, v_cache, topk_batch, d_verify_args, out_batch, n_head_local, q_stride, 0, 2, top_k}, 4, top_k, stream);
         return;
     }
     k_nope_mqa_verify4_sparse_dev<<<dim3(n_head_local, 4), 256, 0, stream>>>(
@@ -1467,7 +1468,7 @@ __device__ __forceinline__ float e8m0_to_fp32_half_v4(uint8_t e) {
 }
 
 // Map a sorted (token, expert) slot to its expert; only the first slot of each
-// expert does work, so the grid is sized by the 40 routed slots, not 512 experts.
+// expert does work, so the grid is sized by the 4 * top_k routed slots, not n_expert.
 __device__ __forceinline__ int v4_slot_expert(const int32_t * __restrict__ exp_off, int slot, int n_expert) {
     int lo = 0, hi = n_expert - 1;
     while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (exp_off[mid] <= slot) lo = mid; else hi = mid - 1; }
@@ -1502,7 +1503,7 @@ __global__ void k_mxfp4_v4_up_tiled_s(
     __syncthreads();
 
     __shared__ float s_out[4][32];
-    // gridDim.x = 8 tiles -> each tile processes 8 chunks of 32 rows (= 256 rows = 2048/8)!
+    // gridDim.x tiles evenly partition (F_loc / 32) chunks of 32 rows (16 tiles -> 4 chunks/tile at F_loc=2048).
     const int chunks_per_tile = (F_loc / 32) / gridDim.x;
     const int c_beg = blockIdx.x * chunks_per_tile;
     const int c_end = c_beg + chunks_per_tile;
@@ -1691,9 +1692,10 @@ void launch_mxfp4_grouped_moe_verify4(
         int top_k, int n_expert, int D_lat, int F_loc,
         float relu_clamp, cudaStream_t stream) {
     launch_quant_q8_1_batch4(lat_in, qx, D_lat, stream);
-    k_mxfp4_v4_up_tiled_s<<<dim3(16, 4 * top_k), 256, 0, stream>>>(
+    const int gx = ((F_loc % 512 == 0) && (D_lat % 16 == 0)) ? 16 : 8;
+    k_mxfp4_v4_up_tiled_s<<<dim3(gx, 4 * top_k), 256, 0, stream>>>(
         up_qs, up_e, qx, exp_off, sort_tok, qh, F_loc, relu_clamp, n_expert);
-    k_mxfp4_v4_dn_tiled_s<<<dim3(16, 4 * top_k), 128, 0, stream>>>(
+    k_mxfp4_v4_dn_tiled_s<<<dim3(gx, 4 * top_k), 128, 0, stream>>>(
         dn_qs, dn_e, qh, exp_off, sort_tok, sort_slot, sort_w, partials, top_k, D_lat, F_loc, n_expert);
     k_mxfp4_v4_reduce_partials<<<dim3((D_lat + 255) / 256, 4), 256, 0, stream>>>(
         partials, out, top_k, D_lat);

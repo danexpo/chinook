@@ -1051,6 +1051,7 @@ static bool test_phase3b_mtp_and_rollback() {
         CUDA_CHECK(cudaMemcpy(h_out1.data(), d_o1, B * D * 4, cudaMemcpyDeviceToHost));
         float d_hc = 0.0f; for (size_t i = 0; i < h_out4.size(); ++i) d_hc = std::max(d_hc, std::fabs(h_out4[i] - h_out1[i]));
         std::printf("  [5e.1] hc_read_rmsnorm_batch vs B=1: max_abs=%.3e\n", d_hc);
+        ok = ok && (d_hc == 0.0f);
 
         // 2. rmsnorm_batch vs rmsnorm_f32
         launch_rmsnorm_batch(d_o4, d_nw, d_o4, B, D_lat, 1e-5f, nullptr);
@@ -1060,6 +1061,7 @@ static bool test_phase3b_mtp_and_rollback() {
         CUDA_CHECK(cudaMemcpy(h_out1.data(), d_o1, B * D_lat * 4, cudaMemcpyDeviceToHost));
         float d_rn = 0.0f; for (int i = 0; i < B * D_lat; ++i) d_rn = std::max(d_rn, std::fabs(h_out4[i] - h_out1[i]));
         std::printf("  [5e.2] rmsnorm_batch vs B=1: max_abs=%.3e\n", d_rn);
+        ok = ok && (d_rn == 0.0f);
 
         // 3. moe_route4_f16 vs moe_route_f16
         std::vector<half> h_wg(E * D);
@@ -1091,6 +1093,7 @@ static bool test_phase3b_mtp_and_rollback() {
         for (size_t i = 0; i < hl4.size(); ++i) d_rl = std::max(d_rl, std::fabs(hl4[i] - hl1[i]));
         for (size_t i = 0; i < hw4.size(); ++i) { d_rw = std::max(d_rw, std::fabs(hw4[i] - hw1[i])); if (hi4[i] != hi1[i]) id_diff++; }
         std::printf("  [5e.3] moe_route4_f16 vs B=1: logits_diff=%.3e w_diff=%.3e id_diffs=%d\n", d_rl, d_rw, id_diff);
+        ok = ok && (d_rl == 0.0f && d_rw == 0.0f && id_diff == 0);
 
         // 4. nope_mqa_verify4_dense_dev vs nope_mqa_decode
         const int n_kv = 128, n_h = 8, d_h = 256;
@@ -1115,6 +1118,7 @@ static bool test_phase3b_mtp_and_rollback() {
         CUDA_CHECK(cudaMemcpy(hmo1.data(), d_mo1, hmo1.size() * 4, cudaMemcpyDeviceToHost));
         float d_mq = 0; for (size_t i = 0; i < hmo4.size(); ++i) d_mq = std::max(d_mq, std::fabs(hmo4[i] - hmo1[i]));
         std::printf("  [5e.4] nope_mqa_verify4_dense vs B=1: max_abs=%.3e\n", d_mq);
+        ok = ok && (d_mq == 0.0f);
 
         // 5. mxfp4_grouped_moe_verify4 vs B=1 mxfp4_repacked_moe_up_q8 + down_accum
         const int E_sm = 16;
@@ -1161,6 +1165,7 @@ static bool test_phase3b_mtp_and_rollback() {
         CUDA_CHECK(cudaMemcpy(hm1.data(), d_mo_o1, B * D_lat * 4, cudaMemcpyDeviceToHost));
         float d_mx = 0; for (size_t i = 0; i < hm4.size(); ++i) d_mx = std::max(d_mx, std::fabs(hm4[i] - hm1[i]));
         std::printf("  [5e.5] mxfp4_grouped_moe_verify4 vs B=1: max_abs=%.3e\n", d_mx);
+        ok = ok && (d_mx == 0.0f);
 
         cudaFree(d_st); cudaFree(d_hr); cudaFree(d_nw); cudaFree(d_o4); cudaFree(d_o1);
         cudaFree(d_wg); cudaFree(d_bias); cudaFree(d_x); cudaFree(d_log4); cudaFree(d_log1);
@@ -1170,6 +1175,205 @@ static bool test_phase3b_mtp_and_rollback() {
         cudaFree(d_mids); cudaFree(d_mw); cudaFree(d_eoff); cudaFree(d_stok); cudaFree(d_sslot);
         cudaFree(d_sw); cudaFree(d_aexp); cudaFree(d_nact); cudaFree(d_mqx); cudaFree(d_mqh4);
         cudaFree(d_mqh1); cudaFree(d_mp4); cudaFree(d_mp1); cudaFree(d_mo_o4); cudaFree(d_mo_o1);
+    }
+
+    return ok;
+}
+
+static bool test_pr55_58_bitexact() {
+    bool ok = true;
+    std::mt19937 rng(20261229);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+
+    std::printf("\n=== [5g] Bit-Exact Kernel Verification (PRs #55-#58) ===\n");
+
+    // 1. Two-stage MQA (#56) vs legacy single-stage across boundary n_attend and verify4 dense/sparse
+    {
+        const int H = 8, Dh = 256, max_kv = 3200, top_k = 2048;
+        const int q_stride = H * Dh + 640;
+        std::vector<float> h_proj((size_t) 4 * q_stride);
+        for (auto & v : h_proj) v = ud(rng);
+        std::vector<half> h_K((size_t) max_kv * Dh), h_V((size_t) max_kv * Dh);
+        for (auto & v : h_K) v = __float2half(ud(rng));
+        for (auto & v : h_V) v = __float2half(ud(rng));
+        std::vector<int32_t> h_top((size_t) 4 * top_k);
+        for (int b = 0; b < 4; ++b) {
+            for (int i = 0; i < top_k; ++i) h_top[(size_t) b * top_k + i] = (i * 13 + b * 7) % max_kv;
+        }
+
+        float * d_proj = nullptr, * d_ref = nullptr, * d_fast = nullptr;
+        half * d_K = nullptr, * d_V = nullptr;
+        int32_t * d_top = nullptr, * d_sargs = nullptr, * d_vargs = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_proj, h_proj.size() * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_ref,  (size_t) 4 * H * Dh * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_fast, (size_t) 4 * H * Dh * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_K,    h_K.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_V,    h_V.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_top,  h_top.size() * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_sargs, 2 * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_vargs, 5 * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemcpy(d_proj, h_proj.data(), h_proj.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_K,    h_K.data(),    h_K.size() * sizeof(half),     cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_V,    h_V.data(),    h_V.size() * sizeof(half),     cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_top,  h_top.data(),  h_top.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        std::vector<float> href((size_t) 4 * H * Dh), hfast((size_t) 4 * H * Dh);
+        auto check_eq = [&](size_t n_floats) -> bool {
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaMemcpy(href.data(),  d_ref,  n_floats * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hfast.data(), d_fast, n_floats * sizeof(float), cudaMemcpyDeviceToHost));
+            return std::memcmp(href.data(), hfast.data(), n_floats * sizeof(float)) == 0;
+        };
+
+        const int lens[] = {1, 7, 8, 9, 255, 256, 257, 2047, 2048};
+        bool mqa_dec_ok = true;
+        for (int n_att : lens) {
+            int32_t sa[2] = {0, n_att - 1};
+            CUDA_CHECK(cudaMemcpy(d_sargs, sa, sizeof(sa), cudaMemcpyHostToDevice));
+
+            nemochonk_set_mqa_two_stage(false);
+            launch_nope_mqa_decode(d_proj, d_K, d_V, nullptr, d_ref, H, Dh, n_att, nullptr);
+            nemochonk_set_mqa_two_stage(true);
+            launch_nope_mqa_decode(d_proj, d_K, d_V, nullptr, d_fast, H, Dh, n_att, nullptr);
+            mqa_dec_ok = mqa_dec_ok && check_eq((size_t) H * Dh);
+
+            nemochonk_set_mqa_two_stage(false);
+            launch_nope_mqa_decode_dev(d_proj, d_K, d_V, d_sargs, d_ref, H, Dh, nullptr);
+            nemochonk_set_mqa_two_stage(true);
+            launch_nope_mqa_decode_dev(d_proj, d_K, d_V, d_sargs, d_fast, H, Dh, nullptr);
+            mqa_dec_ok = mqa_dec_ok && check_eq((size_t) H * Dh);
+        }
+        // Sparse B=1 decode
+        nemochonk_set_mqa_two_stage(false);
+        launch_nope_mqa_decode(d_proj, d_K, d_V, d_top, d_ref, H, Dh, top_k, nullptr);
+        nemochonk_set_mqa_two_stage(true);
+        launch_nope_mqa_decode(d_proj, d_K, d_V, d_top, d_fast, H, Dh, top_k, nullptr);
+        mqa_dec_ok = mqa_dec_ok && check_eq((size_t) H * Dh);
+
+        // Verify4 dense across boundaries
+        const int v4_dense_pos[] = {0, 4, 255, 2044};
+        bool mqa_v4_ok = true;
+        for (int pos0 : v4_dense_pos) {
+            int32_t va[5] = {0, 0, 0, 0, pos0};
+            CUDA_CHECK(cudaMemcpy(d_vargs, va, sizeof(va), cudaMemcpyHostToDevice));
+            nemochonk_set_mqa_two_stage(false);
+            launch_nope_mqa_verify4_dense_dev(d_proj, d_K, d_V, d_vargs, d_ref, H, Dh, nullptr);
+            nemochonk_set_mqa_two_stage(true);
+            launch_nope_mqa_verify4_dense_dev(d_proj, d_K, d_V, d_vargs, d_fast, H, Dh, nullptr);
+            mqa_v4_ok = mqa_v4_ok && check_eq((size_t) 4 * H * Dh);
+        }
+        // Verify4 sparse: mixed dense/sparse straddling 2048 (pos0=2046) and fully sparse (pos0=3000)
+        const int v4_sparse_pos[] = {2046, 3000};
+        for (int pos0 : v4_sparse_pos) {
+            int32_t va[5] = {0, 0, 0, 0, pos0};
+            CUDA_CHECK(cudaMemcpy(d_vargs, va, sizeof(va), cudaMemcpyHostToDevice));
+            nemochonk_set_mqa_two_stage(false);
+            launch_nope_mqa_verify4_sparse_dev(d_proj, d_K, d_V, d_top, d_vargs, d_ref, H, Dh, top_k, nullptr);
+            nemochonk_set_mqa_two_stage(true);
+            launch_nope_mqa_verify4_sparse_dev(d_proj, d_K, d_V, d_top, d_vargs, d_fast, H, Dh, top_k, nullptr);
+            mqa_v4_ok = mqa_v4_ok && check_eq((size_t) 4 * H * Dh);
+        }
+        nemochonk_set_mqa_two_stage(true);
+        std::printf("  [5g.1] MQA two-stage vs legacy (memcmp): decode=%s verify4=%s\n",
+                    mqa_dec_ok ? "BIT-EXACT PASS" : "FAIL",
+                    mqa_v4_ok ? "BIT-EXACT PASS" : "FAIL");
+        ok = ok && mqa_dec_ok && mqa_v4_ok;
+
+        cudaFree(d_proj); cudaFree(d_ref); cudaFree(d_fast);
+        cudaFree(d_K); cudaFree(d_V); cudaFree(d_top);
+        cudaFree(d_sargs); cudaFree(d_vargs);
+    }
+
+    // 2. Parallel indexer top-k (#55) & grid-stride indexer scores (#58, n_kv > 8192)
+    {
+        const int max_ctx = 20000, n_kv = 10000, top_k = 2048;
+        const int n_idx_h = 4, d_idx = 128;
+        std::vector<float> h_iq((size_t) 4 * n_idx_h * d_idx);
+        std::vector<float> h_iw((size_t) 4 * n_idx_h);
+        std::vector<half>  h_ik((size_t) n_kv * d_idx);
+        for (auto & v : h_iq) v = ud(rng);
+        for (auto & v : h_iw) v = ud(rng);
+        for (auto & v : h_ik) v = __float2half(ud(rng));
+
+        float * d_iq = nullptr, * d_iw = nullptr, * d_sc_ref = nullptr, * d_sc_fast = nullptr;
+        half * d_ik = nullptr;
+        int32_t * d_tk_ref = nullptr, * d_tk_fast = nullptr, * d_sargs = nullptr, * d_vargs = nullptr;
+        uint32_t * d_scratch = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_iq, h_iq.size() * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_iw, h_iw.size() * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_ik, h_ik.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_sc_ref,  (size_t) 4 * max_ctx * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_sc_fast, (size_t) 4 * max_ctx * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_tk_ref,  (size_t) 4 * top_k * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_tk_fast, (size_t) 4 * top_k * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_sargs,   2 * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_vargs,   5 * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_scratch, INDEXER_TOPK_MBLK_SCRATCH_U32 * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ik, h_ik.data(), h_ik.size() * sizeof(half),  cudaMemcpyHostToDevice));
+
+        // Single-token grid-stride scores (> 8192) & mblk top-k vs single-block top-k
+        int32_t sa[2] = {0, n_kv - 1};
+        CUDA_CHECK(cudaMemcpy(d_sargs, sa, sizeof(sa), cudaMemcpyHostToDevice));
+        launch_lightning_indexer_scores(d_iq, d_ik, d_iw, d_sc_ref, n_kv, n_idx_h, d_idx, nullptr);
+        launch_lightning_indexer_scores_dev(d_iq, d_ik, d_iw, d_sc_fast, d_sargs, max_ctx, n_idx_h, d_idx, nullptr);
+        launch_indexer_topk_dev(d_sc_ref, d_tk_ref, d_sargs, top_k, nullptr);
+        launch_indexer_topk_mblk_dev(d_sc_fast, d_tk_fast, d_sargs, d_scratch, 1, max_ctx, top_k, 1, 1, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> hsr(n_kv), hsf(n_kv);
+        std::vector<int32_t> htr(top_k), htf(top_k);
+        CUDA_CHECK(cudaMemcpy(hsr.data(), d_sc_ref,  (size_t) n_kv * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hsf.data(), d_sc_fast, (size_t) n_kv * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(htr.data(), d_tk_ref,  (size_t) top_k * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(htf.data(), d_tk_fast, (size_t) top_k * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        bool idx1_ok = (std::memcmp(hsr.data(), hsf.data(), (size_t) n_kv * sizeof(float)) == 0);
+        bool tk1_ok  = (std::memcmp(htr.data(), htf.data(), (size_t) top_k * sizeof(int32_t)) == 0);
+
+        // Heavy score ties for k_topk_mblk_reduce (#55)
+        std::vector<float> h_ties(n_kv);
+        for (int i = 0; i < n_kv; ++i) h_ties[i] = (float)((rng() & 15) - 7) * 0.25f;
+        CUDA_CHECK(cudaMemcpy(d_sc_ref, h_ties.data(), (size_t) n_kv * sizeof(float), cudaMemcpyHostToDevice));
+        launch_indexer_topk_dev(d_sc_ref, d_tk_ref, d_sargs, top_k, nullptr);
+        launch_indexer_topk_mblk_dev(d_sc_ref, d_tk_fast, d_sargs, d_scratch, 1, max_ctx, top_k, 1, 1, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(htr.data(), d_tk_ref,  (size_t) top_k * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(htf.data(), d_tk_fast, (size_t) top_k * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        bool ties_ok = (std::memcmp(htr.data(), htf.data(), (size_t) top_k * sizeof(int32_t)) == 0);
+
+        // Verify4 grid-stride scores + topk4 at pos0 = 9996 (causal tails 9997..10000 > 8192)
+        const int pos0 = n_kv - 4;
+        int32_t va[5] = {0, 0, 0, 0, pos0};
+        CUDA_CHECK(cudaMemcpy(d_vargs, va, sizeof(va), cudaMemcpyHostToDevice));
+        launch_idx_scores_topk4_dev(d_iq, d_iw, d_ik, d_sc_fast, d_tk_fast, d_scratch, d_vargs, n_idx_h, d_idx, top_k, max_ctx, nullptr);
+        bool idx4_ok = true;
+        for (int b = 0; b < 4; ++b) {
+            const int nb_kv = pos0 + b + 1;
+            int32_t sb[2] = {0, nb_kv - 1};
+            CUDA_CHECK(cudaMemcpy(d_sargs, sb, sizeof(sb), cudaMemcpyHostToDevice));
+            launch_lightning_indexer_scores(d_iq + (size_t) b * n_idx_h * d_idx, d_ik,
+                                            d_iw + (size_t) b * n_idx_h, d_sc_ref, nb_kv, n_idx_h, d_idx, nullptr);
+            launch_indexer_topk_dev(d_sc_ref, d_tk_ref, d_sargs, top_k, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaMemcpy(hsr.data(), d_sc_ref, (size_t) nb_kv * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hsf.data(), d_sc_fast + (size_t) b * max_ctx, (size_t) nb_kv * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(htr.data(), d_tk_ref, (size_t) top_k * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(htf.data(), d_tk_fast + (size_t) b * top_k, (size_t) top_k * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            if (std::memcmp(hsr.data(), hsf.data(), (size_t) nb_kv * sizeof(float)) != 0 ||
+                std::memcmp(htr.data(), htf.data(), (size_t) top_k * sizeof(int32_t)) != 0) {
+                idx4_ok = false;
+            }
+        }
+        std::printf("  [5g.2] Indexer grid-stride (>8192) & mblk top-k: sc1=%s tk1=%s ties=%s v4=%s\n",
+                    idx1_ok ? "PASS" : "FAIL", tk1_ok ? "PASS" : "FAIL",
+                    ties_ok ? "PASS" : "FAIL", idx4_ok ? "PASS" : "FAIL");
+        ok = ok && idx1_ok && tk1_ok && ties_ok && idx4_ok;
+
+        cudaFree(d_iq); cudaFree(d_iw); cudaFree(d_ik);
+        cudaFree(d_sc_ref); cudaFree(d_sc_fast);
+        cudaFree(d_tk_ref); cudaFree(d_tk_fast);
+        cudaFree(d_sargs); cudaFree(d_vargs); cudaFree(d_scratch);
     }
 
     return ok;
@@ -1223,6 +1427,7 @@ int main() {
         float mx = 0.0f; int nd = 0;
         for (int i = 0; i < H * Dh; ++i) { float d = std::fabs(ho1[i] - ho2[i]); if (d > mx) mx = d; if (ho1[i] != ho2[i]) ++nd; }
         std::printf("  [5f.1] nope_mqa_decode vs _dev: max_abs=%.3e ndiff=%d\n", mx, nd);
+        all = all && (nd == 0);
 
         // 2. embed_lookup vs _dev
         const int D = 3072, nb = D / 32, ntok = 32;
@@ -1244,10 +1449,12 @@ int main() {
         mx = 0.0f; nd = 0;
         for (int i = 0; i < D; ++i) { float d = std::fabs(he1[i] - he2[i]); if (d > mx) mx = d; if (he1[i] != he2[i]) ++nd; }
         std::printf("  [5f.2] embed_lookup vs _dev: max_abs=%.3e ndiff=%d\n", mx, nd);
+        all = all && (nd == 0);
 
         cudaFree(d_args); cudaFree(d_Q); cudaFree(d_o1); cudaFree(d_o2); cudaFree(d_K); cudaFree(d_V);
         cudaFree(d_emb); cudaFree(d_e1); cudaFree(d_e2);
     }
+    all = all && test_pr55_58_bitexact();
     std::printf("\n=== OVERALL MILESTONE 2A GPU 0 SUITE: %s ===\n", all ? "ALL PASS" : "FAILED");
     return all ? 0 : 1;
 }
