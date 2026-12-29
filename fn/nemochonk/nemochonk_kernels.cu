@@ -305,6 +305,7 @@ __global__ void k_mxfp4_moe_down_accum(
 __global__ void k_mxfp4_repacked_up_q8(
         const uint4 * __restrict__ qs_all,
         const uint8_t * __restrict__ e_all,
+        const uint8_t * const * __restrict__ exp_ptrs,
         const float * __restrict__ latent,
         const int32_t * __restrict__ topk_ids,
         BlockQ8_1 * __restrict__ qh_all,
@@ -348,14 +349,25 @@ __global__ void k_mxfp4_repacked_up_q8(
     const int sub_row = lane >> 3;
     const int l8 = lane & 7;
     const int row = blockIdx.x * 32 + warp * 4 + sub_row;
-    const size_t row_base = ((size_t) exp_id * F_exp + row) * 24;
+    const uint4 * w_qs;
+    const uint8_t * w_e;
+    if (exp_ptrs != nullptr) {
+        const Mxfp4ExpertLayout lay = mxfp4_expert_layout(F_exp, 768);
+        const uint8_t * ep = exp_ptrs[exp_id];
+        w_qs = reinterpret_cast<const uint4 *>(ep + lay.off_up_qs) + (size_t) row * 24;
+        w_e  = (ep + lay.off_up_e) + (size_t) row * 24;
+    } else {
+        const size_t row_base = ((size_t) exp_id * F_exp + row) * 24;
+        w_qs = qs_all + row_base;
+        w_e  = e_all + row_base;
+    }
 
-    uint4 q0 = __ldg(qs_all + row_base + l8);
-    uint8_t e0 = __ldg(e_all + row_base + l8);
-    uint4 q1 = __ldg(qs_all + row_base + l8 + 8);
-    uint8_t e1 = __ldg(e_all + row_base + l8 + 8);
-    uint4 q2 = __ldg(qs_all + row_base + l8 + 16);
-    uint8_t e2 = __ldg(e_all + row_base + l8 + 16);
+    uint4 q0 = __ldg(w_qs + l8);
+    uint8_t e0 = __ldg(w_e + l8);
+    uint4 q1 = __ldg(w_qs + l8 + 8);
+    uint8_t e1 = __ldg(w_e + l8 + 8);
+    uint4 q2 = __ldg(w_qs + l8 + 16);
+    uint8_t e2 = __ldg(w_e + l8 + 16);
 
     float acc = 0.0f;
     {
@@ -432,6 +444,7 @@ __global__ void k_mxfp4_repacked_up_q8(
 __global__ void k_mxfp4_repacked_down_accum(
         const uint4 * __restrict__ qs_all,
         const uint8_t * __restrict__ e_all,
+        const uint8_t * const * __restrict__ exp_ptrs,
         const BlockQ8_1 * __restrict__ qh_all,
         const int32_t * __restrict__ topk_ids,
         const float * __restrict__ topk_w,
@@ -454,15 +467,25 @@ __global__ void k_mxfp4_repacked_down_accum(
     const int row0 = blockIdx.x * 16 + warp * 2;
     if (row0 >= D_lat) return;
     const int exp_id = topk_ids[k];
-    const size_t base0 = ((size_t) exp_id * D_lat + row0) * nb;
-    const size_t base1 = base0 + nb;
+    const uint4 * w_qs0;
+    const uint8_t * w_e0;
+    if (exp_ptrs != nullptr) {
+        const Mxfp4ExpertLayout lay = mxfp4_expert_layout(F_exp, D_lat);
+        const uint8_t * ep = exp_ptrs[exp_id];
+        w_qs0 = reinterpret_cast<const uint4 *>(ep + lay.off_dn_qs) + (size_t) row0 * nb;
+        w_e0  = (ep + lay.off_dn_e) + (size_t) row0 * nb;
+    } else {
+        const size_t base0 = ((size_t) exp_id * D_lat + row0) * nb;
+        w_qs0 = qs_all + base0;
+        w_e0  = e_all + base0;
+    }
 
     float acc0 = 0.0f, acc1 = 0.0f;
     for (int b = lane; b < nb; b += 32) {
-        uint4 q0 = __ldg(qs_all + base0 + b);
-        uint8_t e0 = __ldg(e_all + base0 + b);
-        uint4 q1 = __ldg(qs_all + base1 + b);
-        uint8_t e1 = __ldg(e_all + base1 + b);
+        uint4 q0 = __ldg(w_qs0 + b);
+        uint8_t e0 = __ldg(w_e0 + b);
+        uint4 q1 = __ldg(w_qs0 + nb + b);
+        uint8_t e1 = __ldg(w_e0 + nb + b);
 
         float xd = s_qx[b].d;
         int32_t xlo0 = s_qx[b].q_lo[0], xhi0 = s_qx[b].q_hi[0];
@@ -1693,20 +1716,22 @@ void launch_mxfp4_moe_down_accum(
 void launch_mxfp4_repacked_moe_up_q8(
         const uint4 * qs_up_exps, const uint8_t * e_up_exps, const float * latent,
         const int32_t * topk_ids, BlockQ8_1 * qh_out, float * out_to_zero,
-        int top_k, int F_exp, float relu_clamp, cudaStream_t stream) {
+        int top_k, int F_exp, float relu_clamp, cudaStream_t stream,
+        const uint8_t * const * exp_ptrs) {
     dim3 grid(F_exp / 32, top_k);
     k_mxfp4_repacked_up_q8<<<grid, 256, 0, stream>>>(
-        qs_up_exps, e_up_exps, latent, topk_ids, qh_out, out_to_zero, F_exp, relu_clamp);
+        qs_up_exps, e_up_exps, exp_ptrs, latent, topk_ids, qh_out, out_to_zero, F_exp, relu_clamp);
 }
 
 void launch_mxfp4_repacked_moe_down_accum(
         const uint4 * qs_dn_exps, const uint8_t * e_dn_exps, const BlockQ8_1 * qh_in,
         const int32_t * topk_ids, const float * topk_w,
-        float * partials, float * out, int top_k, int D_lat, int F_exp, cudaStream_t stream) {
+        float * partials, float * out, int top_k, int D_lat, int F_exp, cudaStream_t stream,
+        const uint8_t * const * exp_ptrs) {
     dim3 grid((D_lat + 15) / 16, top_k);
     const size_t smem = (size_t)(F_exp >> 5) * sizeof(BlockQ8_1);
     k_mxfp4_repacked_down_accum<<<grid, 256, smem, stream>>>(
-        qs_dn_exps, e_dn_exps, qh_in, topk_ids, topk_w, partials, D_lat, F_exp);
+        qs_dn_exps, e_dn_exps, exp_ptrs, qh_in, topk_ids, topk_w, partials, D_lat, F_exp);
     k_mxfp4_reduce_partials_det<<<(D_lat + 255) / 256, 256, 0, stream>>>(
         partials, out, top_k, D_lat);
 }

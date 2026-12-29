@@ -235,6 +235,8 @@ add_dependencies(fnfl-engine-iface fnfl-check-includes)
 
 # the runtime: request flow per slot; it holds the loaded model (R1)
 add_library(fnfl-runtime STATIC
+    runtime/expert_policy.cpp
+    runtime/expert_policy.h
     runtime/image_rows.cpp
     runtime/image_rows.h
     runtime/joint.cpp
@@ -724,8 +726,6 @@ add_library(fnfl-loader STATIC
     runtime/cache_util.h
     runtime/cache_window.cpp
     runtime/expert_cache.cpp
-    runtime/expert_policy.cpp
-    runtime/expert_policy.h
     runtime/expert_cache.h
     runtime/loan.h
     runtime/native_pages.cpp

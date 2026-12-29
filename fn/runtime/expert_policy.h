@@ -9,7 +9,7 @@
 // near line 3640) and the boot placement in rank order. No device work: expert_cache.cpp applies the decisions, and
 // ex-test checks them without a model.
 //
-// Keys are layer x 512 + expert.
+// Keys are layer x n_exp + expert.
 
 #include <cstdint>
 #include <string>
@@ -21,14 +21,17 @@ constexpr int32_t n_expert = fn::n_expert;
 
 // STRP v1: "STRP", uint32 version 1, n_layers, n_expert, slots, n_ranked, then n_ranked (uint16 layer, uint16 expert)
 // pairs, then the n_layers x n_expert int32 table of each pair's rank (-1 unranked). ranked: keys. read checks the
-// header against n_layers and 512, every pair in range and no pair twice
-bool read_profile(const std::string & path, int32_t n_layers, std::vector<int32_t> & ranked, std::string & err);
+// header against n_layers and n_exp, every pair in range and no pair twice
+bool read_profile(const std::string & path, int32_t n_layers, std::vector<int32_t> & ranked, std::string & err,
+                  int32_t n_exp = n_expert);
 // written to path + ".tmp" and renamed over path once complete
-bool write_profile(const std::string & path, int32_t n_layers, const std::vector<int32_t> & ranked, std::string & err);
+bool write_profile(const std::string & path, int32_t n_layers, const std::vector<int32_t> & ranked, std::string & err,
+                   int32_t n_exp = n_expert);
 // every key ranked: resident first, then by heat descending, then by the prior ranking (an unranked key after every
 // ranked one), then by key (rank_learned_profile's order)
 std::vector<int32_t> rank_learned(int32_t n_layers, const std::vector<uint8_t> & resident,
-                                  const std::vector<double> & heat, const std::vector<int32_t> & prior);
+                                  const std::vector<double> & heat, const std::vector<int32_t> & prior,
+                                  int32_t n_exp = n_expert);
 
 // The boot placement: class slots filled in rank order; once a class's slots are full its further keys take zone
 // slots (fixed offsets in the zone, mixed classes, in rank order) while they fit; every key at most once. Main slots
@@ -38,6 +41,7 @@ struct place_in {
     std::vector<int64_t> entry;          // per class: a slot's bytes
     std::vector<int32_t> count;          // per class: its main slots
     int64_t zone_bytes = 0;
+    int32_t n_exp      = n_expert;
 };
 struct place_out {
     std::vector<int32_t> first;     // per class
@@ -64,8 +68,9 @@ struct adapt_options {
     int32_t every = 4; // rounds between choices
     bool layer_order = true;
 };
-// usage: [n_layers][512]; slot_of: [n_layers][512], -1 when not resident
-std::vector<swap> choose_swaps(int32_t n_layers, const float * usage, const int32_t * slot_of, const adapt_options & o);
+// usage: [n_layers][n_exp]; slot_of: [n_layers][n_exp], -1 when not resident
+std::vector<swap> choose_swaps(int32_t n_layers, const float * usage, const int32_t * slot_of, const adapt_options & o,
+                               int32_t n_exp = n_expert);
 // after a choice: heat += usage (when heat is kept), then usage *= decay (generate.cpp 9544, 9555)
 void decay_usage(std::vector<float> & usage, std::vector<double> & heat, float decay);
 

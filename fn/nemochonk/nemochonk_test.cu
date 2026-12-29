@@ -9,6 +9,7 @@
 #include "fn/nemochonk/nemochonk.h"
 #include "fn/nemochonk/nemochonk_kernels.cuh"
 #include "fn/nemochonk/nemochonk_mtp.cuh"
+#include "fn/runtime/expert_policy.h"
 #include "nemochonk_prefill.cuh"
 
 #include <cuda_fp16.h>
@@ -983,8 +984,8 @@ static bool test_phase3b_mtp_and_rollback() {
         CUDA_CHECK(cudaMalloc(&d_mix, 4 * C * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_conv_v4, conv_sz * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_ssm_v4, ssm_sz * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_conv_snaps, 4 * conv_sz * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_ssm_snaps, 4 * ssm_sz * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_conv_snaps, 3 * conv_sz * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_ssm_snaps, 3 * ssm_sz * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_out_v4, 4 * H * 64 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_conv_ref, conv_sz * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_ssm_ref, ssm_sz * sizeof(float)));
@@ -1975,6 +1976,252 @@ static bool test_two_gpu_p2p_and_graphs() {
     return ok_primary && ok_mapped;
 }
 
+// =============================================================================
+// Test [8]: Phase 2a Offload Pointer-Table MXFP4 Parity (VRAM + Mapped Host) & 512-Expert Policy
+// =============================================================================
+static bool test_phase2a_offload_and_policy() {
+    std::printf("\n[8] Phase 2a Offload Pointer-Table MXFP4 Parity (VRAM + Mapped Host) & 512-Expert Policy\n");
+    bool ok = true;
+
+    // 8a. Verify fn::runtime::policy::choose_swaps with n_exp = 512 (including e >= 256!)
+    {
+        const int n_layers = 4;
+        const int n_exp = 512;
+        std::vector<float> usage((size_t) n_layers * n_exp, 0.0f);
+        std::vector<int32_t> slot_of((size_t) n_layers * n_exp, -1);
+        for (int l = 0; l < n_layers; ++l) {
+            for (int e = 0; e < 128; ++e) slot_of[(size_t) l * n_exp + e] = l * 128 + e;
+        }
+        // Make high-index experts (>= 256) hot and low-index resident experts cold
+        usage[0 * n_exp + 300] = 10.0f;
+        usage[2 * n_exp + 511] = 8.0f;
+        fn::runtime::policy::adapt_options ao;
+        ao.min_use = 2.0f; ao.min_gain = 1.5f; ao.max_swaps = 16;
+        auto swaps = fn::runtime::policy::choose_swaps(n_layers, usage.data(), slot_of.data(), ao, n_exp);
+        bool p = (swaps.size() == 2) &&
+                 (swaps[0].layer == 0 && swaps[0].in == 300 && swaps[0].out < 128) &&
+                 (swaps[1].layer == 2 && swaps[1].in == 511 && swaps[1].out < 128);
+        std::printf("  [8a] expert_policy(n_exp=512) choose_swaps: got=%zu [%s]\n",
+                    swaps.size(), p ? "PASS" : "FAIL");
+        ok = ok && p;
+    }
+
+    // 8b. Verify packed pointer-table MXFP4 kernels (decode, verify4, prefill MMA) are BIT-EXACT
+    //     vs contiguous VRAM resident arrays when half the experts live in VRAM and half live in
+    //     non-coherent mapped host RAM!
+    {
+        constexpr int n_expert = 32;
+        constexpr int top_k = 10;
+        constexpr int D_lat = 768;
+        constexpr int F_loc = 2048;
+        constexpr int B = 32;
+        const float relu_clamp = 16.0f;
+        const Mxfp4ExpertLayout lay = mxfp4_expert_layout(F_loc, D_lat);
+
+        std::mt19937 rng(20260417);
+        std::uniform_int_distribution<int> byte_dist(0, 255);
+        std::uniform_int_distribution<int> exp_e_dist(121, 131);
+        std::normal_distribution<float> fdist(0.0f, 0.3f);
+
+        std::vector<BlockMxfp4> raw_up((size_t) n_expert * lay.up_blks);
+        std::vector<BlockMxfp4> raw_dn((size_t) n_expert * lay.dn_blks);
+        for (auto & b : raw_up) { b.e = (uint8_t) exp_e_dist(rng); for (int i = 0; i < 16; ++i) b.qs[i] = (uint8_t) byte_dist(rng); }
+        for (auto & b : raw_dn) { b.e = (uint8_t) exp_e_dist(rng); for (int i = 0; i < 16; ++i) b.qs[i] = (uint8_t) byte_dist(rng); }
+
+        // Contiguous repacked VRAM arrays (oracle)
+        std::vector<uint4> h_up_qs((size_t) n_expert * lay.up_blks), h_dn_qs((size_t) n_expert * lay.dn_blks);
+        std::vector<uint8_t> h_up_e((size_t) n_expert * lay.up_blks), h_dn_e((size_t) n_expert * lay.dn_blks);
+        repack_mxfp4_host(raw_up.data(), h_up_qs.data(), h_up_e.data(), raw_up.size());
+        repack_mxfp4_host(raw_dn.data(), h_dn_qs.data(), h_dn_e.data(), raw_dn.size());
+
+        uint4 * d_up_qs = nullptr, * d_dn_qs = nullptr;
+        uint8_t * d_up_e = nullptr, * d_dn_e = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_up_qs, h_up_qs.size() * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&d_up_e,  h_up_e.size()));
+        CUDA_CHECK(cudaMalloc(&d_dn_qs, h_dn_qs.size() * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&d_dn_e,  h_dn_e.size()));
+        CUDA_CHECK(cudaMemcpy(d_up_qs, h_up_qs.data(), h_up_qs.size() * sizeof(uint4), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_up_e,  h_up_e.data(),  h_up_e.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_dn_qs, h_dn_qs.data(), h_dn_qs.size() * sizeof(uint4), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_dn_e,  h_dn_e.data(),  h_dn_e.size(), cudaMemcpyHostToDevice));
+
+        // Packed host slab (non-coherent mapped on HIP / mapped pinned on CUDA) + half experts in VRAM pool
+        const size_t slab_bytes = (size_t) n_expert * lay.total_bytes;
+        void * h_slab_raw = nullptr;
+#ifdef FNFL_HIP
+        if (hipHostMalloc(&h_slab_raw, slab_bytes, hipHostMallocMapped | hipHostMallocNonCoherent | hipHostMallocPortable) != hipSuccess || !h_slab_raw) {
+            (void) hipGetLastError();
+            CUDA_CHECK(cudaHostAlloc(&h_slab_raw, slab_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+        }
+#else
+        CUDA_CHECK(cudaHostAlloc(&h_slab_raw, slab_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+#endif
+        void * h_slab_dp = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&h_slab_dp, h_slab_raw, 0));
+        uint8_t * h_slab = static_cast<uint8_t *>(h_slab_raw);
+        uint8_t * h_dev  = static_cast<uint8_t *>(h_slab_dp);
+
+        for (int e = 0; e < n_expert; ++e) {
+            uint8_t * dst = h_slab + (size_t) e * lay.total_bytes;
+            std::memcpy(dst + lay.off_up_qs, h_up_qs.data() + (size_t) e * lay.up_blks, lay.up_blks * sizeof(uint4));
+            std::memcpy(dst + lay.off_up_e,  h_up_e.data()  + (size_t) e * lay.up_blks, lay.up_blks);
+            std::memcpy(dst + lay.off_dn_qs, h_dn_qs.data() + (size_t) e * lay.dn_blks, lay.dn_blks * sizeof(uint4));
+            std::memcpy(dst + lay.off_dn_e,  h_dn_e.data()  + (size_t) e * lay.dn_blks, lay.dn_blks);
+        }
+
+        // Put even experts in VRAM hot pool, odd experts in mapped host RAM
+        uint8_t * d_hot_pool = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_hot_pool, (size_t)(n_expert / 2) * lay.total_bytes));
+        std::vector<const uint8_t *> h_ptrs(n_expert, nullptr);
+        for (int e = 0; e < n_expert; ++e) {
+            if ((e & 1) == 0) {
+                uint8_t * slot = d_hot_pool + (size_t)(e / 2) * lay.total_bytes;
+                CUDA_CHECK(cudaMemcpy(slot, h_slab + (size_t) e * lay.total_bytes, lay.total_bytes, cudaMemcpyHostToDevice));
+                h_ptrs[e] = slot;
+            } else {
+                h_ptrs[e] = h_dev + (size_t) e * lay.total_bytes;
+            }
+        }
+        const uint8_t ** d_exp_ptrs = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_exp_ptrs, (size_t) n_expert * sizeof(uint8_t *)));
+        CUDA_CHECK(cudaMemcpy(d_exp_ptrs, h_ptrs.data(), (size_t) n_expert * sizeof(uint8_t *), cudaMemcpyHostToDevice));
+
+        // Inputs & routing
+        std::vector<float> h_lat((size_t) B * D_lat);
+        for (float & v : h_lat) v = fdist(rng);
+        std::vector<int32_t> h_ids((size_t) B * top_k);
+        std::vector<float> h_w((size_t) B * top_k);
+        for (int t = 0; t < B; ++t) {
+            for (int k = 0; k < top_k; ++k) {
+                h_ids[(size_t) t * top_k + k] = (t * 3 + k * 3) % n_expert;
+                h_w[(size_t) t * top_k + k] = 0.05f + 0.01f * k;
+            }
+        }
+
+        float * d_lat = nullptr, * d_w = nullptr, * d_part = nullptr, * d_out_ref = nullptr, * d_out_ptr = nullptr;
+        int32_t * d_ids = nullptr, * d_off = nullptr, * d_st = nullptr, * d_ss = nullptr, * d_act = nullptr, * d_nact = nullptr;
+        float * d_sw = nullptr;
+        BlockQ8_1 * d_qx = nullptr, * d_qh = nullptr;
+        half * d_hf16 = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_lat, (size_t) B * D_lat * 4));
+        CUDA_CHECK(cudaMalloc(&d_ids, (size_t) B * top_k * 4));
+        CUDA_CHECK(cudaMalloc(&d_w,   (size_t) B * top_k * 4));
+        CUDA_CHECK(cudaMalloc(&d_off, (size_t)(n_expert + 1) * 4));
+        CUDA_CHECK(cudaMalloc(&d_st,  (size_t) B * top_k * 4));
+        CUDA_CHECK(cudaMalloc(&d_ss,  (size_t) B * top_k * 4));
+        CUDA_CHECK(cudaMalloc(&d_sw,  (size_t) B * top_k * 4));
+        CUDA_CHECK(cudaMalloc(&d_act, (size_t) n_expert * 4));
+        CUDA_CHECK(cudaMalloc(&d_nact, 4));
+        CUDA_CHECK(cudaMalloc(&d_qx,  (size_t) B * (D_lat / 32) * sizeof(BlockQ8_1)));
+        CUDA_CHECK(cudaMalloc(&d_qh,  (size_t) B * top_k * (F_loc / 32) * sizeof(BlockQ8_1)));
+        CUDA_CHECK(cudaMalloc(&d_hf16,(size_t) B * top_k * F_loc * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_part,(size_t) B * top_k * D_lat * 4));
+        CUDA_CHECK(cudaMalloc(&d_out_ref, (size_t) B * D_lat * 4));
+        CUDA_CHECK(cudaMalloc(&d_out_ptr, (size_t) B * D_lat * 4));
+        CUDA_CHECK(cudaMemcpy(d_lat, h_lat.data(), (size_t) B * D_lat * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), (size_t) B * top_k * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_w,   h_w.data(),   (size_t) B * top_k * 4, cudaMemcpyHostToDevice));
+
+        auto max_diff = [&](int n_floats) -> float {
+            std::vector<float> a(n_floats), b(n_floats);
+            CUDA_CHECK(cudaMemcpy(a.data(), d_out_ref, (size_t) n_floats * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(b.data(), d_out_ptr, (size_t) n_floats * 4, cudaMemcpyDeviceToHost));
+            float mx = 0.0f;
+            for (int i = 0; i < n_floats; ++i) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 1e30f;
+                mx = std::max(mx, std::fabs(a[i] - b[i]));
+            }
+            return mx;
+        };
+
+        // 1) B=1 decode
+        launch_mxfp4_repacked_moe_up_q8(d_up_qs, d_up_e, d_lat, d_ids, d_qh, d_out_ref, top_k, F_loc, relu_clamp, 0, nullptr);
+        launch_mxfp4_repacked_moe_down_accum(d_dn_qs, d_dn_e, d_qh, d_ids, d_w, d_part, d_out_ref, top_k, D_lat, F_loc, 0, nullptr);
+        launch_mxfp4_repacked_moe_up_q8(nullptr, nullptr, d_lat, d_ids, d_qh, d_out_ptr, top_k, F_loc, relu_clamp, 0, d_exp_ptrs);
+        launch_mxfp4_repacked_moe_down_accum(nullptr, nullptr, d_qh, d_ids, d_w, d_part, d_out_ptr, top_k, D_lat, F_loc, 0, d_exp_ptrs);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const float d_dec = max_diff(D_lat);
+
+        // 2) B=4 verify4
+        launch_moe_group_by_expert(d_ids, d_w, d_off, d_st, d_ss, d_sw, d_act, d_nact, 4, top_k, n_expert, 0);
+        launch_mxfp4_grouped_moe_verify4(d_up_qs, d_up_e, d_dn_qs, d_dn_e, d_lat, d_off, d_st, d_ss, d_sw,
+                                         d_qx, d_qh, d_part, d_out_ref, top_k, n_expert, D_lat, F_loc, relu_clamp, 0, nullptr);
+        launch_mxfp4_grouped_moe_verify4(nullptr, nullptr, nullptr, nullptr, d_lat, d_off, d_st, d_ss, d_sw,
+                                         d_qx, d_qh, d_part, d_out_ptr, top_k, n_expert, D_lat, F_loc, relu_clamp, 0, d_exp_ptrs);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const float d_v4 = max_diff(4 * D_lat);
+
+        // 3) B=32 prefill MMA + Q8 grouped prefill (+ WMMA on CUDA)
+        launch_moe_group_by_expert(d_ids, d_w, d_off, d_st, d_ss, d_sw, d_act, d_nact, B, top_k, n_expert, 0);
+        launch_mxfp4_grouped_moe_prefill_mma(d_up_qs, d_up_e, d_dn_qs, d_dn_e, d_lat, d_off, d_st, d_ss, d_sw,
+                                             d_hf16, d_part, d_out_ref, B, top_k, n_expert, D_lat, F_loc, relu_clamp, 0, nullptr);
+        launch_mxfp4_grouped_moe_prefill_mma(nullptr, nullptr, nullptr, nullptr, d_lat, d_off, d_st, d_ss, d_sw,
+                                             d_hf16, d_part, d_out_ptr, B, top_k, n_expert, D_lat, F_loc, relu_clamp, 0, d_exp_ptrs);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const float d_mma = max_diff(B * D_lat);
+
+        launch_mxfp4_grouped_moe_prefill(d_up_qs, d_up_e, d_dn_qs, d_dn_e, d_lat, d_off, d_st, d_ss, d_sw,
+                                         d_act, d_qx, d_qh, d_part, d_out_ref, B, top_k, n_expert, D_lat, F_loc, relu_clamp, 0, nullptr);
+        launch_mxfp4_grouped_moe_prefill(nullptr, nullptr, nullptr, nullptr, d_lat, d_off, d_st, d_ss, d_sw,
+                                         d_act, d_qx, d_qh, d_part, d_out_ptr, B, top_k, n_expert, D_lat, F_loc, relu_clamp, 0, d_exp_ptrs);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const float d_q8p = max_diff(B * D_lat);
+
+        // 4) Capture B=1 decode into a CUDA/HIP graph, then repeatedly swap/evict experts between VRAM
+        //    and mapped host (updating d_exp_ptrs in place) and verify graph replay stays BIT-EXACT!
+        cudaStream_t gs = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
+        launch_mxfp4_repacked_moe_up_q8(nullptr, nullptr, d_lat, d_ids, d_qh, d_out_ptr, top_k, F_loc, relu_clamp, gs, d_exp_ptrs);
+        launch_mxfp4_repacked_moe_down_accum(nullptr, nullptr, d_qh, d_ids, d_w, d_part, d_out_ptr, top_k, D_lat, F_loc, gs, d_exp_ptrs);
+        CUDA_CHECK(cudaStreamEndCapture(gs, &g));
+        CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+
+        // Oracle B=1 decode in d_out_ref
+        launch_mxfp4_repacked_moe_up_q8(d_up_qs, d_up_e, d_lat, d_ids, d_qh, d_out_ref, top_k, F_loc, relu_clamp, gs, nullptr);
+        launch_mxfp4_repacked_moe_down_accum(d_dn_qs, d_dn_e, d_qh, d_ids, d_w, d_part, d_out_ref, top_k, D_lat, F_loc, gs, nullptr);
+        CUDA_CHECK(cudaStreamSynchronize(gs));
+
+        float d_swap_graph = 0.0f;
+        // Evict all even experts to host and promote odd experts into VRAM slots across 2 rounds
+        for (int round = 0; round < 2; ++round) {
+            const int hot_parity = (round == 0) ? 1 : 0;
+            for (int e = 0; e < n_expert; ++e) {
+                if ((e & 1) == hot_parity) {
+                    uint8_t * slot = d_hot_pool + (size_t)(e / 2) * lay.total_bytes;
+                    CUDA_CHECK(cudaMemcpyAsync(slot, h_slab + (size_t) e * lay.total_bytes, lay.total_bytes, cudaMemcpyHostToDevice, gs));
+                    h_ptrs[e] = slot;
+                } else {
+                    h_ptrs[e] = h_dev + (size_t) e * lay.total_bytes;
+                }
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_exp_ptrs, h_ptrs.data(), (size_t) n_expert * sizeof(uint8_t *), cudaMemcpyHostToDevice, gs));
+            CUDA_CHECK(cudaGraphLaunch(ge, gs));
+            CUDA_CHECK(cudaStreamSynchronize(gs));
+            d_swap_graph = std::max(d_swap_graph, max_diff(D_lat));
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(ge));
+        CUDA_CHECK(cudaGraphDestroy(g));
+        CUDA_CHECK(cudaStreamDestroy(gs));
+
+        const bool p = (d_dec == 0.0f && d_v4 == 0.0f && d_mma == 0.0f && d_q8p == 0.0f && d_swap_graph == 0.0f);
+        std::printf("  [8b] Pointer-table (50%% VRAM + 50%% mapped host) vs contiguous: decode=%.3e v4=%.3e mma=%.3e q8p=%.3e swap+graph=%.3e [%s]\n",
+                    d_dec, d_v4, d_mma, d_q8p, d_swap_graph, p ? "BIT-EXACT PASS" : "FAIL");
+        ok = ok && p;
+
+        cudaFree(d_up_qs); cudaFree(d_up_e); cudaFree(d_dn_qs); cudaFree(d_dn_e);
+        cudaFree(d_hot_pool); cudaFree(d_exp_ptrs); cudaFreeHost(h_slab_raw);
+        cudaFree(d_lat); cudaFree(d_ids); cudaFree(d_w); cudaFree(d_off);
+        cudaFree(d_st); cudaFree(d_ss); cudaFree(d_sw); cudaFree(d_act); cudaFree(d_nact);
+        cudaFree(d_qx); cudaFree(d_qh); cudaFree(d_hf16); cudaFree(d_part);
+        cudaFree(d_out_ref); cudaFree(d_out_ptr);
+    }
+
+    return ok;
+}
+
 int main() {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
@@ -2006,7 +2253,8 @@ int main() {
     bool ok5 = test_phase3b_mtp_and_rollback();
     bool ok6 = test_prefill_mma_and_gdp_conv();
     bool ok7 = test_two_gpu_p2p_and_graphs();
-    bool all = ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7;
+    bool ok8 = test_phase2a_offload_and_policy();
+    bool all = ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8;
     // [5f] Compare _dev vs non-_dev kernels bit-exactness
     {
         int32_t * d_args = nullptr;

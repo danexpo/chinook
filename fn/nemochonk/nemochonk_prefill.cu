@@ -448,6 +448,7 @@ __global__ void k_quantize_latent_batch(const float * __restrict__ latent, Block
 __global__ void k_mxfp4_grouped_up_q8(
         const uint4 * __restrict__ qs_up,
         const uint8_t * __restrict__ e_up,
+        const uint8_t * const * __restrict__ exp_ptrs,
         const BlockQ8_1 * __restrict__ qx_batch,
         const int32_t * __restrict__ exp_offsets,
         const int32_t * __restrict__ sorted_tok,
@@ -467,13 +468,24 @@ __global__ void k_mxfp4_grouped_up_q8(
     const int row = row_base + warp * 4 + sub_row;
 
     // Load ALL 3 MXFP4 weight blocks (b = l8, l8+8, l8+16) for this row ONCE into registers!
-    const size_t base = ((size_t) e * F_exp + row) * 24;
-    const uint4 q0 = __ldg(qs_up + base + l8);
-    const uint4 q1 = __ldg(qs_up + base + l8 + 8);
-    const uint4 q2 = __ldg(qs_up + base + l8 + 16);
-    const float sc0 = e8m0_to_fp32_half(__ldg(e_up + base + l8));
-    const float sc1 = e8m0_to_fp32_half(__ldg(e_up + base + l8 + 8));
-    const float sc2 = e8m0_to_fp32_half(__ldg(e_up + base + l8 + 16));
+    const uint4 * w_qs;
+    const uint8_t * w_e;
+    if (exp_ptrs != nullptr) {
+        const Mxfp4ExpertLayout lay = mxfp4_expert_layout(F_exp, 768);
+        const uint8_t * ep = exp_ptrs[e];
+        w_qs = reinterpret_cast<const uint4 *>(ep + lay.off_up_qs) + (size_t) row * 24;
+        w_e  = (ep + lay.off_up_e) + (size_t) row * 24;
+    } else {
+        const size_t base = ((size_t) e * F_exp + row) * 24;
+        w_qs = qs_up + base;
+        w_e  = e_up + base;
+    }
+    const uint4 q0 = __ldg(w_qs + l8);
+    const uint4 q1 = __ldg(w_qs + l8 + 8);
+    const uint4 q2 = __ldg(w_qs + l8 + 16);
+    const float sc0 = e8m0_to_fp32_half(__ldg(w_e + l8));
+    const float sc1 = e8m0_to_fp32_half(__ldg(w_e + l8 + 8));
+    const float sc2 = e8m0_to_fp32_half(__ldg(w_e + l8 + 16));
 
     // Pre-decode all 24 int8x4 weight words ONCE in registers!
     const int32_t w0_0l = decode_4_mxfp4_lo(q0.x),      w0_0h = decode_4_mxfp4_lo(q0.x >> 4);
@@ -583,6 +595,7 @@ __global__ void k_mxfp4_grouped_up_q8(
 __global__ void k_mxfp4_grouped_down_accum(
         const uint4 * __restrict__ qs_dn,
         const uint8_t * __restrict__ e_dn,
+        const uint8_t * const * __restrict__ exp_ptrs,
         const BlockQ8_1 * __restrict__ qh_sorted,
         const int32_t * __restrict__ exp_offsets,
         const int32_t * __restrict__ sorted_tok,
@@ -603,21 +616,31 @@ __global__ void k_mxfp4_grouped_down_accum(
 
     const int nb = F_exp >> 5; // 32 (TP=2) or 64 (TP=1)
     const bool has_b = (nb > 32);
-    const size_t base0 = ((size_t) e * D_lat + row0) * nb;
-    const size_t base1 = base0 + nb;
+    const uint4 * w_qs0;
+    const uint8_t * w_e0;
+    if (exp_ptrs != nullptr) {
+        const Mxfp4ExpertLayout lay = mxfp4_expert_layout(F_exp, D_lat);
+        const uint8_t * ep = exp_ptrs[e];
+        w_qs0 = reinterpret_cast<const uint4 *>(ep + lay.off_dn_qs) + (size_t) row0 * nb;
+        w_e0  = (ep + lay.off_dn_e) + (size_t) row0 * nb;
+    } else {
+        const size_t base0 = ((size_t) e * D_lat + row0) * nb;
+        w_qs0 = qs_dn + base0;
+        w_e0  = e_dn + base0;
+    }
 
-    const uint4 q0a = __ldg(qs_dn + base0 + lane);
-    const uint4 q1a = __ldg(qs_dn + base1 + lane);
-    const float sc0a = e8m0_to_fp32_half(__ldg(e_dn + base0 + lane));
-    const float sc1a = e8m0_to_fp32_half(__ldg(e_dn + base1 + lane));
+    const uint4 q0a = __ldg(w_qs0 + lane);
+    const uint4 q1a = __ldg(w_qs0 + nb + lane);
+    const float sc0a = e8m0_to_fp32_half(__ldg(w_e0 + lane));
+    const float sc1a = e8m0_to_fp32_half(__ldg(w_e0 + nb + lane));
 
     uint4 q0b = make_uint4(0, 0, 0, 0), q1b = make_uint4(0, 0, 0, 0);
     float sc0b = 0.0f, sc1b = 0.0f;
     if (has_b) {
-        q0b = __ldg(qs_dn + base0 + lane + 32);
-        q1b = __ldg(qs_dn + base1 + lane + 32);
-        sc0b = e8m0_to_fp32_half(__ldg(e_dn + base0 + lane + 32));
-        sc1b = e8m0_to_fp32_half(__ldg(e_dn + base1 + lane + 32));
+        q0b = __ldg(w_qs0 + lane + 32);
+        q1b = __ldg(w_qs0 + nb + lane + 32);
+        sc0b = e8m0_to_fp32_half(__ldg(w_e0 + lane + 32));
+        sc1b = e8m0_to_fp32_half(__ldg(w_e0 + nb + lane + 32));
     }
 
     constexpr int TM = 4;
@@ -735,8 +758,17 @@ static half * get_moe_x_sorted_f16(size_t need_elems) {
     cudaGetDevice(&dev);
     MoeXScratch & sc = g_moe_x_sc[dev & 7];
     if (sc.cap_elems < need_elems) {
-        if (sc.x_sorted_f16) cudaFree(sc.x_sorted_f16);
-        cudaMalloc(&sc.x_sorted_f16, need_elems * sizeof(half));
+        if (sc.x_sorted_f16) {
+            cudaFree(sc.x_sorted_f16);
+            sc.x_sorted_f16 = nullptr;
+            sc.cap_elems = 0;
+        }
+        half * p = nullptr;
+        if (cudaMalloc(&p, need_elems * sizeof(half)) != cudaSuccess || !p) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        sc.x_sorted_f16 = p;
         sc.cap_elems = need_elems;
     }
     return sc.x_sorted_f16;
@@ -763,6 +795,7 @@ __global__ void k_moe_gather_x_f16(
 __global__ void __launch_bounds__(256, 3) k_mxfp4_grouped_up_wmma(
         const uint4 * __restrict__ qs_up,
         const uint8_t * __restrict__ e_up,
+        const uint8_t * const * __restrict__ exp_ptrs,
         const half * __restrict__ x_sorted_f16,
         const int32_t * __restrict__ exp_offsets,
         half * __restrict__ h_sorted,
@@ -794,7 +827,19 @@ __global__ void __launch_bounds__(256, 3) k_mxfp4_grouped_up_wmma(
 
     const int w_row_local = tid >> 1; // 0..63 (for tid < 128)
     const int w_kb_local  = tid & 1;
-    const size_t w_row_blk0 = ((size_t) e * F_exp + row_base + w_row_local) * nb;
+    const uint4 * exp_qs;
+    const uint8_t * exp_e;
+    if (exp_ptrs != nullptr) {
+        const Mxfp4ExpertLayout lay = mxfp4_expert_layout(F_exp, D_lat);
+        const uint8_t * ep = exp_ptrs[e];
+        exp_qs = reinterpret_cast<const uint4 *>(ep + lay.off_up_qs);
+        exp_e  = ep + lay.off_up_e;
+    } else {
+        const size_t eb = (size_t) e * F_exp * nb;
+        exp_qs = qs_up + eb;
+        exp_e  = e_up + eb;
+    }
+    const size_t w_row_blk0 = (size_t)(row_base + w_row_local) * nb;
 
     // Warps 4..7 (tid 128..255): 128 threads load 128 rows x 64 cols (8 threads/row x 8 floats -> 8 rows/thread)
     const int x_tid  = tid - 128;
@@ -813,7 +858,7 @@ __global__ void __launch_bounds__(256, 3) k_mxfp4_grouped_up_wmma(
 
         for (int kb = 0; kb < nb; kb += 2) {
             if (tid < 128) {
-                dequant_mxfp4_block_to_smem_f16(qs_up, e_up, w_row_blk0 + kb + w_kb_local,
+                dequant_mxfp4_block_to_smem_f16(exp_qs, exp_e, w_row_blk0 + kb + w_kb_local,
                                                 &smem.ab.w[w_row_local][w_kb_local * 32]);
             } else {
                 const int k0 = (kb << 5) + x_col;
@@ -879,6 +924,7 @@ __global__ void __launch_bounds__(256, 3) k_mxfp4_grouped_up_wmma(
 __global__ void __launch_bounds__(256, 3) k_mxfp4_grouped_down_wmma(
         const uint4 * __restrict__ qs_dn,
         const uint8_t * __restrict__ e_dn,
+        const uint8_t * const * __restrict__ exp_ptrs,
         const half * __restrict__ h_sorted,
         const int32_t * __restrict__ exp_offsets,
         const int32_t * __restrict__ sorted_tok,
@@ -912,7 +958,19 @@ __global__ void __launch_bounds__(256, 3) k_mxfp4_grouped_down_wmma(
 
     const int w_row_local = tid >> 1;
     const int w_kb_local  = tid & 1;
-    const size_t w_row_blk0 = ((size_t) e * D_lat + row_base + w_row_local) * nb;
+    const uint4 * exp_qs;
+    const uint8_t * exp_e;
+    if (exp_ptrs != nullptr) {
+        const Mxfp4ExpertLayout lay = mxfp4_expert_layout(F_exp, D_lat);
+        const uint8_t * ep = exp_ptrs[e];
+        exp_qs = reinterpret_cast<const uint4 *>(ep + lay.off_dn_qs);
+        exp_e  = ep + lay.off_dn_e;
+    } else {
+        const size_t eb = (size_t) e * D_lat * nb;
+        exp_qs = qs_dn + eb;
+        exp_e  = e_dn + eb;
+    }
+    const size_t w_row_blk0 = (size_t)(row_base + w_row_local) * nb;
 
     const int x_tid  = tid - 128;
     const int x_row0 = x_tid >> 3;
@@ -930,7 +988,7 @@ __global__ void __launch_bounds__(256, 3) k_mxfp4_grouped_down_wmma(
 
         for (int kb = 0; kb < nb; kb += 2) {
             if (tid < 128) {
-                dequant_mxfp4_block_to_smem_f16(qs_dn, e_dn, w_row_blk0 + kb + w_kb_local,
+                dequant_mxfp4_block_to_smem_f16(exp_qs, exp_e, w_row_blk0 + kb + w_kb_local,
                                                 &smem.ab.w[w_row_local][w_kb_local * 32]);
             } else {
                 const int k0 = (kb << 5) + x_col;
@@ -1022,14 +1080,30 @@ static MoeTilePlanScratch & get_moe_plan_scratch(int need_tiles) {
     cudaGetDevice(&dev);
     MoeTilePlanScratch & sc = g_moe_plan_sc[dev & 7];
     if (sc.cap_tiles < need_tiles) {
-        if (sc.tiles_m16) cudaFree(sc.tiles_m16);
-        if (sc.tiles_m32) cudaFree(sc.tiles_m32);
-        if (sc.tiles_m64) cudaFree(sc.tiles_m64);
-        if (sc.counts)    cudaFree(sc.counts);
-        cudaMalloc(&sc.tiles_m16, (size_t) need_tiles * sizeof(MoeTileDesc));
-        cudaMalloc(&sc.tiles_m32, (size_t) need_tiles * sizeof(MoeTileDesc));
-        cudaMalloc(&sc.tiles_m64, (size_t) need_tiles * sizeof(MoeTileDesc));
-        cudaMalloc(&sc.counts,    3 * sizeof(int32_t));
+        if (sc.tiles_m16) { cudaFree(sc.tiles_m16); sc.tiles_m16 = nullptr; }
+        if (sc.tiles_m32) { cudaFree(sc.tiles_m32); sc.tiles_m32 = nullptr; }
+        if (sc.tiles_m64) { cudaFree(sc.tiles_m64); sc.tiles_m64 = nullptr; }
+        if (sc.counts)    { cudaFree(sc.counts);    sc.counts = nullptr; }
+        sc.cap_tiles = 0;
+
+        MoeTileDesc * m16 = nullptr, * m32 = nullptr, * m64 = nullptr;
+        int32_t * cnt = nullptr;
+        bool ok = (cudaMalloc(&m16, (size_t) need_tiles * sizeof(MoeTileDesc)) == cudaSuccess && m16) &&
+                  (cudaMalloc(&m32, (size_t) need_tiles * sizeof(MoeTileDesc)) == cudaSuccess && m32) &&
+                  (cudaMalloc(&m64, (size_t) need_tiles * sizeof(MoeTileDesc)) == cudaSuccess && m64) &&
+                  (cudaMalloc(&cnt, 3 * sizeof(int32_t)) == cudaSuccess && cnt);
+        if (!ok) {
+            (void) cudaGetLastError();
+            if (m16) cudaFree(m16);
+            if (m32) cudaFree(m32);
+            if (m64) cudaFree(m64);
+            if (cnt) cudaFree(cnt);
+            return sc;
+        }
+        sc.tiles_m16 = m16;
+        sc.tiles_m32 = m32;
+        sc.tiles_m64 = m64;
+        sc.counts    = cnt;
         sc.cap_tiles = need_tiles;
     }
     return sc;
@@ -1104,6 +1178,7 @@ template<int BM, bool IS_DOWN, int MIN_BLKS>
 __global__ void __launch_bounds__(256, MIN_BLKS) k_mxfp4_moe_mma_n128(
         const uint4 * __restrict__ qs_w,
         const uint8_t * __restrict__ e_w,
+        const uint8_t * const * __restrict__ exp_ptrs,
         const half * __restrict__ x_in,
         const MoeTileDesc * __restrict__ tiles,
         const int32_t * __restrict__ tile_count_ptr,
@@ -1159,13 +1234,27 @@ __global__ void __launch_bounds__(256, MIN_BLKS) k_mxfp4_moe_mma_n128(
 
     const int w_row = tid >> 1;
     const int w_kb  = tid & 1;
-    const size_t w_blk_base = ((size_t) e * N_dim + row_base + w_row) * nb + w_kb;
+    const uint4 * exp_qs;
+    const uint8_t * exp_e;
+    if (exp_ptrs != nullptr) {
+        const int F_loc_eff = IS_DOWN ? K_dim : N_dim;
+        const int D_lat_eff = IS_DOWN ? N_dim : K_dim;
+        const Mxfp4ExpertLayout lay = mxfp4_expert_layout(F_loc_eff, D_lat_eff);
+        const uint8_t * ep = exp_ptrs[e];
+        exp_qs = reinterpret_cast<const uint4 *>(ep + (IS_DOWN ? lay.off_dn_qs : lay.off_up_qs));
+        exp_e  = ep + (IS_DOWN ? lay.off_dn_e : lay.off_up_e);
+    } else {
+        const size_t eb = (size_t) e * N_dim * nb;
+        exp_qs = qs_w + eb;
+        exp_e  = e_w + eb;
+    }
+    const size_t w_blk_base = (size_t)(row_base + w_row) * nb + w_kb;
 
     const int x_row0 = tid >> 3;
     const int x_col  = (tid & 7) * 8;
 
-    uint4   u_cur = __ldg(qs_w + w_blk_base);
-    uint8_t e_cur = __ldg(e_w  + w_blk_base);
+    uint4   u_cur = __ldg(exp_qs + w_blk_base);
+    uint8_t e_cur = __ldg(exp_e  + w_blk_base);
 
     for (int kb = 0; kb < nb; kb += 2) {
         dequant_mxfp4_vec128_to_smem(u_cur, e_cur, &s_w[w_row][w_kb * 32]);
@@ -1188,8 +1277,8 @@ __global__ void __launch_bounds__(256, MIN_BLKS) k_mxfp4_moe_mma_n128(
         __syncthreads();
 
         if (kb + 2 < nb) {
-            u_cur = __ldg(qs_w + w_blk_base + kb + 2);
-            e_cur = __ldg(e_w  + w_blk_base + kb + 2);
+            u_cur = __ldg(exp_qs + w_blk_base + kb + 2);
+            e_cur = __ldg(exp_e  + w_blk_base + kb + 2);
         }
 
         #pragma unroll
@@ -1631,9 +1720,10 @@ struct GdpWyScratch {
     half  * W = nullptr;       // [12, max_chunks, 48, 128]
     half  * U = nullptr;       // [12, max_chunks, 48, 64]
     half  * K_end = nullptr;   // [12, max_chunks, 48, 128]
-    half  * Q_sc = nullptr;    // [12, max_chunks, 16, 128]
-    half  * M_qk = nullptr;    // [12, max_chunks, 16, 48]
-    float * dec_end = nullptr; // [12, max_chunks]
+    half  * Q_sc = nullptr;    // [n_heads, max_chunks, 16, 128]
+    half  * M_qk = nullptr;    // [n_heads, max_chunks, 16, 48]
+    float * dec_end = nullptr; // [n_heads, max_chunks]
+    int     cap_heads = 0;
     int     cap_chunks = 0;
 };
 static GdpWyScratch g_gdp_wy[8];
@@ -1642,20 +1732,37 @@ static GdpWyScratch & get_gdp_wy_scratch(int n_heads, int n_chunks) {
     int dev = 0;
     cudaGetDevice(&dev);
     GdpWyScratch & sc = g_gdp_wy[dev & 7];
-    if (sc.cap_chunks < n_chunks) {
-        if (sc.W) cudaFree(sc.W);
-        if (sc.U) cudaFree(sc.U);
-        if (sc.K_end) cudaFree(sc.K_end);
-        if (sc.Q_sc) cudaFree(sc.Q_sc);
-        if (sc.M_qk) cudaFree(sc.M_qk);
-        if (sc.dec_end) cudaFree(sc.dec_end);
+    if (sc.cap_chunks < n_chunks || sc.cap_heads < n_heads) {
+        if (sc.W)       { cudaFree(sc.W);       sc.W = nullptr; }
+        if (sc.U)       { cudaFree(sc.U);       sc.U = nullptr; }
+        if (sc.K_end)   { cudaFree(sc.K_end);   sc.K_end = nullptr; }
+        if (sc.Q_sc)    { cudaFree(sc.Q_sc);    sc.Q_sc = nullptr; }
+        if (sc.M_qk)    { cudaFree(sc.M_qk);    sc.M_qk = nullptr; }
+        if (sc.dec_end) { cudaFree(sc.dec_end); sc.dec_end = nullptr; }
+        sc.cap_heads = 0;
+        sc.cap_chunks = 0;
+
         int cap = n_chunks < 128 ? 128 : n_chunks;
-        cudaMalloc(&sc.W,       (size_t) n_heads * cap * 48 * 128 * sizeof(half));
-        cudaMalloc(&sc.U,       (size_t) n_heads * cap * 48 * 64  * sizeof(half));
-        cudaMalloc(&sc.K_end,   (size_t) n_heads * cap * 48 * 128 * sizeof(half));
-        cudaMalloc(&sc.Q_sc,    (size_t) n_heads * cap * 16 * 128 * sizeof(half));
-        cudaMalloc(&sc.M_qk,    (size_t) n_heads * cap * 16 * 48  * sizeof(half));
-        cudaMalloc(&sc.dec_end, (size_t) n_heads * cap * sizeof(float));
+        half * W = nullptr, * U = nullptr, * K_end = nullptr, * Q_sc = nullptr, * M_qk = nullptr;
+        float * dec_end = nullptr;
+        bool ok = (cudaMalloc(&W,       (size_t) n_heads * cap * 48 * 128 * sizeof(half)) == cudaSuccess && W) &&
+                  (cudaMalloc(&U,       (size_t) n_heads * cap * 48 * 64  * sizeof(half)) == cudaSuccess && U) &&
+                  (cudaMalloc(&K_end,   (size_t) n_heads * cap * 48 * 128 * sizeof(half)) == cudaSuccess && K_end) &&
+                  (cudaMalloc(&Q_sc,    (size_t) n_heads * cap * 16 * 128 * sizeof(half)) == cudaSuccess && Q_sc) &&
+                  (cudaMalloc(&M_qk,    (size_t) n_heads * cap * 16 * 48  * sizeof(half)) == cudaSuccess && M_qk) &&
+                  (cudaMalloc(&dec_end, (size_t) n_heads * cap * sizeof(float)) == cudaSuccess && dec_end);
+        if (!ok) {
+            (void) cudaGetLastError();
+            if (W)       cudaFree(W);
+            if (U)       cudaFree(U);
+            if (K_end)   cudaFree(K_end);
+            if (Q_sc)    cudaFree(Q_sc);
+            if (M_qk)    cudaFree(M_qk);
+            if (dec_end) cudaFree(dec_end);
+            return sc;
+        }
+        sc.W = W; sc.U = U; sc.K_end = K_end; sc.Q_sc = Q_sc; sc.M_qk = M_qk; sc.dec_end = dec_end;
+        sc.cap_heads = n_heads;
         sc.cap_chunks = cap;
     }
     return sc;
@@ -3709,13 +3816,14 @@ void launch_mxfp4_grouped_moe_prefill(
         const int32_t * exp_offsets, const int32_t * sorted_tok, const int32_t * sorted_slot,
         const float * sorted_w, const int32_t * active_exps,
         BlockQ8_1 * qx_batch, BlockQ8_1 * qh_sorted, float * partials_batch, float * out_batch,
-        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream) {
+        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream,
+        const uint8_t * const * exp_ptrs) {
     (void) active_exps;
     k_quantize_latent_batch<<<B, 256, 0, stream>>>(latent_batch, qx_batch, B);
     k_mxfp4_grouped_up_q8<<<dim3(F_exp / 32, n_expert), 256, 0, stream>>>(
-        up_qs, up_e, qx_batch, exp_offsets, sorted_tok, qh_sorted, F_exp, relu_clamp);
+        up_qs, up_e, exp_ptrs, qx_batch, exp_offsets, sorted_tok, qh_sorted, F_exp, relu_clamp);
     k_mxfp4_grouped_down_accum<<<dim3(D_lat / 16, n_expert), 256, 0, stream>>>(
-        dn_qs, dn_e, qh_sorted, exp_offsets, sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
+        dn_qs, dn_e, exp_ptrs, qh_sorted, exp_offsets, sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
     k_mxfp4_reduce_batch_det<<<dim3((D_lat + 255) / 256, B), 256, 0, stream>>>(
         partials_batch, out_batch, B, top_k, D_lat);
 }
@@ -3727,22 +3835,23 @@ void launch_mxfp4_grouped_moe_prefill_wmma(
         const int32_t * exp_offsets, const int32_t * sorted_tok, const int32_t * sorted_slot,
         const float * sorted_w,
         half * h_sorted_f16, float * partials_batch, float * out_batch,
-        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream) {
+        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream,
+        const uint8_t * const * exp_ptrs) {
 #ifdef FNFL_HIP
     launch_mxfp4_grouped_moe_prefill_mma(
         up_qs, up_e, dn_qs, dn_e, latent_batch,
         exp_offsets, sorted_tok, sorted_slot, sorted_w,
         h_sorted_f16, partials_batch, out_batch,
-        B, top_k, n_expert, D_lat, F_exp, relu_clamp, stream);
+        B, top_k, n_expert, D_lat, F_exp, relu_clamp, stream, exp_ptrs);
 #else
     const int m_splits = (B >= 1024) ? 4 : ((B >= 512) ? 2 : 1);
     const int total_p = B * top_k;
     half * x_sorted_f16 = get_moe_x_sorted_f16((size_t) total_p * D_lat);
     k_moe_gather_x_f16<<<total_p, 256, 0, stream>>>(latent_batch, sorted_tok, x_sorted_f16, total_p, D_lat);
     k_mxfp4_grouped_up_wmma<<<dim3(F_exp / 64, n_expert, m_splits), 256, 0, stream>>>(
-        up_qs, up_e, x_sorted_f16, exp_offsets, h_sorted_f16, D_lat, F_exp, relu_clamp);
+        up_qs, up_e, exp_ptrs, x_sorted_f16, exp_offsets, h_sorted_f16, D_lat, F_exp, relu_clamp);
     k_mxfp4_grouped_down_wmma<<<dim3(D_lat / 64, n_expert, m_splits), 256, 0, stream>>>(
-        dn_qs, dn_e, h_sorted_f16, exp_offsets, sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
+        dn_qs, dn_e, exp_ptrs, h_sorted_f16, exp_offsets, sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
     k_mxfp4_reduce_batch_det<<<dim3((D_lat + 255) / 256, B), 256, 0, stream>>>(
         partials_batch, out_batch, B, top_k, D_lat);
 #endif
@@ -3755,7 +3864,8 @@ void launch_mxfp4_grouped_moe_prefill_mma(
         const int32_t * exp_offsets, const int32_t * sorted_tok, const int32_t * sorted_slot,
         const float * sorted_w,
         half * h_sorted_f16, float * partials_batch, float * out_batch,
-        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream) {
+        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream,
+        const uint8_t * const * exp_ptrs) {
     const int total_p = B * top_k;
     const int max_m16 = n_expert;
     const int max_m32 = n_expert;
@@ -3774,23 +3884,23 @@ void launch_mxfp4_grouped_moe_prefill_mma(
     constexpr int MIN_BLKS_SMALL = 3;
 #endif
     k_mxfp4_moe_mma_n128<16, false, MIN_BLKS_SMALL><<<dim3(F_exp / 128, max_m16), 256, 0, stream>>>(
-        up_qs, up_e, x_sorted_f16, plan.tiles_m16, plan.counts + 0, h_sorted_f16, relu_clamp,
+        up_qs, up_e, exp_ptrs, x_sorted_f16, plan.tiles_m16, plan.counts + 0, h_sorted_f16, relu_clamp,
         nullptr, nullptr, nullptr, nullptr, top_k, F_exp, D_lat);
     k_mxfp4_moe_mma_n128<32, false, MIN_BLKS_SMALL><<<dim3(F_exp / 128, max_m32), 256, 0, stream>>>(
-        up_qs, up_e, x_sorted_f16, plan.tiles_m32, plan.counts + 1, h_sorted_f16, relu_clamp,
+        up_qs, up_e, exp_ptrs, x_sorted_f16, plan.tiles_m32, plan.counts + 1, h_sorted_f16, relu_clamp,
         nullptr, nullptr, nullptr, nullptr, top_k, F_exp, D_lat);
     k_mxfp4_moe_mma_n128<64, false, 2><<<dim3(F_exp / 128, max_m64), 256, 0, stream>>>(
-        up_qs, up_e, x_sorted_f16, plan.tiles_m64, plan.counts + 2, h_sorted_f16, relu_clamp,
+        up_qs, up_e, exp_ptrs, x_sorted_f16, plan.tiles_m64, plan.counts + 2, h_sorted_f16, relu_clamp,
         nullptr, nullptr, nullptr, nullptr, top_k, F_exp, D_lat);
 
     k_mxfp4_moe_mma_n128<16, true, MIN_BLKS_SMALL><<<dim3(D_lat / 128, max_m16), 256, 0, stream>>>(
-        dn_qs, dn_e, h_sorted_f16, plan.tiles_m16, plan.counts + 0, nullptr, 0.0f,
+        dn_qs, dn_e, exp_ptrs, h_sorted_f16, plan.tiles_m16, plan.counts + 0, nullptr, 0.0f,
         sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
     k_mxfp4_moe_mma_n128<32, true, MIN_BLKS_SMALL><<<dim3(D_lat / 128, max_m32), 256, 0, stream>>>(
-        dn_qs, dn_e, h_sorted_f16, plan.tiles_m32, plan.counts + 1, nullptr, 0.0f,
+        dn_qs, dn_e, exp_ptrs, h_sorted_f16, plan.tiles_m32, plan.counts + 1, nullptr, 0.0f,
         sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
     k_mxfp4_moe_mma_n128<64, true, 2><<<dim3(D_lat / 128, max_m64), 256, 0, stream>>>(
-        dn_qs, dn_e, h_sorted_f16, plan.tiles_m64, plan.counts + 2, nullptr, 0.0f,
+        dn_qs, dn_e, exp_ptrs, h_sorted_f16, plan.tiles_m64, plan.counts + 2, nullptr, 0.0f,
         sorted_tok, sorted_slot, sorted_w, partials_batch, top_k, D_lat, F_exp);
 
     k_mxfp4_reduce_batch_det<<<dim3((D_lat + 255) / 256, B), 256, 0, stream>>>(
@@ -3871,9 +3981,22 @@ RefineScratch & get_refine_scratch() {
     cudaGetDevice(&dev);
     auto & sc = g_refine_scratch[dev & 7];
     if (!sc.d_cand_pos) {
-        cudaMalloc(&sc.d_cand_pos, (size_t) PF_IDX_CHUNK * 2560 * sizeof(int32_t));
-        cudaMalloc(&sc.d_cand_thresh, (size_t) PF_IDX_CHUNK * sizeof(float));
-        cudaMalloc(&sc.d_fallback, (size_t)(PF_IDX_CHUNK + 1) * sizeof(int32_t));
+        int32_t * cp = nullptr;
+        float * ct = nullptr;
+        int32_t * fb = nullptr;
+        bool ok = (cudaMalloc(&cp, (size_t) PF_IDX_CHUNK * 2560 * sizeof(int32_t)) == cudaSuccess && cp) &&
+                  (cudaMalloc(&ct, (size_t) PF_IDX_CHUNK * sizeof(float)) == cudaSuccess && ct) &&
+                  (cudaMalloc(&fb, (size_t)(PF_IDX_CHUNK + 1) * sizeof(int32_t)) == cudaSuccess && fb);
+        if (!ok) {
+            (void) cudaGetLastError();
+            if (cp) cudaFree(cp);
+            if (ct) cudaFree(ct);
+            if (fb) cudaFree(fb);
+            return sc;
+        }
+        sc.d_cand_pos    = cp;
+        sc.d_cand_thresh = ct;
+        sc.d_fallback    = fb;
     }
     return sc;
 }
@@ -4147,6 +4270,42 @@ __global__ void k_gpu0_boost_keepalive(float * buf, int n, long long iters) {
 void launch_gpu0_boost_keepalive(float * buf, int n, long long iters, cudaStream_t stream) {
     int blocks = 80; if (const char * b = std::getenv("NEMOCHONK_GPU0_BOOST_BLOCKS")) blocks = std::max(1, std::atoi(b));
     k_gpu0_boost_keepalive<<<blocks, 256, 0, stream>>>(buf, n, iters);
+}
+
+__global__ void k_accum_pf_exp_counts(
+        const int32_t * __restrict__ exp_offsets,
+        int32_t * __restrict__ accum_counts,
+        int n_expert) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e < n_expert) {
+        accum_counts[e] += (exp_offsets[e + 1] - exp_offsets[e]);
+    }
+}
+
+void launch_accum_pf_exp_counts(const int32_t * exp_offsets, int32_t * accum_counts, int n_expert, cudaStream_t stream) {
+    if (n_expert <= 0) return;
+    k_accum_pf_exp_counts<<<(n_expert + 255) / 256, 256, 0, stream>>>(exp_offsets, accum_counts, n_expert);
+}
+
+bool prealloc_prefill_scratch(int max_b, int top_k, int n_expert, int D_lat, int n_gdp_heads) {
+    const int total_p = max_b * top_k;
+    const int max_m64 = (total_p / 33) + 1;
+    const int need_tiles = std::max(n_expert, max_m64) + 16;
+    const MoeTilePlanScratch & plan = get_moe_plan_scratch(need_tiles);
+    if (plan.cap_tiles < need_tiles || !plan.tiles_m16 || !plan.counts) return false;
+    if (!get_moe_x_sorted_f16((size_t) total_p * (size_t) D_lat)) return false;
+#ifndef FNFL_HIP
+    const RefineScratch & rsc = get_refine_scratch();
+    if (!rsc.d_cand_pos || !rsc.d_cand_thresh || !rsc.d_fallback) return false;
+    if (max_b >= 64 && n_gdp_heads > 0) {
+        const int n_chunks = (max_b + 15) / 16;
+        const GdpWyScratch & gsc = get_gdp_wy_scratch(n_gdp_heads, n_chunks);
+        if (gsc.cap_chunks < n_chunks || gsc.cap_heads < n_gdp_heads || !gsc.W) return false;
+    }
+#else
+    (void) n_gdp_heads;
+#endif
+    return true;
 }
 
 } // namespace fn::nemochonk

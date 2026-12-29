@@ -83,16 +83,21 @@ int main(int argc, char ** argv) {
 
     fn::nemochonk::NemochonkEngine engine;
     std::string err;
+    fn::nemochonk::NemochonkLoadOptions load_opt;
+    load_opt.kv_gpu          = kv_gpu;
+    load_opt.reserve_for_mtp = use_mtp;
     std::printf("Loading %s onto GPUs (%d, %d), max_ctx=%d...\n", model_path.c_str(), gpu0, gpu1, max_ctx);
     auto t_load0 = std::chrono::steady_clock::now();
-    if (!engine.load(model_path, gpu0, gpu1, max_ctx, err, kv_gpu)) {
+    if (!engine.load(model_path, gpu0, gpu1, max_ctx, load_opt, err)) {
         std::fprintf(stderr, "Engine load failed: %s\n", err.c_str());
         llama_vocab_free(vocab);
         return 1;
     }
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
     engine.enable_cuda_graph(use_graph);
-    std::printf("Loaded in %.2f s (P2P=%s, CUDAGraph=%s)\n\n", load_s, engine.p2p_enabled() ? "ON" : "HOST-FALLBACK", use_graph ? "ON" : "OFF");
+    std::printf("Loaded in %.2f s (P2P=%s, CUDAGraph=%s, %s)\n\n",
+                load_s, engine.p2p_mode_name(), use_graph ? "ON" : "OFF",
+                engine.residency_summary().c_str());
     if (use_mtp) {
         auto tm0 = std::chrono::steady_clock::now();
         if (!engine.load_mtp(mtp_path, err)) {

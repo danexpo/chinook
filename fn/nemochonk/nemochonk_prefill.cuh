@@ -60,6 +60,11 @@ void launch_moe_group_by_expert(
     float * sorted_w, int32_t * active_exps, int32_t * d_n_active,
     int B, int top_k, int n_expert, cudaStream_t stream);
 
+bool prealloc_prefill_scratch(int max_b, int top_k, int n_expert, int D_lat, int n_gdp_heads);
+
+// Accumulate per-expert token counts from a single prefill chunk's prefix-sum offsets into accum_counts[n_expert].
+void launch_accum_pf_exp_counts(const int32_t * exp_offsets, int32_t * accum_counts, int n_expert, cudaStream_t stream);
+
 void launch_mxfp4_grouped_moe_prefill(
     const uint4 * up_qs, const uint8_t * up_e,
     const uint4 * dn_qs, const uint8_t * dn_e,
@@ -73,7 +78,8 @@ void launch_mxfp4_grouped_moe_prefill(
     BlockQ8_1 * qh_sorted,            // [B * top_k, F_exp/32]
     float * partials_batch,           // [B * top_k, D_lat] (deterministic reduce)
     float * out_batch,                // [B, D_lat]
-    int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream);
+    int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream,
+    const uint8_t * const * exp_ptrs = nullptr);
 
 // 5. Batched 3-step Householder GDP prefill:
 //    In-register 64x128 state across all B tokens (loads S once at t=0, stores once at t=B-1!)
@@ -84,7 +90,8 @@ void launch_mxfp4_grouped_moe_prefill_wmma(
         const int32_t * exp_offsets, const int32_t * sorted_tok, const int32_t * sorted_slot,
         const float * sorted_w,
         half * h_sorted_f16, float * partials_batch, float * out_batch,
-        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream);
+        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream,
+        const uint8_t * const * exp_ptrs = nullptr);
 
 void launch_mxfp4_grouped_moe_prefill_mma(
         const uint4 * up_qs, const uint8_t * up_e,
@@ -93,7 +100,8 @@ void launch_mxfp4_grouped_moe_prefill_mma(
         const int32_t * exp_offsets, const int32_t * sorted_tok, const int32_t * sorted_slot,
         const float * sorted_w,
         half * h_sorted_f16, float * partials_batch, float * out_batch,
-        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream);
+        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream,
+        const uint8_t * const * exp_ptrs = nullptr);
 
 void launch_gdp_prefill_f32(
     const float * proj_batch,         // [B, 9264]: QKV(8448)+G(768)+alpha(12)+beta(36)

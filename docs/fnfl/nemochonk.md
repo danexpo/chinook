@@ -74,27 +74,35 @@ MIT license.
 
 - **2x NVIDIA Tesla V100 32 GB** (CUDA compute capability 7.0, `sm_70`). The
   MXFP4 MoE and GDP/DSA kernels are tuned for Volta `sm_70`.
-- **AMD ROCm HIP Wave32 (`gfx1030`, experimental):** `fn/nemochonk/` now builds
-  natively with `-DFNFL_HIP=ON` using Wave32 coherent P2P rings/staging,
-  hardware `v_perm_b32` MXFP4 decode, and `fnfl_hip_mma884` grouped MoE prefill.
-  Full 95B resident serving still requires ~28 GiB/card; host-RAM expert offload
-  for 2x 16 GB cards (e.g. 2x RX 6900 XT) is planned for Phase 2a. On RDNA2,
-  set `HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0`.
+- **AMD ROCm HIP Wave32 (`gfx1030`, e.g. 2x RX 6900 XT 16 GB + 128 GB RAM,
+  experimental):** `fn/nemochonk/` builds natively with `-DFNFL_HIP=ON` and runs
+  the full 95B model + pinned VRAM MTP `blk.40` in TP=2 using automatic
+  host-RAM expert offload, hot-expert VRAM caching (~50-52% of trunk experts
+  resident on 2x 16 GB), mapped host `token_embd`, and whole-step HIP graphs.
+  On RDNA2, set `HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0`. Offloading
+  MXFP4 experts + mapped `token_embd` requires ~45.5 GiB of ROCm GTT aperture
+  (128 GB RAM default `amdgpu` GTT is ~62.8 GiB; smaller-RAM hosts need
+  `amdgpu.gttsize` / `ttm.pages_limit` tuned accordingly).
 - PCIe peer-to-peer (P2P) between the two cards is used when available, with an
   automatic coherent mapped-host P2P fallback when direct PCIe P2P is
   unavailable (override via `CHINOOK_NEMOCHONK_P2P=direct|mapped|off`).
+- Host-RAM expert offload activates automatically whenever trunk + MTP + KV
+  exceed free VRAM (or `--fnfl-device-cap-mib`); on 2x 32 GB V100 the
+  100%-VRAM resident path runs unchanged up to ~320K context with zero host
+  expert allocations, and larger contexts (`352K+`, including `416K` with 100%
+  hot-expert residency) switch automatically instead of OOMing.
 - Optional third V100 for the KV + indexer caches (`fnfl-nemochonk-parity --kv-gpu`)
-  enables contexts above ~352K up to 1M tokens.
+  enables 100%-VRAM resident contexts above ~320K up to 1M tokens.
 
-VRAM headroom (trunk + MTP, TP=2):
+VRAM headroom (100%-resident trunk + MTP, TP=2):
 
-| Context | Peak per card | Fits on 2x V100 32 GB? |
+| Context | Peak per card | Fits 100% resident on 2x V100 32 GB? |
 | --- | ---: | --- |
 | 128K | 29.2 GiB | yes |
 | 256K | 30.7 GiB | yes |
-| 352K | 31.7 GiB | tight (~0.05 GiB free) |
-| 368K | - | no, load fails with OOM |
-| 1M | - | needs third-card `--kv-gpu` |
+| 320K | 31.3 GiB | yes (tight) |
+| 352K-416K+ | auto-offload | switches automatically to host-RAM offload (`100%` hot cache through 416K, or use `--kv-gpu`) |
+| 1M | - | needs third-card `--kv-gpu` (or host-RAM offload) |
 
 ---
 
@@ -177,7 +185,12 @@ NemoChonk reads its own env vars; none clash with Chinook's `CHINOOK_*` or
 | `CHINOOK_NEMOCHONK_P2P=direct\|mapped\|off` | auto | Select TP=2 P2P transport (defaults to `direct`, falling back to coherent `mapped-host`) |
 | `CHINOOK_NEMOCHONK_GRAPH=0` | on | Disable CUDA/HIP graph capture in the `llama-server` adapter |
 | `CHINOOK_NEMOCHONK_PREFIX_CACHE=0` | on | Disable GDP/DSA prefix checkpoint caching in the `llama-server` adapter |
-| `CHINOOK_NEMOCHONK_CP_STRIDE=<N>` | `4096` | Prefix checkpoint stride in tokens (rounded to multiples of 2048) |
+| `CHINOOK_NEMOCHONK_CP_STRIDE=<N>` | `4096` | Prefix checkpoint stride in tokens (rounded to multiples of `pf_max_b`) |
+| `CHINOOK_NEMOCHONK_OFFLOAD=1` | auto | Force host-RAM expert offload + hot-VRAM pool even when experts fit in VRAM |
+| `CHINOOK_NEMOCHONK_EXPERT_CACHE_MIB=<N>` | auto | Cap per-card hot-expert VRAM pool in MiB (any value `>= 0` forces offload; `0` = all experts in mapped host RAM) |
+| `CHINOOK_NEMOCHONK_PF_MAX_B=<N>` | `2048` resident / `512` offload | Override prefill chunk batch size (`[64, 2048]`, multiple of 64) |
+| `CHINOOK_NEMOCHONK_ADAPT_EVERY=<N>` | `4` | Decode steps between heat-ranked hot-expert swaps (`0` = disable dynamic swaps and trace D2H) |
+| `CHINOOK_NEMOCHONK_ADAPT_MAX_SWAPS=<N>` | `16` (decode) / auto up to `128` (prefill warmup) | Maximum hot-expert VRAM swaps per round (when set explicitly, caps both decode and prefill warmup) |
 
 The default prefill path (with all three Tensor Core kernels on) is bit-exact
 against the FP32-reduction reference (64/64 at 8K and 64K). `NEMOCHONK_PF_AR_FP16=1`

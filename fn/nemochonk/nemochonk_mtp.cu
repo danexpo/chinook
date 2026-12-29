@@ -469,8 +469,10 @@ __global__ void k_gdp_conv4_silu_verify4(
         float acc = fmaf(w0, s0, fmaf(w1, s1, fmaf(w2, s2, w3 * x)));
         mixed_batch[(size_t) t * channels + c] = silu_f32(acc);
         s0 = s1; s1 = s2; s2 = x;
-        float * sp = conv_snaps + (size_t) t * snap_stride + c * 3;
-        sp[0] = s0; sp[1] = s1; sp[2] = s2;
+        if (t < 3) {
+            float * sp = conv_snaps + (size_t) t * snap_stride + c * 3;
+            sp[0] = s0; sp[1] = s1; sp[2] = s2;
+        }
     }
     conv_state[c * 3 + 0] = s0;
     conv_state[c * 3 + 1] = s1;
@@ -578,12 +580,14 @@ __global__ void k_gdp_householder3_verify4(
             }
         }
 
-        float * snap_h = ssm_snaps + (size_t) t * snap_stride + (size_t) h * head_elems;
+        float * snap_h = (t < 3) ? (ssm_snaps + (size_t) t * snap_stride + (size_t) h * head_elems) : nullptr;
         float4 qv = *(const float4 *)(s_q + lane * 4);
         #pragma unroll
         for (int vi = 0; vi < 8; ++vi) {
-            float4 * row4 = (float4 *)(snap_h + (v_base + vi) * D_K);
-            row4[lane] = make_float4(s_reg[vi][0], s_reg[vi][1], s_reg[vi][2], s_reg[vi][3]);
+            if (snap_h != nullptr) {
+                float4 * row4 = (float4 *)(snap_h + (v_base + vi) * D_K);
+                row4[lane] = make_float4(s_reg[vi][0], s_reg[vi][1], s_reg[vi][2], s_reg[vi][3]);
+            }
             float dot = fmaf(s_reg[vi][0], qv.x, fmaf(s_reg[vi][1], qv.y, fmaf(s_reg[vi][2], qv.z, s_reg[vi][3] * qv.w)));
             dot = warp_sum(dot);
             if (lane == 0) {
@@ -1502,6 +1506,7 @@ __device__ __forceinline__ int v4_slot_expert(const int32_t * __restrict__ exp_o
 }
 __global__ void k_mxfp4_v4_up_tiled_s(
         const uint4 * __restrict__ up_qs, const uint8_t * __restrict__ up_e,
+        const uint8_t * const * __restrict__ exp_ptrs,
         const BlockQ8_1 * __restrict__ qx,
         const int32_t * __restrict__ exp_off,
         const int32_t * __restrict__ sort_tok,
@@ -1534,17 +1539,30 @@ __global__ void k_mxfp4_v4_up_tiled_s(
     const int c_beg = blockIdx.x * chunks_per_tile;
     const int c_end = c_beg + chunks_per_tile;
 
+    const uint4 * exp_qs;
+    const uint8_t * exp_e;
+    if (exp_ptrs != nullptr) {
+        const Mxfp4ExpertLayout lay = mxfp4_expert_layout(F_loc, 768);
+        const uint8_t * ep = exp_ptrs[e];
+        exp_qs = reinterpret_cast<const uint4 *>(ep + lay.off_up_qs);
+        exp_e  = ep + lay.off_up_e;
+    } else {
+        const size_t eb = (size_t) e * F_loc * NB;
+        exp_qs = up_qs + eb;
+        exp_e  = up_e + eb;
+    }
+
     for (int c = c_beg; c < c_end; ++c) {
         const int row = c * 32 + warp * 4 + sub_row;
-        const size_t row_base = ((size_t) e * F_loc + row) * NB;
+        const size_t row_base = (size_t) row * NB;
 
         // 100% COALESCED 128-byte uint4 loads: read weights ONCE for all n_t tokens!
-        const uint4 q0 = __ldg(up_qs + row_base + l8);
-        const uint8_t e0 = __ldg(up_e + row_base + l8);
-        const uint4 q1 = __ldg(up_qs + row_base + l8 + 8);
-        const uint8_t e1 = __ldg(up_e + row_base + l8 + 8);
-        const uint4 q2 = __ldg(up_qs + row_base + l8 + 16);
-        const uint8_t e2 = __ldg(up_e + row_base + l8 + 16);
+        const uint4 q0 = __ldg(exp_qs + row_base + l8);
+        const uint8_t e0 = __ldg(exp_e + row_base + l8);
+        const uint4 q1 = __ldg(exp_qs + row_base + l8 + 8);
+        const uint8_t e1 = __ldg(exp_e + row_base + l8 + 8);
+        const uint4 q2 = __ldg(exp_qs + row_base + l8 + 16);
+        const uint8_t e2 = __ldg(exp_e + row_base + l8 + 16);
 
         const float dw0 = e8m0_to_fp32_half_v4(e0);
         const float dw1 = e8m0_to_fp32_half_v4(e1);
@@ -1631,6 +1649,7 @@ __global__ void k_mxfp4_v4_up_tiled_s(
 
 __global__ void k_mxfp4_v4_dn_tiled_s(
         const uint4 * __restrict__ dn_qs, const uint8_t * __restrict__ dn_e,
+        const uint8_t * const * __restrict__ exp_ptrs,
         const BlockQ8_1 * __restrict__ qh,
         const int32_t * __restrict__ exp_off,
         const int32_t * __restrict__ sort_tok,
@@ -1652,7 +1671,18 @@ __global__ void k_mxfp4_v4_dn_tiled_s(
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int nb = F_loc / 32; // 64
-    const size_t e_base = (size_t) e * D_lat * nb;
+    const uint4 * exp_qs;
+    const uint8_t * exp_e;
+    if (exp_ptrs != nullptr) {
+        const Mxfp4ExpertLayout lay = mxfp4_expert_layout(F_loc, D_lat);
+        const uint8_t * ep = exp_ptrs[e];
+        exp_qs = reinterpret_cast<const uint4 *>(ep + lay.off_dn_qs);
+        exp_e  = ep + lay.off_dn_e;
+    } else {
+        const size_t e_base = (size_t) e * D_lat * nb;
+        exp_qs = dn_qs + e_base;
+        exp_e  = dn_e + e_base;
+    }
 
     // Cache qh[0..n_t-1][64] in shared memory (at most 4 * 64 * 36 = 9 KB)!
     __shared__ BlockQ8_1 s_qh[4][64];
@@ -1663,8 +1693,8 @@ __global__ void k_mxfp4_v4_dn_tiled_s(
     __syncthreads();
 
     for (int row = row_beg + warp; row < row_end; row += 4) {
-        const uint4 * rq = dn_qs + e_base + (size_t) row * nb;
-        const uint8_t * re = dn_e + e_base + (size_t) row * nb;
+        const uint4 * rq = exp_qs + (size_t) row * nb;
+        const uint8_t * re = exp_e + (size_t) row * nb;
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int blk = lane; blk < nb; blk += 32) {
             const uint4 w = __ldg(rq + blk);
@@ -1716,13 +1746,14 @@ void launch_mxfp4_grouped_moe_verify4(
         BlockQ8_1 * qx, BlockQ8_1 * qh,
         float * partials, float * out,
         int top_k, int n_expert, int D_lat, int F_loc,
-        float relu_clamp, cudaStream_t stream) {
+        float relu_clamp, cudaStream_t stream,
+        const uint8_t * const * exp_ptrs) {
     launch_quant_q8_1_batch4(lat_in, qx, D_lat, stream);
     const int gx = ((F_loc % 512 == 0) && (D_lat % 16 == 0)) ? 16 : 8;
     k_mxfp4_v4_up_tiled_s<<<dim3(gx, 4 * top_k), 256, 0, stream>>>(
-        up_qs, up_e, qx, exp_off, sort_tok, qh, F_loc, relu_clamp, n_expert);
+        up_qs, up_e, exp_ptrs, qx, exp_off, sort_tok, qh, F_loc, relu_clamp, n_expert);
     k_mxfp4_v4_dn_tiled_s<<<dim3(gx, 4 * top_k), 128, 0, stream>>>(
-        dn_qs, dn_e, qh, exp_off, sort_tok, sort_slot, sort_w, partials, top_k, D_lat, F_loc, n_expert);
+        dn_qs, dn_e, exp_ptrs, qh, exp_off, sort_tok, sort_slot, sort_w, partials, top_k, D_lat, F_loc, n_expert);
     k_mxfp4_v4_reduce_partials<<<dim3((D_lat + 255) / 256, 4), 256, 0, stream>>>(
         partials, out, top_k, D_lat);
 }

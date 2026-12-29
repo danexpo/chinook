@@ -78,7 +78,8 @@ void launch_mxfp4_repacked_moe_up_q8(
     int top_k,
     int F_exp,
     float relu_clamp,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const uint8_t * const * exp_ptrs = nullptr);
 
 void launch_mxfp4_repacked_moe_down_accum(
     const uint4 * qs_dn_exps,
@@ -90,7 +91,8 @@ void launch_mxfp4_repacked_moe_down_accum(
     int top_k,
     int D_lat,
     int F_exp,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const uint8_t * const * exp_ptrs = nullptr);
 
 // -----------------------------------------------------------------------------
 // 2. Q8_0 Volta Decode GEMV, Embed Lookup, and Vocab-Split Greedy Argmax

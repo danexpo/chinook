@@ -281,7 +281,15 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     p_->n_ctx = req_ctx;
 
     const int kv_gpu = env_int("CHINOOK_NEMOCHONK_KV_GPU", -1);
-    if (!p_->nc.load(params.model_path, 0, 1, p_->n_ctx, err, kv_gpu)) {
+    const bool spec_off = (params.config.spec_d == 0);
+    NemochonkLoadOptions load_opt;
+    load_opt.kv_gpu          = kv_gpu;
+    load_opt.host_embd       = params.config.host_embd;
+    load_opt.device_cap_mib  = params.config.device_cap_mib;
+    load_opt.reserve_for_mtp = !spec_off &&
+                               (!params.draft_path.empty() ||
+                                fnfl_gguf_read_int(params.model_path, "nemochonk.nextn_predict_layers") > 0);
+    if (!p_->nc.load(params.model_path, 0, 1, p_->n_ctx, load_opt, err)) {
         return false;
     }
     p_->cfg = p_->nc.config();
@@ -296,7 +304,6 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
 
     // Load MTP draft head unless speculation is explicitly disabled (--fnfl-spec-d 0)
     // or GPU-to-GPU P2P transport (direct or coherent mapped-host) is unavailable.
-    const bool spec_off = (params.config.spec_d == 0);
     if (!spec_off && !p_->nc.p2p_enabled()) {
         std::fprintf(stderr,
                      "FNFL nemochonk: GPU P2P unavailable; disabling MTP speculative decoding "
@@ -363,16 +370,17 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
 
     std::fprintf(stderr,
 #ifdef FNFL_HIP
-                 "FNFL nemochonk: ready on 2x HIP Wave32 (TP=2, P2P=%s, ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s)\n",
+                 "FNFL nemochonk: ready on 2x HIP Wave32 (TP=2, P2P=%s, ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s, %s)\n",
 #else
-                 "FNFL nemochonk: ready on 2x Volta (TP=2, P2P=%s, ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s)\n",
+                 "FNFL nemochonk: ready on 2x Volta (TP=2, P2P=%s, ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s, %s)\n",
 #endif
                  p_->nc.p2p_mode_name(),
                  p_->n_ctx,
                  p_->nc.mtp_loaded() ? "ON" : "OFF",
                  p_->draft_k,
                  lookup_n,
-                 params.config.adaptive_d ? "ON" : "OFF");
+                 params.config.adaptive_d ? "ON" : "OFF",
+                 p_->nc.residency_summary().c_str());
     return true;
 }
 

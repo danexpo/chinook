@@ -28,6 +28,8 @@ inline fn::engine_descriptor make_base_descriptor() {
     desc.lora_refusal        = "nemochonk: --lora adapters are not supported by the NemoChonk engine";
     desc.supports_vision     = false;
     desc.supports_lookup     = true;
+    desc.supports_host_embd  = true;
+    desc.vram_skip_experts   = true;
     desc.cuda_only           = false;
     desc.min_sm              = 70;
     desc.max_sm              = 70;

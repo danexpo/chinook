@@ -76,14 +76,14 @@ void launch_q8_0_repacked_vocab_argmax4(
 void launch_gdp_verify4_f32(
     const float * proj_batch,         // [4, 9264]
     float * conv_state,               // [8448, 3] (updated to post-step 3)
-    float * conv_snaps,               // [4, 8448, 3] (post-step 0, 1, 2, 3)
+    float * conv_snaps,               // [3, 8448, 3] (post-step 0, 1, 2; step 3 is live conv_state)
     const float * conv_w,             // [8448, 4]
     float * mixed_batch,              // [4, 8448]
     const float * dt_bias,            // [12]
     const float * ssm_a,              // [12]
     const float * ssm_norm,           // [768]
     float * ssm_state,                // [12, 64, 128] (updated to post-step 3)
-    float * ssm_snaps,                // [4, 12, 64, 128] (post-step 0, 1, 2, 3)
+    float * ssm_snaps,                // [3, 12, 64, 128] (post-step 0, 1, 2; step 3 is live ssm_state)
     float * out_batch,                // [4, 768]
     int n_heads, float rms_eps, cudaStream_t stream);
 
@@ -185,6 +185,7 @@ void launch_mxfp4_grouped_moe_verify4(
     BlockQ8_1 * qx, BlockQ8_1 * qh,
     float * partials, float * out,
     int top_k, int n_expert, int D_lat, int F_loc,
-    float relu_clamp, cudaStream_t stream);
+    float relu_clamp, cudaStream_t stream,
+    const uint8_t * const * exp_ptrs = nullptr);
 
 } // namespace fn::nemochonk

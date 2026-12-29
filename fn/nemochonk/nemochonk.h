@@ -29,7 +29,17 @@ struct MtpStats {
     double  ms_commit = 0.0;
 };
 
-// 2-GPU TP=2 Volta (sm_70) Trunk Engine for Mistral 5 Nano (40 layers, MXFP4 LatentMoE + Q8_0 trunk).
+struct NemochonkLoadOptions {
+    int     kv_gpu           = -1;    // Optional 3rd GPU for KV/indexer offload (-1 = off)
+    bool    host_embd        = false; // Place token_embd in mapped pinned host RAM
+    bool    reserve_for_mtp  = true;  // Reserve VRAM for pinned blk.40 MTP when planning/offloading
+    bool    force_offload    = false; // Force host-RAM expert offload even if model fits in VRAM
+    int64_t expert_cache_mib = -1;    // Per-card hot-expert VRAM pool cap in MiB (-1 = auto, >=0 forces offload)
+    int32_t device_cap_mib   = -1;    // Per-GPU total VRAM ceiling in MiB (-1 = uncapped, matches --fnfl-device-cap-mib)
+    int     pf_max_b         = 0;     // Prefill batch size (0 = auto: 2048 resident / 512 offload)
+};
+
+// 2-GPU TP=2 Trunk Engine for Mistral 5 Nano (40 layers, MXFP4 LatentMoE + Q8_0 trunk).
 class NemochonkEngine {
 public:
     NemochonkEngine();
@@ -37,8 +47,14 @@ public:
     NemochonkEngine(const NemochonkEngine &) = delete;
     NemochonkEngine & operator=(const NemochonkEngine &) = delete;
 
-    // Load & TP=2-shard the 40-layer GGUF across CUDA devices gpu0 and gpu1 (with max_ctx KV/indexer budget).
-    bool load(const std::string & gguf_path, int gpu0, int gpu1, int max_ctx, std::string & err, int kv_gpu = -1);
+    // Load & TP=2-shard the 40-layer GGUF across devices gpu0 and gpu1 (with max_ctx KV/indexer budget).
+    bool load(const std::string & gguf_path, int gpu0, int gpu1, int max_ctx,
+              const NemochonkLoadOptions & opt, std::string & err);
+    bool load(const std::string & gguf_path, int gpu0, int gpu1, int max_ctx, std::string & err, int kv_gpu = -1) {
+        NemochonkLoadOptions opt;
+        opt.kv_gpu = kv_gpu;
+        return load(gguf_path, gpu0, gpu1, max_ctx, opt, err);
+    }
 
     // Clear all GDP recurrent states, conv states, and KV/indexer caches (position resets to 0).
     void reset();
@@ -84,6 +100,8 @@ public:
     const NemochonkConfig & config() const;
     bool p2p_enabled() const;
     const char * p2p_mode_name() const;
+    bool offload_enabled() const;
+    std::string residency_summary() const;
     void enable_profile(bool on);
     void enable_cuda_graph(bool on);
     void reset_profile();

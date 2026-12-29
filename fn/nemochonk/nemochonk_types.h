@@ -121,4 +121,33 @@ struct NemochonkManifest {
     std::vector<NemochonkTensorEntry> tensors;
 };
 
+// Packed single-expert MXFP4 layout used for host-RAM + hot-VRAM pointer-table offload.
+// All 4 sub-buffers [up_qs | up_e | dn_qs | dn_e] are 256-byte aligned (and 4 KiB-aligned for
+// F_loc=2048/4096, D_lat=768) so one H2D memcpy swaps an entire expert cleanly.
+struct Mxfp4ExpertLayout {
+    size_t up_blks     = 0;
+    size_t dn_blks     = 0;
+    size_t off_up_qs   = 0;
+    size_t off_up_e    = 0;
+    size_t off_dn_qs   = 0;
+    size_t off_dn_e    = 0;
+    size_t total_bytes = 0;
+};
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline Mxfp4ExpertLayout mxfp4_expert_layout(int F_loc, int D_lat) {
+    auto align256 = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
+    Mxfp4ExpertLayout l;
+    l.up_blks     = static_cast<size_t>(F_loc) * static_cast<size_t>(D_lat >> 5);
+    l.dn_blks     = static_cast<size_t>(D_lat) * static_cast<size_t>(F_loc >> 5);
+    l.off_up_qs   = 0;
+    l.off_up_e    = align256(l.up_blks * 16u);
+    l.off_dn_qs   = align256(l.off_up_e + l.up_blks);
+    l.off_dn_e    = align256(l.off_dn_qs + l.dn_blks * 16u);
+    l.total_bytes = align256(l.off_dn_e + l.dn_blks);
+    return l;
+}
+
 } // namespace fn::nemochonk
