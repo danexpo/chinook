@@ -86,6 +86,7 @@ int main(int argc, char ** argv) {
     fn::nemochonk::NemochonkLoadOptions load_opt;
     load_opt.kv_gpu          = kv_gpu;
     load_opt.reserve_for_mtp = use_mtp;
+    if (use_mtp) load_opt.mtp_path_hint = mtp_path;
     std::printf("Loading %s onto GPUs (%d, %d), max_ctx=%d...\n", model_path.c_str(), gpu0, gpu1, max_ctx);
     auto t_load0 = std::chrono::steady_clock::now();
     if (!engine.load(model_path, gpu0, gpu1, max_ctx, load_opt, err)) {

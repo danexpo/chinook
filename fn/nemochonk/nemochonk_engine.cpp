@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Chris / KD0CQ - TheMadCatter
 // NemoChonk-Volta engine for Mistral 5 Nano; contributed under the repo-root MIT LICENSE.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -16,9 +17,11 @@
 #include <vector>
 
 #include "fn/nemochonk/nemochonk.h"
+#include "fn/nemochonk/nemochonk_iq_moe.cuh"
 #include "fn/nemochonk/nemochonk_kernels.cuh"
 #include "fn/nemochonk/nemochonk_prefill.cuh"
 #include "fn/nemochonk/nemochonk_mtp.cuh"
+#include "fn/quant/decode.h"
 #include "fn/runtime/expert_policy.h"
 #include "fn/runtime/graph_launch.h"
 #include "fn/runtime/mem_admission.h"
@@ -213,10 +216,16 @@ struct LayerWeights {
     float * moe_exp_bias = nullptr;      // [512]
     RepackedQ8_0 moe_lat_down;  // [768, 3072]
     RepackedQ8_0 moe_lat_up;    // [3072, 768]
-    uint4 * moe_up_qs = nullptr;         // [512, 2048, 24] (contiguous resident path)
+    ExpertFmt moe_up_fmt = ExpertFmt::MXFP4;
+    ExpertFmt moe_dn_fmt = ExpertFmt::MXFP4;
+    bool      moe_is_repacked_mxfp4 = true;
+    size_t    moe_dn_off = 0;            // byte offset of down weights inside packed expert slab
+    uint4 * moe_up_qs = nullptr;         // [512, 2048, 24] (contiguous MXFP4 resident path)
     uint8_t * moe_up_e = nullptr;        // [512, 2048, 24]
     uint4 * moe_dn_qs = nullptr;         // [512, 768, 64]
     uint8_t * moe_dn_e = nullptr;        // [512, 768, 64]
+    const uint8_t * moe_raw_up = nullptr; // contiguous IQ2/IQ3/IQ4_XS/Q4_K/Q6_K resident path
+    const uint8_t * moe_raw_dn = nullptr; // contiguous IQ2/IQ3/IQ4_XS/Q4_K/Q6_K resident path
     const uint8_t * const * moe_exp_ptrs = nullptr; // [512] per-expert device/mapped pointers (offload path)
     RepackedQ8_0 moe_sh_up;     // [2048, 3072]
     RepackedQ8_0 moe_sh_down;   // [3072, 2048]
@@ -405,9 +414,11 @@ struct CardContext {
     std::vector<void *> allocs;
     std::vector<void *> host_allocs;
 
-    // Phase 2a: Host-RAM expert offload + hot-VRAM expert slot pool
-    uint8_t * hot_exp_pool = nullptr;           // [hot_n_slots * exp_layout.total_bytes] in VRAM
+    // Phase 2a/2b: Host-RAM expert offload + hot-VRAM expert slot pool + IQ lookup grids
+    uint8_t * hot_exp_pool = nullptr;           // [hot_pool_bytes] in VRAM
     int       hot_n_slots  = 0;
+    size_t    hot_pool_bytes = 0;
+    NemochonkIqGrids iq_grids;                  // uploaded on demand when any MoE layer uses IQ/K-quants
     std::vector<uint8_t *> host_exp_slab;       // [n_moe_layers] host pointer to packed expert slab
     std::vector<uint8_t *> host_exp_dev_base;   // [n_moe_layers] GPU device-visible mapped pointer
     const uint8_t ** h_exp_ptrs_pinned = nullptr; // [n_moe_layers * n_expert] pinned host mirror
@@ -553,43 +564,232 @@ void release_mmap_range(const uint8_t * base, uint64_t offset, uint64_t bytes) {
     }
 }
 
-bool upload_q8_rows(const uint8_t * base, uint64_t offset, int K, int row0, int n_rows, BlockQ8_0 * dst, std::string & err) {
-    const size_t row_bytes = (size_t)(K / 32) * sizeof(BlockQ8_0);
-    const uint8_t * src = base + offset + (size_t) row0 * row_bytes;
-    ENGINE_CUDA_CHECK(cudaMemcpy(dst, src, (size_t) n_rows * row_bytes, cudaMemcpyHostToDevice));
-    return true;
-}
+// ---- Mixed-quant trunk decode -> Q8_0 helpers (Phase 2b) ------------------------------------------
+// Native q8_0 tensors use the zero-copy fast path; K-quants, IQ quants, q4_0, f16, bf16, and f32
+// trunk projections are decoded row-by-row and quantized to Q8_0 at load time so all fused trunk
+// GEMV/GEMM kernels stay unchanged.
 
-[[maybe_unused]] bool upload_q8_cols(const uint8_t * base, uint64_t offset, int N, int total_K, int col0, int n_cols, BlockQ8_0 * dst, std::string & err) {
-    const size_t src_row_bytes = (size_t)(total_K / 32) * sizeof(BlockQ8_0);
-    const size_t dst_row_bytes = (size_t)(n_cols / 32) * sizeof(BlockQ8_0);
-    const size_t col_off_bytes = (size_t)(col0 / 32) * sizeof(BlockQ8_0);
-    std::vector<uint8_t> tmp((size_t) N * dst_row_bytes);
-    for (int r = 0; r < N; ++r) {
-        std::memcpy(tmp.data() + (size_t) r * dst_row_bytes,
-                    base + offset + (size_t) r * src_row_bytes + col_off_bytes,
-                    dst_row_bytes);
+bool decode_q4_0_row(const uint8_t * src, float * dst, int64_t n) {
+    if (n <= 0 || (n % 32) != 0) return false;
+    const int64_t nb = n / 32;
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t * p = src + (size_t) b * 18u;
+        const uint16_t d16 = static_cast<uint16_t>(p[0] | (p[1] << 8));
+        const float d = fn::quant::f16_to_f32(d16);
+        float * y = dst + b * 32;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t q = p[2 + j];
+            y[j]      = static_cast<float>(static_cast<int>(q & 0xFu) - 8) * d;
+            y[j + 16] = static_cast<float>(static_cast<int>(q >> 4)   - 8) * d;
+        }
     }
-    ENGINE_CUDA_CHECK(cudaMemcpy(dst, tmp.data(), tmp.size(), cudaMemcpyHostToDevice));
     return true;
 }
 
+bool decode_q4_1_row(const uint8_t * src, float * dst, int64_t n) {
+    if (n <= 0 || (n % 32) != 0) return false;
+    const int64_t nb = n / 32;
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t * p = src + (size_t) b * 20u;
+        const float d = fn::quant::f16_to_f32(static_cast<uint16_t>(p[0] | (p[1] << 8)));
+        const float m = fn::quant::f16_to_f32(static_cast<uint16_t>(p[2] | (p[3] << 8)));
+        float * y = dst + b * 32;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t q = p[4 + j];
+            y[j]      = static_cast<float>(q & 0xFu) * d + m;
+            y[j + 16] = static_cast<float>(q >> 4)   * d + m;
+        }
+    }
+    return true;
+}
 
-bool upload_q8_rows_rep(const uint8_t * base, uint64_t offset, int K, int row0, int n_rows,
+bool decode_q2_k_row(const uint8_t * src, float * dst, int64_t n) {
+    if (n <= 0 || (n % 256) != 0) return false;
+    const int64_t nb = n / 256;
+    for (int64_t sb = 0; sb < nb; ++sb) {
+        const uint8_t * b = src + (size_t) sb * 84u;
+        const float d    = fn::quant::f16_to_f32(static_cast<uint16_t>(b[80] | (b[81] << 8)));
+        const float dmin = fn::quant::f16_to_f32(static_cast<uint16_t>(b[82] | (b[83] << 8)));
+        float * y = dst + sb * 256;
+        for (int ib = 0; ib < 8; ++ib) {
+            const int half = ib >> 2, j = ib & 3;
+            const uint8_t sc0 = b[8 * half + 2 * j + 0];
+            const uint8_t sc1 = b[8 * half + 2 * j + 1];
+            const float dl0 = d * static_cast<float>(sc0 & 0xFu), ml0 = dmin * static_cast<float>(sc0 >> 4);
+            const float dl1 = d * static_cast<float>(sc1 & 0xFu), ml1 = dmin * static_cast<float>(sc1 >> 4);
+            const uint8_t * qs = b + 16 + 32 * half;
+            for (int l = 0; l < 16; ++l) {
+                y[ib * 32 + l]      = dl0 * static_cast<float>((qs[l]      >> (2 * j)) & 3) - ml0;
+                y[ib * 32 + l + 16] = dl1 * static_cast<float>((qs[l + 16] >> (2 * j)) & 3) - ml1;
+            }
+        }
+    }
+    return true;
+}
+
+bool decode_q3_k_row(const uint8_t * src, float * dst, int64_t n) {
+    if (n <= 0 || (n % 256) != 0) return false;
+    const int64_t nb = n / 256;
+    auto q3k_sc = [](const uint8_t * sc, int is) -> int {
+        const int lo = (is < 8) ? (sc[is] & 0xF) : (sc[is - 8] >> 4);
+        const int hi = (sc[8 + (is & 3)] >> (2 * (is >> 2))) & 3;
+        return (lo | (hi << 4)) - 32;
+    };
+    for (int64_t sb = 0; sb < nb; ++sb) {
+        const uint8_t * b = src + (size_t) sb * 110u;
+        const float d = fn::quant::f16_to_f32(static_cast<uint16_t>(b[108] | (b[109] << 8)));
+        float * y = dst + sb * 256;
+        for (int ib = 0; ib < 8; ++ib) {
+            const int half = ib >> 2, j = ib & 3;
+            const float dl0 = d * static_cast<float>(q3k_sc(b + 96, 8 * half + 2 * j + 0));
+            const float dl1 = d * static_cast<float>(q3k_sc(b + 96, 8 * half + 2 * j + 1));
+            const uint8_t * qs = b + 32 + 32 * half;
+            for (int l = 0; l < 16; ++l) {
+                const int c0 = ((qs[l]      >> (2 * j)) & 3) + (((b[l]      >> (4 * half + j)) & 1) << 2) - 4;
+                const int c1 = ((qs[l + 16] >> (2 * j)) & 3) + (((b[l + 16] >> (4 * half + j)) & 1) << 2) - 4;
+                y[ib * 32 + l]      = dl0 * static_cast<float>(c0);
+                y[ib * 32 + l + 16] = dl1 * static_cast<float>(c1);
+            }
+        }
+    }
+    return true;
+}
+
+size_t trunk_row_bytes(const std::string & raw_type, int64_t K) {
+    const std::string type_name = normalize_quant_name(raw_type);
+    if (type_name == "q4_0") return (K > 0 && (K % 32)  == 0) ? (size_t)(K / 32)  * 18u  : 0u;
+    if (type_name == "q4_1") return (K > 0 && (K % 32)  == 0) ? (size_t)(K / 32)  * 20u  : 0u;
+    if (type_name == "q2_k") return (K > 0 && (K % 256) == 0) ? (size_t)(K / 256) * 84u  : 0u;
+    if (type_name == "q3_k") return (K > 0 && (K % 256) == 0) ? (size_t)(K / 256) * 110u : 0u;
+    fn::quant::wfmt wf{};
+    if (!fn::quant::wfmt_of_name(type_name.c_str(), wf)) return 0u;
+    return fn::quant::row_bytes(wf, K);
+}
+
+bool decode_trunk_row(const std::string & raw_type, const uint8_t * src, float * dst, int64_t K) {
+    const std::string type_name = normalize_quant_name(raw_type);
+    if (type_name == "q4_0") return decode_q4_0_row(src, dst, K);
+    if (type_name == "q4_1") return decode_q4_1_row(src, dst, K);
+    if (type_name == "q2_k") return decode_q2_k_row(src, dst, K);
+    if (type_name == "q3_k") return decode_q3_k_row(src, dst, K);
+    fn::quant::wfmt wf{};
+    if (!fn::quant::wfmt_of_name(type_name.c_str(), wf)) return false;
+    return fn::quant::decode_row(wf, src, dst, K);
+}
+
+bool quantize_f32_to_q8_0(const float * src, BlockQ8_0 * dst, int64_t K) {
+    const int64_t nb = K / 32;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float * x = src + b * 32;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            if (!std::isfinite(x[j])) return false;
+            amax = std::max(amax, std::fabs(x[j]));
+        }
+        const uint16_t d16 = fn::quant::f32_to_f16(amax / 127.0f);
+        const float d = fn::quant::f16_to_f32(d16);
+        const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        dst[b].d_f16 = d16;
+        for (int j = 0; j < 32; ++j) {
+            const float scaled = x[j] * id;
+            if (!std::isfinite(scaled)) return false;
+            const int q = std::clamp(static_cast<int>(std::nearbyint(scaled)), -127, 127);
+            dst[b].qs[j] = static_cast<int8_t>(q);
+        }
+    }
+    return true;
+}
+
+bool decode_rows_to_q8_0_host(const uint8_t * base, const NemochonkTensorEntry & ent,
+                              int K, int row0, int n_rows, BlockQ8_0 * dst, std::string & err) {
+    const size_t dst_nb = (size_t)(K / 32);
+    if (ent.type_name == "q8_0") {
+        const size_t row_bytes = dst_nb * sizeof(BlockQ8_0);
+        std::memcpy(dst, base + ent.offset + (size_t) row0 * row_bytes, (size_t) n_rows * row_bytes);
+        return true;
+    }
+    const size_t src_rb = trunk_row_bytes(ent.type_name, K);
+    if (src_rb == 0) {
+        err = "unsupported trunk quant type '" + ent.type_name + "' for tensor '" + ent.name + "'";
+        return false;
+    }
+    const uint8_t * src_base = base + ent.offset + (size_t) row0 * src_rb;
+    const int n_threads = (n_rows >= 4096) ? std::min<int>(8, std::max<int>(1, (int) std::thread::hardware_concurrency())) : 1;
+    std::atomic<bool> ok{true};
+    auto worker = [&](int r_begin, int r_end) {
+        try {
+            std::vector<float> fbuf((size_t) K);
+            for (int r = r_begin; r < r_end; ++r) {
+                if (!decode_trunk_row(ent.type_name, src_base + (size_t) r * src_rb, fbuf.data(), K) ||
+                    !quantize_f32_to_q8_0(fbuf.data(), dst + (size_t) r * dst_nb, K)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        } catch (...) {
+            ok.store(false, std::memory_order_relaxed);
+        }
+    };
+    if (n_threads <= 1) {
+        worker(0, n_rows);
+    } else {
+        std::vector<std::thread> ts;
+        ts.reserve((size_t) n_threads);
+        const int chunk = (n_rows + n_threads - 1) / n_threads;
+        try {
+            for (int t = 0; t < n_threads; ++t) {
+                const int b = t * chunk;
+                const int e = std::min(n_rows, b + chunk);
+                if (b < e) ts.emplace_back(worker, b, e);
+            }
+        } catch (...) {
+            ok.store(false, std::memory_order_relaxed);
+        }
+        for (auto & th : ts) {
+            if (th.joinable()) th.join();
+        }
+    }
+    if (!ok.load(std::memory_order_relaxed)) {
+        err = "failed decoding trunk tensor '" + ent.name + "' (" + ent.type_name + ") to Q8_0";
+        return false;
+    }
+    return true;
+}
+
+bool upload_q8_rows(const uint8_t * base, const NemochonkTensorEntry & ent, int K, int row0, int n_rows, BlockQ8_0 * dst, std::string & err) {
+    const size_t row_bytes = (size_t)(K / 32) * sizeof(BlockQ8_0);
+    if (ent.type_name == "q8_0") {
+        const uint8_t * src = base + ent.offset + (size_t) row0 * row_bytes;
+        ENGINE_CUDA_CHECK(cudaMemcpy(dst, src, (size_t) n_rows * row_bytes, cudaMemcpyHostToDevice));
+        return true;
+    }
+    std::vector<BlockQ8_0> qbuf((size_t) n_rows * (size_t)(K / 32));
+    if (!decode_rows_to_q8_0_host(base, ent, K, row0, n_rows, qbuf.data(), err)) return false;
+    ENGINE_CUDA_CHECK(cudaMemcpy(dst, qbuf.data(), qbuf.size() * sizeof(BlockQ8_0), cudaMemcpyHostToDevice));
+    return true;
+}
+
+bool upload_q8_rows_rep(const uint8_t * base, const NemochonkTensorEntry & ent, int K, int row0, int n_rows,
                         RepackedQ8_0 dst, size_t dst_row_off, std::string & err) {
     const size_t nb_row = (size_t)(K / 32);
     const size_t n_blks = (size_t) n_rows * nb_row;
-    const BlockQ8_0 * src = (const BlockQ8_0 *)(base + offset) + (size_t) row0 * nb_row;
     std::vector<uint4> qs2(n_blks * 2);
     std::vector<uint16_t> d(n_blks);
-    repack_q8_0_host(src, qs2.data(), d.data(), n_blks);
+    if (ent.type_name == "q8_0") {
+        const BlockQ8_0 * src = (const BlockQ8_0 *)(base + ent.offset) + (size_t) row0 * nb_row;
+        repack_q8_0_host(src, qs2.data(), d.data(), n_blks);
+    } else {
+        std::vector<BlockQ8_0> qbuf(n_blks);
+        if (!decode_rows_to_q8_0_host(base, ent, K, row0, n_rows, qbuf.data(), err)) return false;
+        repack_q8_0_host(qbuf.data(), qs2.data(), d.data(), n_blks);
+    }
     const size_t dst_blk = dst_row_off * nb_row;
     ENGINE_CUDA_CHECK(cudaMemcpy(dst.qs2 + dst_blk * 2, qs2.data(), qs2.size() * sizeof(uint4), cudaMemcpyHostToDevice));
     ENGINE_CUDA_CHECK(cudaMemcpy(dst.d + dst_blk, d.data(), d.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
     return true;
 }
 
-bool upload_q8_cols_rep(const uint8_t * base, uint64_t offset, int N, int total_K, int col0, int n_cols,
+bool upload_q8_cols_rep(const uint8_t * base, const NemochonkTensorEntry & ent, int N, int total_K, int col0, int n_cols,
                         RepackedQ8_0 dst, std::string & err) {
     const size_t src_nb = (size_t)(total_K / 32);
     const size_t dst_nb = (size_t)(n_cols / 32);
@@ -597,15 +797,114 @@ bool upload_q8_cols_rep(const uint8_t * base, uint64_t offset, int N, int total_
     const size_t total_blks = (size_t) N * dst_nb;
     std::vector<uint4> qs2(total_blks * 2);
     std::vector<uint16_t> d(total_blks);
-    const BlockQ8_0 * src = (const BlockQ8_0 *)(base + offset);
-    for (int r = 0; r < N; ++r) {
-        repack_q8_0_host(src + (size_t) r * src_nb + col_blk,
-                         qs2.data() + (size_t) r * dst_nb * 2,
-                         d.data() + (size_t) r * dst_nb, dst_nb);
+    if (ent.type_name == "q8_0") {
+        const BlockQ8_0 * src = (const BlockQ8_0 *)(base + ent.offset);
+        for (int r = 0; r < N; ++r) {
+            repack_q8_0_host(src + (size_t) r * src_nb + col_blk,
+                             qs2.data() + (size_t) r * dst_nb * 2,
+                             d.data() + (size_t) r * dst_nb, dst_nb);
+        }
+    } else {
+        const size_t src_rb = trunk_row_bytes(ent.type_name, total_K);
+        if (src_rb == 0) {
+            err = "unsupported trunk quant type '" + ent.type_name + "' for tensor '" + ent.name + "'";
+            return false;
+        }
+        std::vector<float> fbuf((size_t) total_K);
+        std::vector<BlockQ8_0> qrow(dst_nb);
+        for (int r = 0; r < N; ++r) {
+            if (!decode_trunk_row(ent.type_name, base + ent.offset + (size_t) r * src_rb, fbuf.data(), total_K) ||
+                !quantize_f32_to_q8_0(fbuf.data() + col0, qrow.data(), n_cols)) {
+                err = "failed decoding trunk tensor '" + ent.name + "' (" + ent.type_name + ")";
+                return false;
+            }
+            repack_q8_0_host(qrow.data(),
+                             qs2.data() + (size_t) r * dst_nb * 2,
+                             d.data() + (size_t) r * dst_nb, dst_nb);
+        }
     }
     ENGINE_CUDA_CHECK(cudaMemcpy(dst.qs2, qs2.data(), qs2.size() * sizeof(uint4), cudaMemcpyHostToDevice));
     ENGINE_CUDA_CHECK(cudaMemcpy(dst.d, d.data(), d.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
     return true;
+}
+
+bool upload_router_f16(const uint8_t * base, const NemochonkTensorEntry & ent, int n_expert, int D,
+                       half * dst, std::string & err) {
+    const std::string tname = normalize_quant_name(ent.type_name);
+    const size_t gn = (size_t) n_expert * (size_t) D;
+    if (tname == "f16") {
+        ENGINE_CUDA_CHECK(cudaMemcpy(dst, base + ent.offset, gn * sizeof(half), cudaMemcpyHostToDevice));
+        return true;
+    }
+    std::vector<half> tmp_f16(gn);
+    if (tname == "f32") {
+        const float * gsrc = reinterpret_cast<const float *>(base + ent.offset);
+        for (size_t i = 0; i < gn; ++i) tmp_f16[i] = __float2half(gsrc[i]);
+    } else if (tname == "bf16") {
+        const uint16_t * gsrc = reinterpret_cast<const uint16_t *>(base + ent.offset);
+        for (size_t i = 0; i < gn; ++i) tmp_f16[i] = __float2half(fn::quant::bf16_to_f32(gsrc[i]));
+    } else {
+        err = "unsupported router type '" + ent.type_name + "' for tensor '" + ent.name + "'";
+        return false;
+    }
+    ENGINE_CUDA_CHECK(cudaMemcpy(dst, tmp_f16.data(), gn * sizeof(half), cudaMemcpyHostToDevice));
+    return true;
+}
+
+bool upload_f32_tensor(const uint8_t * base, const NemochonkTensorEntry & ent, size_t n_elems,
+                       float * dst, std::string & err) {
+    const std::string tname = normalize_quant_name(ent.type_name);
+    if (tname == "f32") {
+        ENGINE_CUDA_CHECK(cudaMemcpy(dst, base + ent.offset, n_elems * sizeof(float), cudaMemcpyHostToDevice));
+        return true;
+    }
+    std::vector<float> tmp(n_elems);
+    if (tname == "f16") {
+        const uint16_t * src = reinterpret_cast<const uint16_t *>(base + ent.offset);
+        for (size_t i = 0; i < n_elems; ++i) tmp[i] = fn::quant::f16_to_f32(src[i]);
+    } else if (tname == "bf16") {
+        const uint16_t * src = reinterpret_cast<const uint16_t *>(base + ent.offset);
+        for (size_t i = 0; i < n_elems; ++i) tmp[i] = fn::quant::bf16_to_f32(src[i]);
+    } else if (ent.ne[0] > 0 && (n_elems % (size_t) ent.ne[0]) == 0) {
+        const int64_t K = ent.ne[0];
+        const size_t n_rows = n_elems / (size_t) K;
+        const size_t src_rb = trunk_row_bytes(tname, K);
+        if (src_rb == 0) {
+            err = "unsupported float/quant tensor type '" + ent.type_name + "' for tensor '" + ent.name + "'";
+            return false;
+        }
+        for (size_t r = 0; r < n_rows; ++r) {
+            if (!decode_trunk_row(tname, base + ent.offset + r * src_rb, tmp.data() + r * (size_t) K, K)) {
+                err = "failed decoding tensor '" + ent.name + "' (" + ent.type_name + ") to f32";
+                return false;
+            }
+        }
+    } else {
+        err = "unsupported float tensor type '" + ent.type_name + "' for tensor '" + ent.name + "'";
+        return false;
+    }
+    ENGINE_CUDA_CHECK(cudaMemcpy(dst, tmp.data(), n_elems * sizeof(float), cudaMemcpyHostToDevice));
+    return true;
+}
+
+// Copy raw TP=2 sharded expert weights (up or down) for any non-MXFP4 (or hybrid) ExpertFmt.
+void copy_raw_expert_up_shard(const uint8_t * src_up, ExpertFmt fmt, int e, int r, int F_loc, int D_lat, uint8_t * dst) {
+    const size_t rb = (size_t)(D_lat / expert_fmt_block_values(fmt)) * (size_t) expert_fmt_block_bytes(fmt);
+    const size_t exp_bytes_local = (size_t) F_loc * rb;
+    const uint8_t * esrc = src_up + ((size_t) e * 4096u + (size_t) r * (size_t) F_loc) * rb;
+    std::memcpy(dst, esrc, exp_bytes_local);
+}
+
+void copy_raw_expert_dn_shard(const uint8_t * src_dn, ExpertFmt fmt, int e, int r, int F_loc, int D_lat, uint8_t * dst) {
+    const size_t bv = (size_t) expert_fmt_block_values(fmt);
+    const size_t bb = (size_t) expert_fmt_block_bytes(fmt);
+    const size_t full_rb  = (4096u / bv) * bb;
+    const size_t local_rb = ((size_t) F_loc / bv) * bb;
+    const size_t col_off  = (size_t) r * local_rb;
+    for (int row = 0; row < D_lat; ++row) {
+        const uint8_t * rsrc = src_dn + ((size_t) e * (size_t) D_lat + (size_t) row) * full_rb + col_off;
+        std::memcpy(dst + (size_t) row * local_rb, rsrc, local_rb);
+    }
 }
 
 } // namespace
@@ -957,7 +1256,9 @@ struct NemochonkEngine::Impl {
     bool offload_mode = false;
     bool use_host_embd = false;
     int pf_max_b = CardContext::PF_MAX_B_DEFAULT;
-    Mxfp4ExpertLayout exp_layout{};
+    std::vector<ExpertSlabLayout> moe_layouts; // [n_moe_layers] per-layer expert layout (MXFP4 or IQ2/IQ3/K-quant)
+    std::vector<size_t> slot_byte_off;         // [hot_n_slots] byte offset of each VRAM pool slot
+    std::vector<size_t> slot_bytes;            // [hot_n_slots] byte capacity of each VRAM pool slot
     std::vector<void *> shared_host_allocs;
     std::vector<int> moe_layer_idx;
     std::vector<int> layer_to_moel;
@@ -1094,15 +1395,18 @@ struct NemochonkEngine::Impl {
         if (swaps.empty() || !offload_mode || cards[0].hot_n_slots <= 0) return;
         const int E = cfg.n_expert;
         const int n_moe = (int) moe_layer_idx.size();
-        const size_t stride = exp_layout.total_bytes;
         std::vector<uint8_t> dirty((size_t) n_moe, 0);
 
         for (const auto & sw : swaps) {
             if (sw.layer < 0 || sw.layer >= n_moe || sw.in < 0 || sw.in >= E || sw.out < 0 || sw.out >= E) continue;
+            const size_t stride = moe_layouts[(size_t) sw.layer].total_bytes;
             const size_t k_out = (size_t) sw.layer * (size_t) E + (size_t) sw.out;
             const size_t k_in  = (size_t) sw.layer * (size_t) E + (size_t) sw.in;
             const int32_t slot = slot_of[k_out];
-            if (slot < 0 || slot_of[k_in] >= 0) continue;
+            if (slot < 0 || (size_t) slot >= slot_byte_off.size() ||
+                (size_t) slot >= slot_bytes.size() || slot_bytes[(size_t) slot] != stride ||
+                slot_of[k_in] >= 0) continue;
+            const size_t dst_off = slot_byte_off[(size_t) slot];
 
             bool copy_ok = true;
             cudaError_t err_r[2] = {cudaSuccess, cudaSuccess};
@@ -1110,7 +1414,7 @@ struct NemochonkEngine::Impl {
                 auto & cc = cards[r];
                 err_r[r] = cudaSetDevice(cc.dev_id);
                 if (err_r[r] == cudaSuccess) {
-                    uint8_t * dst_slot = cc.hot_exp_pool + (size_t) slot * stride;
+                    uint8_t * dst_slot = cc.hot_exp_pool + dst_off;
                     const uint8_t * src_host = cc.host_exp_slab[(size_t) sw.layer] + (size_t) sw.in * stride;
                     err_r[r] = cudaMemcpyAsync(dst_slot, src_host, stride, cudaMemcpyHostToDevice, cc.stream);
                 }
@@ -1145,7 +1449,7 @@ struct NemochonkEngine::Impl {
 
             for (int r = 0; r < 2; ++r) {
                 auto & cc = cards[r];
-                uint8_t * dst_slot = cc.hot_exp_pool + (size_t) slot * stride;
+                uint8_t * dst_slot = cc.hot_exp_pool + dst_off;
                 const uint8_t ** tab = cc.h_exp_ptrs_pinned + (size_t) sw.layer * (size_t) E;
                 tab[sw.out] = cc.host_exp_dev_base[(size_t) sw.layer] + (size_t) sw.out * stride;
                 tab[sw.in]  = dst_slot;
@@ -1563,10 +1867,17 @@ struct NemochonkEngine::Impl {
                                         cudaMemcpyDeviceToDevice, cc.stream_side);
                     }
                     launch_q8_0_repacked_gemv_f32(lw.moe_lat_down.qs2, lw.moe_lat_down.d, cc.d_shortcut, cc.d_ov_lat, D_lat0, D, 0.0f, false, cc.stream_side);
-                    launch_mxfp4_repacked_moe_up_q8(lw.moe_up_qs, lw.moe_up_e, cc.d_ov_lat, cc.d_ov_ids,
-                                                    cc.d_ov_qh, cc.d_moe_lat_out, c.n_expert_used, 2048, c.relu_clamp, cc.stream_side, lw.moe_exp_ptrs);
-                    launch_mxfp4_repacked_moe_down_accum(lw.moe_dn_qs, lw.moe_dn_e, cc.d_ov_qh, cc.d_ov_ids,
-                                                         cc.d_ov_w, cc.d_ov_partials, cc.d_moe_lat_out, c.n_expert_used, D_lat0, 2048, cc.stream_side, lw.moe_exp_ptrs);
+                    if (lw.moe_is_repacked_mxfp4) {
+                        launch_mxfp4_repacked_moe_up_q8(lw.moe_up_qs, lw.moe_up_e, cc.d_ov_lat, cc.d_ov_ids,
+                                                        cc.d_ov_qh, cc.d_moe_lat_out, c.n_expert_used, 2048, c.relu_clamp, cc.stream_side, lw.moe_exp_ptrs);
+                        launch_mxfp4_repacked_moe_down_accum(lw.moe_dn_qs, lw.moe_dn_e, cc.d_ov_qh, cc.d_ov_ids,
+                                                             cc.d_ov_w, cc.d_ov_partials, cc.d_moe_lat_out, c.n_expert_used, D_lat0, 2048, cc.stream_side, lw.moe_exp_ptrs);
+                    } else {
+                        launch_iq_moe_up(lw.moe_up_fmt, lw.moe_raw_up, cc.d_ov_lat, cc.d_ov_ids, cc.d_ov_qh,
+                                         cc.iq_grids, c.n_expert_used, D_lat0, 2048, c.relu_clamp, cc.stream_side, lw.moe_exp_ptrs);
+                        launch_iq_moe_down_accum(lw.moe_dn_fmt, lw.moe_raw_dn, cc.d_ov_qh, cc.d_ov_ids, cc.d_ov_w,
+                                                 cc.d_ov_partials, cc.d_moe_lat_out, cc.iq_grids, c.n_expert_used, D_lat0, 2048, lw.moe_dn_off, cc.stream_side, lw.moe_exp_ptrs);
+                    }
                     cudaEventRecord(cc.ev_side_done, cc.stream_side);
                 }
 
@@ -1722,11 +2033,18 @@ struct NemochonkEngine::Impl {
                     launch_q8_0_repacked_gemv_f32(lw.moe_lat_down.qs2, lw.moe_lat_down.d, cc.d_shortcut, cc.d_moe_lat, D_lat, D, 0.0f, false, cc.stream);
                     if (r == 0) prof_mark(ms_moe_route_lat);
 
-                    // Repacked Q8_1/__dp4a MXFP4 routed experts (deterministic partials!)
-                    launch_mxfp4_repacked_moe_up_q8(lw.moe_up_qs, lw.moe_up_e, cc.d_moe_lat, cc.d_moe_ids,
-                                                    cc.d_moe_qh, cc.d_moe_lat_out, c.n_expert_used, 2048, c.relu_clamp, cc.stream, lw.moe_exp_ptrs);
-                    launch_mxfp4_repacked_moe_down_accum(lw.moe_dn_qs, lw.moe_dn_e, cc.d_moe_qh, cc.d_moe_ids,
-                                                         cc.d_moe_w, cc.d_moe_partials, cc.d_moe_lat_out, c.n_expert_used, D_lat, 2048, cc.stream, lw.moe_exp_ptrs);
+                    // Routed experts (fast Volta repacked MXFP4 or IQ2/IQ3/IQ4_XS/Q4_K/Q6_K)
+                    if (lw.moe_is_repacked_mxfp4) {
+                        launch_mxfp4_repacked_moe_up_q8(lw.moe_up_qs, lw.moe_up_e, cc.d_moe_lat, cc.d_moe_ids,
+                                                        cc.d_moe_qh, cc.d_moe_lat_out, c.n_expert_used, 2048, c.relu_clamp, cc.stream, lw.moe_exp_ptrs);
+                        launch_mxfp4_repacked_moe_down_accum(lw.moe_dn_qs, lw.moe_dn_e, cc.d_moe_qh, cc.d_moe_ids,
+                                                             cc.d_moe_w, cc.d_moe_partials, cc.d_moe_lat_out, c.n_expert_used, D_lat, 2048, cc.stream, lw.moe_exp_ptrs);
+                    } else {
+                        launch_iq_moe_up(lw.moe_up_fmt, lw.moe_raw_up, cc.d_moe_lat, cc.d_moe_ids, cc.d_moe_qh,
+                                         cc.iq_grids, c.n_expert_used, D_lat, 2048, c.relu_clamp, cc.stream, lw.moe_exp_ptrs);
+                        launch_iq_moe_down_accum(lw.moe_dn_fmt, lw.moe_raw_dn, cc.d_moe_qh, cc.d_moe_ids, cc.d_moe_w,
+                                                 cc.d_moe_partials, cc.d_moe_lat_out, cc.iq_grids, c.n_expert_used, D_lat, 2048, lw.moe_dn_off, cc.stream, lw.moe_exp_ptrs);
+                    }
                     if (r == 0) prof_mark(ms_moe_mxfp4);
                     }
 
@@ -2001,10 +2319,17 @@ struct NemochonkEngine::Impl {
                                  cc.d_moe_ids, cc.d_moe_w, D, c.n_expert, c.n_expert_used,
                                  c.expert_weights_scale, c.router_bias_on_logits, cc.stream);
             launch_q8_0_repacked_gemv_f32(lw.moe_lat_down.qs2, lw.moe_lat_down.d, cc.d_cur, cc.d_moe_lat, D_lat, D, 0.0f, false, cc.stream);
-            launch_mxfp4_repacked_moe_up_q8(lw.moe_up_qs, lw.moe_up_e, cc.d_moe_lat, cc.d_moe_ids,
-                                            cc.d_moe_qh, cc.d_moe_lat_out, c.n_expert_used, 2048, c.relu_clamp, cc.stream);
-            launch_mxfp4_repacked_moe_down_accum(lw.moe_dn_qs, lw.moe_dn_e, cc.d_moe_qh, cc.d_moe_ids,
-                                                 cc.d_moe_w, cc.d_moe_partials, cc.d_moe_lat_out, c.n_expert_used, D_lat, 2048, cc.stream);
+            if (lw.moe_is_repacked_mxfp4) {
+                launch_mxfp4_repacked_moe_up_q8(lw.moe_up_qs, lw.moe_up_e, cc.d_moe_lat, cc.d_moe_ids,
+                                                cc.d_moe_qh, cc.d_moe_lat_out, c.n_expert_used, 2048, c.relu_clamp, cc.stream);
+                launch_mxfp4_repacked_moe_down_accum(lw.moe_dn_qs, lw.moe_dn_e, cc.d_moe_qh, cc.d_moe_ids,
+                                                     cc.d_moe_w, cc.d_moe_partials, cc.d_moe_lat_out, c.n_expert_used, D_lat, 2048, cc.stream);
+            } else {
+                launch_iq_moe_up(lw.moe_up_fmt, lw.moe_raw_up, cc.d_moe_lat, cc.d_moe_ids, cc.d_moe_qh,
+                                 cc.iq_grids, c.n_expert_used, D_lat, 2048, c.relu_clamp, cc.stream);
+                launch_iq_moe_down_accum(lw.moe_dn_fmt, lw.moe_raw_dn, cc.d_moe_qh, cc.d_moe_ids, cc.d_moe_w,
+                                         cc.d_moe_partials, cc.d_moe_lat_out, cc.iq_grids, c.n_expert_used, D_lat, 2048, lw.moe_dn_off, cc.stream);
+            }
             launch_q8_0_repacked_gemv_f32(lw.moe_sh_up.qs2, lw.moe_sh_up.d, cc.d_cur, cc.d_moe_sh_hid, 2048, D, c.relu_clamp, false, cc.stream);
             launch_q8_0_repacked_gemv_f32(lw.moe_sh_down.qs2, lw.moe_sh_down.d, cc.d_moe_sh_hid, cc.d_sub_out, D, 2048, 0.0f, false, cc.stream);
         }
@@ -2240,11 +2565,19 @@ struct NemochonkEngine::Impl {
                                                B, c.n_expert_used, c.n_expert, cc.stream);
 
                     gemm4(cc, lw.moe_lat_down, cc.d_pf_shortcut, cc.d_pf_moe_lat, D_lat, D);
-                    launch_mxfp4_grouped_moe_verify4(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
-                                                     cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
-                                                     cc.d_pf_sort_w, cc.d_pf_moe_qx, cc.d_pf_moe_qh,
-                                                     cc.d_pf_moe_partials, cc.d_pf_ar_buf,
-                                                     c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream, lw.moe_exp_ptrs);
+                    if (lw.moe_is_repacked_mxfp4) {
+                        launch_mxfp4_grouped_moe_verify4(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
+                                                         cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
+                                                         cc.d_pf_sort_w, cc.d_pf_moe_qx, cc.d_pf_moe_qh,
+                                                         cc.d_pf_moe_partials, cc.d_pf_ar_buf,
+                                                         c.n_expert_used, c.n_expert, D_lat, 2048, c.relu_clamp, cc.stream, lw.moe_exp_ptrs);
+                    } else {
+                        launch_iq_grouped_moe_verify4(lw.moe_up_fmt, lw.moe_dn_fmt, lw.moe_raw_up, lw.moe_raw_dn,
+                                                      cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
+                                                      cc.d_pf_sort_w, cc.d_pf_moe_qx, cc.d_pf_moe_qh,
+                                                      cc.d_pf_moe_partials, cc.d_pf_ar_buf, cc.iq_grids,
+                                                      c.n_expert_used, c.n_expert, D_lat, 2048, lw.moe_dn_off, c.relu_clamp, cc.stream, lw.moe_exp_ptrs);
+                    }
 
                     gemm4(cc, lw.moe_sh_up, cc.d_pf_cur, cc.d_pf_sh_hid, 2048, D, c.relu_clamp);
                     gemm4(cc, lw.moe_sh_down, cc.d_pf_sh_hid, cc.d_pf_ar_buf + lat_elems, D, 2048);
@@ -2310,7 +2643,7 @@ std::string NemochonkEngine::residency_summary() const {
         const size_t total_exps = impl_->moe_layer_idx.size() * (size_t) impl_->cfg.n_expert;
         const int hot = impl_->cards[0].hot_n_slots;
         const double pct = total_exps ? (100.0 * (double) hot / (double) total_exps) : 0.0;
-        const double hot_gib = (double) hot * (double) impl_->exp_layout.total_bytes / 1073741824.0;
+        const double hot_gib = (double) impl_->cards[0].hot_pool_bytes / 1073741824.0;
         const double host_gib = (double) impl_->host_expert_bytes_total / 1073741824.0;
         const int64_t tot_rt = impl_->hot_hits + impl_->hot_misses;
         if (tot_rt > 0 || impl_->hot_swaps > 0) {
@@ -2421,12 +2754,33 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
     if (!load_manifest(gguf_path, m, err)) return false;
     if (m.cfg.is_mtp) { err = "NemochonkEngine::load expects trunk GGUF, got MTP-only GGUF"; return false; }
     // If the GGUF bundles the MTP block (upstream llama.cpp default export), keep trunk execution on layers 0..n_trunk_layers-1.
+    // Compute exact blk.40 MTP expert VRAM footprint before truncating bundled MTP layer metadata.
+    // An explicit external opt.mtp_path_hint takes precedence over bundled MTP (matching nemochonk_fnfl.cpp / parity tool).
+    size_t mtp_exp_bytes_per_card = (size_t) m.cfg.n_expert *
+        expert_slab_layout(ExpertFmt::MXFP4, ExpertFmt::MXFP4, 2048, m.cfg.moe_latent_size).total_bytes;
+    bool mtp_exp_bytes_known = false;
     if (m.cfg.has_bundled_mtp && m.cfg.n_trunk_layers > 0 && m.cfg.n_trunk_layers < m.cfg.n_layer) {
+        const int mtp_il = m.cfg.n_layer - 1;
+        mtp_exp_bytes_per_card = (size_t) m.cfg.n_expert *
+            expert_slab_layout(m.cfg.moe_up_fmt[mtp_il], m.cfg.moe_dn_fmt[mtp_il], 2048, m.cfg.moe_latent_size).total_bytes;
+        mtp_exp_bytes_known = true;
         m.cfg.n_layer = m.cfg.n_trunk_layers;
         m.cfg.n_ff.resize(m.cfg.n_layer);
         m.cfg.n_ff_exp.resize(m.cfg.n_layer);
         m.cfg.n_head_kv.resize(m.cfg.n_layer);
         m.cfg.layer_kind.resize(m.cfg.n_layer);
+        m.cfg.moe_up_fmt.resize(m.cfg.n_layer);
+        m.cfg.moe_dn_fmt.resize(m.cfg.n_layer);
+    }
+    if (opt.reserve_for_mtp && !opt.mtp_path_hint.empty() && opt.mtp_path_hint != gguf_path) {
+        NemochonkManifest mm;
+        std::string merr;
+        if (load_manifest(opt.mtp_path_hint, mm, merr) && (mm.cfg.is_mtp || mm.cfg.has_bundled_mtp) && mm.cfg.n_layer > 0) {
+            const int mtp_il = mm.cfg.n_layer - 1;
+            mtp_exp_bytes_per_card = (size_t) mm.cfg.n_expert *
+                expert_slab_layout(mm.cfg.moe_up_fmt[mtp_il], mm.cfg.moe_dn_fmt[mtp_il], 2048, mm.cfg.moe_latent_size).total_bytes;
+            mtp_exp_bytes_known = true;
+        }
     }
     impl_->cfg = m.cfg;
     impl_->max_ctx = max_ctx;
@@ -2434,15 +2788,24 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
     if (max_ctx <= 0) { err = "max_ctx must be > 0 (got " + std::to_string(max_ctx) + ")"; return false; }
 
     impl_->moe_layer_idx.clear();
+    impl_->moe_layouts.clear();
     impl_->layer_to_moel.assign(m.cfg.n_layer, -1);
+    bool any_iq_moe = false;
+    size_t max_trunk_layer_exp_bytes = 0;
     for (int il = 0; il < m.cfg.n_layer; ++il) {
         const LayerKind lk = m.cfg.layer_kind[il];
         if (lk == LayerKind::DSA_MOE || lk == LayerKind::GDP_MOE) {
             impl_->layer_to_moel[il] = (int) impl_->moe_layer_idx.size();
             impl_->moe_layer_idx.push_back(il);
+            const ExpertSlabLayout lay = expert_slab_layout(m.cfg.moe_up_fmt[il], m.cfg.moe_dn_fmt[il], 2048, m.cfg.moe_latent_size);
+            if (!lay.is_repacked_mxfp4) any_iq_moe = true;
+            max_trunk_layer_exp_bytes = std::max(max_trunk_layer_exp_bytes, (size_t) m.cfg.n_expert * lay.total_bytes);
+            impl_->moe_layouts.push_back(lay);
         }
     }
-    impl_->exp_layout = mxfp4_expert_layout(2048, m.cfg.moe_latent_size);
+    if (!mtp_exp_bytes_known && max_trunk_layer_exp_bytes > mtp_exp_bytes_per_card) {
+        mtp_exp_bytes_per_card = max_trunk_layer_exp_bytes;
+    }
 
     std::unordered_map<std::string, const NemochonkTensorEntry *> tmap;
     for (const auto & t : m.tensors) tmap[t.name] = &t;
@@ -2501,9 +2864,10 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
     const bool plan_mtp = opt.reserve_for_mtp && impl_->use_p2p;
     auto est_mtp_vram = [&](int pfb) -> size_t {
         if (!plan_mtp) return 0u;
-        // blk.40 weights (~873 MiB/card) + 3-slot GDP snapshots (~45 MiB) + v4/misc (~32 MiB)
-        // + MTP prefill scratch (pfb * 4 * D * 4 B) + MTP KV (max_ctx * 1280 B when on compute GPUs).
-        return (950ull << 20) + (size_t) pfb * 4u * (size_t) impl_->cfg.n_embd * sizeof(float) +
+        // blk.40 non-expert weights (~57 MiB) + 3-slot GDP snapshots (~45 MiB) + v4/misc (~32 MiB) = 134 MiB,
+        // plus actual blk.40 routed experts + MTP prefill scratch (pfb * 4 * D * 4 B) + MTP KV (max_ctx * 1280 B).
+        return mtp_exp_bytes_per_card + (134ull << 20) +
+               (size_t) pfb * 4u * (size_t) impl_->cfg.n_embd * sizeof(float) +
                (kv_gpu < 0 ? (size_t) max_ctx * 1280u : 0u);
     };
 
@@ -2530,7 +2894,8 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
             if (lk == LayerKind::GDP_DENSE) {
                 non_exp_bytes += (6144u * (D_sz / 32u) + D_sz * (6144u / 32u)) * q8_b;
             } else if (lk != LayerKind::GDP_ONLY) {
-                exp_bytes_per_card += (size_t) pc.n_expert * impl_->exp_layout.total_bytes;
+                const int ml = impl_->layer_to_moel[il];
+                exp_bytes_per_card += (size_t) pc.n_expert * impl_->moe_layouts[(size_t) ml].total_bytes;
                 non_exp_bytes += ((D_lat_sz + 2048u) * (D_sz / 32u) + D_sz * ((D_lat_sz + 2048u) / 32u)) * q8_b;
                 non_exp_bytes += (size_t) pc.n_expert * D_sz * 2u; // FP16 router
             }
@@ -2693,8 +3058,11 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
         }
 #endif
         impl_->shared_host_allocs.push_back(h_embd);
-        std::memcpy(h_embd, base + tmap["token_embd.weight"]->offset, embd_bytes);
-        release_mmap_range(base, tmap["token_embd.weight"]->offset, embd_bytes);
+        const auto & embd_ent = *tmap.at("token_embd.weight");
+        if (!decode_rows_to_q8_0_host(base, embd_ent, D, 0, c.n_vocab, static_cast<BlockQ8_0 *>(h_embd), err)) {
+            return false;
+        }
+        release_mmap_range(base, embd_ent.offset, embd_ent.bytes);
         for (int r = 0; r < 2; ++r) {
             void * dp = nullptr;
             ENGINE_CUDA_CHECK(cudaSetDevice(devs[r]));
@@ -2726,11 +3094,17 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
         if (!check_alloc_failures("engine load (embeddings)", max_ctx, err)) return false;
 
         if (!impl_->use_host_embd) {
-            if (!upload_q8_rows(base, tmap["token_embd.weight"]->offset, D, 0, c.n_vocab, cc.tok_embd, err)) return false;
+            if (!upload_q8_rows(base, *tmap.at("token_embd.weight"), D, 0, c.n_vocab, cc.tok_embd, err)) return false;
         }
-        if (!upload_q8_rows_rep(base, tmap["output.weight"]->offset, D, r * V_half, V_half, cc.output_local, 0, err)) return false;
+        if (!upload_q8_rows_rep(base, *tmap.at("output.weight"), D, r * V_half, V_half, cc.output_local, 0, err)) return false;
         ENGINE_CUDA_CHECK(cudaMemcpy(cc.output_norm,  base + tmap["output_norm.weight"]->offset, D * sizeof(float), cudaMemcpyHostToDevice));
         ENGINE_CUDA_CHECK(cudaMemcpy(cc.hc_head_read, base + tmap["hc_head_read.weight"]->offset, 3 * sizeof(float), cudaMemcpyHostToDevice));
+        if (any_iq_moe) {
+            if (!upload_iq_grids(cc.iq_grids, cc.allocs)) {
+                err = "engine load failed: could not upload IQ lookup grids on GPU device " + std::to_string(cc.dev_id);
+                return false;
+            }
+        }
 
         // Scratch & 4-slot P2P ring
         cc.d_streams     = cc.alloc<float>(3 * D);
@@ -2854,15 +3228,18 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
         cc.layers.resize(c.n_layer);
         cc.states.resize(c.n_layer);
 
-        auto get_off = [&](int il, const char * suf) -> uint64_t {
+        auto get_ent = [&](int il, const char * suf) -> const NemochonkTensorEntry & {
             char buf[128];
             std::snprintf(buf, sizeof(buf), "blk.%d.%s", il, suf);
-            return tmap.at(buf)->offset;
+            return *tmap.at(buf);
+        };
+        auto get_off = [&](int il, const char * suf) -> uint64_t {
+            return get_ent(il, suf).offset;
         };
 
         std::vector<uint4> tmp_qs;
         std::vector<uint8_t> tmp_e;
-        std::vector<half> tmp_f16;
+        std::vector<uint8_t> tmp_raw;
 
         for (int il = 0; il < c.n_layer; ++il) {
             auto & lw = cc.layers[il];
@@ -2876,7 +3253,7 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
             if (!check_alloc_failures("engine load (layer attn norm)", max_ctx, err)) return false;
             ENGINE_CUDA_CHECK(cudaMemcpy(lw.hc_attn_read,  base + get_off(il, "hc_attn_read.weight"),  3 * 4, cudaMemcpyHostToDevice));
             ENGINE_CUDA_CHECK(cudaMemcpy(lw.hc_attn_write, base + get_off(il, "hc_attn_write.weight"), 3 * 4, cudaMemcpyHostToDevice));
-            ENGINE_CUDA_CHECK(cudaMemcpy(lw.hc_attn_mix,   base + get_off(il, "hc_attn_mix.weight"),   9 * 4, cudaMemcpyHostToDevice));
+            if (!upload_f32_tensor(base, get_ent(il, "hc_attn_mix.weight"), 9, lw.hc_attn_mix, err)) return false;
             ENGINE_CUDA_CHECK(cudaMemcpy(lw.attn_norm,     base + get_off(il, "attn_norm.weight"),     D * 4, cudaMemcpyHostToDevice));
 
             const bool is_gdp = (lw.kind != LayerKind::DSA_MOE);
@@ -2893,25 +3270,25 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
                 if (!check_alloc_failures("engine load (GDP weights)", max_ctx, err)) return false;
 
                 size_t dst_row = 0;
-                if (!upload_q8_rows_rep(base, get_off(il, "attn_q.weight"), D, h0 * 128, H_loc * 128, lw.gdp_w_qkvgab, dst_row, err)) return false;
+                if (!upload_q8_rows_rep(base, get_ent(il, "attn_q.weight"), D, h0 * 128, H_loc * 128, lw.gdp_w_qkvgab, dst_row, err)) return false;
                 dst_row += H_loc * 128;
                 for (int step = 0; step < 3; ++step) {
-                    if (!upload_q8_rows_rep(base, get_off(il, "attn_k.weight"), D, (step * H + h0) * 128, H_loc * 128, lw.gdp_w_qkvgab, dst_row, err)) return false;
+                    if (!upload_q8_rows_rep(base, get_ent(il, "attn_k.weight"), D, (step * H + h0) * 128, H_loc * 128, lw.gdp_w_qkvgab, dst_row, err)) return false;
                     dst_row += H_loc * 128;
                 }
                 for (int step = 0; step < 3; ++step) {
-                    if (!upload_q8_rows_rep(base, get_off(il, "attn_v.weight"), D, (step * H + h0) * 64, H_loc * 64, lw.gdp_w_qkvgab, dst_row, err)) return false;
+                    if (!upload_q8_rows_rep(base, get_ent(il, "attn_v.weight"), D, (step * H + h0) * 64, H_loc * 64, lw.gdp_w_qkvgab, dst_row, err)) return false;
                     dst_row += H_loc * 64;
                 }
-                if (!upload_q8_rows_rep(base, get_off(il, "attn_gate.weight"), D, h0 * 64, H_loc * 64, lw.gdp_w_qkvgab, dst_row, err)) return false;
+                if (!upload_q8_rows_rep(base, get_ent(il, "attn_gate.weight"), D, h0 * 64, H_loc * 64, lw.gdp_w_qkvgab, dst_row, err)) return false;
                 dst_row += H_loc * 64;
-                if (!upload_q8_rows_rep(base, get_off(il, "ssm_alpha.weight"), D, h0, H_loc, lw.gdp_w_qkvgab, dst_row, err)) return false;
+                if (!upload_q8_rows_rep(base, get_ent(il, "ssm_alpha.weight"), D, h0, H_loc, lw.gdp_w_qkvgab, dst_row, err)) return false;
                 dst_row += H_loc;
                 for (int step = 0; step < 3; ++step) {
-                    if (!upload_q8_rows_rep(base, get_off(il, "ssm_beta.weight"), D, step * H + h0, H_loc, lw.gdp_w_qkvgab, dst_row, err)) return false;
+                    if (!upload_q8_rows_rep(base, get_ent(il, "ssm_beta.weight"), D, step * H + h0, H_loc, lw.gdp_w_qkvgab, dst_row, err)) return false;
                     dst_row += H_loc;
                 }
-                if (!upload_q8_cols_rep(base, get_off(il, "attn_output.weight"), D, H * 64, h0 * 64, H_loc * 64, lw.gdp_wo, err)) return false;
+                if (!upload_q8_cols_rep(base, get_ent(il, "attn_output.weight"), D, H * 64, h0 * 64, H_loc * 64, lw.gdp_wo, err)) return false;
 
                 const float * cw_src = (const float *)(base + get_off(il, "ssm_conv1d.weight"));
                 std::vector<float> cw_loc(8448 * 4);
@@ -2949,13 +3326,13 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
                 lw.idx_k_norm_b = cc.alloc<float>(128);
                 if (!check_alloc_failures("engine load (DSA weights)", max_ctx, err)) return false;
 
-                if (!upload_q8_rows_rep(base, get_off(il, "attn_q.weight"),         D, h0 * 256, H_loc * 256, lw.mqa_w_qkvi, 0, err)) return false;
-                if (!upload_q8_rows_rep(base, get_off(il, "attn_k.weight"),         D, 0,        256,         lw.mqa_w_qkvi, 2048, err)) return false;
-                if (!upload_q8_rows_rep(base, get_off(il, "attn_v.weight"),         D, 0,        256,         lw.mqa_w_qkvi, 2304, err)) return false;
-                if (!upload_q8_rows_rep(base, get_off(il, "indexer.attn_k.weight"), D, 0,        128,         lw.mqa_w_qkvi, 2560, err)) return false;
-                if (!upload_q8_cols_rep(base, get_off(il, "attn_output.weight"),    D, 16 * 256, h0 * 256, H_loc * 256, lw.mqa_wo, err)) return false;
-                if (!upload_q8_rows_rep(base, get_off(il, "indexer.attn_q_b.weight"), D, 0, 512, lw.idx_q_b, 0, err)) return false;
-                ENGINE_CUDA_CHECK(cudaMemcpy(lw.idx_proj,     base + get_off(il, "indexer.proj.weight"),   4 * D * 4, cudaMemcpyHostToDevice));
+                if (!upload_q8_rows_rep(base, get_ent(il, "attn_q.weight"),         D, h0 * 256, H_loc * 256, lw.mqa_w_qkvi, 0, err)) return false;
+                if (!upload_q8_rows_rep(base, get_ent(il, "attn_k.weight"),         D, 0,        256,         lw.mqa_w_qkvi, 2048, err)) return false;
+                if (!upload_q8_rows_rep(base, get_ent(il, "attn_v.weight"),         D, 0,        256,         lw.mqa_w_qkvi, 2304, err)) return false;
+                if (!upload_q8_rows_rep(base, get_ent(il, "indexer.attn_k.weight"), D, 0,        128,         lw.mqa_w_qkvi, 2560, err)) return false;
+                if (!upload_q8_cols_rep(base, get_ent(il, "attn_output.weight"),    D, 16 * 256, h0 * 256, H_loc * 256, lw.mqa_wo, err)) return false;
+                if (!upload_q8_rows_rep(base, get_ent(il, "indexer.attn_q_b.weight"), D, 0, 512, lw.idx_q_b, 0, err)) return false;
+                if (!upload_f32_tensor(base, get_ent(il, "indexer.proj.weight"), (size_t) 4 * (size_t) D, lw.idx_proj, err)) return false;
                 ENGINE_CUDA_CHECK(cudaMemcpy(lw.idx_q_norm_w, base + get_off(il, "indexer.q_norm.weight"), D * 4,     cudaMemcpyHostToDevice));
                 ENGINE_CUDA_CHECK(cudaMemcpy(lw.idx_q_norm_b, base + get_off(il, "indexer.q_norm.bias"),   D * 4,     cudaMemcpyHostToDevice));
                 ENGINE_CUDA_CHECK(cudaMemcpy(lw.idx_k_norm_w, base + get_off(il, "indexer.k_norm.weight"), 128 * 4,   cudaMemcpyHostToDevice));
@@ -2978,18 +3355,25 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
             ENGINE_CUDA_CHECK(cudaMemcpy(lw.ffn_norm,     base + get_off(il, "ffn_norm.weight"),     D * 4, cudaMemcpyHostToDevice));
             ENGINE_CUDA_CHECK(cudaMemcpy(lw.hc_ffn_read,  base + get_off(il, "hc_ffn_read.weight"),  3 * 4, cudaMemcpyHostToDevice));
             ENGINE_CUDA_CHECK(cudaMemcpy(lw.hc_ffn_write, base + get_off(il, "hc_ffn_write.weight"), 3 * 4, cudaMemcpyHostToDevice));
-            ENGINE_CUDA_CHECK(cudaMemcpy(lw.hc_ffn_mix,   base + get_off(il, "hc_ffn_mix.weight"),   9 * 4, cudaMemcpyHostToDevice));
+            if (!upload_f32_tensor(base, get_ent(il, "hc_ffn_mix.weight"), 9, lw.hc_ffn_mix, err)) return false;
 
             if (lw.kind == LayerKind::GDP_DENSE) {
                 const int F_loc = 6144;
                 lw.ffn_up   = cc.alloc_q8((size_t) F_loc * (D / 32));
                 lw.ffn_down = cc.alloc_q8((size_t) D * (F_loc / 32));
                 if (!check_alloc_failures("engine load (dense FFN)", max_ctx, err)) return false;
-                if (!upload_q8_rows_rep(base, get_off(il, "ffn_up.weight"),   D, r * F_loc, F_loc, lw.ffn_up, 0, err)) return false;
-                if (!upload_q8_cols_rep(base, get_off(il, "ffn_down.weight"), D, 12288, r * F_loc, F_loc, lw.ffn_down, err)) return false;
+                if (!upload_q8_rows_rep(base, get_ent(il, "ffn_up.weight"),   D, r * F_loc, F_loc, lw.ffn_up, 0, err)) return false;
+                if (!upload_q8_cols_rep(base, get_ent(il, "ffn_down.weight"), D, 12288, r * F_loc, F_loc, lw.ffn_down, err)) return false;
             } else {
                 const int D_lat = c.moe_latent_size; // 768
                 const int F_loc = 2048;
+                const int ml = impl_->layer_to_moel[il];
+                const ExpertSlabLayout & lay = impl_->moe_layouts[(size_t) ml];
+                lw.moe_up_fmt = lay.up_fmt;
+                lw.moe_dn_fmt = lay.dn_fmt;
+                lw.moe_is_repacked_mxfp4 = lay.is_repacked_mxfp4;
+                lw.moe_dn_off = lay.off_dn;
+
                 lw.hc_moe_read      = cc.alloc<float>(3);
                 lw.ffn_pre_exp_norm = cc.alloc<float>(D);
                 lw.ffn_routed_norm  = cc.alloc<float>(D_lat);
@@ -3006,50 +3390,66 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
                 ENGINE_CUDA_CHECK(cudaMemcpy(lw.ffn_routed_norm,  base + get_off(il, "ffn_routed_norm.weight"),  D_lat * 4, cudaMemcpyHostToDevice));
                 ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_exp_bias,     base + get_off(il, "exp_probs_b.bias"),        c.n_expert * 4, cudaMemcpyHostToDevice));
 
-                // Convert FP32 router weights [512, 3072] -> FP16 on load!
-                const float * gsrc = (const float *)(base + get_off(il, "ffn_gate_inp.weight"));
-                const size_t gn = (size_t) c.n_expert * D;
-                tmp_f16.resize(gn);
-                for (size_t i = 0; i < gn; ++i) tmp_f16[i] = __float2half(gsrc[i]);
-                ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_gate_inp_f16, tmp_f16.data(), gn * sizeof(half), cudaMemcpyHostToDevice));
-
-                if (!upload_q8_rows_rep(base, get_off(il, "ffn_latent_down.weight"), D, 0, D_lat, lw.moe_lat_down, 0, err)) return false;
-                if (!upload_q8_rows_rep(base, get_off(il, "ffn_latent_up.weight"),   D_lat, 0, D, lw.moe_lat_up, 0, err)) return false;
-                if (!upload_q8_rows_rep(base, get_off(il, "ffn_up_shexp.weight"),    D, r * F_loc, F_loc, lw.moe_sh_up, 0, err)) return false;
-                if (!upload_q8_cols_rep(base, get_off(il, "ffn_down_shexp.weight"),  D, 4096, r * F_loc, F_loc, lw.moe_sh_down, err)) return false;
+                if (!upload_router_f16(base, get_ent(il, "ffn_gate_inp.weight"), c.n_expert, D, lw.moe_gate_inp_f16, err)) return false;
+                if (!upload_q8_rows_rep(base, get_ent(il, "ffn_latent_down.weight"), D, 0, D_lat, lw.moe_lat_down, 0, err)) return false;
+                if (!upload_q8_rows_rep(base, get_ent(il, "ffn_latent_up.weight"),   D_lat, 0, D, lw.moe_lat_up, 0, err)) return false;
+                if (!upload_q8_rows_rep(base, get_ent(il, "ffn_up_shexp.weight"),    D, r * F_loc, F_loc, lw.moe_sh_up, 0, err)) return false;
+                if (!upload_q8_cols_rep(base, get_ent(il, "ffn_down_shexp.weight"),  D, 4096, r * F_loc, F_loc, lw.moe_sh_down, err)) return false;
 
                 if (!impl_->offload_mode) {
-                    const size_t up_blks_per_exp = (size_t) F_loc * (D_lat / 32);
-                    const size_t dn_blks_per_exp = (size_t) D_lat * (F_loc / 32);
-                    lw.moe_up_qs = cc.alloc<uint4>((size_t) c.n_expert * up_blks_per_exp);
-                    lw.moe_up_e  = cc.alloc<uint8_t>((size_t) c.n_expert * up_blks_per_exp);
-                    lw.moe_dn_qs = cc.alloc<uint4>((size_t) c.n_expert * dn_blks_per_exp);
-                    lw.moe_dn_e  = cc.alloc<uint8_t>((size_t) c.n_expert * dn_blks_per_exp);
-                    if (!check_alloc_failures("engine load (MoE experts)", max_ctx, err)) return false;
+                    if (lay.is_repacked_mxfp4) {
+                        const size_t up_blks_per_exp = (size_t) F_loc * (D_lat / 32);
+                        const size_t dn_blks_per_exp = (size_t) D_lat * (F_loc / 32);
+                        lw.moe_up_qs = cc.alloc<uint4>((size_t) c.n_expert * up_blks_per_exp);
+                        lw.moe_up_e  = cc.alloc<uint8_t>((size_t) c.n_expert * up_blks_per_exp);
+                        lw.moe_dn_qs = cc.alloc<uint4>((size_t) c.n_expert * dn_blks_per_exp);
+                        lw.moe_dn_e  = cc.alloc<uint8_t>((size_t) c.n_expert * dn_blks_per_exp);
+                        if (!check_alloc_failures("engine load (MoE experts)", max_ctx, err)) return false;
 
-                    const BlockMxfp4 * up_src = (const BlockMxfp4 *)(base + get_off(il, "ffn_up_exps.weight"));
-                    tmp_qs.resize((size_t) c.n_expert * up_blks_per_exp);
-                    tmp_e.resize((size_t) c.n_expert * up_blks_per_exp);
-                    for (int e = 0; e < c.n_expert; ++e) {
-                        const BlockMxfp4 * esrc = up_src + ((size_t) e * 4096 + r * F_loc) * (D_lat / 32);
-                        repack_mxfp4_host(esrc, tmp_qs.data() + (size_t) e * up_blks_per_exp,
-                                          tmp_e.data() + (size_t) e * up_blks_per_exp, up_blks_per_exp);
-                    }
-                    ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_up_qs, tmp_qs.data(), tmp_qs.size() * sizeof(uint4), cudaMemcpyHostToDevice));
-                    ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_up_e,  tmp_e.data(),  tmp_e.size(), cudaMemcpyHostToDevice));
-
-                    const BlockMxfp4 * dn_src = (const BlockMxfp4 *)(base + get_off(il, "ffn_down_exps.weight"));
-                    tmp_qs.resize((size_t) c.n_expert * dn_blks_per_exp);
-                    tmp_e.resize((size_t) c.n_expert * dn_blks_per_exp);
-                    for (int e = 0; e < c.n_expert; ++e) {
-                        for (int row = 0; row < D_lat; ++row) {
-                            const BlockMxfp4 * rsrc = dn_src + ((size_t) e * D_lat + row) * (4096 / 32) + (size_t) r * (F_loc / 32);
-                            size_t dst_off = ((size_t) e * D_lat + row) * (F_loc / 32);
-                            repack_mxfp4_host(rsrc, tmp_qs.data() + dst_off, tmp_e.data() + dst_off, F_loc / 32);
+                        const BlockMxfp4 * up_src = (const BlockMxfp4 *)(base + get_off(il, "ffn_up_exps.weight"));
+                        tmp_qs.resize((size_t) c.n_expert * up_blks_per_exp);
+                        tmp_e.resize((size_t) c.n_expert * up_blks_per_exp);
+                        for (int e = 0; e < c.n_expert; ++e) {
+                            const BlockMxfp4 * esrc = up_src + ((size_t) e * 4096 + r * F_loc) * (D_lat / 32);
+                            repack_mxfp4_host(esrc, tmp_qs.data() + (size_t) e * up_blks_per_exp,
+                                              tmp_e.data() + (size_t) e * up_blks_per_exp, up_blks_per_exp);
                         }
+                        ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_up_qs, tmp_qs.data(), tmp_qs.size() * sizeof(uint4), cudaMemcpyHostToDevice));
+                        ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_up_e,  tmp_e.data(),  tmp_e.size(), cudaMemcpyHostToDevice));
+
+                        const BlockMxfp4 * dn_src = (const BlockMxfp4 *)(base + get_off(il, "ffn_down_exps.weight"));
+                        tmp_qs.resize((size_t) c.n_expert * dn_blks_per_exp);
+                        tmp_e.resize((size_t) c.n_expert * dn_blks_per_exp);
+                        for (int e = 0; e < c.n_expert; ++e) {
+                            for (int row = 0; row < D_lat; ++row) {
+                                const BlockMxfp4 * rsrc = dn_src + ((size_t) e * D_lat + row) * (4096 / 32) + (size_t) r * (F_loc / 32);
+                                size_t dst_off = ((size_t) e * D_lat + row) * (F_loc / 32);
+                                repack_mxfp4_host(rsrc, tmp_qs.data() + dst_off, tmp_e.data() + dst_off, F_loc / 32);
+                            }
+                        }
+                        ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_dn_qs, tmp_qs.data(), tmp_qs.size() * sizeof(uint4), cudaMemcpyHostToDevice));
+                        ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_dn_e,  tmp_e.data(),  tmp_e.size(), cudaMemcpyHostToDevice));
+                    } else {
+                        uint8_t * d_up = cc.alloc<uint8_t>((size_t) c.n_expert * lay.up_bytes);
+                        uint8_t * d_dn = cc.alloc<uint8_t>((size_t) c.n_expert * lay.dn_bytes);
+                        if (!check_alloc_failures("engine load (MoE IQ/K experts)", max_ctx, err)) return false;
+                        lw.moe_raw_up = d_up;
+                        lw.moe_raw_dn = d_dn;
+
+                        const uint8_t * up_src = base + get_off(il, "ffn_up_exps.weight");
+                        tmp_raw.resize((size_t) c.n_expert * lay.up_bytes);
+                        for (int e = 0; e < c.n_expert; ++e) {
+                            copy_raw_expert_up_shard(up_src, lay.up_fmt, e, r, F_loc, D_lat, tmp_raw.data() + (size_t) e * lay.up_bytes);
+                        }
+                        ENGINE_CUDA_CHECK(cudaMemcpy(d_up, tmp_raw.data(), tmp_raw.size(), cudaMemcpyHostToDevice));
+
+                        const uint8_t * dn_src = base + get_off(il, "ffn_down_exps.weight");
+                        tmp_raw.resize((size_t) c.n_expert * lay.dn_bytes);
+                        for (int e = 0; e < c.n_expert; ++e) {
+                            copy_raw_expert_dn_shard(dn_src, lay.dn_fmt, e, r, F_loc, D_lat, tmp_raw.data() + (size_t) e * lay.dn_bytes);
+                        }
+                        ENGINE_CUDA_CHECK(cudaMemcpy(d_dn, tmp_raw.data(), tmp_raw.size(), cudaMemcpyHostToDevice));
                     }
-                    ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_dn_qs, tmp_qs.data(), tmp_qs.size() * sizeof(uint4), cudaMemcpyHostToDevice));
-                    ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_dn_e,  tmp_e.data(),  tmp_e.size(), cudaMemcpyHostToDevice));
                 } else {
                     lw.moe_exp_ptrs = cc.alloc<const uint8_t *>((size_t) c.n_expert);
                     if (!check_alloc_failures("engine load (MoE ptr table)", max_ctx, err)) return false;
@@ -3059,16 +3459,14 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
         ENGINE_CUDA_CHECK(cudaStreamSynchronize(cc.stream));
     }
 
-    // Phase 2a: Load offloaded MXFP4 experts layer-outer/card-inner into non-coherent mapped host slabs
-    // with immediate madvise(MADV_DONTNEED) on consumed GGUF ranges, then allocate & boot-fill the
-    // hot-expert VRAM pool from remaining free VRAM (preserving MTP reserve when requested).
+    // Phase 2a/2b: Load offloaded experts (MXFP4 or IQ2/IQ3/IQ4_XS/Q4_K/Q6_K) layer-outer/card-inner
+    // into non-coherent mapped host slabs with immediate madvise(MADV_DONTNEED) on consumed GGUF ranges,
+    // then allocate & boot-fill the hot-expert VRAM pool with exact per-layer slot byte offsets.
     if (impl_->offload_mode && !impl_->moe_layer_idx.empty()) {
         const int n_moe = (int) impl_->moe_layer_idx.size();
         const int E = c.n_expert;
         const int D_lat = c.moe_latent_size;
         const int F_loc = 2048;
-        const Mxfp4ExpertLayout & lay = impl_->exp_layout;
-        const size_t layer_slab_bytes = (size_t) E * lay.total_bytes;
 
         for (int r = 0; r < 2; ++r) {
             auto & cc = impl_->cards[r];
@@ -3090,10 +3488,12 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
         impl_->host_expert_bytes_total = 0;
         for (int ml = 0; ml < n_moe; ++ml) {
             const int il = impl_->moe_layer_idx[(size_t) ml];
+            const ExpertSlabLayout & lay = impl_->moe_layouts[(size_t) ml];
+            const size_t layer_slab_bytes = (size_t) E * lay.total_bytes;
             const auto * up_ent = get_entry(il, "ffn_up_exps.weight");
             const auto * dn_ent = get_entry(il, "ffn_down_exps.weight");
-            const BlockMxfp4 * up_src = (const BlockMxfp4 *)(base + up_ent->offset);
-            const BlockMxfp4 * dn_src = (const BlockMxfp4 *)(base + dn_ent->offset);
+            const uint8_t * up_src_raw = base + up_ent->offset;
+            const uint8_t * dn_src_raw = base + dn_ent->offset;
 
             for (int r = 0; r < 2; ++r) {
                 auto & cc = impl_->cards[r];
@@ -3105,23 +3505,36 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
                 cc.host_exp_dev_base[(size_t) ml] = static_cast<uint8_t *>(dp);
                 impl_->host_expert_bytes_total += layer_slab_bytes;
 
-                for (int e = 0; e < E; ++e) {
-                    uint8_t * edst = h_slab + (size_t) e * lay.total_bytes;
-                    const BlockMxfp4 * esrc_up = up_src + ((size_t) e * 4096 + (size_t) r * F_loc) * (size_t)(D_lat / 32);
-                    repack_mxfp4_host(esrc_up,
-                                      reinterpret_cast<uint4 *>(edst + lay.off_up_qs),
-                                      edst + lay.off_up_e,
-                                      lay.up_blks);
-                    uint4 * dn_qs_dst = reinterpret_cast<uint4 *>(edst + lay.off_dn_qs);
-                    uint8_t * dn_e_dst = edst + lay.off_dn_e;
-                    for (int row = 0; row < D_lat; ++row) {
-                        const BlockMxfp4 * rsrc = dn_src + ((size_t) e * D_lat + (size_t) row) * (4096u / 32u) +
-                                                  (size_t) r * (size_t)(F_loc / 32);
-                        const size_t roff = (size_t) row * (size_t)(F_loc / 32);
-                        repack_mxfp4_host(rsrc, dn_qs_dst + roff, dn_e_dst + roff, (size_t)(F_loc / 32));
+                if (lay.is_repacked_mxfp4) {
+                    const Mxfp4ExpertLayout ml4 = mxfp4_expert_layout(F_loc, D_lat);
+                    const BlockMxfp4 * up_src = reinterpret_cast<const BlockMxfp4 *>(up_src_raw);
+                    const BlockMxfp4 * dn_src = reinterpret_cast<const BlockMxfp4 *>(dn_src_raw);
+                    for (int e = 0; e < E; ++e) {
+                        uint8_t * edst = h_slab + (size_t) e * lay.total_bytes;
+                        const BlockMxfp4 * esrc_up = up_src + ((size_t) e * 4096 + (size_t) r * F_loc) * (size_t)(D_lat / 32);
+                        repack_mxfp4_host(esrc_up,
+                                          reinterpret_cast<uint4 *>(edst + ml4.off_up_qs),
+                                          edst + ml4.off_up_e,
+                                          ml4.up_blks);
+                        uint4 * dn_qs_dst = reinterpret_cast<uint4 *>(edst + ml4.off_dn_qs);
+                        uint8_t * dn_e_dst = edst + ml4.off_dn_e;
+                        for (int row = 0; row < D_lat; ++row) {
+                            const BlockMxfp4 * rsrc = dn_src + ((size_t) e * D_lat + (size_t) row) * (4096u / 32u) +
+                                                      (size_t) r * (size_t)(F_loc / 32);
+                            const size_t roff = (size_t) row * (size_t)(F_loc / 32);
+                            repack_mxfp4_host(rsrc, dn_qs_dst + roff, dn_e_dst + roff, (size_t)(F_loc / 32));
+                        }
+                        cc.h_exp_ptrs_pinned[(size_t) ml * (size_t) E + (size_t) e] =
+                            cc.host_exp_dev_base[(size_t) ml] + (size_t) e * lay.total_bytes;
                     }
-                    cc.h_exp_ptrs_pinned[(size_t) ml * (size_t) E + (size_t) e] =
-                        cc.host_exp_dev_base[(size_t) ml] + (size_t) e * lay.total_bytes;
+                } else {
+                    for (int e = 0; e < E; ++e) {
+                        uint8_t * edst = h_slab + (size_t) e * lay.total_bytes;
+                        copy_raw_expert_up_shard(up_src_raw, lay.up_fmt, e, r, F_loc, D_lat, edst + lay.off_up);
+                        copy_raw_expert_dn_shard(dn_src_raw, lay.dn_fmt, e, r, F_loc, D_lat, edst + lay.off_dn);
+                        cc.h_exp_ptrs_pinned[(size_t) ml * (size_t) E + (size_t) e] =
+                            cc.host_exp_dev_base[(size_t) ml] + (size_t) e * lay.total_bytes;
+                    }
                 }
             }
             // Release raw GGUF pages immediately after both cards finish repacking this layer.
@@ -3142,13 +3555,34 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
             budget_b = std::min(budget_b, cap_b);
         }
         const size_t total_exps = (size_t) n_moe * (size_t) E;
-        int n_slots = (int) std::min(total_exps, budget_b / lay.total_bytes);
 
-        // Allocate identical hot-expert VRAM pool on both cards (back off by 10% on fragmentation).
-        while (n_slots > 0) {
+        // Build round-robin boot placement plan supporting heterogeneous per-layer expert byte sizes.
+        struct PlannedSlot { int ml; int e; size_t off; size_t bytes; };
+        auto build_plan = [&](size_t cap_bytes, std::vector<PlannedSlot> & plan, size_t & out_bytes) {
+            plan.clear();
+            out_bytes = 0;
+            for (int e = 0; e < E; ++e) {
+                bool any_fit = false;
+                for (int ml = 0; ml < n_moe; ++ml) {
+                    const size_t eb = impl_->moe_layouts[(size_t) ml].total_bytes;
+                    if (out_bytes + eb <= cap_bytes) {
+                        plan.push_back({ml, e, out_bytes, eb});
+                        out_bytes += eb;
+                        any_fit = true;
+                    }
+                }
+                if (!any_fit) break;
+            }
+        };
+
+        std::vector<PlannedSlot> plan;
+        size_t pool_bytes = 0;
+        size_t try_budget = budget_b;
+        while (try_budget > 0) {
+            build_plan(try_budget, plan, pool_bytes);
+            if (plan.empty() || pool_bytes == 0) break;
             void * p0 = nullptr;
             void * p1 = nullptr;
-            const size_t pool_bytes = (size_t) n_slots * lay.total_bytes;
             cudaSetDevice(devs[0]);
             const bool ok0 = (cudaMalloc(&p0, pool_bytes) == cudaSuccess && p0 != nullptr);
             if (!ok0) (void) cudaGetLastError();
@@ -3158,42 +3592,42 @@ bool NemochonkEngine::load(const std::string & gguf_path, int gpu0, int gpu1, in
                 (void) cudaGetLastError();
                 if (p0) { cudaSetDevice(devs[0]); cudaFree(p0); }
                 if (p1) { cudaSetDevice(devs[1]); cudaFree(p1); }
-                n_slots = (n_slots * 9) / 10;
-                if (n_slots < 28) n_slots = 0;
+                try_budget = (pool_bytes * 9) / 10;
+                if (plan.size() < 28) { plan.clear(); pool_bytes = 0; break; }
                 continue;
             }
-            impl_->cards[0].hot_exp_pool = static_cast<uint8_t *>(p0);
-            impl_->cards[0].hot_n_slots  = n_slots;
+            impl_->cards[0].hot_exp_pool   = static_cast<uint8_t *>(p0);
+            impl_->cards[0].hot_n_slots    = (int) plan.size();
+            impl_->cards[0].hot_pool_bytes = pool_bytes;
             impl_->cards[0].allocs.push_back(p0);
-            impl_->cards[1].hot_exp_pool = static_cast<uint8_t *>(p1);
-            impl_->cards[1].hot_n_slots  = n_slots;
+            impl_->cards[1].hot_exp_pool   = static_cast<uint8_t *>(p1);
+            impl_->cards[1].hot_n_slots    = (int) plan.size();
+            impl_->cards[1].hot_pool_bytes = pool_bytes;
             impl_->cards[1].allocs.push_back(p1);
             break;
         }
 
         impl_->slot_of.assign(total_exps, -1);
+        impl_->slot_byte_off.resize(plan.size());
+        impl_->slot_bytes.resize(plan.size());
         impl_->exp_usage.assign(total_exps, 0.0f);
         impl_->exp_heat.assign(total_exps, 0.0);
         impl_->hot_hits = impl_->hot_misses = impl_->hot_swaps = 0;
         impl_->adapt_step_cnt = 0;
 
-        // Round-robin boot fill across all MoE layers so every layer starts with balanced VRAM residency.
-        if (n_slots > 0) {
-            int s = 0;
-            for (int e = 0; e < E && s < n_slots; ++e) {
-                for (int ml = 0; ml < n_moe && s < n_slots; ++ml) {
-                    const size_t key = (size_t) ml * (size_t) E + (size_t) e;
-                    impl_->slot_of[key] = s;
-                    for (int r = 0; r < 2; ++r) {
-                        auto & cc = impl_->cards[r];
-                        ENGINE_CUDA_CHECK(cudaSetDevice(cc.dev_id));
-                        uint8_t * dst_slot = cc.hot_exp_pool + (size_t) s * lay.total_bytes;
-                        const uint8_t * src_h = cc.host_exp_slab[(size_t) ml] + (size_t) e * lay.total_bytes;
-                        ENGINE_CUDA_CHECK(cudaMemcpyAsync(dst_slot, src_h, lay.total_bytes, cudaMemcpyHostToDevice, cc.stream));
-                        cc.h_exp_ptrs_pinned[key] = dst_slot;
-                    }
-                    ++s;
-                }
+        for (size_t s = 0; s < plan.size(); ++s) {
+            const auto & ps = plan[s];
+            const size_t key = (size_t) ps.ml * (size_t) E + (size_t) ps.e;
+            impl_->slot_of[key] = (int32_t) s;
+            impl_->slot_byte_off[s] = ps.off;
+            impl_->slot_bytes[s] = ps.bytes;
+            for (int r = 0; r < 2; ++r) {
+                auto & cc = impl_->cards[r];
+                ENGINE_CUDA_CHECK(cudaSetDevice(cc.dev_id));
+                uint8_t * dst_slot = cc.hot_exp_pool + ps.off;
+                const uint8_t * src_h = cc.host_exp_slab[(size_t) ps.ml] + (size_t) ps.e * ps.bytes;
+                ENGINE_CUDA_CHECK(cudaMemcpyAsync(dst_slot, src_h, ps.bytes, cudaMemcpyHostToDevice, cc.stream));
+                cc.h_exp_ptrs_pinned[key] = dst_slot;
             }
         }
 
@@ -3380,7 +3814,13 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
                         // Reuse d_pf_x_f16_moe already converted from d_pf_shortcut (convert_x=false)!
                         impl_->gemm_q8_tc_ex(cc.cublas_pf_moe, cc.d_pf_w_f16_moe, cc.d_pf_x_f16_moe, cc.stream_pf_moe,
                                              lw.moe_lat_down, cc.d_pf_shortcut, cc.d_pf_moe_lat, B, D_lat, D, 0.0f, false);
-                        if (use_wmma_moe && B >= 32) {
+                        if (!lw.moe_is_repacked_mxfp4) {
+                            launch_iq_grouped_moe_prefill(lw.moe_up_fmt, lw.moe_dn_fmt, lw.moe_raw_up, lw.moe_raw_dn,
+                                                          cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
+                                                          cc.d_pf_sort_w, cc.d_pf_act_exps, cc.d_pf_moe_qx, cc.d_pf_moe_qh,
+                                                          cc.d_pf_moe_partials, cc.d_pf_ar_buf, cc.iq_grids,
+                                                          B, c.n_expert_used, c.n_expert, D_lat, 2048, lw.moe_dn_off, c.relu_clamp, cc.stream_pf_moe, lw.moe_exp_ptrs);
+                        } else if (use_wmma_moe && B >= 32) {
                             if (use_mma_moe) {
                                 launch_mxfp4_grouped_moe_prefill_mma(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
                                                                      cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
@@ -3536,10 +3976,16 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
                                 c.n_expert, cc.stream);
                         }
 
-                        // 2. Batched latent_down (reuse d_pf_x_f16 from router!) + Expert-grouped MXFP4 routed experts
+                        // 2. Batched latent_down (reuse d_pf_x_f16 from router!) + Expert-grouped routed experts
                         impl_->gemm_q8_tc_ex(cc.cublas, cc.d_pf_w_f16, cc.d_pf_x_f16, cc.stream,
                                              lw.moe_lat_down, cc.d_pf_shortcut, cc.d_pf_moe_lat, B, D_lat, D, 0.0f, false);
-                        if (use_wmma_moe && B >= 32) {
+                        if (!lw.moe_is_repacked_mxfp4) {
+                            launch_iq_grouped_moe_prefill(lw.moe_up_fmt, lw.moe_dn_fmt, lw.moe_raw_up, lw.moe_raw_dn,
+                                                          cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
+                                                          cc.d_pf_sort_w, cc.d_pf_act_exps, cc.d_pf_moe_qx, cc.d_pf_moe_qh,
+                                                          cc.d_pf_moe_partials, cc.d_pf_ar_buf, cc.iq_grids,
+                                                          B, c.n_expert_used, c.n_expert, D_lat, 2048, lw.moe_dn_off, c.relu_clamp, cc.stream, lw.moe_exp_ptrs);
+                        } else if (use_wmma_moe && B >= 32) {
                             if (use_mma_moe) {
                                 launch_mxfp4_grouped_moe_prefill_mma(lw.moe_up_qs, lw.moe_up_e, lw.moe_dn_qs, lw.moe_dn_e,
                                                                      cc.d_pf_moe_lat, cc.d_pf_exp_off, cc.d_pf_sort_tok, cc.d_pf_sort_slot,
@@ -3775,24 +4221,37 @@ bool NemochonkEngine::load_mtp(const std::string & mtp_gguf_path, std::string & 
     const int D_lat = c.moe_latent_size;
     const int il = m.cfg.n_layer - 1;
 
-    auto get_off = [&](const char * suf) -> uint64_t {
+    auto get_ent = [&](const char * suf) -> const NemochonkTensorEntry & {
         char buf[128];
         std::snprintf(buf, sizeof(buf), "blk.%d.%s", il, suf);
-        return tmap.at(buf)->offset;
+        return *tmap.at(buf);
     };
+    auto get_off = [&](const char * suf) -> uint64_t {
+        return get_ent(suf).offset;
+    };
+
+    const ExpertSlabLayout mtp_lay = expert_slab_layout(m.cfg.moe_up_fmt[il], m.cfg.moe_dn_fmt[il], 2048, D_lat);
 
     std::vector<uint4> tmp_qs;
     std::vector<uint8_t> tmp_e;
-    std::vector<half> tmp_f16;
+    std::vector<uint8_t> tmp_raw;
 
     for (int r = 0; r < 2; ++r) {
         auto & cc = impl_->cards[r];
         cudaSetDevice(cc.dev_id);
+        if (!mtp_lay.is_repacked_mxfp4 && !upload_iq_grids(cc.iq_grids, cc.allocs)) {
+            err = "MTP load failed: could not upload IQ lookup grids on GPU device " + std::to_string(cc.dev_id);
+            return false;
+        }
 
         auto & mw = cc.mtp;
         auto & lw = mw.lw;
         auto & ls = cc.mtp_state;
         lw.kind = LayerKind::MTP_DSA_MOE;
+        lw.moe_up_fmt = mtp_lay.up_fmt;
+        lw.moe_dn_fmt = mtp_lay.dn_fmt;
+        lw.moe_is_repacked_mxfp4 = mtp_lay.is_repacked_mxfp4;
+        lw.moe_dn_off = mtp_lay.off_dn;
 
         mw.enorm            = cc.alloc<float>(D);
         mw.hnorm            = cc.alloc<float>(D);
@@ -3804,7 +4263,7 @@ bool NemochonkEngine::load_mtp(const std::string & mtp_gguf_path, std::string & 
         ENGINE_CUDA_CHECK(cudaMemcpy(mw.enorm,            base + get_off("nextn.enorm.weight"),            D * 4, cudaMemcpyHostToDevice));
         ENGINE_CUDA_CHECK(cudaMemcpy(mw.hnorm,            base + get_off("nextn.hnorm.weight"),            D * 4, cudaMemcpyHostToDevice));
         ENGINE_CUDA_CHECK(cudaMemcpy(mw.shared_head_norm, base + get_off("nextn.shared_head_norm.weight"), D * 4, cudaMemcpyHostToDevice));
-        if (!upload_q8_rows_rep(base, get_off("nextn.eh_proj.weight"), 2 * D, 0, D, mw.eh_proj, 0, err)) return false;
+        if (!upload_q8_rows_rep(base, get_ent("nextn.eh_proj.weight"), 2 * D, 0, D, mw.eh_proj, 0, err)) return false;
         ENGINE_CUDA_CHECK(cudaMemcpy(lw.attn_norm, base + get_off("attn_norm.weight"), D * 4, cudaMemcpyHostToDevice));
         ENGINE_CUDA_CHECK(cudaMemcpy(lw.ffn_norm,  base + get_off("ffn_norm.weight"),  D * 4, cudaMemcpyHostToDevice));
 
@@ -3820,13 +4279,13 @@ bool NemochonkEngine::load_mtp(const std::string & mtp_gguf_path, std::string & 
         lw.idx_k_norm_b = cc.alloc<float>(128);
         if (!check_alloc_failures("MTP load (DSA weights)", impl_->max_ctx, err)) return false;
 
-        if (!upload_q8_rows_rep(base, get_off("attn_q.weight"),         D, h0 * 256, H_loc * 256, lw.mqa_w_qkvi, 0, err)) return false;
-        if (!upload_q8_rows_rep(base, get_off("attn_k.weight"),         D, 0,        256,         lw.mqa_w_qkvi, 2048, err)) return false;
-        if (!upload_q8_rows_rep(base, get_off("attn_v.weight"),         D, 0,        256,         lw.mqa_w_qkvi, 2304, err)) return false;
-        if (!upload_q8_rows_rep(base, get_off("indexer.attn_k.weight"), D, 0,        128,         lw.mqa_w_qkvi, 2560, err)) return false;
-        if (!upload_q8_cols_rep(base, get_off("attn_output.weight"),    D, 16 * 256, h0 * 256, H_loc * 256, lw.mqa_wo, err)) return false;
-        if (!upload_q8_rows_rep(base, get_off("indexer.attn_q_b.weight"), D, 0, 512, lw.idx_q_b, 0, err)) return false;
-        ENGINE_CUDA_CHECK(cudaMemcpy(lw.idx_proj,     base + get_off("indexer.proj.weight"),   4 * D * 4, cudaMemcpyHostToDevice));
+        if (!upload_q8_rows_rep(base, get_ent("attn_q.weight"),         D, h0 * 256, H_loc * 256, lw.mqa_w_qkvi, 0, err)) return false;
+        if (!upload_q8_rows_rep(base, get_ent("attn_k.weight"),         D, 0,        256,         lw.mqa_w_qkvi, 2048, err)) return false;
+        if (!upload_q8_rows_rep(base, get_ent("attn_v.weight"),         D, 0,        256,         lw.mqa_w_qkvi, 2304, err)) return false;
+        if (!upload_q8_rows_rep(base, get_ent("indexer.attn_k.weight"), D, 0,        128,         lw.mqa_w_qkvi, 2560, err)) return false;
+        if (!upload_q8_cols_rep(base, get_ent("attn_output.weight"),    D, 16 * 256, h0 * 256, H_loc * 256, lw.mqa_wo, err)) return false;
+        if (!upload_q8_rows_rep(base, get_ent("indexer.attn_q_b.weight"), D, 0, 512, lw.idx_q_b, 0, err)) return false;
+        if (!upload_f32_tensor(base, get_ent("indexer.proj.weight"), (size_t) 4 * (size_t) D, lw.idx_proj, err)) return false;
         ENGINE_CUDA_CHECK(cudaMemcpy(lw.idx_q_norm_w, base + get_off("indexer.q_norm.weight"), D * 4,     cudaMemcpyHostToDevice));
         ENGINE_CUDA_CHECK(cudaMemcpy(lw.idx_q_norm_b, base + get_off("indexer.q_norm.bias"),   D * 4,     cudaMemcpyHostToDevice));
         ENGINE_CUDA_CHECK(cudaMemcpy(lw.idx_k_norm_w, base + get_off("indexer.k_norm.weight"), 128 * 4,   cudaMemcpyHostToDevice));
@@ -3858,48 +4317,65 @@ bool NemochonkEngine::load_mtp(const std::string & mtp_gguf_path, std::string & 
         ENGINE_CUDA_CHECK(cudaMemcpy(lw.ffn_routed_norm, base + get_off("ffn_routed_norm.weight"), D_lat * 4, cudaMemcpyHostToDevice));
         ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_exp_bias,    base + get_off("exp_probs_b.bias"),       c.n_expert * 4, cudaMemcpyHostToDevice));
 
-        const float * gsrc = (const float *)(base + get_off("ffn_gate_inp.weight"));
-        const size_t gn = (size_t) c.n_expert * D;
-        tmp_f16.resize(gn);
-        for (size_t i = 0; i < gn; ++i) tmp_f16[i] = __float2half(gsrc[i]);
-        ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_gate_inp_f16, tmp_f16.data(), gn * sizeof(half), cudaMemcpyHostToDevice));
+        if (!upload_router_f16(base, get_ent("ffn_gate_inp.weight"), c.n_expert, D, lw.moe_gate_inp_f16, err)) return false;
+        if (!upload_q8_rows_rep(base, get_ent("ffn_latent_down.weight"), D, 0, D_lat, lw.moe_lat_down, 0, err)) return false;
+        if (!upload_q8_rows_rep(base, get_ent("ffn_latent_up.weight"),   D_lat, 0, D, lw.moe_lat_up, 0, err)) return false;
+        if (!upload_q8_rows_rep(base, get_ent("ffn_up_shexp.weight"),    D, r * F_loc, F_loc, lw.moe_sh_up, 0, err)) return false;
+        if (!upload_q8_cols_rep(base, get_ent("ffn_down_shexp.weight"),  D, 4096, r * F_loc, F_loc, lw.moe_sh_down, err)) return false;
 
-        if (!upload_q8_rows_rep(base, get_off("ffn_latent_down.weight"), D, 0, D_lat, lw.moe_lat_down, 0, err)) return false;
-        if (!upload_q8_rows_rep(base, get_off("ffn_latent_up.weight"),   D_lat, 0, D, lw.moe_lat_up, 0, err)) return false;
-        if (!upload_q8_rows_rep(base, get_off("ffn_up_shexp.weight"),    D, r * F_loc, F_loc, lw.moe_sh_up, 0, err)) return false;
-        if (!upload_q8_cols_rep(base, get_off("ffn_down_shexp.weight"),  D, 4096, r * F_loc, F_loc, lw.moe_sh_down, err)) return false;
+        if (mtp_lay.is_repacked_mxfp4) {
+            const size_t up_blks_per_exp = (size_t) F_loc * (D_lat / 32);
+            const size_t dn_blks_per_exp = (size_t) D_lat * (F_loc / 32);
+            lw.moe_up_qs = cc.alloc<uint4>((size_t) c.n_expert * up_blks_per_exp);
+            lw.moe_up_e  = cc.alloc<uint8_t>((size_t) c.n_expert * up_blks_per_exp);
+            lw.moe_dn_qs = cc.alloc<uint4>((size_t) c.n_expert * dn_blks_per_exp);
+            lw.moe_dn_e  = cc.alloc<uint8_t>((size_t) c.n_expert * dn_blks_per_exp);
+            if (!check_alloc_failures("MTP load (MoE experts)", impl_->max_ctx, err)) return false;
 
-        const size_t up_blks_per_exp = (size_t) F_loc * (D_lat / 32);
-        const size_t dn_blks_per_exp = (size_t) D_lat * (F_loc / 32);
-        lw.moe_up_qs = cc.alloc<uint4>((size_t) c.n_expert * up_blks_per_exp);
-        lw.moe_up_e  = cc.alloc<uint8_t>((size_t) c.n_expert * up_blks_per_exp);
-        lw.moe_dn_qs = cc.alloc<uint4>((size_t) c.n_expert * dn_blks_per_exp);
-        lw.moe_dn_e  = cc.alloc<uint8_t>((size_t) c.n_expert * dn_blks_per_exp);
-        if (!check_alloc_failures("MTP load (MoE experts)", impl_->max_ctx, err)) return false;
-
-        const BlockMxfp4 * up_src = (const BlockMxfp4 *)(base + get_off("ffn_up_exps.weight"));
-        tmp_qs.resize((size_t) c.n_expert * up_blks_per_exp);
-        tmp_e.resize((size_t) c.n_expert * up_blks_per_exp);
-        for (int e = 0; e < c.n_expert; ++e) {
-            const BlockMxfp4 * esrc = up_src + ((size_t) e * 4096 + r * F_loc) * (D_lat / 32);
-            repack_mxfp4_host(esrc, tmp_qs.data() + (size_t) e * up_blks_per_exp,
-                              tmp_e.data() + (size_t) e * up_blks_per_exp, up_blks_per_exp);
-        }
-        ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_up_qs, tmp_qs.data(), tmp_qs.size() * sizeof(uint4), cudaMemcpyHostToDevice));
-        ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_up_e,  tmp_e.data(),  tmp_e.size(), cudaMemcpyHostToDevice));
-
-        const BlockMxfp4 * dn_src = (const BlockMxfp4 *)(base + get_off("ffn_down_exps.weight"));
-        tmp_qs.resize((size_t) c.n_expert * dn_blks_per_exp);
-        tmp_e.resize((size_t) c.n_expert * dn_blks_per_exp);
-        for (int e = 0; e < c.n_expert; ++e) {
-            for (int row = 0; row < D_lat; ++row) {
-                const BlockMxfp4 * rsrc = dn_src + ((size_t) e * D_lat + row) * (4096 / 32) + (size_t) r * (F_loc / 32);
-                size_t dst_off = ((size_t) e * D_lat + row) * (F_loc / 32);
-                repack_mxfp4_host(rsrc, tmp_qs.data() + dst_off, tmp_e.data() + dst_off, F_loc / 32);
+            const BlockMxfp4 * up_src = (const BlockMxfp4 *)(base + get_off("ffn_up_exps.weight"));
+            tmp_qs.resize((size_t) c.n_expert * up_blks_per_exp);
+            tmp_e.resize((size_t) c.n_expert * up_blks_per_exp);
+            for (int e = 0; e < c.n_expert; ++e) {
+                const BlockMxfp4 * esrc = up_src + ((size_t) e * 4096 + r * F_loc) * (D_lat / 32);
+                repack_mxfp4_host(esrc, tmp_qs.data() + (size_t) e * up_blks_per_exp,
+                                  tmp_e.data() + (size_t) e * up_blks_per_exp, up_blks_per_exp);
             }
+            ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_up_qs, tmp_qs.data(), tmp_qs.size() * sizeof(uint4), cudaMemcpyHostToDevice));
+            ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_up_e,  tmp_e.data(),  tmp_e.size(), cudaMemcpyHostToDevice));
+
+            const BlockMxfp4 * dn_src = (const BlockMxfp4 *)(base + get_off("ffn_down_exps.weight"));
+            tmp_qs.resize((size_t) c.n_expert * dn_blks_per_exp);
+            tmp_e.resize((size_t) c.n_expert * dn_blks_per_exp);
+            for (int e = 0; e < c.n_expert; ++e) {
+                for (int row = 0; row < D_lat; ++row) {
+                    const BlockMxfp4 * rsrc = dn_src + ((size_t) e * D_lat + row) * (4096 / 32) + (size_t) r * (F_loc / 32);
+                    size_t dst_off = ((size_t) e * D_lat + row) * (F_loc / 32);
+                    repack_mxfp4_host(rsrc, tmp_qs.data() + dst_off, tmp_e.data() + dst_off, F_loc / 32);
+                }
+            }
+            ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_dn_qs, tmp_qs.data(), tmp_qs.size() * sizeof(uint4), cudaMemcpyHostToDevice));
+            ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_dn_e,  tmp_e.data(),  tmp_e.size(), cudaMemcpyHostToDevice));
+        } else {
+            uint8_t * d_up = cc.alloc<uint8_t>((size_t) c.n_expert * mtp_lay.up_bytes);
+            uint8_t * d_dn = cc.alloc<uint8_t>((size_t) c.n_expert * mtp_lay.dn_bytes);
+            if (!check_alloc_failures("MTP load (MoE IQ/K experts)", impl_->max_ctx, err)) return false;
+            lw.moe_raw_up = d_up;
+            lw.moe_raw_dn = d_dn;
+
+            const uint8_t * up_src = base + get_off("ffn_up_exps.weight");
+            tmp_raw.resize((size_t) c.n_expert * mtp_lay.up_bytes);
+            for (int e = 0; e < c.n_expert; ++e) {
+                copy_raw_expert_up_shard(up_src, mtp_lay.up_fmt, e, r, F_loc, D_lat, tmp_raw.data() + (size_t) e * mtp_lay.up_bytes);
+            }
+            ENGINE_CUDA_CHECK(cudaMemcpy(d_up, tmp_raw.data(), tmp_raw.size(), cudaMemcpyHostToDevice));
+
+            const uint8_t * dn_src = base + get_off("ffn_down_exps.weight");
+            tmp_raw.resize((size_t) c.n_expert * mtp_lay.dn_bytes);
+            for (int e = 0; e < c.n_expert; ++e) {
+                copy_raw_expert_dn_shard(dn_src, mtp_lay.dn_fmt, e, r, F_loc, D_lat, tmp_raw.data() + (size_t) e * mtp_lay.dn_bytes);
+            }
+            ENGINE_CUDA_CHECK(cudaMemcpy(d_dn, tmp_raw.data(), tmp_raw.size(), cudaMemcpyHostToDevice));
         }
-        ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_dn_qs, tmp_qs.data(), tmp_qs.size() * sizeof(uint4), cudaMemcpyHostToDevice));
-        ENGINE_CUDA_CHECK(cudaMemcpy(lw.moe_dn_e,  tmp_e.data(),  tmp_e.size(), cudaMemcpyHostToDevice));
 
         cc.d_mtp_args      = cc.alloc<int32_t>(2);
         cc.d_mtp_pending_h = cc.alloc<float>(D);

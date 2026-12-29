@@ -7,8 +7,10 @@
 // (dense + sparse n_kv=4096->top_k=2048), AND full single-layer forward passes for ALL 4 layer types!
 
 #include "fn/nemochonk/nemochonk.h"
+#include "fn/nemochonk/nemochonk_iq_moe.cuh"
 #include "fn/nemochonk/nemochonk_kernels.cuh"
 #include "fn/nemochonk/nemochonk_mtp.cuh"
+#include "fn/quant/decode.h"
 #include "fn/runtime/expert_policy.h"
 #include "nemochonk_prefill.cuh"
 
@@ -2222,6 +2224,360 @@ static bool test_phase2a_offload_and_policy() {
     return ok;
 }
 
+// ---------------- Test 9: Phase 2b IQ2/IQ3/IQ4_XS/Q2_K..Q6_K LatentMoE Parity ----------------
+static bool test_phase2b_iq_moe() {
+    std::printf("\n[9] Phase 2b IQ2/IQ3/IQ4_XS/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K & Hybrid LatentMoE Parity\n");
+    bool ok = true;
+
+    // [9a] Verify case-insensitive GGML K-quant spelling normalization
+    {
+        ExpertFmt f{};
+        const std::pair<const char *, ExpertFmt> spellings[] = {
+            {"mxfp4", ExpertFmt::MXFP4}, {"iq2_xxs", ExpertFmt::IQ2_XXS}, {"iq2_xs", ExpertFmt::IQ2_XS},
+            {"iq2_s", ExpertFmt::IQ2_S}, {"iq3_xxs", ExpertFmt::IQ3_XXS}, {"iq3_s", ExpertFmt::IQ3_S},
+            {"iq4_xs", ExpertFmt::IQ4_XS}, {"q2_K", ExpertFmt::Q2_K}, {"q3_K", ExpertFmt::Q3_K},
+            {"q4_K", ExpertFmt::Q4_K}, {"q5_K", ExpertFmt::Q5_K}, {"q6_K", ExpertFmt::Q6_K},
+            {"q4_k", ExpertFmt::Q4_K}, {"q6_k", ExpertFmt::Q6_K},
+        };
+        bool sp_ok = true;
+        for (const auto & kv : spellings) {
+            if (!expert_fmt_from_name(kv.first, f) || f != kv.second) sp_ok = false;
+        }
+        std::printf("  [9a] GGML quant spelling normalization (incl. q2_K..q6_K): [%s]\n", sp_ok ? "PASS" : "FAIL");
+        ok = ok && sp_ok;
+    }
+
+    std::vector<void *> grid_allocs;
+    NemochonkIqGrids grids;
+    if (!upload_iq_grids(grids, grid_allocs)) {
+        std::printf("  [9] upload_iq_grids FAIL\n");
+        return false;
+    }
+
+    auto fill_valid_blocks = [](ExpertFmt fmt, std::vector<uint8_t> & buf, std::mt19937 & rng) {
+        const size_t bb = (size_t) expert_fmt_block_bytes(fmt);
+        const size_t n_blks = buf.size() / bb;
+        std::uniform_int_distribution<int> byte_dist(0, 255);
+        std::uniform_real_distribution<float> scale_dist(0.01f, 0.08f);
+        std::uniform_int_distribution<int> mxfp4_e_dist(121, 127);
+        for (size_t b = 0; b < n_blks; ++b) {
+            uint8_t * p = buf.data() + b * bb;
+            for (size_t i = 0; i < bb; ++i) p[i] = (uint8_t) byte_dist(rng);
+            if (fmt == ExpertFmt::MXFP4) {
+                p[0] = (uint8_t) mxfp4_e_dist(rng);
+            } else if (fmt == ExpertFmt::Q2_K) {
+                uint16_t d16 = fn::quant::f32_to_f16(scale_dist(rng) * 0.2f);
+                uint16_t m16 = fn::quant::f32_to_f16(scale_dist(rng) * 0.1f);
+                p[80] = (uint8_t)(d16 & 0xFFu); p[81] = (uint8_t)(d16 >> 8);
+                p[82] = (uint8_t)(m16 & 0xFFu); p[83] = (uint8_t)(m16 >> 8);
+            } else if (fmt == ExpertFmt::Q3_K) {
+                uint16_t d16 = fn::quant::f32_to_f16(scale_dist(rng) * 0.2f);
+                p[108] = (uint8_t)(d16 & 0xFFu); p[109] = (uint8_t)(d16 >> 8);
+            } else if (fmt == ExpertFmt::Q6_K) {
+                uint16_t d16 = fn::quant::f32_to_f16(scale_dist(rng) * 0.2f);
+                p[208] = (uint8_t)(d16 & 0xFFu);
+                p[209] = (uint8_t)(d16 >> 8);
+            } else if (fmt == ExpertFmt::Q4_K || fmt == ExpertFmt::Q5_K) {
+                uint16_t d16 = fn::quant::f32_to_f16(scale_dist(rng) * 0.1f);
+                uint16_t m16 = fn::quant::f32_to_f16(scale_dist(rng) * 0.05f);
+                p[0] = (uint8_t)(d16 & 0xFFu); p[1] = (uint8_t)(d16 >> 8);
+                p[2] = (uint8_t)(m16 & 0xFFu); p[3] = (uint8_t)(m16 >> 8);
+            } else {
+                // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS all store FP16 d at offset 0
+                uint16_t d16 = fn::quant::f32_to_f16(scale_dist(rng) * 0.2f);
+                p[0] = (uint8_t)(d16 & 0xFFu);
+                p[1] = (uint8_t)(d16 >> 8);
+            }
+        }
+    };
+
+    auto cpu_decode_row = [](ExpertFmt fmt, const uint8_t * src, float * dst, int K) {
+        if (fmt == ExpertFmt::MXFP4) {
+            const int nb = K / 32;
+            for (int b = 0; b < nb; ++b) {
+                const BlockMxfp4 * blk = reinterpret_cast<const BlockMxfp4 *>(src + (size_t) b * 17u);
+                const float sc = (blk->e < 2) ? (blk->e == 0 ? std::ldexp(1.0f, -128) : std::ldexp(1.0f, -127))
+                                              : std::ldexp(1.0f, (int) blk->e - 128);
+                for (int j = 0; j < 16; ++j) {
+                    dst[b * 32 + j]      = sc * (float) KVALUES_MXFP4[blk->qs[j] & 0xF];
+                    dst[b * 32 + j + 16] = sc * (float) KVALUES_MXFP4[blk->qs[j] >> 4];
+                }
+            }
+            return;
+        }
+        if (fmt == ExpertFmt::Q2_K) {
+            const int nb = K / 256;
+            for (int sb = 0; sb < nb; ++sb) {
+                const uint8_t * b = src + (size_t) sb * 84u;
+                const float d    = fn::quant::f16_to_f32((uint16_t)(b[80] | (b[81] << 8)));
+                const float dmin = fn::quant::f16_to_f32((uint16_t)(b[82] | (b[83] << 8)));
+                float * y = dst + sb * 256;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int half = ib >> 2, j = ib & 3;
+                    const uint8_t sc0 = b[8 * half + 2 * j + 0], sc1 = b[8 * half + 2 * j + 1];
+                    const float dl0 = d * (float)(sc0 & 0xF), ml0 = dmin * (float)(sc0 >> 4);
+                    const float dl1 = d * (float)(sc1 & 0xF), ml1 = dmin * (float)(sc1 >> 4);
+                    const uint8_t * qs = b + 16 + 32 * half;
+                    for (int l = 0; l < 16; ++l) {
+                        y[ib * 32 + l]      = dl0 * (float)((qs[l]      >> (2 * j)) & 3) - ml0;
+                        y[ib * 32 + l + 16] = dl1 * (float)((qs[l + 16] >> (2 * j)) & 3) - ml1;
+                    }
+                }
+            }
+            return;
+        }
+        if (fmt == ExpertFmt::Q3_K) {
+            const int nb = K / 256;
+            auto q3k_sc = [](const uint8_t * sc, int is) -> int {
+                const int lo = (is < 8) ? (sc[is] & 0xF) : (sc[is - 8] >> 4);
+                const int hi = (sc[8 + (is & 3)] >> (2 * (is >> 2))) & 3;
+                return (lo | (hi << 4)) - 32;
+            };
+            for (int sb = 0; sb < nb; ++sb) {
+                const uint8_t * b = src + (size_t) sb * 110u;
+                const float d = fn::quant::f16_to_f32((uint16_t)(b[108] | (b[109] << 8)));
+                float * y = dst + sb * 256;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int half = ib >> 2, j = ib & 3;
+                    const float dl0 = d * (float) q3k_sc(b + 96, 8 * half + 2 * j + 0);
+                    const float dl1 = d * (float) q3k_sc(b + 96, 8 * half + 2 * j + 1);
+                    const uint8_t * qs = b + 32 + 32 * half;
+                    for (int l = 0; l < 16; ++l) {
+                        const int c0 = ((qs[l]      >> (2 * j)) & 3) + (((b[l]      >> (4 * half + j)) & 1) << 2) - 4;
+                        const int c1 = ((qs[l + 16] >> (2 * j)) & 3) + (((b[l + 16] >> (4 * half + j)) & 1) << 2) - 4;
+                        y[ib * 32 + l]      = dl0 * (float) c0;
+                        y[ib * 32 + l + 16] = dl1 * (float) c1;
+                    }
+                }
+            }
+            return;
+        }
+        fn::quant::wfmt wf{};
+        fn::quant::wfmt_of_name(expert_fmt_name(fmt), wf);
+        fn::quant::decode_row(wf, src, dst, K);
+    };
+
+    struct Case { ExpertFmt up; ExpertFmt dn; int f_loc; };
+    const Case cases[] = {
+        { ExpertFmt::IQ2_XXS, ExpertFmt::IQ2_XXS, 2048 },
+        { ExpertFmt::IQ2_XS,  ExpertFmt::IQ2_XS,  2048 },
+        { ExpertFmt::IQ2_S,   ExpertFmt::IQ2_S,   2048 },
+        { ExpertFmt::IQ3_XXS, ExpertFmt::IQ3_XXS, 2048 },
+        { ExpertFmt::IQ3_S,   ExpertFmt::IQ3_S,   2048 },
+        { ExpertFmt::IQ4_XS,  ExpertFmt::IQ4_XS,  2048 },
+        { ExpertFmt::Q2_K,    ExpertFmt::Q2_K,    2048 },
+        { ExpertFmt::Q3_K,    ExpertFmt::Q3_K,    2048 },
+        { ExpertFmt::Q4_K,    ExpertFmt::Q4_K,    2048 },
+        { ExpertFmt::Q5_K,    ExpertFmt::Q5_K,    2048 },
+        { ExpertFmt::Q6_K,    ExpertFmt::Q6_K,    2048 },
+        { ExpertFmt::IQ2_S,   ExpertFmt::IQ3_XXS, 2048 }, // real IQ2_M hybrid layer
+        { ExpertFmt::MXFP4,   ExpertFmt::IQ3_S,   2048 }, // raw MXFP4 + IQ3_S hybrid layer
+        { ExpertFmt::IQ2_S,   ExpertFmt::Q5_K,    4096 }, // TP=1 full F_loc=4096 width
+    };
+
+    constexpr int n_expert  = 16;
+    constexpr int top_k     = 10;
+    constexpr int D_lat     = 768;
+    constexpr int F_loc_max = 4096;
+    constexpr int B         = 16;
+    const float relu_clamp  = 16.0f;
+
+    std::mt19937 rng(20260418);
+    std::normal_distribution<float> fdist(0.0f, 0.35f);
+    std::vector<float> h_lat((size_t) B * D_lat);
+    for (float & v : h_lat) v = fdist(rng);
+    std::vector<int32_t> h_ids((size_t) B * top_k);
+    std::vector<float> h_w((size_t) B * top_k);
+    for (int t = 0; t < B; ++t) {
+        for (int k = 0; k < top_k; ++k) {
+            h_ids[(size_t) t * top_k + k] = (t * 3 + k) % n_expert;
+            h_w[(size_t) t * top_k + k]   = 0.05f + 0.01f * k;
+        }
+    }
+
+    float * d_lat = nullptr, * d_w = nullptr, * d_part = nullptr;
+    float * d_out_b1 = nullptr, * d_out_v4 = nullptr, * d_out_pf = nullptr;
+    float * d_ptr_b1 = nullptr, * d_ptr_v4 = nullptr, * d_ptr_pf = nullptr;
+    int32_t * d_ids = nullptr, * d_off = nullptr, * d_st = nullptr, * d_ss = nullptr, * d_act = nullptr, * d_nact = nullptr;
+    float * d_sw = nullptr;
+    BlockQ8_1 * d_qx = nullptr, * d_qh = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_lat, (size_t) B * D_lat * 4));
+    CUDA_CHECK(cudaMalloc(&d_ids, (size_t) B * top_k * 4));
+    CUDA_CHECK(cudaMalloc(&d_w,   (size_t) B * top_k * 4));
+    CUDA_CHECK(cudaMalloc(&d_off, (size_t)(n_expert + 1) * 4));
+    CUDA_CHECK(cudaMalloc(&d_st,  (size_t) B * top_k * 4));
+    CUDA_CHECK(cudaMalloc(&d_ss,  (size_t) B * top_k * 4));
+    CUDA_CHECK(cudaMalloc(&d_sw,  (size_t) B * top_k * 4));
+    CUDA_CHECK(cudaMalloc(&d_act, (size_t) n_expert * 4));
+    CUDA_CHECK(cudaMalloc(&d_nact, 4));
+    CUDA_CHECK(cudaMalloc(&d_qx,  (size_t) B * (D_lat / 32) * sizeof(BlockQ8_1)));
+    CUDA_CHECK(cudaMalloc(&d_qh,  (size_t) B * top_k * (F_loc_max / 32) * sizeof(BlockQ8_1)));
+    CUDA_CHECK(cudaMalloc(&d_part,(size_t) B * top_k * D_lat * 4));
+    CUDA_CHECK(cudaMalloc(&d_out_b1, (size_t) B * D_lat * 4));
+    CUDA_CHECK(cudaMalloc(&d_out_v4, (size_t) 4 * D_lat * 4));
+    CUDA_CHECK(cudaMalloc(&d_out_pf, (size_t) B * D_lat * 4));
+    CUDA_CHECK(cudaMalloc(&d_ptr_b1, (size_t) B * D_lat * 4));
+    CUDA_CHECK(cudaMalloc(&d_ptr_v4, (size_t) 4 * D_lat * 4));
+    CUDA_CHECK(cudaMalloc(&d_ptr_pf, (size_t) B * D_lat * 4));
+    CUDA_CHECK(cudaMemcpy(d_lat, h_lat.data(), (size_t) B * D_lat * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), (size_t) B * top_k * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w,   h_w.data(),   (size_t) B * top_k * 4, cudaMemcpyHostToDevice));
+
+    auto exact_finite_eq = [](const std::vector<float> & a, const std::vector<float> & b, size_t n) -> bool {
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return false;
+            if (a[i] != b[i]) return false;
+        }
+        return std::memcmp(a.data(), b.data(), n * sizeof(float)) == 0;
+    };
+
+    for (const auto & tc : cases) {
+        const int F_loc = tc.f_loc;
+        const ExpertSlabLayout lay = expert_slab_layout(tc.up, tc.dn, F_loc, D_lat);
+        std::vector<uint8_t> h_up((size_t) n_expert * lay.up_bytes);
+        std::vector<uint8_t> h_dn((size_t) n_expert * lay.dn_bytes);
+        fill_valid_blocks(tc.up, h_up, rng);
+        fill_valid_blocks(tc.dn, h_dn, rng);
+
+        // CPU FP32 reference for token 0
+        std::vector<float> cpu_out(D_lat, 0.0f);
+        std::vector<float> up_row(D_lat), dn_row(F_loc), hid(F_loc);
+        const size_t up_rb = lay.up_bytes / (size_t) F_loc;
+        const size_t dn_rb = lay.dn_bytes / (size_t) D_lat;
+        for (int k = 0; k < top_k; ++k) {
+            const int e = h_ids[k];
+            const float w = h_w[k];
+            const uint8_t * eup = h_up.data() + (size_t) e * lay.up_bytes;
+            const uint8_t * edn = h_dn.data() + (size_t) e * lay.dn_bytes;
+            for (int r = 0; r < F_loc; ++r) {
+                cpu_decode_row(tc.up, eup + (size_t) r * up_rb, up_row.data(), D_lat);
+                double acc = 0.0;
+                for (int c = 0; c < D_lat; ++c) acc += (double) up_row[c] * (double) h_lat[c];
+                float x = (float) acc;
+                if (x <= 0.0f) hid[r] = 0.0f;
+                else {
+                    float t = relu_clamp * std::tanh(x / relu_clamp);
+                    hid[r] = t * t;
+                }
+            }
+            for (int r = 0; r < D_lat; ++r) {
+                cpu_decode_row(tc.dn, edn + (size_t) r * dn_rb, dn_row.data(), F_loc);
+                double acc = 0.0;
+                for (int c = 0; c < F_loc; ++c) acc += (double) dn_row[c] * (double) hid[c];
+                cpu_out[r] += w * (float) acc;
+            }
+        }
+
+        // Upload contiguous VRAM weights
+        uint8_t * d_up = nullptr, * d_dn = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_up, h_up.size()));
+        CUDA_CHECK(cudaMalloc(&d_dn, h_dn.size()));
+        CUDA_CHECK(cudaMemcpy(d_up, h_up.data(), h_up.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_dn, h_dn.data(), h_dn.size(), cudaMemcpyHostToDevice));
+
+        // Build packed pointer-table offload slab (50% VRAM + 50% mapped host RAM)
+        const size_t slab_bytes = (size_t) n_expert * lay.total_bytes;
+        void * h_slab_raw = nullptr;
+#ifdef FNFL_HIP
+        if (hipHostMalloc(&h_slab_raw, slab_bytes, hipHostMallocMapped | hipHostMallocNonCoherent | hipHostMallocPortable) != hipSuccess || !h_slab_raw) {
+            (void) hipGetLastError();
+            CUDA_CHECK(cudaHostAlloc(&h_slab_raw, slab_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+        }
+#else
+        CUDA_CHECK(cudaHostAlloc(&h_slab_raw, slab_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+#endif
+        void * h_slab_dp = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&h_slab_dp, h_slab_raw, 0));
+        uint8_t * h_slab = static_cast<uint8_t *>(h_slab_raw);
+        uint8_t * h_dev  = static_cast<uint8_t *>(h_slab_dp);
+        uint8_t * d_hot  = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_hot, (size_t)(n_expert / 2) * lay.total_bytes));
+        std::vector<const uint8_t *> h_ptrs(n_expert, nullptr);
+        for (int e = 0; e < n_expert; ++e) {
+            uint8_t * dst = h_slab + (size_t) e * lay.total_bytes;
+            std::memcpy(dst + lay.off_up, h_up.data() + (size_t) e * lay.up_bytes, lay.up_bytes);
+            std::memcpy(dst + lay.off_dn, h_dn.data() + (size_t) e * lay.dn_bytes, lay.dn_bytes);
+            if ((e & 1) == 0) {
+                uint8_t * slot = d_hot + (size_t)(e / 2) * lay.total_bytes;
+                CUDA_CHECK(cudaMemcpy(slot, dst, lay.total_bytes, cudaMemcpyHostToDevice));
+                h_ptrs[e] = slot;
+            } else {
+                h_ptrs[e] = h_dev + (size_t) e * lay.total_bytes;
+            }
+        }
+        const uint8_t ** d_ptrs = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_ptrs, (size_t) n_expert * sizeof(uint8_t *)));
+        CUDA_CHECK(cudaMemcpy(d_ptrs, h_ptrs.data(), (size_t) n_expert * sizeof(uint8_t *), cudaMemcpyHostToDevice));
+
+        // 1) B=1 decode (contiguous + pointer-table)
+        for (int t = 0; t < B; ++t) {
+            launch_iq_moe_up(tc.up, d_up, d_lat + (size_t) t * D_lat, d_ids + (size_t) t * top_k,
+                             d_qh, grids, top_k, D_lat, F_loc, relu_clamp, 0, nullptr);
+            launch_iq_moe_down_accum(tc.dn, d_dn, d_qh, d_ids + (size_t) t * top_k, d_w + (size_t) t * top_k,
+                                     d_part, d_out_b1 + (size_t) t * D_lat, grids, top_k, D_lat, F_loc, lay.off_dn, 0, nullptr);
+            launch_iq_moe_up(tc.up, nullptr, d_lat + (size_t) t * D_lat, d_ids + (size_t) t * top_k,
+                             d_qh, grids, top_k, D_lat, F_loc, relu_clamp, 0, d_ptrs);
+            launch_iq_moe_down_accum(tc.dn, nullptr, d_qh, d_ids + (size_t) t * top_k, d_w + (size_t) t * top_k,
+                                     d_part, d_ptr_b1 + (size_t) t * D_lat, grids, top_k, D_lat, F_loc, lay.off_dn, 0, d_ptrs);
+        }
+        // 2) B=4 verify4 (contiguous + pointer-table)
+        launch_moe_group_by_expert(d_ids, d_w, d_off, d_st, d_ss, d_sw, d_act, d_nact, 4, top_k, n_expert, 0);
+        launch_iq_grouped_moe_verify4(tc.up, tc.dn, d_up, d_dn, d_lat, d_off, d_st, d_ss, d_sw,
+                                      d_qx, d_qh, d_part, d_out_v4, grids, top_k, n_expert, D_lat, F_loc, lay.off_dn, relu_clamp, 0, nullptr);
+        launch_iq_grouped_moe_verify4(tc.up, tc.dn, nullptr, nullptr, d_lat, d_off, d_st, d_ss, d_sw,
+                                      d_qx, d_qh, d_part, d_ptr_v4, grids, top_k, n_expert, D_lat, F_loc, lay.off_dn, relu_clamp, 0, d_ptrs);
+        // 3) B=16 prefill (contiguous + pointer-table)
+        launch_moe_group_by_expert(d_ids, d_w, d_off, d_st, d_ss, d_sw, d_act, d_nact, B, top_k, n_expert, 0);
+        launch_iq_grouped_moe_prefill(tc.up, tc.dn, d_up, d_dn, d_lat, d_off, d_st, d_ss, d_sw, d_act,
+                                      d_qx, d_qh, d_part, d_out_pf, grids, B, top_k, n_expert, D_lat, F_loc, lay.off_dn, relu_clamp, 0, nullptr);
+        launch_iq_grouped_moe_prefill(tc.up, tc.dn, nullptr, nullptr, d_lat, d_off, d_st, d_ss, d_sw, d_act,
+                                      d_qx, d_qh, d_part, d_ptr_pf, grids, B, top_k, n_expert, D_lat, F_loc, lay.off_dn, relu_clamp, 0, d_ptrs);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> hb1((size_t) B * D_lat), hv4((size_t) 4 * D_lat), hpf((size_t) B * D_lat);
+        std::vector<float> hpb1((size_t) B * D_lat), hpv4((size_t) 4 * D_lat), hppf((size_t) B * D_lat);
+        CUDA_CHECK(cudaMemcpy(hb1.data(),  d_out_b1, hb1.size()  * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hv4.data(),  d_out_v4, hv4.size()  * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hpf.data(),  d_out_pf, hpf.size()  * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hpb1.data(), d_ptr_b1, hpb1.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hpv4.data(), d_ptr_v4, hpv4.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hppf.data(), d_ptr_pf, hppf.size() * 4, cudaMemcpyDeviceToHost));
+
+        double err2 = 0.0, ref2 = 0.0;
+        bool finite = true;
+        for (int i = 0; i < D_lat; ++i) {
+            if (!std::isfinite(hb1[i]) || !std::isfinite(cpu_out[i])) finite = false;
+            double d = (double) hb1[i] - (double) cpu_out[i];
+            err2 += d * d;
+            ref2 += (double) cpu_out[i] * (double) cpu_out[i];
+        }
+        const double rel_l2 = (ref2 > 0.0) ? std::sqrt(err2 / ref2) : 0.0;
+
+        const bool eq_v4   = exact_finite_eq(hv4,  hb1, hv4.size());
+        const bool eq_pf   = exact_finite_eq(hpf,  hb1, hpf.size());
+        const bool eq_pb1  = exact_finite_eq(hpb1, hb1, hpb1.size());
+        const bool eq_pv4  = exact_finite_eq(hpv4, hb1, hpv4.size());
+        const bool eq_ppf  = exact_finite_eq(hppf, hb1, hppf.size());
+
+        const bool p = finite && rel_l2 < 2.0e-2 && eq_v4 && eq_pf && eq_pb1 && eq_pv4 && eq_ppf;
+        std::printf("  [9] %-7s/%-7s F=%4d: cpu_rel_l2=%.3e bitexact(v4=%d pf=%d ptr_b1=%d ptr_v4=%d ptr_pf=%d) [%s]\n",
+                    expert_fmt_name(tc.up), expert_fmt_name(tc.dn), F_loc, rel_l2,
+                    (int) eq_v4, (int) eq_pf, (int) eq_pb1, (int) eq_pv4, (int) eq_ppf,
+                    p ? "BIT-EXACT PASS" : "FAIL");
+        ok = ok && p;
+
+        cudaFree(d_up); cudaFree(d_dn); cudaFree(d_hot); cudaFree(d_ptrs); cudaFreeHost(h_slab_raw);
+    }
+
+    cudaFree(d_lat); cudaFree(d_ids); cudaFree(d_w); cudaFree(d_off);
+    cudaFree(d_st); cudaFree(d_ss); cudaFree(d_sw); cudaFree(d_act); cudaFree(d_nact);
+    cudaFree(d_qx); cudaFree(d_qh); cudaFree(d_part);
+    cudaFree(d_out_b1); cudaFree(d_out_v4); cudaFree(d_out_pf);
+    cudaFree(d_ptr_b1); cudaFree(d_ptr_v4); cudaFree(d_ptr_pf);
+    for (void * p : grid_allocs) cudaFree(p);
+    return ok;
+}
+
 int main() {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
@@ -2254,7 +2610,8 @@ int main() {
     bool ok6 = test_prefill_mma_and_gdp_conv();
     bool ok7 = test_two_gpu_p2p_and_graphs();
     bool ok8 = test_phase2a_offload_and_policy();
-    bool all = ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8;
+    bool ok9 = test_phase2b_iq_moe();
+    bool all = ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9;
     // [5f] Compare _dev vs non-_dev kernels bit-exactness
     {
         int32_t * d_args = nullptr;

@@ -886,6 +886,8 @@ if (CHINOOK_NEMOCHONK)
             nemochonk/nemochonk_types.h
             nemochonk/nemochonk_kernels.cuh
             nemochonk/nemochonk_kernels.cu
+            nemochonk/nemochonk_iq_moe.cuh
+            nemochonk/nemochonk_iq_moe.cu
             nemochonk/nemochonk_prefill.cuh
             nemochonk/nemochonk_prefill.cu
             nemochonk/nemochonk_mtp.cuh
@@ -893,11 +895,13 @@ if (CHINOOK_NEMOCHONK)
             nemochonk/nemochonk_loader.cpp
             nemochonk/nemochonk_engine.cpp)
         fnfl_target_flags(fnfl-nemochonk)
-        if (NOT FNFL_HIP)
+        if (FNFL_HIP)
+            set_source_files_properties(nemochonk/nemochonk_iq_moe.cu PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+        else()
             set_target_properties(fnfl-nemochonk PROPERTIES CUDA_ARCHITECTURES "${_fnfl_sm70_archs}")
         endif()
         target_compile_options(fnfl-nemochonk PRIVATE ${FNFL_GPU_STRICT_FLAGS})
-        target_link_libraries(fnfl-nemochonk PUBLIC fnfl-borrowed fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
+        target_link_libraries(fnfl-nemochonk PUBLIC fnfl-borrowed fnfl-grids fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
         add_dependencies(fnfl-nemochonk fnfl-check-includes)
         set(FNFL_NEMOCHONK_LIBS fnfl-nemochonk)
 

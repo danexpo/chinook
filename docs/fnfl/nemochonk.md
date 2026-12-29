@@ -63,6 +63,19 @@ The engine supports either:
 
 2. **Bundled trunk + MTP single GGUF** (current upstream `llama.cpp` `convert_hf_to_gguf.py` default, containing both layers `0..39` and `blk.40` MTP tensors in one file).
 
+3. **Quantized GGUF checkpoints (experimental; `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ2_M`, `IQ3_XXS`, `IQ3_XS`, `IQ3_S`, `IQ4_XS`, `Q2_K`, `Q3_K`, `Q4_K_M`, `Q5_K_M`, `Q6_K`):**
+   Routed LatentMoE experts (`ffn_up_exps.weight`, `ffn_down_exps.weight`) run
+   natively in `mxfp4`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq3_xxs`, `iq3_s`,
+   `iq4_xs`, `q2_k`, `q3_k`, `q4_k`, `q5_k`, and `q6_k` (including per-layer
+   mixed/hybrid up/down formats across both resident VRAM and pointer-table
+   offload). Non-`q8_0` trunk projections (`q6_k`, `q5_k`, `q4_k`, `q3_k`,
+   `q2_k`, `q5_0`, `q5_1`, `q4_0`, `q4_1`, `iq4_xs`, `iq4_nl`, `iq3_s`,
+   `iq3_xxs`, `iq2_s`, `iq2_xs`, `iq2_xxs`, `f16`, `bf16`, `f32`) are decoded
+   to repacked `Q8_0` at load time. Kernel bit-exactness and a synthetic
+   mixed-GGUF end-to-end run are verified on both HIP and Volta; full 95B
+   quantized GGUF runs remain **experimental** until validated on published
+   95B quant checkpoints.
+
 Weights are converted from
 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 and fall under the **Mistral 5 Ecosystem Open-Weight License**, not Chinook's

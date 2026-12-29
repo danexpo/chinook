@@ -286,6 +286,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     load_opt.kv_gpu          = kv_gpu;
     load_opt.host_embd       = params.config.host_embd;
     load_opt.device_cap_mib  = params.config.device_cap_mib;
+    load_opt.mtp_path_hint   = params.draft_path;
     load_opt.reserve_for_mtp = !spec_off &&
                                (!params.draft_path.empty() ||
                                 fnfl_gguf_read_int(params.model_path, "nemochonk.nextn_predict_layers") > 0);

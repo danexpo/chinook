@@ -37,6 +37,7 @@ struct NemochonkLoadOptions {
     int64_t expert_cache_mib = -1;    // Per-card hot-expert VRAM pool cap in MiB (-1 = auto, >=0 forces offload)
     int32_t device_cap_mib   = -1;    // Per-GPU total VRAM ceiling in MiB (-1 = uncapped, matches --fnfl-device-cap-mib)
     int     pf_max_b         = 0;     // Prefill batch size (0 = auto: 2048 resident / 512 offload)
+    std::string mtp_path_hint;        // Optional path to external MTP GGUF for exact VRAM reservation
 };
 
 // 2-GPU TP=2 Trunk Engine for Mistral 5 Nano (40 layers, MXFP4 LatentMoE + Q8_0 trunk).
