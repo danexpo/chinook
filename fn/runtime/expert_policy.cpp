@@ -38,7 +38,8 @@
 
 namespace fn::runtime::policy {
 
-bool read_profile(const std::string & path, int32_t n_layers, std::vector<int32_t> & ranked, std::string & err) {
+bool read_profile(const std::string & path, int32_t n_layers, std::vector<int32_t> & ranked, std::string & err,
+                  int32_t n_exp) {
     std::FILE * f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) {
         err = "profile: cannot open " + path;
@@ -52,10 +53,11 @@ bool read_profile(const std::string & path, int32_t n_layers, std::vector<int32_
         return false;
     }
     const uint32_t version = hdr[0], nl = hdr[1], ne = hdr[2], want = hdr[3], n_ranked = hdr[4];
-    if (std::memcmp(magic, "STRP", 4) != 0 || version != 1 || int32_t(nl) != n_layers || ne != uint32_t(n_expert) ||
-        n_ranked > want || n_ranked > uint32_t(n_layers) * n_expert) {
+    if (std::memcmp(magic, "STRP", 4) != 0 || version != 1 || n_layers <= 0 || n_layers > 65535 ||
+        int32_t(nl) != n_layers || n_exp <= 0 || n_exp > 65535 ||
+        ne != uint32_t(n_exp) || n_ranked > want || n_ranked > uint32_t(n_layers) * uint32_t(n_exp)) {
         std::fclose(f);
-        err = "profile: " + path + " is not a version 1 STRP profile of " + std::to_string(n_layers) + " x " + std::to_string(n_expert);
+        err = "profile: " + path + " is not a version 1 STRP profile of " + std::to_string(n_layers) + " x " + std::to_string(n_exp);
         return false;
     }
     std::vector<uint16_t> raw(size_t(n_ranked) * 2);
@@ -65,22 +67,27 @@ bool read_profile(const std::string & path, int32_t n_layers, std::vector<int32_
         err = "profile: the ranked list of " + path + " is truncated";
         return false;
     }
-    std::vector<uint8_t> seen(size_t(n_layers) * n_expert, 0);
+    std::vector<uint8_t> seen(size_t(n_layers) * size_t(n_exp), 0);
     ranked.assign(n_ranked, 0);
     for (uint32_t i = 0; i < n_ranked; ++i) {
         const int32_t l = raw[size_t(i) * 2], e = raw[size_t(i) * 2 + 1];
-        if (l >= n_layers || e >= n_expert || seen[size_t(l) * n_expert + e] != 0) {
+        if (l >= n_layers || e >= n_exp || seen[size_t(l) * size_t(n_exp) + size_t(e)] != 0) {
             err = "profile: pair " + std::to_string(i) + " of " + path + " is out of range or repeated";
             return false;
         }
-        seen[size_t(l) * n_expert + e] = 1;
-        ranked[i] = l * n_expert + e;
+        seen[size_t(l) * size_t(n_exp) + size_t(e)] = 1;
+        ranked[i] = l * n_exp + e;
     }
     return true;
 }
 
-bool write_profile(const std::string & path, int32_t n_layers, const std::vector<int32_t> & ranked, std::string & err) {
-    const size_t n = size_t(n_layers) * n_expert;
+bool write_profile(const std::string & path, int32_t n_layers, const std::vector<int32_t> & ranked, std::string & err,
+                   int32_t n_exp) {
+    if (n_layers <= 0 || n_layers > 65535 || n_exp <= 0 || n_exp > 65535) {
+        err = "profile: invalid n_layers or n_exp";
+        return false;
+    }
+    const size_t n = size_t(n_layers) * size_t(n_exp);
     std::vector<int32_t> table(n, -1);
     std::vector<uint16_t> pairs;
     pairs.reserve(ranked.size() * 2);
@@ -91,10 +98,10 @@ bool write_profile(const std::string & path, int32_t n_layers, const std::vector
             return false;
         }
         table[size_t(k)] = int32_t(r);
-        pairs.push_back(uint16_t(k / n_expert));
-        pairs.push_back(uint16_t(k % n_expert));
+        pairs.push_back(uint16_t(k / n_exp));
+        pairs.push_back(uint16_t(k % n_exp));
     }
-    const uint32_t hdr[5] = {1u, uint32_t(n_layers), uint32_t(n_expert), uint32_t(ranked.size()),
+    const uint32_t hdr[5] = {1u, uint32_t(n_layers), uint32_t(n_exp), uint32_t(ranked.size()),
                              uint32_t(ranked.size())};
     const std::string tmp = path + ".tmp";
     std::FILE * f = std::fopen(tmp.c_str(), "wb");
@@ -115,8 +122,12 @@ bool write_profile(const std::string & path, int32_t n_layers, const std::vector
 }
 
 std::vector<int32_t> rank_learned(int32_t n_layers, const std::vector<uint8_t> & resident,
-                                  const std::vector<double> & heat, const std::vector<int32_t> & prior) {
-    const size_t n = size_t(n_layers) * n_expert;
+                                  const std::vector<double> & heat, const std::vector<int32_t> & prior,
+                                  int32_t n_exp) {
+    if (n_exp <= 0 || n_layers <= 0) {
+        return {};
+    }
+    const size_t n = size_t(n_layers) * size_t(n_exp);
     std::vector<int64_t> prior_rank(n, INT64_MAX);
     for (size_t r = 0; r < prior.size(); ++r) {
         if (prior[r] >= 0 && size_t(prior[r]) < n && prior_rank[size_t(prior[r])] == INT64_MAX) {
@@ -157,13 +168,14 @@ place_out place(const place_in & in, const std::vector<int32_t> & ranked) {
     }
     o.slot_key.assign(size_t(o.n_main), -1);
     const int32_t n_layers = int32_t(in.class_of_layer.size());
-    std::vector<uint8_t> placed(size_t(n_layers) * n_expert, 0);
+    const int32_t n_exp    = in.n_exp > 0 ? in.n_exp : n_expert;
+    std::vector<uint8_t> placed(size_t(n_layers) * size_t(n_exp), 0);
     int64_t zone_used = 0;
     for (const int32_t key : ranked) {
-        if (key < 0 || key >= n_layers * n_expert || placed[size_t(key)] != 0) {
+        if (key < 0 || key >= n_layers * n_exp || placed[size_t(key)] != 0) {
             continue;
         }
-        const int32_t k = in.class_of_layer[size_t(key / n_expert)];
+        const int32_t k = in.class_of_layer[size_t(key / n_exp)];
         if (used[size_t(k)] < in.count[size_t(k)]) {
             o.slot_key[size_t(o.first[size_t(k)] + used[size_t(k)]++)] = key;
         } else if (zone_used + in.entry[size_t(k)] <= in.zone_bytes) {
@@ -180,15 +192,18 @@ place_out place(const place_in & in, const std::vector<int32_t> & ranked) {
 }
 
 std::vector<swap> choose_swaps(int32_t n_layers, const float * usage, const int32_t * slot_of,
-                               const adapt_options & o) {
+                               const adapt_options & o, int32_t n_exp) {
     std::vector<swap> swaps;
+    if (n_exp <= 0) {
+        return swaps;
+    }
     std::vector<std::pair<float, int32_t>> cand, vict;
     for (int32_t l = 0; l < n_layers; ++l) {
         cand.clear();
         vict.clear();
-        const float * u = usage + int64_t(l) * n_expert;
-        const int32_t * r = slot_of + int64_t(l) * n_expert;
-        for (int32_t e = 0; e < n_expert; ++e) {
+        const float * u = usage + int64_t(l) * n_exp;
+        const int32_t * r = slot_of + int64_t(l) * n_exp;
+        for (int32_t e = 0; e < n_exp; ++e) {
             if (r[e] < 0) {
                 if (u[e] >= o.min_use) {
                     cand.emplace_back(u[e], e);

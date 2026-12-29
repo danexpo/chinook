@@ -1,4 +1,4 @@
-# NemoChonk-Volta Engine (Mistral 5 Nano, 2x V100)
+# NemoChonk Engine (Mistral 5 Nano, Volta CUDA & ROCm HIP, TP=1/TP=2)
 
 Chinook integrates the **NemoChonk-Volta** engine for **Mistral 5 Nano**
 (`NemoChonk-Nano-95B-A7B-Preview`, 95B total / ~6.7B active parameters)
@@ -24,7 +24,10 @@ Unlike a standalone server binary, NemoChonk runs inside Chinook's unified
 - **Native tokenizer & parser:** Includes the linear-time `tekken-num3` pre-tokenizer (`src/llama-vocab.cpp`) and a dedicated PEG chat/reasoning/tool-call parser (`common/parsers/nemochonk.cpp`) supporting `[MODEL_SETTINGS]`, `[THINK]...[/THINK]` streaming deltas (including unfinished thinking on token limits), and parallel `[TOOL_CALLS]<name>[ARGS]<json>` (note: FNFL does not enforce constrained grammar decoding or `response_format` JSON schemas).
 - **Client-friendly `reasoning_effort`:** Mistral 5 Nano's embedded Jinja template accepts only `"low"`, `"high"`, and `"max"`. Chinook normalizes standard aliases (`"medium" -> "high"`, `"xhigh" -> "max"`, `"none"/"off"/"minimal" -> "low"` with empty `[THINK][/THINK]` prefill) so standard OpenAI clients never trigger template errors.
 - **`--reasoning-budget` & exact sampled MTP:** Supports Chinook's server-side thinking-budget enforcement (`--reasoning-budget`, `--reasoning-budget-message`) and matches `fn::runtime::host_sampler`'s exact `top_k -> top_p -> min_p -> temperature` distribution inside speculative rejection sampling.
-- **Scope & constraints:** Single-slot (`-np 1`) with prefix checkpoint caching across turns; text-only (image inputs and `--lora` adapters are rejected with clear errors).
+- **Multi-slot serving (`-np 1..4`):** Defaults to `-np 1` when `-np` is omitted; passing `-np 2`..`-np 4` partitions `-c` into fixed per-slot contexts (`n_ctx_slot = n_ctx / np`) with isolated per-slot GDP/KV/MTP states, bounded prefix checkpoints (`CHINOOK_NEMOCHONK_MAX_CP`, default unlimited for `-np 1` and `8`/slot for `-np > 1`), lazy per-slot CUDA/HIP graphs, and resumable chunked `read_step` interleaving (one `pf_max_b` chunk per turn between writer decode steps; tune chunk latency with `CHINOOK_NEMOCHONK_PF_MAX_B`).
+- **Host-CPU Pixtral vision (`--mmproj`):** Loads compatible `clip.projector_type = "pixtral"` projector GGUFs (such as `mmproj-BF16.gguf`) in host RAM (0 MiB VRAM) with an LRU embedding cache (`--fnfl-vision-host-threads`, `--fnfl-vision-host-cache-mb`), automatic sibling `mmproj-*.gguf` discovery, Tekken `[IMG]` / `[IMG_BREAK]` / `[IMG_END]` alignment, per-slot image digest validation for prefix checkpoints, and full `-np 1..4` multimodal prefill + MTP continuity. Vision encoding runs synchronously on admission and defaults to a `1024`-merged-token cap (`CHINOOK_NEMOCHONK_VISION_MAX_TOKENS`, `0` for uncapped `1540` longest edge) to keep cold CPU encode latency bounded under `-np > 1`.
+- **Opt-in 3-stream directional ablation:** Disabled by default (zero runtime overhead). Setting `CHINOOK_NEMOCHONK_ABLATE_DIR=<path>` (or `--ablate-dir` in `fnfl-nemochonk-parity`) loads a unit-normalized direction vector (raw little-endian float32 `[D]`, `[3*D]`, `[n_layer, D]`, `[n_layer, 3*D]` or GGUF `ablate.direction` / `blk.{il}.ablate.direction` in `F32`/`F16`/`BF16`) and applies `S <- S - scale * (S . r) * r` after each attention/GDP and FFN/MoE `hc_write` across the selected trunk layers, preserving CUDA/HIP Graph capture and bit-exact greedy MTP parity.
+- **Scope & constraints:** `--lora` adapters are not supported and return a clear refusal error.
 
 ---
 
@@ -63,6 +66,19 @@ The engine supports either:
 
 2. **Bundled trunk + MTP single GGUF** (current upstream `llama.cpp` `convert_hf_to_gguf.py` default, containing both layers `0..39` and `blk.40` MTP tensors in one file).
 
+3. **Quantized GGUF checkpoints (experimental; `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ2_M`, `IQ3_XXS`, `IQ3_XS`, `IQ3_S`, `IQ4_XS`, `Q2_K`, `Q3_K`, `Q4_K_M`, `Q5_K_M`, `Q6_K`):**
+   Routed LatentMoE experts (`ffn_up_exps.weight`, `ffn_down_exps.weight`) run
+   natively in `mxfp4`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq3_xxs`, `iq3_s`,
+   `iq4_xs`, `q2_k`, `q3_k`, `q4_k`, `q5_k`, and `q6_k` (including per-layer
+   mixed/hybrid up/down formats across both resident VRAM and pointer-table
+   offload). Non-`q8_0` trunk projections (`q6_k`, `q5_k`, `q4_k`, `q3_k`,
+   `q2_k`, `q5_0`, `q5_1`, `q4_0`, `q4_1`, `iq4_xs`, `iq4_nl`, `iq3_s`,
+   `iq3_xxs`, `iq2_s`, `iq2_xs`, `iq2_xxs`, `f16`, `bf16`, `f32`) are decoded
+   to repacked `Q8_0` at load time. Kernel bit-exactness and a synthetic
+   mixed-GGUF end-to-end run are verified on both HIP and Volta; full 95B
+   quantized GGUF runs remain **experimental** until validated on published
+   95B quant checkpoints.
+
 Weights are converted from
 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 and fall under the **Mistral 5 Ecosystem Open-Weight License**, not Chinook's
@@ -73,33 +89,55 @@ MIT license.
 ## Supported Hardware
 
 - **2x NVIDIA Tesla V100 32 GB** (CUDA compute capability 7.0, `sm_70`). The
-  MXFP4 MoE and GDP/DSA kernels are tuned specifically for Volta `sm_70`.
-- PCIe peer-to-peer (P2P) between the two cards is required for MTP speculative
-  decoding and CUDA graphs. Without P2P, Chinook logs a warning, disables MTP,
-  and falls back to host-staged single-token decode and prefill.
+  MXFP4 MoE and GDP/DSA kernels are tuned for Volta `sm_70`.
+- **AMD ROCm HIP Wave32 (`gfx1030`, e.g. 2x RX 6900 XT 16 GB + 128 GB RAM,
+  experimental):** `fn/nemochonk/` builds natively with `-DFNFL_HIP=ON` and runs
+  the full 95B model + pinned VRAM MTP `blk.40` in TP=2 using automatic
+  host-RAM expert offload, hot-expert VRAM caching (~50-52% of trunk experts
+  resident on 2x 16 GB), mapped host `token_embd`, and whole-step HIP graphs.
+  On RDNA2, set `HSA_ENABLE_SDMA=0 HSA_USERPTR_FOR_PAGED_MEM=0`. Offloading
+  MXFP4 experts + mapped `token_embd` requires ~45.5 GiB of ROCm GTT aperture
+  (128 GB RAM default `amdgpu` GTT is ~62.8 GiB; smaller-RAM hosts need
+  `amdgpu.gttsize` / `ttm.pages_limit` tuned accordingly).
+- **Single-GPU TP=1 mode (`--fnfl-single-card <id>`, or automatic when 1 GPU is visible):**
+  Runs the full 95B trunk + pinned VRAM MTP `blk.40` on a single GPU (e.g.
+  1x V100 32 GB + RAM with ~54% hot-expert VRAM cache, or 1x RX 6900 XT 16 GB
+  + RAM with ~19% hot-expert VRAM cache) with zero P2P allreduces, full
+  whole-step CUDA/HIP graph capture, and bit-exact greedy MTP parity. Under
+  host-RAM expert offload (1x V100, 1x/2x RX 6900 XT), passing `--fnfl-spec-d 0`
+  disables MTP, returns ~1.0-1.9 GiB to the hot-expert VRAM cache, and can
+  deliver ~18-33% higher single-stream decode speed when PCIe misses dominate.
+- PCIe peer-to-peer (P2P) between the two cards is used when available, with an
+  automatic coherent mapped-host P2P fallback when direct PCIe P2P is
+  unavailable (override via `CHINOOK_NEMOCHONK_P2P=direct|mapped|off`).
+- Host-RAM expert offload activates automatically whenever trunk + MTP + KV
+  exceed free VRAM (or `--fnfl-device-cap-mib`); on 2x 32 GB V100 the
+  100%-VRAM resident path runs unchanged up to ~320K context with zero host
+  expert allocations, and larger contexts (`352K+`, including `416K` with 100%
+  hot-expert residency) switch automatically instead of OOMing.
 - Optional third V100 for the KV + indexer caches (`fnfl-nemochonk-parity --kv-gpu`)
-  enables contexts above ~352K up to 1M tokens.
+  enables 100%-VRAM resident contexts above ~320K up to 1M tokens.
 
-VRAM headroom (trunk + MTP, TP=2):
+VRAM headroom (100%-resident trunk + MTP, TP=2):
 
-| Context | Peak per card | Fits on 2x V100 32 GB? |
+| Context | Peak per card | Fits 100% resident on 2x V100 32 GB? |
 | --- | ---: | --- |
 | 128K | 29.2 GiB | yes |
 | 256K | 30.7 GiB | yes |
-| 352K | 31.7 GiB | tight (~0.05 GiB free) |
-| 368K | - | no, load fails with OOM |
-| 1M | - | needs third-card `--kv-gpu` |
+| 320K | 31.3 GiB | yes (tight) |
+| 352K-416K+ | auto-offload | switches automatically to host-RAM offload (`100%` hot cache through 416K, or use `--kv-gpu`) |
+| 1M | - | needs third-card `--kv-gpu` (or host-RAM offload) |
 
 ---
 
 ## Build
 
 `CHINOOK_NEMOCHONK` defaults to `ON` and automatically enables itself when
-building Chinook for CUDA Volta (`-DFNFL_HIP=OFF -DCMAKE_CUDA_ARCHITECTURES=70`).
-On ROCm HIP (`-DFNFL_HIP=ON`) and non-Volta CUDA builds (such as Pascal `sm_61`
-or Ampere `sm_86`), `fnfl-nemochonk` is skipped cleanly with no build errors;
-attempting to load a `nemochonk` GGUF on those builds returns a clear error
-explaining that a Volta `sm_70` build is required.
+building Chinook for CUDA Volta (`-DFNFL_HIP=OFF -DCMAKE_CUDA_ARCHITECTURES=70`)
+or AMD ROCm HIP Wave32 (`-DFNFL_HIP=ON`, experimental). On non-Volta CUDA builds
+(such as Pascal `sm_61` or Ampere `sm_86`), `fnfl-nemochonk` is skipped cleanly
+with no build errors; attempting to load a `nemochonk` GGUF on those builds
+returns a clear error.
 
 ```bash
 cmake -S . -B build-v100 \
@@ -146,6 +184,13 @@ Notes:
   disable speculative MTP decoding.
 - If the GGUF already bundles `blk.40` MTP tensors, no separate `-md` file is
   needed.
+- If a sibling `mmproj-*.gguf` with `clip.projector_type = "pixtral"` and
+  matching `projection_dim = 3072` sits beside the trunk, Chinook discovers it
+  automatically (0 MiB VRAM, host-CPU encoding). Pass `--mmproj <path>` to
+  select a specific projector, or set `CHINOOK_NO_AUTO_MMPROJ=1` to disable
+  automatic sibling discovery. By default large photos are capped to `1024`
+  merged vision tokens (`CHINOOK_NEMOCHONK_VISION_MAX_TOKENS=0` uses the full
+  `1540` longest edge).
 - Use `--reasoning-budget N` (or per-request `reasoning_budget`) to cap
   thinking tokens cleanly at `[/THINK]`.
 
@@ -168,9 +213,20 @@ NemoChonk reads its own env vars; none clash with Chinook's `CHINOOK_*` or
 | `NEMOCHONK_NEEDLE_DEPTH=<0..100>` | unset | Parity tool only: put the long-context needle at that depth |
 | `NEMOCHONK_GPU0_BOOST=0` | on | Turn off the KV-GPU boost keeper (only used with `--kv-gpu`) |
 | `CHINOOK_NEMOCHONK_KV_GPU=<id>` | `-1` (off) | Optional third Volta GPU index for KV + indexer caches (contexts > 352K up to 1M) |
-| `CHINOOK_NEMOCHONK_GRAPH=0` | on | Disable CUDA graph capture in the `llama-server` adapter |
+| `CHINOOK_NEMOCHONK_P2P=direct\|mapped\|off` | auto | Select TP=2 P2P transport (defaults to `direct`, falling back to coherent `mapped-host`) |
+| `CHINOOK_NEMOCHONK_GRAPH=0` | on | Disable CUDA/HIP graph capture in the `llama-server` adapter |
 | `CHINOOK_NEMOCHONK_PREFIX_CACHE=0` | on | Disable GDP/DSA prefix checkpoint caching in the `llama-server` adapter |
-| `CHINOOK_NEMOCHONK_CP_STRIDE=<N>` | `4096` | Prefix checkpoint stride in tokens (rounded to multiples of 2048) |
+| `CHINOOK_NEMOCHONK_CP_STRIDE=<N>` | `4096` | Prefix checkpoint stride in tokens (rounded to multiples of `pf_max_b`) |
+| `CHINOOK_NEMOCHONK_MAX_CP=<N>` | `0` (`-np 1`) / `8` (`-np > 1`) | Max host prefix checkpoints retained per slot (`0` = unlimited) |
+| `CHINOOK_NEMOCHONK_OFFLOAD=1` | auto | Force host-RAM expert offload + hot-VRAM pool even when experts fit in VRAM |
+| `CHINOOK_NEMOCHONK_EXPERT_CACHE_MIB=<N>` | auto | Cap per-card hot-expert VRAM pool in MiB (any value `>= 0` forces offload; `0` = all experts in mapped host RAM) |
+| `CHINOOK_NEMOCHONK_PF_MAX_B=<N>` | `2048` resident / `512` offload | Override prefill chunk batch size (`[64, 2048]`, multiple of 64) |
+| `CHINOOK_NEMOCHONK_ADAPT_EVERY=<N>` | `4` | Decode steps between heat-ranked hot-expert swaps (`0` = disable dynamic swaps and trace D2H) |
+| `CHINOOK_NEMOCHONK_ADAPT_MAX_SWAPS=<N>` | `16` (decode) / auto up to `128` (prefill warmup) | Maximum hot-expert VRAM swaps per round (when set explicitly, caps both decode and prefill warmup) |
+| `CHINOOK_NEMOCHONK_VISION_MAX_TOKENS=<N>` | `1024` | Max merged vision tokens per image for host-CPU Pixtral encoding (`0` = full `preproc_image_size` edge) |
+| `CHINOOK_NEMOCHONK_ABLATE_DIR=<path>` | unset (off) | Opt-in 3-stream wide residual ablation direction file (raw F32 `[D]`/`[3*D]`/`[L,D]`/`[L,3*D]` or GGUF `ablate.direction` / `blk.{il}.ablate.direction`) |
+| `CHINOOK_NEMOCHONK_ABLATE_SCALE=<float>` | `1.0` | Projection scale `alpha` for `S <- S - alpha * (S . r) * r` (`0` = no-op) |
+| `CHINOOK_NEMOCHONK_ABLATE_LAYERS=<L\|L0-L1>` | unset (`0-39`) | Inclusive trunk layer range to ablate (default: all trunk layers) |
 
 The default prefill path (with all three Tensor Core kernels on) is bit-exact
 against the FP32-reduction reference (64/64 at 8K and 64K). `NEMOCHONK_PF_AR_FP16=1`

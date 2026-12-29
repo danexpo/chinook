@@ -8,7 +8,10 @@
 #include "llama.h"
 #include "nlohmann/json.hpp"
 
+#include <cerrno>
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
@@ -20,7 +23,9 @@
 static void print_usage() {
     std::fprintf(stderr,
         "Usage: fnfl-nemochonk-parity --model <gguf> --oracle <oracle_greedy.json> "
-        "--gpus <g0,g1> [--max-ctx 4096] [--max-tokens 700] [--prompt <name>] [--profile]\n");
+        "[--gpus <g0[,g1]> | --single-card <id>] [--max-ctx 4096] [--max-tokens 700] "
+        "[--ablate-dir <path> [--ablate-scale <f>] [--ablate-layers <L|L0-L1>]] "
+        "[--prompt <name>] [--profile]\n");
 }
 
 int main(int argc, char ** argv) {
@@ -33,6 +38,7 @@ int main(int argc, char ** argv) {
     std::string oracle_path = env_oracle ? env_oracle : "oracle_greedy.json";
     std::string prompt_filter;
     int gpu0 = 0, gpu1 = 1, kv_gpu = -1;
+    bool gpu_explicit = false;
     bool use_pld = false;
     bool use_splitkv = false;
     bool use_adapt = false;
@@ -48,12 +54,56 @@ int main(int argc, char ** argv) {
     int bench_longctx = 0;
     bool longctx_lossless = false;
     std::string mtp_path = model_dir + "/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf";
+    std::string ablate_dir;
+    float ablate_scale = 1.0f;
+    std::string ablate_layers;
+    auto parse_nonneg_int = [](const char * s, const char * end_limit, int & out) -> bool {
+        if (s == nullptr || s >= end_limit || *s < '0' || *s > '9') return false;
+        std::string tok(s, static_cast<size_t>(end_limit - s));
+        errno = 0;
+        char * end = nullptr;
+        long v = std::strtol(tok.c_str(), &end, 10);
+        if (errno == ERANGE || end != tok.c_str() + tok.size() || v < 0 || v > INT_MAX) return false;
+        out = static_cast<int>(v);
+        return true;
+    };
+    if (const char * ev = std::getenv("CHINOOK_NEMOCHONK_ABLATE_DIR"); ev && *ev) ablate_dir = ev;
+    if (const char * ev = std::getenv("CHINOOK_NEMOCHONK_ABLATE_SCALE"); ev && *ev) {
+        errno = 0;
+        char * end = nullptr;
+        float v = std::strtof(ev, &end);
+        if (errno == ERANGE || end == ev || *end != '\0' || !std::isfinite(v)) {
+            std::fprintf(stderr, "Invalid CHINOOK_NEMOCHONK_ABLATE_SCALE: %s\n", ev);
+            return 1;
+        }
+        ablate_scale = v;
+    }
+    if (const char * ev = std::getenv("CHINOOK_NEMOCHONK_ABLATE_LAYERS"); ev && *ev) ablate_layers = ev;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
         else if (std::strcmp(argv[i], "--oracle") == 0 && i + 1 < argc) oracle_path = argv[++i];
         else if (std::strcmp(argv[i], "--gpus") == 0 && i + 1 < argc) {
-            if (std::sscanf(argv[++i], "%d,%d", &gpu0, &gpu1) != 2) { print_usage(); return 1; }
+            const char * spec = argv[++i];
+            char extra = '\0';
+            if (std::sscanf(spec, "%d,%d%c", &gpu0, &gpu1, &extra) == 2) {
+                gpu_explicit = true;
+            } else if (std::sscanf(spec, "%d%c", &gpu0, &extra) == 1) {
+                gpu1 = -1;
+                gpu_explicit = true;
+            } else {
+                print_usage();
+                return 1;
+            }
+        }
+        else if (std::strcmp(argv[i], "--single-card") == 0 && i + 1 < argc) {
+            const char * spec = argv[++i];
+            if (!parse_nonneg_int(spec, spec + std::strlen(spec), gpu0)) {
+                print_usage();
+                return 1;
+            }
+            gpu1 = -1;
+            gpu_explicit = true;
         }
         else if (std::strcmp(argv[i], "--kv-gpu") == 0 && i + 1 < argc) kv_gpu = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--pld") == 0) use_pld = true;
@@ -72,6 +122,18 @@ int main(int argc, char ** argv) {
         else if (std::strcmp(argv[i], "--draft-k") == 0 && i + 1 < argc) draft_k = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--bench-longctx") == 0 && i + 1 < argc) bench_longctx = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--longctx-lossless") == 0) longctx_lossless = true;
+        else if (std::strcmp(argv[i], "--ablate-dir") == 0 && i + 1 < argc) ablate_dir = argv[++i];
+        else if (std::strcmp(argv[i], "--ablate-scale") == 0 && i + 1 < argc) {
+            const char * sv = argv[++i];
+            errno = 0;
+            char * end = nullptr;
+            ablate_scale = std::strtof(sv, &end);
+            if (errno == ERANGE || end == sv || *end != '\0' || !std::isfinite(ablate_scale)) {
+                std::fprintf(stderr, "Invalid --ablate-scale: %s\n", sv);
+                return 1;
+            }
+        }
+        else if (std::strcmp(argv[i], "--ablate-layers") == 0 && i + 1 < argc) ablate_layers = argv[++i];
         else { print_usage(); return 1; }
     }
 
@@ -83,16 +145,61 @@ int main(int argc, char ** argv) {
 
     fn::nemochonk::NemochonkEngine engine;
     std::string err;
-    std::printf("Loading %s onto GPUs (%d, %d), max_ctx=%d...\n", model_path.c_str(), gpu0, gpu1, max_ctx);
+    fn::nemochonk::NemochonkLoadOptions load_opt;
+    load_opt.kv_gpu          = kv_gpu;
+    load_opt.reserve_for_mtp = use_mtp;
+    if (use_mtp) load_opt.mtp_path_hint = mtp_path;
+    if (!gpu_explicit) {
+        int n_dev = 0;
+        if (cudaGetDeviceCount(&n_dev) == cudaSuccess && n_dev == 1) {
+            gpu0 = 0;
+            gpu1 = -1;
+        }
+    }
+    if (gpu1 >= 0 && gpu1 != gpu0) {
+        std::printf("Loading %s onto GPUs (%d, %d), max_ctx=%d...\n", model_path.c_str(), gpu0, gpu1, max_ctx);
+    } else {
+        std::printf("Loading %s onto GPU %d (TP=1), max_ctx=%d...\n", model_path.c_str(), gpu0, max_ctx);
+    }
     auto t_load0 = std::chrono::steady_clock::now();
-    if (!engine.load(model_path, gpu0, gpu1, max_ctx, err, kv_gpu)) {
+    if (!engine.load(model_path, gpu0, gpu1, max_ctx, load_opt, err)) {
         std::fprintf(stderr, "Engine load failed: %s\n", err.c_str());
         llama_vocab_free(vocab);
         return 1;
     }
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+    if (!ablate_dir.empty()) {
+        int l0 = 0, l1 = -1;
+        if (!ablate_layers.empty()) {
+            const char * lv = ablate_layers.c_str();
+            const char * dash = std::strchr(lv, '-');
+            const char * lend = lv + ablate_layers.size();
+            bool ok = false;
+            if (dash != nullptr) {
+                ok = parse_nonneg_int(lv, dash, l0) &&
+                     parse_nonneg_int(dash + 1, lend, l1) &&
+                     l1 >= l0;
+            } else {
+                ok = parse_nonneg_int(lv, lend, l0);
+                l1 = l0;
+            }
+            if (!ok) {
+                std::fprintf(stderr, "Invalid --ablate-layers (expected L or L0-L1): %s\n", lv);
+                llama_vocab_free(vocab);
+                return 1;
+            }
+        }
+        if (!engine.load_ablation(ablate_dir, ablate_scale, l0, l1, err)) {
+            std::fprintf(stderr, "Ablation load failed: %s\n", err.c_str());
+            llama_vocab_free(vocab);
+            return 1;
+        }
+    }
     engine.enable_cuda_graph(use_graph);
-    std::printf("Loaded in %.2f s (P2P=%s, CUDAGraph=%s)\n\n", load_s, engine.p2p_enabled() ? "ON" : "HOST-FALLBACK", use_graph ? "ON" : "OFF");
+    std::printf("Loaded in %.2f s (P2P=%s, CUDAGraph=%s, Ablate=%s, %s)\n\n",
+                load_s, engine.p2p_mode_name(), use_graph ? "ON" : "OFF",
+                engine.ablation_summary().c_str(),
+                engine.residency_summary().c_str());
     if (use_mtp) {
         auto tm0 = std::chrono::steady_clock::now();
         if (!engine.load_mtp(mtp_path, err)) {
@@ -102,12 +209,12 @@ int main(int argc, char ** argv) {
         }
         double mtp_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tm0).count();
         std::printf("MTP loaded from %s in %.2f s (draft_k=%d)\n\n", mtp_path.c_str(), mtp_load_s, draft_k);
-        for (int gi = 0; gi < 2; ++gi) {
+        for (int gi = 0; gi < engine.num_cards(); ++gi) {
             cudaSetDevice(gi == 0 ? gpu0 : gpu1);
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
             std::printf("  [VRAM GPU %d] used=%.2f GiB / %.2f GiB (free=%.2f GiB)\n",
-                        gi, (total_b - free_b) / (1024.0 * 1024.0 * 1024.0),
+                        gi == 0 ? gpu0 : gpu1, (total_b - free_b) / (1024.0 * 1024.0 * 1024.0),
                         total_b / (1024.0 * 1024.0 * 1024.0),
                         free_b / (1024.0 * 1024.0 * 1024.0));
         }
@@ -301,12 +408,13 @@ int main(int argc, char ** argv) {
                     ms.steps ? ms.ms_commit / ms.steps : 0.0);
         std::printf("  [NEEDLE] %s\n", needle_hit ? "FOUND (COBALT-V100-7394-NEBULA)" : "NOT FOUND");
         std::printf("  [OUTPUT] %.400s\n", resp.c_str());
-        for (int r = 0; r < 2; ++r) {
+        for (int r = 0; r < engine.num_cards(); ++r) {
             size_t f_b = 0, t_b = 0;
-            cudaSetDevice(r == 0 ? gpu0 : gpu1);
+            const int dev = (r == 0) ? gpu0 : gpu1;
+            cudaSetDevice(dev);
             cudaMemGetInfo(&f_b, &t_b);
             std::printf("  [PEAK VRAM GPU %d] used=%.2f GiB / %.2f GiB (free=%.2f GiB)\n",
-                        r, (double)(t_b - f_b) / (1024.0 * 1024.0 * 1024.0),
+                        dev, (double)(t_b - f_b) / (1024.0 * 1024.0 * 1024.0),
                         (double) t_b / (1024.0 * 1024.0 * 1024.0),
                         (double) f_b / (1024.0 * 1024.0 * 1024.0));
         }

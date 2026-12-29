@@ -20,7 +20,11 @@ __device__ __forceinline__ float e8m0_to_fp32_half(uint8_t e) {
 }
 
 __device__ __forceinline__ float decode_e2m1_doubled(uint32_t code) {
+#ifdef FNFL_HIP
+    uint32_t mag = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, code & 7u) & 0xFFu;
+#else
     uint32_t mag = __byte_perm(0x03020100u, 0x0C080604u, code & 7u) & 0xFFu;
+#endif
     float f = __uint2float_rn(mag);
     uint32_t bits = __float_as_uint(f) | ((code & 8u) << 28);
     return __uint_as_float(bits);
@@ -29,10 +33,15 @@ __device__ __forceinline__ float decode_e2m1_doubled(uint32_t code) {
 // Decode 4 low nibbles of uint32_t w (bits 0..3, 8..11, 16..19, 24..27) into packed int8x4 for __dp4a
 __device__ __forceinline__ int32_t decode_4_mxfp4_lo(uint32_t w) {
     uint32_t m = w & 0x07070707u;
+#ifdef FNFL_HIP
+    uint32_t pos4 = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, m);
+    uint32_t neg4 = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, m);
+#else
     uint32_t sel = (m | (m >> 4)) & 0x00FF00FFu;
     sel = (sel | (sel >> 8)) & 0x0000FFFFu;
     uint32_t pos4 = __byte_perm(0x03020100u, 0x0C080604u, sel);
     uint32_t neg4 = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, sel);
+#endif
     uint32_t s = (w & 0x08080808u) >> 3;
     uint32_t mask = s * 0xFFu;
     return (int32_t)((pos4 & ~mask) | (neg4 & mask));
@@ -296,6 +305,7 @@ __global__ void k_mxfp4_moe_down_accum(
 __global__ void k_mxfp4_repacked_up_q8(
         const uint4 * __restrict__ qs_all,
         const uint8_t * __restrict__ e_all,
+        const uint8_t * const * __restrict__ exp_ptrs,
         const float * __restrict__ latent,
         const int32_t * __restrict__ topk_ids,
         BlockQ8_1 * __restrict__ qh_all,
@@ -339,14 +349,25 @@ __global__ void k_mxfp4_repacked_up_q8(
     const int sub_row = lane >> 3;
     const int l8 = lane & 7;
     const int row = blockIdx.x * 32 + warp * 4 + sub_row;
-    const size_t row_base = ((size_t) exp_id * F_exp + row) * 24;
+    const uint4 * w_qs;
+    const uint8_t * w_e;
+    if (exp_ptrs != nullptr) {
+        const Mxfp4ExpertLayout lay = mxfp4_expert_layout(F_exp, 768);
+        const uint8_t * ep = exp_ptrs[exp_id];
+        w_qs = reinterpret_cast<const uint4 *>(ep + lay.off_up_qs) + (size_t) row * 24;
+        w_e  = (ep + lay.off_up_e) + (size_t) row * 24;
+    } else {
+        const size_t row_base = ((size_t) exp_id * F_exp + row) * 24;
+        w_qs = qs_all + row_base;
+        w_e  = e_all + row_base;
+    }
 
-    uint4 q0 = __ldg(qs_all + row_base + l8);
-    uint8_t e0 = __ldg(e_all + row_base + l8);
-    uint4 q1 = __ldg(qs_all + row_base + l8 + 8);
-    uint8_t e1 = __ldg(e_all + row_base + l8 + 8);
-    uint4 q2 = __ldg(qs_all + row_base + l8 + 16);
-    uint8_t e2 = __ldg(e_all + row_base + l8 + 16);
+    uint4 q0 = __ldg(w_qs + l8);
+    uint8_t e0 = __ldg(w_e + l8);
+    uint4 q1 = __ldg(w_qs + l8 + 8);
+    uint8_t e1 = __ldg(w_e + l8 + 8);
+    uint4 q2 = __ldg(w_qs + l8 + 16);
+    uint8_t e2 = __ldg(w_e + l8 + 16);
 
     float acc = 0.0f;
     {
@@ -423,6 +444,7 @@ __global__ void k_mxfp4_repacked_up_q8(
 __global__ void k_mxfp4_repacked_down_accum(
         const uint4 * __restrict__ qs_all,
         const uint8_t * __restrict__ e_all,
+        const uint8_t * const * __restrict__ exp_ptrs,
         const BlockQ8_1 * __restrict__ qh_all,
         const int32_t * __restrict__ topk_ids,
         const float * __restrict__ topk_w,
@@ -445,15 +467,25 @@ __global__ void k_mxfp4_repacked_down_accum(
     const int row0 = blockIdx.x * 16 + warp * 2;
     if (row0 >= D_lat) return;
     const int exp_id = topk_ids[k];
-    const size_t base0 = ((size_t) exp_id * D_lat + row0) * nb;
-    const size_t base1 = base0 + nb;
+    const uint4 * w_qs0;
+    const uint8_t * w_e0;
+    if (exp_ptrs != nullptr) {
+        const Mxfp4ExpertLayout lay = mxfp4_expert_layout(F_exp, D_lat);
+        const uint8_t * ep = exp_ptrs[exp_id];
+        w_qs0 = reinterpret_cast<const uint4 *>(ep + lay.off_dn_qs) + (size_t) row0 * nb;
+        w_e0  = (ep + lay.off_dn_e) + (size_t) row0 * nb;
+    } else {
+        const size_t base0 = ((size_t) exp_id * D_lat + row0) * nb;
+        w_qs0 = qs_all + base0;
+        w_e0  = e_all + base0;
+    }
 
     float acc0 = 0.0f, acc1 = 0.0f;
     for (int b = lane; b < nb; b += 32) {
-        uint4 q0 = __ldg(qs_all + base0 + b);
-        uint8_t e0 = __ldg(e_all + base0 + b);
-        uint4 q1 = __ldg(qs_all + base1 + b);
-        uint8_t e1 = __ldg(e_all + base1 + b);
+        uint4 q0 = __ldg(w_qs0 + b);
+        uint8_t e0 = __ldg(w_e0 + b);
+        uint4 q1 = __ldg(w_qs0 + nb + b);
+        uint8_t e1 = __ldg(w_e0 + nb + b);
 
         float xd = s_qx[b].d;
         int32_t xlo0 = s_qx[b].q_lo[0], xhi0 = s_qx[b].q_hi[0];
@@ -777,6 +809,81 @@ __global__ void k_hc_write(
     streams[i]         = hc_mix[0]*s0 + hc_mix[1]*s1 + hc_mix[2]*s2 + hc_write[0]*u;
     streams[D + i]     = hc_mix[3]*s0 + hc_mix[4]*s1 + hc_mix[5]*s2 + hc_write[1]*u;
     streams[2 * D + i] = hc_mix[6]*s0 + hc_mix[7]*s1 + hc_mix[8]*s2 + hc_write[2]*u;
+}
+
+__global__ void k_hc_ablate_streams_batch(
+        float * __restrict__ streams,
+        const float * __restrict__ dir,
+        int B, int D, float scale, int mode) {
+    const int t = blockIdx.x;
+    if (t >= B) return;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    float * s = streams + (size_t) t * 3 * (size_t) D;
+
+    __shared__ float s_red[3][8];
+
+    if (mode == 0) {
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+        for (int i = tid; i < D; i += 256) {
+            const float ri = dir[i];
+            d0 = __fmaf_rn(s[i],         ri, d0);
+            d1 = __fmaf_rn(s[D + i],     ri, d1);
+            d2 = __fmaf_rn(s[2 * D + i], ri, d2);
+        }
+        d0 = warp_sum(d0);
+        d1 = warp_sum(d1);
+        d2 = warp_sum(d2);
+        if (lane == 0) {
+            s_red[0][warp] = d0;
+            s_red[1][warp] = d1;
+            s_red[2][warp] = d2;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float v0 = (lane < 8) ? s_red[0][lane] : 0.0f;
+            float v1 = (lane < 8) ? s_red[1][lane] : 0.0f;
+            float v2 = (lane < 8) ? s_red[2][lane] : 0.0f;
+            v0 = warp_sum(v0);
+            v1 = warp_sum(v1);
+            v2 = warp_sum(v2);
+            if (lane == 0) {
+                s_red[0][0] = __fmul_rn(scale, v0);
+                s_red[1][0] = __fmul_rn(scale, v1);
+                s_red[2][0] = __fmul_rn(scale, v2);
+            }
+        }
+        __syncthreads();
+        const float c0 = s_red[0][0];
+        const float c1 = s_red[1][0];
+        const float c2 = s_red[2][0];
+        for (int i = tid; i < D; i += 256) {
+            const float ri = dir[i];
+            s[i]         = __fmaf_rn(-c0, ri, s[i]);
+            s[D + i]     = __fmaf_rn(-c1, ri, s[D + i]);
+            s[2 * D + i] = __fmaf_rn(-c2, ri, s[2 * D + i]);
+        }
+    } else {
+        const int N3 = 3 * D;
+        float d = 0.0f;
+        for (int j = tid; j < N3; j += 256) {
+            d = __fmaf_rn(s[j], dir[j], d);
+        }
+        d = warp_sum(d);
+        if (lane == 0) s_red[0][warp] = d;
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < 8) ? s_red[0][lane] : 0.0f;
+            v = warp_sum(v);
+            if (lane == 0) s_red[0][0] = __fmul_rn(scale, v);
+        }
+        __syncthreads();
+        const float c = s_red[0][0];
+        for (int j = tid; j < N3; j += 256) {
+            s[j] = __fmaf_rn(-c, dir[j], s[j]);
+        }
+    }
 }
 
 __global__ void k_rmsnorm_f32(
@@ -1233,7 +1340,13 @@ __global__ void k_nope_mqa_decode(
 // =============================================================================
 __global__ void k_p2p_sentinel_init(uint32_t * ring, int n_words) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_words) ring[i] = P2P_SENTINEL_U32;
+    if (i < n_words) {
+#ifdef FNFL_HIP
+        fnfl_hip_store_u32_coherent(&ring[i], P2P_SENTINEL_U32);
+#else
+        ring[i] = P2P_SENTINEL_U32;
+#endif
+    }
 }
 
 __global__ void k_p2p_allreduce_sum_f32(
@@ -1248,6 +1361,17 @@ __global__ void k_p2p_allreduce_sum_f32(
     uint32_t bits = __float_as_uint(mine);
     if (bits == P2P_SENTINEL_U32) bits = 0x7FC00000u; // canonical NaN if ever hit
 
+#ifdef FNFL_HIP
+    fnfl_hip_store_u32_coherent(&peer_recv_slot[i], bits);
+    uint32_t peer_bits;
+    const uint32_t * own_ptr = const_cast<const uint32_t *>(own_recv_slot + i);
+    for (;;) {
+        peer_bits = fnfl_hip_load_u32_coherent(own_ptr);
+        if (peer_bits != P2P_SENTINEL_U32) break;
+        __nanosleep(1);
+    }
+    fnfl_hip_store_u32_coherent(const_cast<uint32_t *>(own_recv_slot + i), P2P_SENTINEL_U32);
+#else
     // 1. Write local word into peer's receive slot (weak global store over PCIe/NVLink)
     peer_recv_slot[i] = bits;
 
@@ -1259,6 +1383,7 @@ __global__ void k_p2p_allreduce_sum_f32(
 
     // 3. Reset own slot to sentinel for next rotation & add peer value
     own_recv_slot[i] = P2P_SENTINEL_U32;
+#endif
     local_buf[i] = mine + __uint_as_float(peer_bits);
 }
 
@@ -1275,6 +1400,25 @@ __global__ void k_p2p_greedy_sync(
     uint32_t ib = (uint32_t) mi;
     if (ib == P2P_SENTINEL_U32) ib = 0u;
 
+#ifdef FNFL_HIP
+    fnfl_hip_store_u32_coherent(&peer_recv_slot[0], vb);
+    fnfl_hip_store_u32_coherent(&peer_recv_slot[1], ib);
+    uint32_t pvb, pib;
+    const uint32_t * own0 = const_cast<const uint32_t *>(own_recv_slot + 0);
+    const uint32_t * own1 = const_cast<const uint32_t *>(own_recv_slot + 1);
+    for (;;) {
+        pvb = fnfl_hip_load_u32_coherent(own0);
+        if (pvb != P2P_SENTINEL_U32) break;
+        __nanosleep(1);
+    }
+    for (;;) {
+        pib = fnfl_hip_load_u32_coherent(own1);
+        if (pib != P2P_SENTINEL_U32) break;
+        __nanosleep(1);
+    }
+    fnfl_hip_store_u32_coherent(const_cast<uint32_t *>(own_recv_slot + 0), P2P_SENTINEL_U32);
+    fnfl_hip_store_u32_coherent(const_cast<uint32_t *>(own_recv_slot + 1), P2P_SENTINEL_U32);
+#else
     peer_recv_slot[0] = vb;
     peer_recv_slot[1] = ib;
 
@@ -1283,6 +1427,7 @@ __global__ void k_p2p_greedy_sync(
     do { pib = own_recv_slot[1]; } while (pib == P2P_SENTINEL_U32);
     own_recv_slot[0] = P2P_SENTINEL_U32;
     own_recv_slot[1] = P2P_SENTINEL_U32;
+#endif
 
     float pv = __uint_as_float(pvb);
     int32_t pi = (int32_t) pib;
@@ -1646,20 +1791,22 @@ void launch_mxfp4_moe_down_accum(
 void launch_mxfp4_repacked_moe_up_q8(
         const uint4 * qs_up_exps, const uint8_t * e_up_exps, const float * latent,
         const int32_t * topk_ids, BlockQ8_1 * qh_out, float * out_to_zero,
-        int top_k, int F_exp, float relu_clamp, cudaStream_t stream) {
+        int top_k, int F_exp, float relu_clamp, cudaStream_t stream,
+        const uint8_t * const * exp_ptrs) {
     dim3 grid(F_exp / 32, top_k);
     k_mxfp4_repacked_up_q8<<<grid, 256, 0, stream>>>(
-        qs_up_exps, e_up_exps, latent, topk_ids, qh_out, out_to_zero, F_exp, relu_clamp);
+        qs_up_exps, e_up_exps, exp_ptrs, latent, topk_ids, qh_out, out_to_zero, F_exp, relu_clamp);
 }
 
 void launch_mxfp4_repacked_moe_down_accum(
         const uint4 * qs_dn_exps, const uint8_t * e_dn_exps, const BlockQ8_1 * qh_in,
         const int32_t * topk_ids, const float * topk_w,
-        float * partials, float * out, int top_k, int D_lat, int F_exp, cudaStream_t stream) {
+        float * partials, float * out, int top_k, int D_lat, int F_exp, cudaStream_t stream,
+        const uint8_t * const * exp_ptrs) {
     dim3 grid((D_lat + 15) / 16, top_k);
     const size_t smem = (size_t)(F_exp >> 5) * sizeof(BlockQ8_1);
     k_mxfp4_repacked_down_accum<<<grid, 256, smem, stream>>>(
-        qs_dn_exps, e_dn_exps, qh_in, topk_ids, topk_w, partials, D_lat, F_exp);
+        qs_dn_exps, e_dn_exps, exp_ptrs, qh_in, topk_ids, topk_w, partials, D_lat, F_exp);
     k_mxfp4_reduce_partials_det<<<(D_lat + 255) / 256, 256, 0, stream>>>(
         partials, out, top_k, D_lat);
 }
@@ -1702,6 +1849,12 @@ void launch_hc_write(
         float * streams, const float * hc_mix, const float * hc_write,
         const float * update, int D, cudaStream_t stream) {
     k_hc_write<<<(D + 255) / 256, 256, 0, stream>>>(streams, hc_mix, hc_write, update, D);
+}
+
+void launch_hc_ablate_streams_batch(
+        float * streams, const float * dir, int B, int D, float scale, int mode, cudaStream_t stream) {
+    if (B <= 0 || D <= 0 || dir == nullptr || scale == 0.0f) return;
+    k_hc_ablate_streams_batch<<<B, 256, 0, stream>>>(streams, dir, B, D, scale, mode);
 }
 
 void launch_rmsnorm_f32(const float * x, const float * w, float * out, int D, float eps, cudaStream_t stream) {

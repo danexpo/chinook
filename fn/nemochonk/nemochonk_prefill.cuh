@@ -60,6 +60,11 @@ void launch_moe_group_by_expert(
     float * sorted_w, int32_t * active_exps, int32_t * d_n_active,
     int B, int top_k, int n_expert, cudaStream_t stream);
 
+bool prealloc_prefill_scratch(int max_b, int top_k, int n_expert, int D_lat, int n_gdp_heads);
+
+// Accumulate per-expert token counts from a single prefill chunk's prefix-sum offsets into accum_counts[n_expert].
+void launch_accum_pf_exp_counts(const int32_t * exp_offsets, int32_t * accum_counts, int n_expert, cudaStream_t stream);
+
 void launch_mxfp4_grouped_moe_prefill(
     const uint4 * up_qs, const uint8_t * up_e,
     const uint4 * dn_qs, const uint8_t * dn_e,
@@ -73,7 +78,8 @@ void launch_mxfp4_grouped_moe_prefill(
     BlockQ8_1 * qh_sorted,            // [B * top_k, F_exp/32]
     float * partials_batch,           // [B * top_k, D_lat] (deterministic reduce)
     float * out_batch,                // [B, D_lat]
-    int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream);
+    int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream,
+    const uint8_t * const * exp_ptrs = nullptr);
 
 // 5. Batched 3-step Householder GDP prefill:
 //    In-register 64x128 state across all B tokens (loads S once at t=0, stores once at t=B-1!)
@@ -84,7 +90,8 @@ void launch_mxfp4_grouped_moe_prefill_wmma(
         const int32_t * exp_offsets, const int32_t * sorted_tok, const int32_t * sorted_slot,
         const float * sorted_w,
         half * h_sorted_f16, float * partials_batch, float * out_batch,
-        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream);
+        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream,
+        const uint8_t * const * exp_ptrs = nullptr);
 
 void launch_mxfp4_grouped_moe_prefill_mma(
         const uint4 * up_qs, const uint8_t * up_e,
@@ -93,7 +100,8 @@ void launch_mxfp4_grouped_moe_prefill_mma(
         const int32_t * exp_offsets, const int32_t * sorted_tok, const int32_t * sorted_slot,
         const float * sorted_w,
         half * h_sorted_f16, float * partials_batch, float * out_batch,
-        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream);
+        int B, int top_k, int n_expert, int D_lat, int F_exp, float relu_clamp, cudaStream_t stream,
+        const uint8_t * const * exp_ptrs = nullptr);
 
 void launch_gdp_prefill_f32(
     const float * proj_batch,         // [B, 9264]: QKV(8448)+G(768)+alpha(12)+beta(36)
@@ -109,10 +117,10 @@ void launch_gdp_prefill_f32(
 
 // 6. Batched causal NoPE MQA + Lightning Indexer DSA prefill
 void launch_kv_cache_append_f16_batch(
-    const float * dsa_proj_batch,     // [B, 2688]: Q(2048)+K(256)+V(256)+idx_k_raw(128)
+    const float * dsa_proj_batch,     // [B, n_head_local * 256 + 640]: Q + K(256) + V(256) + idx_k_raw(128)
     const float * idx_k_batch,        // [B, 128] (post-layernorm)
     half * k_cache, half * v_cache, half * idx_k_cache,
-    int pos0, int B, int d_head, int d_idx, cudaStream_t stream);
+    int pos0, int B, int d_head, int d_idx, cudaStream_t stream, int n_head_local = 8);
 
 void launch_nope_mqa_prefill_dense(
     const float * dsa_proj_batch,     // [B, 2688] (reads Q at offset 0 of each row)
@@ -147,17 +155,17 @@ void launch_dsa_prefill_sparse(
 void launch_p2p_allreduce_batch_f32(
     float * local_buf, float * peer_staging, float * own_staging,
     uint32_t * peer_flag, uint32_t * own_flag, uint32_t epoch,
-    int64_t n_floats, cudaStream_t stream);
+    int64_t n_floats, cudaStream_t stream, int peer_dev = -1, int own_dev = -1);
 
 void launch_p2p_allreduce_batch_f32_db(
     float * local_buf, float * peer_staging, float * own_staging,
     uint32_t * peer_flag, uint32_t * own_flag, uint32_t epoch,
-    int64_t n_floats, cudaStream_t stream);
+    int64_t n_floats, cudaStream_t stream, int peer_dev = -1, int own_dev = -1);
 
 void launch_p2p_allreduce_batch_f16_db(
     float * local_buf, half * own_send_f16, half * peer_staging_f16, half * own_staging_f16,
     uint32_t * peer_flag, uint32_t * own_flag, uint32_t epoch,
-    int64_t n_floats, cudaStream_t stream);
+    int64_t n_floats, cudaStream_t stream, int peer_dev = -1, int own_dev = -1);
 
 // GPU 0 boost keep-alive (see nemochonk_engine.cpp): busy kernel on its own low-priority stream and private buffer.
 void launch_gpu0_boost_keepalive(float * buf, int n, long long iters, cudaStream_t stream);

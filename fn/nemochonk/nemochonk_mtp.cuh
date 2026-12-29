@@ -23,7 +23,7 @@ void launch_mtp_enorm_hnorm_concat_dev(
     int D, float rms_eps, cudaStream_t stream);
 
 // Batched MTP input fusion for prompt prefill:
-// For token b=0..B-1: e = tok_embd[d_tokens[b]], h = (b==0 ? pending_h : h_trunk[(b-1)*D])
+// For token b=0..B-1: e = (embd_f32 ? embd_f32[b*D..] : tok_embd[d_tokens[b]]), h = (b==0 ? pending_h : h_trunk[(b-1)*D])
 void launch_mtp_enorm_hnorm_concat_batch(
     const BlockQ8_0 * tok_embd,
     const int32_t * d_tokens,         // [B]
@@ -32,7 +32,8 @@ void launch_mtp_enorm_hnorm_concat_batch(
     const float * enorm_w,            // [D]
     const float * hnorm_w,            // [D]
     float * eh_out_batch,             // [B, 2*D]
-    int B, int D, float rms_eps, cudaStream_t stream);
+    int B, int D, float rms_eps, cudaStream_t stream,
+    const float * embd_f32 = nullptr);
 
 // Standard single-vector / batched RMSNorm & residual add
 void launch_rmsnorm_f32(
@@ -76,14 +77,14 @@ void launch_q8_0_repacked_vocab_argmax4(
 void launch_gdp_verify4_f32(
     const float * proj_batch,         // [4, 9264]
     float * conv_state,               // [8448, 3] (updated to post-step 3)
-    float * conv_snaps,               // [4, 8448, 3] (post-step 0, 1, 2, 3)
+    float * conv_snaps,               // [3, 8448, 3] (post-step 0, 1, 2; step 3 is live conv_state)
     const float * conv_w,             // [8448, 4]
     float * mixed_batch,              // [4, 8448]
     const float * dt_bias,            // [12]
     const float * ssm_a,              // [12]
     const float * ssm_norm,           // [768]
     float * ssm_state,                // [12, 64, 128] (updated to post-step 3)
-    float * ssm_snaps,                // [4, 12, 64, 128] (post-step 0, 1, 2, 3)
+    float * ssm_snaps,                // [3, 12, 64, 128] (post-step 0, 1, 2; step 3 is live ssm_state)
     float * out_batch,                // [4, 768]
     int n_heads, float rms_eps, cudaStream_t stream);
 
@@ -101,11 +102,11 @@ void launch_q8_0_embed_lookup4_dev(
     int D, cudaStream_t stream);
 
 void launch_kv_cache_append4_f16_dev(
-    const float * dsa_proj_batch,     // [4, 2688]
+    const float * dsa_proj_batch,     // [4, n_head_local * 256 + 640]
     const float * idx_k_batch,        // [4, 128]
     half * k_cache, half * v_cache, half * idx_k_cache,
     const int32_t * d_verify_args,    // [4]=pos0
-    int d_head, int d_idx, cudaStream_t stream);
+    int d_head, int d_idx, cudaStream_t stream, int n_head_local = 8);
 
 // Two-stage verify4 MQA uses per-device static scratch (B=4, max_attend <= 2048);
 // callers must serialize launches on one stream per device.
@@ -185,6 +186,7 @@ void launch_mxfp4_grouped_moe_verify4(
     BlockQ8_1 * qx, BlockQ8_1 * qh,
     float * partials, float * out,
     int top_k, int n_expert, int D_lat, int F_loc,
-    float relu_clamp, cudaStream_t stream);
+    float relu_clamp, cudaStream_t stream,
+    const uint8_t * const * exp_ptrs = nullptr);
 
 } // namespace fn::nemochonk

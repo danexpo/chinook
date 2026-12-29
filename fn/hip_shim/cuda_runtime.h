@@ -184,6 +184,11 @@ inline hipError_t cudaGraphInstantiate(hipGraphExec_t * pExec, hipGraph_t graph,
     return hipGraphInstantiate(pExec, graph, nullptr, nullptr, 0);
 }
 
+inline hipError_t cudaGraphInstantiate(hipGraphExec_t * pExec, hipGraph_t graph, hipGraphNode_t * pErrorNode,
+                                       char * pLogBuffer, size_t bufferSize) {
+    return hipGraphInstantiate(pExec, graph, pErrorNode, pLogBuffer, bufferSize);
+}
+
 inline hipError_t cudaGraphGetEdges(hipGraph_t graph, hipGraphNode_t * from, hipGraphNode_t * to, size_t * numEdges) {
     return hipGraphGetEdges(graph, from, to, numEdges);
 }

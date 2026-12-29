@@ -3450,7 +3450,8 @@ bool fnfl_read_info(const fnfl_engine * engine, int32_t slot, fnfl_read_report &
 
 bool fnfl_read_prefetch(fnfl_engine * engine, int32_t now_slot, int32_t next_slot) {
     glue_err_reset(engine);
-    return engine != nullptr && !engine->standalone() && engine->rt.read_prefetch(now_slot, next_slot);
+    if (engine != nullptr && engine->standalone()) return true;
+    return engine != nullptr && engine->rt.read_prefetch(now_slot, next_slot);
 }
 
 bool fnfl_resident_tp(const fnfl_engine * engine) {

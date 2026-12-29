@@ -124,7 +124,8 @@ __global__ void k_mtp_enorm_hnorm_concat_batch(
         const float * __restrict__ enorm_w,
         const float * __restrict__ hnorm_w,
         float * __restrict__ eh_out_batch,
-        int B, int D, float eps) {
+        int B, int D, float eps,
+        const float * __restrict__ embd_f32) {
     const int is_h = blockIdx.x;
     const int b = blockIdx.y;
     if (b >= B) return;
@@ -143,6 +144,8 @@ __global__ void k_mtp_enorm_hnorm_concat_batch(
         float v;
         if (is_h) {
             v = h_src[i];
+        } else if (embd_f32 != nullptr) {
+            v = embd_f32[(size_t) b * D + i];
         } else {
             const BlockQ8_0 & blk = tok_embd[(size_t) tok * nb + (i >> 5)];
             v = f16_bits_to_f32(blk.d_f16) * (float) blk.qs[i & 31];
@@ -451,7 +454,7 @@ __global__ void k_gdp_conv4_silu_verify4(
         float * __restrict__ conv_snaps,
         const float * __restrict__ conv_w,
         float * __restrict__ mixed_batch,
-        int channels) {
+        int channels, int proj_stride) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     float s0 = conv_state[c * 3 + 0];
@@ -465,12 +468,14 @@ __global__ void k_gdp_conv4_silu_verify4(
 
     #pragma unroll
     for (int t = 0; t < 4; ++t) {
-        float x = proj_batch[(size_t) t * 9264 + c];
+        float x = proj_batch[(size_t) t * proj_stride + c];
         float acc = fmaf(w0, s0, fmaf(w1, s1, fmaf(w2, s2, w3 * x)));
         mixed_batch[(size_t) t * channels + c] = silu_f32(acc);
         s0 = s1; s1 = s2; s2 = x;
-        float * sp = conv_snaps + (size_t) t * snap_stride + c * 3;
-        sp[0] = s0; sp[1] = s1; sp[2] = s2;
+        if (t < 3) {
+            float * sp = conv_snaps + (size_t) t * snap_stride + c * 3;
+            sp[0] = s0; sp[1] = s1; sp[2] = s2;
+        }
     }
     conv_state[c * 3 + 0] = s0;
     conv_state[c * 3 + 1] = s1;
@@ -523,12 +528,17 @@ __global__ void k_gdp_householder3_verify4(
     const int k_base = n_heads * D_K;
     const int v_off_base = k_base + R * n_heads * D_K;
 
+    const int proj_stride = n_heads * (D_K + R * (D_K + D_V) + D_V + 1 + R);
+    const int gate_off    = channels;
+    const int alpha_off   = gate_off + n_heads * D_V;
+    const int beta_off    = alpha_off + n_heads;
+
     for (int t = 0; t < 4; ++t) {
         const float * mx = mixed_batch + (size_t) t * channels;
-        const float * pr = proj_batch + (size_t) t * 9264;
-        const float * gate_t  = pr + 8448 + h * D_V;
-        const float * alpha_t = pr + 9216;
-        const float * beta_t  = pr + 9228;
+        const float * pr = proj_batch + (size_t) t * proj_stride;
+        const float * gate_t  = pr + gate_off + h * D_V;
+        const float * alpha_t = pr + alpha_off;
+        const float * beta_t  = pr + beta_off;
 
         constexpr float Q_SCALE = 0.08838834764831844f;
         if (warp == 0) {
@@ -578,12 +588,14 @@ __global__ void k_gdp_householder3_verify4(
             }
         }
 
-        float * snap_h = ssm_snaps + (size_t) t * snap_stride + (size_t) h * head_elems;
+        float * snap_h = (t < 3) ? (ssm_snaps + (size_t) t * snap_stride + (size_t) h * head_elems) : nullptr;
         float4 qv = *(const float4 *)(s_q + lane * 4);
         #pragma unroll
         for (int vi = 0; vi < 8; ++vi) {
-            float4 * row4 = (float4 *)(snap_h + (v_base + vi) * D_K);
-            row4[lane] = make_float4(s_reg[vi][0], s_reg[vi][1], s_reg[vi][2], s_reg[vi][3]);
+            if (snap_h != nullptr) {
+                float4 * row4 = (float4 *)(snap_h + (v_base + vi) * D_K);
+                row4[lane] = make_float4(s_reg[vi][0], s_reg[vi][1], s_reg[vi][2], s_reg[vi][3]);
+            }
             float dot = fmaf(s_reg[vi][0], qv.x, fmaf(s_reg[vi][1], qv.y, fmaf(s_reg[vi][2], qv.z, s_reg[vi][3] * qv.w)));
             dot = warp_sum(dot);
             if (lane == 0) {
@@ -633,15 +645,17 @@ __global__ void k_kv_cache_append4_f16_dev(
         const float * __restrict__ idx_k_batch,
         half * __restrict__ k_cache, half * __restrict__ v_cache, half * __restrict__ idx_k_cache,
         const int32_t * __restrict__ d_verify_args,
-        int d_head, int d_idx) {
+        int n_head_local, int d_head, int d_idx) {
     const int b = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= 4) return;
     const int pos = d_verify_args[4] + b;
-    const float * row = dsa_proj_batch + (size_t) b * 2688;
+    const int q_dim = n_head_local * d_head;
+    const int q_stride = q_dim + 2 * d_head + d_idx;
+    const float * row = dsa_proj_batch + (size_t) b * q_stride;
     if (i < d_head) {
-        k_cache[(size_t) pos * d_head + i] = __float2half(row[2048 + i]);
-        v_cache[(size_t) pos * d_head + i] = __float2half(row[2304 + i]);
+        k_cache[(size_t) pos * d_head + i] = __float2half(row[q_dim + i]);
+        v_cache[(size_t) pos * d_head + i] = __float2half(row[q_dim + d_head + i]);
     }
     if (i < d_idx) {
         idx_k_cache[(size_t) pos * d_idx + i] = __float2half(idx_k_batch[(size_t) b * d_idx + i]);
@@ -662,8 +676,9 @@ __global__ void k_nope_mqa_verify4_dense_dev(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const float scale = rsqrtf((float) d_head);
+    const int q_stride = n_head_local * 256 + 640;
 
-    const float * qp = dsa_proj_batch + (size_t) b * 2688 + (size_t) h * 256;
+    const float * qp = dsa_proj_batch + (size_t) b * q_stride + (size_t) h * 256;
     float4 q0 = __ldg((const float4 *)(qp + lane * 8));
     float4 q1 = __ldg((const float4 *)(qp + lane * 8 + 4));
     q0.x *= scale; q0.y *= scale; q0.z *= scale; q0.w *= scale;
@@ -891,8 +906,9 @@ __global__ void k_nope_mqa_verify4_sparse_dev(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const float scale = rsqrtf((float) d_head);
+    const int q_stride = n_head_local * 256 + 640;
 
-    const float * qp = dsa_proj_batch + (size_t) b * 2688 + (size_t) h * 256;
+    const float * qp = dsa_proj_batch + (size_t) b * q_stride + (size_t) h * 256;
     float4 q0 = __ldg((const float4 *)(qp + lane * 8));
     float4 q1 = __ldg((const float4 *)(qp + lane * 8 + 4));
     q0.x *= scale; q0.y *= scale; q0.z *= scale; q0.w *= scale;
@@ -966,6 +982,26 @@ __global__ void k_p2p_greedy_sync4(
     uint32_t ib = (uint32_t) mi;
     if (ib == P2P_SENTINEL_U32) ib = 0u;
 
+#ifdef FNFL_HIP
+    fnfl_hip_store_u32_coherent(&peer_recv_slot[t * 2 + 0], vb);
+    fnfl_hip_store_u32_coherent(&peer_recv_slot[t * 2 + 1], ib);
+
+    uint32_t pvb, pib;
+    const uint32_t * own0 = const_cast<const uint32_t *>(own_recv_slot + t * 2 + 0);
+    const uint32_t * own1 = const_cast<const uint32_t *>(own_recv_slot + t * 2 + 1);
+    for (;;) {
+        pvb = fnfl_hip_load_u32_coherent(own0);
+        if (pvb != P2P_SENTINEL_U32) break;
+        __nanosleep(1);
+    }
+    for (;;) {
+        pib = fnfl_hip_load_u32_coherent(own1);
+        if (pib != P2P_SENTINEL_U32) break;
+        __nanosleep(1);
+    }
+    fnfl_hip_store_u32_coherent(const_cast<uint32_t *>(own_recv_slot + t * 2 + 0), P2P_SENTINEL_U32);
+    fnfl_hip_store_u32_coherent(const_cast<uint32_t *>(own_recv_slot + t * 2 + 1), P2P_SENTINEL_U32);
+#else
     peer_recv_slot[t * 2 + 0] = vb;
     peer_recv_slot[t * 2 + 1] = ib;
 
@@ -974,6 +1010,7 @@ __global__ void k_p2p_greedy_sync4(
     do { pib = own_recv_slot[t * 2 + 1]; } while (pib == P2P_SENTINEL_U32);
     own_recv_slot[t * 2 + 0] = P2P_SENTINEL_U32;
     own_recv_slot[t * 2 + 1] = P2P_SENTINEL_U32;
+#endif
 
     float pv = __uint_as_float(pvb);
     int32_t pi = (int32_t) pib;
@@ -999,9 +1036,10 @@ void launch_mtp_enorm_hnorm_concat_batch(
         const BlockQ8_0 * tok_embd, const int32_t * d_tokens,
         const float * pending_h, const float * h_trunk_batch,
         const float * enorm_w, const float * hnorm_w, float * eh_out_batch,
-        int B, int D, float rms_eps, cudaStream_t stream) {
+        int B, int D, float rms_eps, cudaStream_t stream,
+        const float * embd_f32) {
     k_mtp_enorm_hnorm_concat_batch<<<dim3(2, B), 256, 0, stream>>>(
-        tok_embd, d_tokens, pending_h, h_trunk_batch, enorm_w, hnorm_w, eh_out_batch, B, D, rms_eps);
+        tok_embd, d_tokens, pending_h, h_trunk_batch, enorm_w, hnorm_w, eh_out_batch, B, D, rms_eps, embd_f32);
 }
 
 void launch_rmsnorm_batch_f32(
@@ -1058,8 +1096,9 @@ void launch_gdp_verify4_f32(
         float * ssm_state, float * ssm_snaps, float * out_batch,
         int n_heads, float rms_eps, cudaStream_t stream) {
     const int channels = n_heads * (128 + 3 * (128 + 64));
+    const int proj_stride = n_heads * (128 + 3 * (128 + 64) + 64 + 1 + 3);
     k_gdp_conv4_silu_verify4<<<(channels + 255) / 256, 256, 0, stream>>>(
-        proj_batch, conv_state, conv_snaps, conv_w, mixed_batch, channels);
+        proj_batch, conv_state, conv_snaps, conv_w, mixed_batch, channels, proj_stride);
     k_gdp_householder3_verify4<<<n_heads, 256, 0, stream>>>(
         mixed_batch, proj_batch, dt_bias, ssm_a, ssm_norm, ssm_state, ssm_snaps, out_batch, n_heads, rms_eps);
 }
@@ -1083,10 +1122,10 @@ void launch_q8_0_embed_lookup4_dev(
 void launch_kv_cache_append4_f16_dev(
         const float * dsa_proj_batch, const float * idx_k_batch,
         half * k_cache, half * v_cache, half * idx_k_cache,
-        const int32_t * d_verify_args, int d_head, int d_idx, cudaStream_t stream) {
+        const int32_t * d_verify_args, int d_head, int d_idx, cudaStream_t stream, int n_head_local) {
     const int n = (d_head > d_idx) ? d_head : d_idx;
     k_kv_cache_append4_f16_dev<<<dim3((n + 255) / 256, 4), 256, 0, stream>>>(
-        dsa_proj_batch, idx_k_batch, k_cache, v_cache, idx_k_cache, d_verify_args, d_head, d_idx);
+        dsa_proj_batch, idx_k_batch, k_cache, v_cache, idx_k_cache, d_verify_args, n_head_local, d_head, d_idx);
 }
 
 
@@ -1453,10 +1492,15 @@ void launch_q8_0_repacked_vocab_argmax4_preq(
 // =============================================================================
 __device__ __forceinline__ int32_t decode_4_mxfp4_lo_v4(uint32_t w) {
     uint32_t m = w & 0x07070707u;
+#ifdef FNFL_HIP
+    uint32_t pos4 = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, m);
+    uint32_t neg4 = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, m);
+#else
     uint32_t sel = (m | (m >> 4)) & 0x00FF00FFu;
     sel = (sel | (sel >> 8)) & 0x0000FFFFu;
     uint32_t pos4 = __byte_perm(0x03020100u, 0x0C080604u, sel);
     uint32_t neg4 = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, sel);
+#endif
     uint32_t s = (w & 0x08080808u) >> 3;
     uint32_t mask = s * 0xFFu;
     return (int32_t)((pos4 & ~mask) | (neg4 & mask));
@@ -1476,6 +1520,7 @@ __device__ __forceinline__ int v4_slot_expert(const int32_t * __restrict__ exp_o
 }
 __global__ void k_mxfp4_v4_up_tiled_s(
         const uint4 * __restrict__ up_qs, const uint8_t * __restrict__ up_e,
+        const uint8_t * const * __restrict__ exp_ptrs,
         const BlockQ8_1 * __restrict__ qx,
         const int32_t * __restrict__ exp_off,
         const int32_t * __restrict__ sort_tok,
@@ -1503,22 +1548,35 @@ __global__ void k_mxfp4_v4_up_tiled_s(
     __syncthreads();
 
     __shared__ float s_out[4][32];
-    // gridDim.x tiles evenly partition (F_loc / 32) chunks of 32 rows (16 tiles -> 4 chunks/tile at F_loc=2048).
+    // gridDim.x tiles evenly partition (F_loc / 32) chunks of 32 rows (16 tiles -> 4 chunks/tile at TP=2 F_loc=2048, 8 at TP=1 F_loc=4096).
     const int chunks_per_tile = (F_loc / 32) / gridDim.x;
     const int c_beg = blockIdx.x * chunks_per_tile;
     const int c_end = c_beg + chunks_per_tile;
 
+    const uint4 * exp_qs;
+    const uint8_t * exp_e;
+    if (exp_ptrs != nullptr) {
+        const Mxfp4ExpertLayout lay = mxfp4_expert_layout(F_loc, 768);
+        const uint8_t * ep = exp_ptrs[e];
+        exp_qs = reinterpret_cast<const uint4 *>(ep + lay.off_up_qs);
+        exp_e  = ep + lay.off_up_e;
+    } else {
+        const size_t eb = (size_t) e * F_loc * NB;
+        exp_qs = up_qs + eb;
+        exp_e  = up_e + eb;
+    }
+
     for (int c = c_beg; c < c_end; ++c) {
         const int row = c * 32 + warp * 4 + sub_row;
-        const size_t row_base = ((size_t) e * F_loc + row) * NB;
+        const size_t row_base = (size_t) row * NB;
 
         // 100% COALESCED 128-byte uint4 loads: read weights ONCE for all n_t tokens!
-        const uint4 q0 = __ldg(up_qs + row_base + l8);
-        const uint8_t e0 = __ldg(up_e + row_base + l8);
-        const uint4 q1 = __ldg(up_qs + row_base + l8 + 8);
-        const uint8_t e1 = __ldg(up_e + row_base + l8 + 8);
-        const uint4 q2 = __ldg(up_qs + row_base + l8 + 16);
-        const uint8_t e2 = __ldg(up_e + row_base + l8 + 16);
+        const uint4 q0 = __ldg(exp_qs + row_base + l8);
+        const uint8_t e0 = __ldg(exp_e + row_base + l8);
+        const uint4 q1 = __ldg(exp_qs + row_base + l8 + 8);
+        const uint8_t e1 = __ldg(exp_e + row_base + l8 + 8);
+        const uint4 q2 = __ldg(exp_qs + row_base + l8 + 16);
+        const uint8_t e2 = __ldg(exp_e + row_base + l8 + 16);
 
         const float dw0 = e8m0_to_fp32_half_v4(e0);
         const float dw1 = e8m0_to_fp32_half_v4(e1);
@@ -1603,8 +1661,10 @@ __global__ void k_mxfp4_v4_up_tiled_s(
     }
 }
 
+template <int MAX_NB>
 __global__ void k_mxfp4_v4_dn_tiled_s(
         const uint4 * __restrict__ dn_qs, const uint8_t * __restrict__ dn_e,
+        const uint8_t * const * __restrict__ exp_ptrs,
         const BlockQ8_1 * __restrict__ qh,
         const int32_t * __restrict__ exp_off,
         const int32_t * __restrict__ sort_tok,
@@ -1625,11 +1685,22 @@ __global__ void k_mxfp4_v4_dn_tiled_s(
     const int row_end = row_beg + rows_per_tile;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int nb = F_loc / 32; // 64
-    const size_t e_base = (size_t) e * D_lat * nb;
+    const int nb = F_loc / 32; // 64 (TP=2) or 128 (TP=1)
+    const uint4 * exp_qs;
+    const uint8_t * exp_e;
+    if (exp_ptrs != nullptr) {
+        const Mxfp4ExpertLayout lay = mxfp4_expert_layout(F_loc, D_lat);
+        const uint8_t * ep = exp_ptrs[e];
+        exp_qs = reinterpret_cast<const uint4 *>(ep + lay.off_dn_qs);
+        exp_e  = ep + lay.off_dn_e;
+    } else {
+        const size_t e_base = (size_t) e * D_lat * nb;
+        exp_qs = dn_qs + e_base;
+        exp_e  = dn_e + e_base;
+    }
 
-    // Cache qh[0..n_t-1][64] in shared memory (at most 4 * 64 * 36 = 9 KB)!
-    __shared__ BlockQ8_1 s_qh[4][64];
+    // Cache qh[0..n_t-1][nb] in shared memory (9 KB for TP=2, 18 KB for TP=1).
+    __shared__ BlockQ8_1 s_qh[4][MAX_NB];
     for (int i = threadIdx.x; i < n_t * nb; i += blockDim.x) {
         int ti = i / nb, blk = i % nb;
         s_qh[ti][blk] = qh[(size_t)(beg + ti) * nb + blk];
@@ -1637,8 +1708,8 @@ __global__ void k_mxfp4_v4_dn_tiled_s(
     __syncthreads();
 
     for (int row = row_beg + warp; row < row_end; row += 4) {
-        const uint4 * rq = dn_qs + e_base + (size_t) row * nb;
-        const uint8_t * re = dn_e + e_base + (size_t) row * nb;
+        const uint4 * rq = exp_qs + (size_t) row * nb;
+        const uint8_t * re = exp_e + (size_t) row * nb;
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int blk = lane; blk < nb; blk += 32) {
             const uint4 w = __ldg(rq + blk);
@@ -1690,13 +1761,19 @@ void launch_mxfp4_grouped_moe_verify4(
         BlockQ8_1 * qx, BlockQ8_1 * qh,
         float * partials, float * out,
         int top_k, int n_expert, int D_lat, int F_loc,
-        float relu_clamp, cudaStream_t stream) {
+        float relu_clamp, cudaStream_t stream,
+        const uint8_t * const * exp_ptrs) {
     launch_quant_q8_1_batch4(lat_in, qx, D_lat, stream);
     const int gx = ((F_loc % 512 == 0) && (D_lat % 16 == 0)) ? 16 : 8;
     k_mxfp4_v4_up_tiled_s<<<dim3(gx, 4 * top_k), 256, 0, stream>>>(
-        up_qs, up_e, qx, exp_off, sort_tok, qh, F_loc, relu_clamp, n_expert);
-    k_mxfp4_v4_dn_tiled_s<<<dim3(gx, 4 * top_k), 128, 0, stream>>>(
-        dn_qs, dn_e, qh, exp_off, sort_tok, sort_slot, sort_w, partials, top_k, D_lat, F_loc, n_expert);
+        up_qs, up_e, exp_ptrs, qx, exp_off, sort_tok, qh, F_loc, relu_clamp, n_expert);
+    if (F_loc <= 2048) {
+        k_mxfp4_v4_dn_tiled_s<64><<<dim3(gx, 4 * top_k), 128, 0, stream>>>(
+            dn_qs, dn_e, exp_ptrs, qh, exp_off, sort_tok, sort_slot, sort_w, partials, top_k, D_lat, F_loc, n_expert);
+    } else {
+        k_mxfp4_v4_dn_tiled_s<128><<<dim3(gx, 4 * top_k), 128, 0, stream>>>(
+            dn_qs, dn_e, exp_ptrs, qh, exp_off, sort_tok, sort_slot, sort_w, partials, top_k, D_lat, F_loc, n_expert);
+    }
     k_mxfp4_v4_reduce_partials<<<dim3((D_lat + 255) / 256, 4), 256, 0, stream>>>(
         partials, out, top_k, D_lat);
 }

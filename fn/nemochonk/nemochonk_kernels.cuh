@@ -78,7 +78,8 @@ void launch_mxfp4_repacked_moe_up_q8(
     int top_k,
     int F_exp,
     float relu_clamp,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const uint8_t * const * exp_ptrs = nullptr);
 
 void launch_mxfp4_repacked_moe_down_accum(
     const uint4 * qs_dn_exps,
@@ -90,7 +91,8 @@ void launch_mxfp4_repacked_moe_down_accum(
     int top_k,
     int D_lat,
     int F_exp,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const uint8_t * const * exp_ptrs = nullptr);
 
 // -----------------------------------------------------------------------------
 // 2. Q8_0 Volta Decode GEMV, Embed Lookup, and Vocab-Split Greedy Argmax
@@ -146,6 +148,19 @@ void launch_hc_write(
     const float * hc_write,  // [3]
     const float * update,    // [D]
     int D,
+    cudaStream_t stream);
+
+// Opt-in directional ablation of the 3-stream Hyper-Connection residual [B, 3, D].
+// mode == 0 (per-stream): dir is unit-norm [D]; s_k <- s_k - scale * dot(s_k, dir) * dir for k=0..2.
+// mode == 1 (joint wide residual): dir is unit-norm [3*D]; S <- S - scale * dot(S, dir) * dir.
+// Uses a fixed 256-thread block per token so B=1, B=4, and prefill produce bitwise identical outputs.
+void launch_hc_ablate_streams_batch(
+    float * streams,
+    const float * dir,
+    int B,
+    int D,
+    float scale,
+    int mode,
     cudaStream_t stream);
 
 void launch_rmsnorm_f32(

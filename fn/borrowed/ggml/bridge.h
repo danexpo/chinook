@@ -87,6 +87,8 @@ fng_t fng_cpy       (fng_g_t g, fng_t src, fng_t dst_view);       // writes src 
 fng_t fng_concat    (fng_g_t g, fng_t a, fng_t b, int dim);
 fng_t fng_add       (fng_g_t g, fng_t a, fng_t b);
 fng_t fng_norm      (fng_g_t g, fng_t a, float eps);              // LayerNorm (mean+var+scale+shift)
+fng_t fng_rms_norm  (fng_g_t g, fng_t a, float eps);              // RMSNorm (Pixtral ViT)
+fng_t fng_silu      (fng_g_t g, fng_t a);                         // SiLU activation (Pixtral SwiGLU)
 fng_t fng_gelu      (fng_g_t g, fng_t a);                         // tanh GELU; asserts the op is exact
 fng_t fng_gelu_erf  (fng_g_t g, fng_t a);                         // exact erf GELU (Muse Glimmer ViT / MLP)
 fng_t fng_soft_max  (fng_g_t g, fng_t a, float scale);

@@ -22,6 +22,7 @@ using cublasGemmAlgo_t      = hipblasGemmAlgo_t;
 #define cublasCreate                  hipblasCreate
 #define cublasDestroy                 hipblasDestroy
 #define cublasSetStream               hipblasSetStream
+#define cublasSgemm                   hipblasSgemm
 #define cublasGemmEx                  hipblasGemmEx
 #define cublasGemmStridedBatchedEx    hipblasGemmStridedBatchedEx
 
