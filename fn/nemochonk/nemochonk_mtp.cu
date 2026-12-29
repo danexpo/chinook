@@ -15,7 +15,9 @@ namespace fn::nemochonk {
 
 namespace {
 
-constexpr uint32_t P2P_SENTINEL_U32 = 0xDEADBEEFu;
+// Use the shared P2P_SENTINEL_U32 (0x7FC0BEEF) from nemochonk_kernels.cuh. A local
+// 0xDEADBEEF copy here made the verify4 greedy sync treat freshly initialised ring
+// slots as already-arrived data.
 
 __device__ __forceinline__ float f16_bits_to_f32(uint16_t bits) {
     return __half2float(__ushort_as_half(bits));
