@@ -308,7 +308,8 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     const int32_t lookup_n = resolve_lookup_n(params.config.lookup);
     p_->nc.set_prompt_lookup(lookup_n > 0, lookup_n >= 2 ? lookup_n : 16);
     p_->nc.set_adaptive_mtp(params.config.adaptive_d);
-    p_->nc.set_splitkv(true);
+    // Keep split-KV off by default so sparse decode and MTP draft use the two-stage MQA kernels.
+    p_->nc.set_splitkv(false);
     p_->nc.set_overlap_allreduce(true);
 
     p_->eog.clear();

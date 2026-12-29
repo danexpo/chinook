@@ -1958,10 +1958,14 @@ static void mqaf_launch(mqafArgs a, int B, int max_att, cudaStream_t stream) {
     k_mqaf_accum<<<dim3(a.n_head, B), 256, 0, stream>>>(a);
 }
 
+static bool g_mqa_two_stage = true;
+void nemochonk_set_mqa_two_stage(bool on) { g_mqa_two_stage = on; }
+bool nemochonk_get_mqa_two_stage() { return g_mqa_two_stage; }
+
 void launch_nope_mqa_decode(
         const float * Q, const half * k_cache, const half * v_cache,
         const int32_t * top_pos, float * out, int n_head_local, int d_head, int n_attend, cudaStream_t stream) {
-    if (d_head == 256 && n_head_local % 4 == 0 && n_head_local <= 16 && n_attend > 0 && n_attend <= 2048) {
+    if (g_mqa_two_stage && d_head == 256 && n_head_local > 0 && n_head_local % 4 == 0 && n_head_local <= 16 && n_attend > 0 && n_attend <= 2048) {
         mqaf_launch(mqafArgs{Q, k_cache, v_cache, top_pos, nullptr, out, n_head_local, 0, n_attend, 0, 0}, 1, n_attend, stream);
         return;
     }
@@ -2039,25 +2043,24 @@ __global__ void k_lightning_indexer_scores_dev(
     if (tid < 4) s_w[tid] = idx_weights[tid] * rsqrtf((float)(n_idx_heads * d_idx));
     __syncthreads();
     for (int t = blockIdx.x * 8 + warp; t < n_kv; t += gridDim.x * 8) {
+        const half * kt = idx_k_cache + (size_t) t * d_idx;
+        // Chinook-inspired vectorized LDG.64 (uint2) load: 4 contiguous FP16 elements per lane
+        const uint2 ku = __ldg((const uint2 *)(kt + lane * 4));
+        const float2 k01 = __half22float2(*reinterpret_cast<const half2 *>(&ku.x));
+        const float2 k23 = __half22float2(*reinterpret_cast<const half2 *>(&ku.y));
 
-    const half * kt = idx_k_cache + (size_t) t * d_idx;
-    // Chinook-inspired vectorized LDG.64 (uint2) load: 4 contiguous FP16 elements per lane
-    const uint2 ku = __ldg((const uint2 *)(kt + lane * 4));
-    const float2 k01 = __half22float2(*reinterpret_cast<const half2 *>(&ku.x));
-    const float2 k23 = __half22float2(*reinterpret_cast<const half2 *>(&ku.y));
-
-    float total = 0.0f;
-    #pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        const float * qh = s_q + h * 128 + lane * 4;
-        float dot = __fmul_rn(qh[0], k01.x);
-        dot = __fmaf_rn(qh[1], k01.y, dot);
-        dot = __fmaf_rn(qh[2], k23.x, dot);
-        dot = __fmaf_rn(qh[3], k23.y, dot);
-        dot = warp_sum(dot);
-        if (lane == 0) total = __fmaf_rn(fmaxf(dot, 0.0f), s_w[h], total);
-    }
-    if (lane == 0) scores_out[t] = total;
+        float total = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float * qh = s_q + h * 128 + lane * 4;
+            float dot = __fmul_rn(qh[0], k01.x);
+            dot = __fmaf_rn(qh[1], k01.y, dot);
+            dot = __fmaf_rn(qh[2], k23.x, dot);
+            dot = __fmaf_rn(qh[3], k23.y, dot);
+            dot = warp_sum(dot);
+            if (lane == 0) total = __fmaf_rn(fmaxf(dot, 0.0f), s_w[h], total);
+        }
+        if (lane == 0) scores_out[t] = total;
     }
 }
 
@@ -2445,8 +2448,8 @@ void launch_indexer_topk_mblk_dev(
 void launch_nope_mqa_decode_dev(
         const float * Q, const half * k_cache, const half * v_cache,
         const int32_t * d_step_args, float * out, int n_head_local, int d_head, cudaStream_t stream) {
-    // Dense device-args path is only used while n_attend <= 2048 (indexer top-k).
-    if (d_head == 256 && n_head_local % 4 == 0 && n_head_local <= 16) {
+    // Dense device-args path is only used while n_attend <= 2048 (enforced by indexer_top_k <= 2048).
+    if (g_mqa_two_stage && d_head == 256 && n_head_local > 0 && n_head_local % 4 == 0 && n_head_local <= 16) {
         mqaf_launch(mqafArgs{Q, k_cache, v_cache, nullptr, d_step_args, out, n_head_local, 0, 0, 0, 0}, 1, 2048, stream);
         return;
     }

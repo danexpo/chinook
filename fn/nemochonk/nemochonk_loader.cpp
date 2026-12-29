@@ -123,7 +123,7 @@ bool load_manifest(const std::string & gguf_path, NemochonkManifest & out, std::
     if (c.n_layer <= 0 || c.n_trunk_layers <= 0 || c.n_layer_nextn > 1 ||
         c.n_embd != 3072 || c.n_vocab <= 0 || (c.n_vocab % 2) != 0 ||
         c.n_hc != 3 || c.n_head != 16 || c.d_head != 256 ||
-        c.indexer_n_head != 4 || c.indexer_head_dim != 128 || c.indexer_top_k <= 0 ||
+        c.indexer_n_head != 4 || c.indexer_head_dim != 128 || c.indexer_top_k <= 0 || c.indexer_top_k > 2048 ||
         c.ssm_n_group != 24 || c.ssm_d_state != 128 || c.ssm_conv_k != 4 ||
         c.ssm_d_inner != 64 * c.ssm_n_group ||
         c.n_expert != 512 || c.n_expert_used != 10 || c.moe_latent_size != 768) {

@@ -107,6 +107,8 @@ void launch_kv_cache_append4_f16_dev(
     const int32_t * d_verify_args,    // [4]=pos0
     int d_head, int d_idx, cudaStream_t stream);
 
+// Two-stage verify4 MQA uses per-device static scratch (B=4, max_attend <= 2048);
+// callers must serialize launches on one stream per device.
 void launch_nope_mqa_verify4_dense_dev(
     const float * dsa_proj_batch,     // [4, 2688]
     const half * k_cache, const half * v_cache,
@@ -120,6 +122,8 @@ void launch_idx_scores_topk4_dev(
     uint32_t * d_topk_scratch, const int32_t * d_verify_args,
     int n_idx_heads, int d_idx, int top_k, int max_ctx, cudaStream_t stream);
 
+// Two-stage verify4 sparse MQA uses per-device static scratch (B=4, top_k <= 2048);
+// callers must serialize launches on one stream per device.
 void launch_nope_mqa_verify4_sparse_dev(
     const float * dsa_proj_batch, const half * k_cache, const half * v_cache,
     const int32_t * topk_batch, const int32_t * d_verify_args,

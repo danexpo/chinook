@@ -214,6 +214,7 @@ void launch_indexer_topk(
 // NoPE MQA Attention (16 Q or 8 Q TP=2, 1 KV head, d_head=256, scale=1/16):
 //   If top_pos == nullptr: dense causal over 0..n_kv-1
 //   If top_pos != nullptr: sparse DSA over top_pos[0..n_attend-1]
+// Fast two-stage path uses per-device static scratch; callers must serialize launches on one stream per device.
 void launch_nope_mqa_decode(
     const float * Q,           // [n_head_local, 256]
     const half * k_cache,      // [max_ctx, 256]
@@ -278,6 +279,7 @@ void launch_indexer_topk_mblk_dev(
         uint32_t * d_scratch, int B, int max_ctx, int top_k, int nkv_arg_idx, int nkv_add, cudaStream_t stream);
 
 
+// Dense device-args path assumes n_attend <= 2048 (enforced by indexer_top_k <= 2048) and single-stream per device.
 void launch_nope_mqa_decode_dev(
     const float * Q, const half * k_cache, const half * v_cache,
     const int32_t * d_step_args, float * out, int n_head_local, int d_head, cudaStream_t stream);
@@ -297,6 +299,8 @@ void launch_q8_0_repacked_vocab_argmax(
 
 
 void nemochonk_set_splitkv(bool on);
+void nemochonk_set_mqa_two_stage(bool on);
+bool nemochonk_get_mqa_two_stage();
 void launch_nope_mqa_decode_splitkv(
         const float * Q, const half * k_cache, const half * v_cache,
         const int32_t * top_pos, float * out, float * partial, int n_head_local, int n_attend, cudaStream_t stream);
