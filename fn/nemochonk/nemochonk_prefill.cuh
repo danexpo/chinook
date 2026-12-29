@@ -117,10 +117,10 @@ void launch_gdp_prefill_f32(
 
 // 6. Batched causal NoPE MQA + Lightning Indexer DSA prefill
 void launch_kv_cache_append_f16_batch(
-    const float * dsa_proj_batch,     // [B, 2688]: Q(2048)+K(256)+V(256)+idx_k_raw(128)
+    const float * dsa_proj_batch,     // [B, n_head_local * 256 + 640]: Q + K(256) + V(256) + idx_k_raw(128)
     const float * idx_k_batch,        // [B, 128] (post-layernorm)
     half * k_cache, half * v_cache, half * idx_k_cache,
-    int pos0, int B, int d_head, int d_idx, cudaStream_t stream);
+    int pos0, int B, int d_head, int d_idx, cudaStream_t stream, int n_head_local = 8);
 
 void launch_nope_mqa_prefill_dense(
     const float * dsa_proj_batch,     // [B, 2688] (reads Q at offset 0 of each row)

@@ -101,11 +101,11 @@ void launch_q8_0_embed_lookup4_dev(
     int D, cudaStream_t stream);
 
 void launch_kv_cache_append4_f16_dev(
-    const float * dsa_proj_batch,     // [4, 2688]
+    const float * dsa_proj_batch,     // [4, n_head_local * 256 + 640]
     const float * idx_k_batch,        // [4, 128]
     half * k_cache, half * v_cache, half * idx_k_cache,
     const int32_t * d_verify_args,    // [4]=pos0
-    int d_head, int d_idx, cudaStream_t stream);
+    int d_head, int d_idx, cudaStream_t stream, int n_head_local = 8);
 
 // Two-stage verify4 MQA uses per-device static scratch (B=4, max_attend <= 2048);
 // callers must serialize launches on one stream per device.

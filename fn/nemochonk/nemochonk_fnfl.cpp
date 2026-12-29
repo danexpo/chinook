@@ -212,7 +212,7 @@ struct engine::impl {
         pos             = total;
         pending         = first_tok;
         bootstrap       = true;
-        mtp_in_sync     = nc.mtp_loaded() && nc.p2p_enabled();
+        mtp_in_sync     = nc.mtp_loaded() && nc.mtp_eligible();
         physical_desync = false;
 
         const int32_t room = std::max(0, n_ctx - pos);
@@ -230,25 +230,38 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
               std::to_string(params.n_parallel);
         return false;
     }
-    if (params.config.single_card >= 0) {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
 #ifdef FNFL_HIP
-        err = "nemochonk: requires 2x ROCm HIP Wave32 GPUs in TP=2; --fnfl-single-card is not supported yet";
+        err = "nemochonk: requires at least 1 ROCm HIP Wave32 GPU; found " + std::to_string(n_dev);
 #else
-        err = "nemochonk: requires 2x NVIDIA Volta (sm_70) GPUs in TP=2; --fnfl-single-card is not supported yet";
+        err = "nemochonk: requires at least 1 CUDA GPU (Volta sm_70); found " + std::to_string(n_dev);
 #endif
         return false;
     }
 
-    int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 2) {
-#ifdef FNFL_HIP
-        err = "nemochonk: requires at least 2 ROCm HIP Wave32 GPUs in TP=2; found " + std::to_string(n_dev);
-#else
-        err = "nemochonk: requires at least 2 CUDA GPUs (Volta sm_70, 32 GB each); found " + std::to_string(n_dev);
-#endif
-        return false;
+    int gpu0 = 0;
+    int gpu1 = -1;
+    if (params.config.single_card >= 0) {
+        if (params.config.single_card >= n_dev) {
+            err = "nemochonk: --fnfl-single-card " + std::to_string(params.config.single_card) +
+                  " out of range (found " + std::to_string(n_dev) + " GPU(s))";
+            return false;
+        }
+        gpu0 = params.config.single_card;
+        gpu1 = -1;
+    } else if (n_dev >= 2) {
+        gpu0 = 0;
+        gpu1 = 1;
+    } else {
+        gpu0 = 0;
+        gpu1 = -1;
     }
-    for (int d = 0; d < 2; ++d) {
+
+    const int use_devs[2] = {gpu0, gpu1};
+    const int n_use_devs  = (gpu1 >= 0) ? 2 : 1;
+    for (int i = 0; i < n_use_devs; ++i) {
+        const int d = use_devs[i];
 #ifdef FNFL_HIP
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess || prop.warpSize != 32) {
@@ -263,7 +276,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         if (maj != 7 || min != 0) {
             err = "nemochonk: GPU " + std::to_string(d) + " has compute capability sm_" +
                   std::to_string(maj) + std::to_string(min) +
-                  ", but NemoChonk-Volta kernels require NVIDIA Volta sm_70 (Tesla V100 / Quadro GV100)";
+                  ", but NemoChonk CUDA kernels require NVIDIA Volta sm_70 (Tesla V100 / Quadro GV100)";
             return false;
         }
 #endif
@@ -290,7 +303,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     load_opt.reserve_for_mtp = !spec_off &&
                                (!params.draft_path.empty() ||
                                 fnfl_gguf_read_int(params.model_path, "nemochonk.nextn_predict_layers") > 0);
-    if (!p_->nc.load(params.model_path, 0, 1, p_->n_ctx, load_opt, err)) {
+    if (!p_->nc.load(params.model_path, gpu0, gpu1, p_->n_ctx, load_opt, err)) {
         return false;
     }
     p_->cfg = p_->nc.config();
@@ -304,8 +317,8 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
 
     // Load MTP draft head unless speculation is explicitly disabled (--fnfl-spec-d 0)
-    // or GPU-to-GPU P2P transport (direct or coherent mapped-host) is unavailable.
-    if (!spec_off && !p_->nc.p2p_enabled()) {
+    // or TP=2 GPU-to-GPU P2P transport (direct or coherent mapped-host) is unavailable.
+    if (!spec_off && !p_->nc.mtp_eligible()) {
         std::fprintf(stderr,
                      "FNFL nemochonk: GPU P2P unavailable; disabling MTP speculative decoding "
                      "(host-staged single-token decode only)\n");
@@ -323,7 +336,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         }
     }
 
-    if (spec_off || !p_->nc.mtp_loaded() || !p_->nc.p2p_enabled()) {
+    if (spec_off || !p_->nc.mtp_loaded() || !p_->nc.mtp_eligible()) {
         p_->draft_k = 0;
     } else {
         int32_t d = params.config.spec_d > 0 ? params.config.spec_d : k_default_spec_d;
@@ -371,10 +384,12 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
 
     std::fprintf(stderr,
 #ifdef FNFL_HIP
-                 "FNFL nemochonk: ready on 2x HIP Wave32 (TP=2, P2P=%s, ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s, %s)\n",
+                 "FNFL nemochonk: ready on %dx HIP Wave32 (TP=%d, P2P=%s, ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s, %s)\n",
 #else
-                 "FNFL nemochonk: ready on 2x Volta (TP=2, P2P=%s, ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s, %s)\n",
+                 "FNFL nemochonk: ready on %dx Volta (TP=%d, P2P=%s, ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s, %s)\n",
 #endif
+                 p_->nc.num_cards(),
+                 p_->nc.num_cards(),
                  p_->nc.p2p_mode_name(),
                  p_->n_ctx,
                  p_->nc.mtp_loaded() ? "ON" : "OFF",
@@ -508,7 +523,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     const int32_t max_emit   = std::min({ p_->budget, p_->n_ctx - 1 - cur_pos, std::max(1, think_room) });
 
     const bool can_mtp = (forced < 0) && !penalties && p_->mtp_in_sync &&
-                         p_->nc.p2p_enabled() && p_->draft_k >= 1 && max_emit >= 2 &&
+                         p_->nc.mtp_eligible() && p_->draft_k >= 1 && max_emit >= 2 &&
                          cur_pos > 0 && (cur_pos + 4 < p_->n_ctx);
 
     if (can_mtp) {
@@ -575,7 +590,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         return FNFL_OK;
     }
 
-    // Single-token fallback (no MTP, no P2P, penalties active, or thinking budget close/window).
+    // Single-token fallback (no MTP, TP=2 without P2P, penalties active, or thinking budget close/window).
     const int32_t greedy_nxt = p_->nc.step_greedy(last_tok, cur_pos);
     p_->mtp_in_sync = false;
 
@@ -652,7 +667,7 @@ int32_t engine::held(int32_t slot) const {
 
 std::string engine::last_error() const { return p_->last_err; }
 
-bool engine::resident_tp() const { return true; }
+bool engine::resident_tp() const { return p_->nc.num_cards() == 2 && !p_->nc.offload_enabled(); }
 
 fnfl_status engine::read_begin(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
                                int32_t * n_processed, std::string & err) {

@@ -40,7 +40,7 @@ struct NemochonkLoadOptions {
     std::string mtp_path_hint;        // Optional path to external MTP GGUF for exact VRAM reservation
 };
 
-// 2-GPU TP=2 Trunk Engine for Mistral 5 Nano (40 layers, MXFP4 LatentMoE + Q8_0 trunk).
+// 1-GPU (TP=1) or 2-GPU (TP=2) Trunk Engine for Mistral 5 Nano (40 layers, LatentMoE + Q8_0 trunk).
 class NemochonkEngine {
 public:
     NemochonkEngine();
@@ -48,7 +48,7 @@ public:
     NemochonkEngine(const NemochonkEngine &) = delete;
     NemochonkEngine & operator=(const NemochonkEngine &) = delete;
 
-    // Load & TP=2-shard the 40-layer GGUF across devices gpu0 and gpu1 (with max_ctx KV/indexer budget).
+    // Load the 40-layer GGUF across devices (gpu0, gpu1) in TP=2, or on gpu0 alone in TP=1 when gpu1 < 0 || gpu1 == gpu0.
     bool load(const std::string & gguf_path, int gpu0, int gpu1, int max_ctx,
               const NemochonkLoadOptions & opt, std::string & err);
     bool load(const std::string & gguf_path, int gpu0, int gpu1, int max_ctx, std::string & err, int kv_gpu = -1) {
@@ -60,7 +60,7 @@ public:
     // Clear all GDP recurrent states, conv states, and KV/indexer caches (position resets to 0).
     void reset();
 
-    // Run one token through all 40 trunk layers in TP=2 and return the greedy next token ID.
+    // Run one token through all 40 trunk layers and return the greedy next token ID.
     // Call sequentially with pos = 0, 1, 2, ... (prefill tokens + decode tokens).
     int32_t step_greedy(int32_t token_id, int pos);
     // Batched Tensor-Core prefill from pos=0 (or continuing at pos0); returns greedy next token after last prompt token.
@@ -76,7 +76,7 @@ public:
     // Compute full vocab logits [n_vocab] from the last step/prefill normalized hidden state (for stochastic sampling).
     void compute_last_logits(std::vector<float> & out_logits);
 
-    // Load & TP=2-shard the depth-1 (rolled K<=3) MTP draft head (blk.40) from its GGUF.
+    // Load the depth-1 (rolled K<=3) MTP draft head (blk.40) from its GGUF (TP=1 or TP=2 matching the trunk).
     bool load_mtp(const std::string & mtp_gguf_path, std::string & err);
     bool mtp_loaded() const;
 
@@ -99,6 +99,8 @@ public:
     MtpStats mtp_stats() const;
 
     const NemochonkConfig & config() const;
+    int num_cards() const;
+    bool mtp_eligible() const;
     bool p2p_enabled() const;
     const char * p2p_mode_name() const;
     bool offload_enabled() const;

@@ -1,4 +1,4 @@
-# NemoChonk-Volta Engine (Mistral 5 Nano, 2x V100)
+# NemoChonk Engine (Mistral 5 Nano, Volta CUDA & ROCm HIP, TP=1/TP=2)
 
 Chinook integrates the **NemoChonk-Volta** engine for **Mistral 5 Nano**
 (`NemoChonk-Nano-95B-A7B-Preview`, 95B total / ~6.7B active parameters)
@@ -96,6 +96,14 @@ MIT license.
   MXFP4 experts + mapped `token_embd` requires ~45.5 GiB of ROCm GTT aperture
   (128 GB RAM default `amdgpu` GTT is ~62.8 GiB; smaller-RAM hosts need
   `amdgpu.gttsize` / `ttm.pages_limit` tuned accordingly).
+- **Single-GPU TP=1 mode (`--fnfl-single-card <id>`, or automatic when 1 GPU is visible):**
+  Runs the full 95B trunk + pinned VRAM MTP `blk.40` on a single GPU (e.g.
+  1x V100 32 GB + RAM with ~54% hot-expert VRAM cache, or 1x RX 6900 XT 16 GB
+  + RAM with ~19% hot-expert VRAM cache) with zero P2P allreduces, full
+  whole-step CUDA/HIP graph capture, and bit-exact greedy MTP parity. Under
+  host-RAM expert offload (1x V100, 1x/2x RX 6900 XT), passing `--fnfl-spec-d 0`
+  disables MTP, returns ~1.0-1.9 GiB to the hot-expert VRAM cache, and can
+  deliver ~18-33% higher single-stream decode speed when PCIe misses dominate.
 - PCIe peer-to-peer (P2P) between the two cards is used when available, with an
   automatic coherent mapped-host P2P fallback when direct PCIe P2P is
   unavailable (override via `CHINOOK_NEMOCHONK_P2P=direct|mapped|off`).

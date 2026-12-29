@@ -20,7 +20,7 @@
 static void print_usage() {
     std::fprintf(stderr,
         "Usage: fnfl-nemochonk-parity --model <gguf> --oracle <oracle_greedy.json> "
-        "--gpus <g0,g1> [--max-ctx 4096] [--max-tokens 700] [--prompt <name>] [--profile]\n");
+        "[--gpus <g0[,g1]> | --single-card <id>] [--max-ctx 4096] [--max-tokens 700] [--prompt <name>] [--profile]\n");
 }
 
 int main(int argc, char ** argv) {
@@ -33,6 +33,7 @@ int main(int argc, char ** argv) {
     std::string oracle_path = env_oracle ? env_oracle : "oracle_greedy.json";
     std::string prompt_filter;
     int gpu0 = 0, gpu1 = 1, kv_gpu = -1;
+    bool gpu_explicit = false;
     bool use_pld = false;
     bool use_splitkv = false;
     bool use_adapt = false;
@@ -53,7 +54,22 @@ int main(int argc, char ** argv) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
         else if (std::strcmp(argv[i], "--oracle") == 0 && i + 1 < argc) oracle_path = argv[++i];
         else if (std::strcmp(argv[i], "--gpus") == 0 && i + 1 < argc) {
-            if (std::sscanf(argv[++i], "%d,%d", &gpu0, &gpu1) != 2) { print_usage(); return 1; }
+            const char * spec = argv[++i];
+            char extra = '\0';
+            if (std::sscanf(spec, "%d,%d%c", &gpu0, &gpu1, &extra) == 2) {
+                gpu_explicit = true;
+            } else if (std::sscanf(spec, "%d%c", &gpu0, &extra) == 1) {
+                gpu1 = -1;
+                gpu_explicit = true;
+            } else {
+                print_usage();
+                return 1;
+            }
+        }
+        else if (std::strcmp(argv[i], "--single-card") == 0 && i + 1 < argc) {
+            gpu0 = std::atoi(argv[++i]);
+            gpu1 = -1;
+            gpu_explicit = true;
         }
         else if (std::strcmp(argv[i], "--kv-gpu") == 0 && i + 1 < argc) kv_gpu = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--pld") == 0) use_pld = true;
@@ -87,7 +103,18 @@ int main(int argc, char ** argv) {
     load_opt.kv_gpu          = kv_gpu;
     load_opt.reserve_for_mtp = use_mtp;
     if (use_mtp) load_opt.mtp_path_hint = mtp_path;
-    std::printf("Loading %s onto GPUs (%d, %d), max_ctx=%d...\n", model_path.c_str(), gpu0, gpu1, max_ctx);
+    if (!gpu_explicit) {
+        int n_dev = 0;
+        if (cudaGetDeviceCount(&n_dev) == cudaSuccess && n_dev == 1) {
+            gpu0 = 0;
+            gpu1 = -1;
+        }
+    }
+    if (gpu1 >= 0 && gpu1 != gpu0) {
+        std::printf("Loading %s onto GPUs (%d, %d), max_ctx=%d...\n", model_path.c_str(), gpu0, gpu1, max_ctx);
+    } else {
+        std::printf("Loading %s onto GPU %d (TP=1), max_ctx=%d...\n", model_path.c_str(), gpu0, max_ctx);
+    }
     auto t_load0 = std::chrono::steady_clock::now();
     if (!engine.load(model_path, gpu0, gpu1, max_ctx, load_opt, err)) {
         std::fprintf(stderr, "Engine load failed: %s\n", err.c_str());
@@ -108,12 +135,12 @@ int main(int argc, char ** argv) {
         }
         double mtp_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tm0).count();
         std::printf("MTP loaded from %s in %.2f s (draft_k=%d)\n\n", mtp_path.c_str(), mtp_load_s, draft_k);
-        for (int gi = 0; gi < 2; ++gi) {
+        for (int gi = 0; gi < engine.num_cards(); ++gi) {
             cudaSetDevice(gi == 0 ? gpu0 : gpu1);
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
             std::printf("  [VRAM GPU %d] used=%.2f GiB / %.2f GiB (free=%.2f GiB)\n",
-                        gi, (total_b - free_b) / (1024.0 * 1024.0 * 1024.0),
+                        gi == 0 ? gpu0 : gpu1, (total_b - free_b) / (1024.0 * 1024.0 * 1024.0),
                         total_b / (1024.0 * 1024.0 * 1024.0),
                         free_b / (1024.0 * 1024.0 * 1024.0));
         }
@@ -307,12 +334,13 @@ int main(int argc, char ** argv) {
                     ms.steps ? ms.ms_commit / ms.steps : 0.0);
         std::printf("  [NEEDLE] %s\n", needle_hit ? "FOUND (COBALT-V100-7394-NEBULA)" : "NOT FOUND");
         std::printf("  [OUTPUT] %.400s\n", resp.c_str());
-        for (int r = 0; r < 2; ++r) {
+        for (int r = 0; r < engine.num_cards(); ++r) {
             size_t f_b = 0, t_b = 0;
-            cudaSetDevice(r == 0 ? gpu0 : gpu1);
+            const int dev = (r == 0) ? gpu0 : gpu1;
+            cudaSetDevice(dev);
             cudaMemGetInfo(&f_b, &t_b);
             std::printf("  [PEAK VRAM GPU %d] used=%.2f GiB / %.2f GiB (free=%.2f GiB)\n",
-                        r, (double)(t_b - f_b) / (1024.0 * 1024.0 * 1024.0),
+                        dev, (double)(t_b - f_b) / (1024.0 * 1024.0 * 1024.0),
                         (double) t_b / (1024.0 * 1024.0 * 1024.0),
                         (double) f_b / (1024.0 * 1024.0 * 1024.0));
         }
