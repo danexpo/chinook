@@ -25,7 +25,8 @@ Unlike a standalone server binary, NemoChonk runs inside Chinook's unified
 - **Client-friendly `reasoning_effort`:** Mistral 5 Nano's embedded Jinja template accepts only `"low"`, `"high"`, and `"max"`. Chinook normalizes standard aliases (`"medium" -> "high"`, `"xhigh" -> "max"`, `"none"/"off"/"minimal" -> "low"` with empty `[THINK][/THINK]` prefill) so standard OpenAI clients never trigger template errors.
 - **`--reasoning-budget` & exact sampled MTP:** Supports Chinook's server-side thinking-budget enforcement (`--reasoning-budget`, `--reasoning-budget-message`) and matches `fn::runtime::host_sampler`'s exact `top_k -> top_p -> min_p -> temperature` distribution inside speculative rejection sampling.
 - **Multi-slot serving (`-np 1..4`):** Defaults to `-np 1` when `-np` is omitted; passing `-np 2`..`-np 4` partitions `-c` into fixed per-slot contexts (`n_ctx_slot = n_ctx / np`) with isolated per-slot GDP/KV/MTP states, bounded prefix checkpoints (`CHINOOK_NEMOCHONK_MAX_CP`, default unlimited for `-np 1` and `8`/slot for `-np > 1`), lazy per-slot CUDA/HIP graphs, and resumable chunked `read_step` interleaving (one `pf_max_b` chunk per turn between writer decode steps; tune chunk latency with `CHINOOK_NEMOCHONK_PF_MAX_B`).
-- **Scope & constraints:** Text-only (image inputs and `--lora` adapters are rejected with clear errors).
+- **Host-CPU Pixtral vision (`--mmproj`):** Loads compatible `clip.projector_type = "pixtral"` projector GGUFs (such as `mmproj-BF16.gguf`) in host RAM (0 MiB VRAM) with an LRU embedding cache (`--fnfl-vision-host-threads`, `--fnfl-vision-host-cache-mb`), automatic sibling `mmproj-*.gguf` discovery, Tekken `[IMG]` / `[IMG_BREAK]` / `[IMG_END]` alignment, per-slot image digest validation for prefix checkpoints, and full `-np 1..4` multimodal prefill + MTP continuity. Vision encoding runs synchronously on admission and defaults to a `1024`-merged-token cap (`CHINOOK_NEMOCHONK_VISION_MAX_TOKENS`, `0` for uncapped `1540` longest edge) to keep cold CPU encode latency bounded under `-np > 1`.
+- **Scope & constraints:** `--lora` adapters are not supported and return a clear refusal error.
 
 ---
 
@@ -182,6 +183,13 @@ Notes:
   disable speculative MTP decoding.
 - If the GGUF already bundles `blk.40` MTP tensors, no separate `-md` file is
   needed.
+- If a sibling `mmproj-*.gguf` with `clip.projector_type = "pixtral"` and
+  matching `projection_dim = 3072` sits beside the trunk, Chinook discovers it
+  automatically (0 MiB VRAM, host-CPU encoding). Pass `--mmproj <path>` to
+  select a specific projector, or set `CHINOOK_NO_AUTO_MMPROJ=1` to disable
+  automatic sibling discovery. By default large photos are capped to `1024`
+  merged vision tokens (`CHINOOK_NEMOCHONK_VISION_MAX_TOKENS=0` uses the full
+  `1540` longest edge).
 - Use `--reasoning-budget N` (or per-request `reasoning_budget`) to cap
   thinking tokens cleanly at `[/THINK]`.
 
@@ -214,6 +222,7 @@ NemoChonk reads its own env vars; none clash with Chinook's `CHINOOK_*` or
 | `CHINOOK_NEMOCHONK_PF_MAX_B=<N>` | `2048` resident / `512` offload | Override prefill chunk batch size (`[64, 2048]`, multiple of 64) |
 | `CHINOOK_NEMOCHONK_ADAPT_EVERY=<N>` | `4` | Decode steps between heat-ranked hot-expert swaps (`0` = disable dynamic swaps and trace D2H) |
 | `CHINOOK_NEMOCHONK_ADAPT_MAX_SWAPS=<N>` | `16` (decode) / auto up to `128` (prefill warmup) | Maximum hot-expert VRAM swaps per round (when set explicitly, caps both decode and prefill warmup) |
+| `CHINOOK_NEMOCHONK_VISION_MAX_TOKENS=<N>` | `1024` | Max merged vision tokens per image for host-CPU Pixtral encoding (`0` = full `preproc_image_size` edge) |
 
 The default prefill path (with all three Tensor Core kernels on) is bit-exact
 against the FP32-reduction reference (64/64 at 8K and 64K). `NEMOCHONK_PF_AR_FP16=1`

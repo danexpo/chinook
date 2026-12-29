@@ -901,7 +901,7 @@ if (CHINOOK_NEMOCHONK)
             set_target_properties(fnfl-nemochonk PROPERTIES CUDA_ARCHITECTURES "${_fnfl_sm70_archs}")
         endif()
         target_compile_options(fnfl-nemochonk PRIVATE ${FNFL_GPU_STRICT_FLAGS})
-        target_link_libraries(fnfl-nemochonk PUBLIC fnfl-borrowed fnfl-grids fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
+        target_link_libraries(fnfl-nemochonk PUBLIC fnfl-borrowed fnfl-grids fnfl-runtime fnfl-vision-cpu fnfl-gpu-rt fnfl-gpu-blas)
         add_dependencies(fnfl-nemochonk fnfl-check-includes)
         set(FNFL_NEMOCHONK_LIBS fnfl-nemochonk)
 
@@ -1198,6 +1198,8 @@ add_library(fnfl-vision-cpu STATIC
     vision/host_vision.h
     vision/muse_vision.cpp
     vision/muse_vision.h
+    vision/pixtral_vision.cpp
+    vision/pixtral_vision.h
     vision/host_encode.h
     vision/host_weights.cpp)
 fnfl_target_flags(fnfl-vision-cpu)

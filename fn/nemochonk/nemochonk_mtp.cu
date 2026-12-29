@@ -124,7 +124,8 @@ __global__ void k_mtp_enorm_hnorm_concat_batch(
         const float * __restrict__ enorm_w,
         const float * __restrict__ hnorm_w,
         float * __restrict__ eh_out_batch,
-        int B, int D, float eps) {
+        int B, int D, float eps,
+        const float * __restrict__ embd_f32) {
     const int is_h = blockIdx.x;
     const int b = blockIdx.y;
     if (b >= B) return;
@@ -143,6 +144,8 @@ __global__ void k_mtp_enorm_hnorm_concat_batch(
         float v;
         if (is_h) {
             v = h_src[i];
+        } else if (embd_f32 != nullptr) {
+            v = embd_f32[(size_t) b * D + i];
         } else {
             const BlockQ8_0 & blk = tok_embd[(size_t) tok * nb + (i >> 5)];
             v = f16_bits_to_f32(blk.d_f16) * (float) blk.qs[i & 31];
@@ -1033,9 +1036,10 @@ void launch_mtp_enorm_hnorm_concat_batch(
         const BlockQ8_0 * tok_embd, const int32_t * d_tokens,
         const float * pending_h, const float * h_trunk_batch,
         const float * enorm_w, const float * hnorm_w, float * eh_out_batch,
-        int B, int D, float rms_eps, cudaStream_t stream) {
+        int B, int D, float rms_eps, cudaStream_t stream,
+        const float * embd_f32) {
     k_mtp_enorm_hnorm_concat_batch<<<dim3(2, B), 256, 0, stream>>>(
-        tok_embd, d_tokens, pending_h, h_trunk_batch, enorm_w, hnorm_w, eh_out_batch, B, D, rms_eps);
+        tok_embd, d_tokens, pending_h, h_trunk_batch, enorm_w, hnorm_w, eh_out_batch, B, D, rms_eps, embd_f32);
 }
 
 void launch_rmsnorm_batch_f32(

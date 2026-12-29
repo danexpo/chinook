@@ -66,13 +66,21 @@ public:
     void set_active_slot(int slot_id);
     int  prefill_chunk_size() const;
 
+    // Optional pre-encoded vision embedding span overlaid onto token embeddings during prefill.
+    struct ImageEmbedSpan {
+        int           offset   = 0;        // prompt token position where this image begins
+        int           n_tokens = 0;        // number of consecutive embedding rows [n_tokens, n_embd]
+        const float * embeds   = nullptr;  // host F32 pointer, alive across the prefill call
+    };
+
     // Resumable chunked prefill helpers for multi-slot interleaving (operate on the active slot).
     // prepare_prefill_cached restores the deepest valid prefix checkpoint (< n_tokens) or resets the slot,
     // returning start_pos. prefill_chunk runs a single chunk (<= prefill_chunk_size()) at pos0; when is_final
     // is true, returns the greedy next token (and populates last logits state for compute_last_logits).
-    int     prepare_prefill_cached(const int32_t * tokens, int n_tokens);
+    int     prepare_prefill_cached(const int32_t * tokens, int n_tokens, int max_reuse = -1);
     int32_t prefill_chunk(const int32_t * tokens, int n_tokens, int pos0, bool is_final,
-                          bool * out_error = nullptr, bool save_cp_if_full = false);
+                          bool * out_error = nullptr, bool save_cp_if_full = false,
+                          const ImageEmbedSpan * images = nullptr, int n_images = 0);
     void    commit_prefill_tokens(const int32_t * tokens, int n_tokens);
     void    abort_prefill_cache();
 
@@ -85,11 +93,14 @@ public:
     using PrefillProgressFn = bool (*)(int done, int total, void * user);
     int32_t prefill_batch(const int32_t * tokens, int n_tokens, int pos0 = 0,
                           PrefillProgressFn progress = nullptr, void * user = nullptr,
-                          bool * out_cancelled = nullptr, bool * out_error = nullptr);
+                          bool * out_cancelled = nullptr, bool * out_error = nullptr,
+                          const ImageEmbedSpan * images = nullptr, int n_images = 0);
     void    enable_prefix_cache(bool on, int checkpoint_stride = 4096);
     int32_t prefill_cached(const int32_t * tokens, int n_tokens, int * out_reused_tokens = nullptr,
                            PrefillProgressFn progress = nullptr, void * user = nullptr,
-                           bool * out_cancelled = nullptr, bool * out_error = nullptr);
+                           bool * out_cancelled = nullptr, bool * out_error = nullptr,
+                           const ImageEmbedSpan * images = nullptr, int n_images = 0,
+                           int max_reuse = -1);
     // Compute full vocab logits [n_vocab] from the last step/prefill normalized hidden state (for stochastic sampling).
     void compute_last_logits(std::vector<float> & out_logits);
 

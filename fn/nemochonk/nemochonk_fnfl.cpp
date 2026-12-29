@@ -8,9 +8,12 @@
 #include "fn/borrowed/gguf_meta.h"
 #include "fn/runtime/sampling_host.h"
 #include "fn/runtime/think_budget.h"
+#include "fn/runtime/vision_cache.h"
+#include "fn/vision/pixtral_vision.h"
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -80,6 +83,7 @@ struct engine::impl {
 
     NemochonkEngine nc;
     NemochonkConfig cfg;
+    std::unique_ptr<fn::vision::pixtral::host_encoder> vision;
 
     int32_t n_slots    = 1;
     int32_t n_ctx_slot = 65536;
@@ -89,20 +93,34 @@ struct engine::impl {
     std::vector<float>          logits;
     std::string                 last_err;
 
+    struct img_id {
+        int32_t  offset = 0;
+        int32_t  n_tok  = 0;
+        uint64_t hash   = 0;
+    };
+
+    struct img_span {
+        int32_t            offset = 0;
+        int32_t            n_tok  = 0;
+        uint64_t           hash   = 0;
+        std::vector<float> embeds;
+    };
+
     struct read_job {
-        bool                 active      = false;
-        bool                 cancel      = false;
-        std::vector<int32_t> full;
-        int32_t              from        = 0;
-        int32_t              done        = 0;
-        int32_t              total       = 0;
-        int32_t              chunk_size  = 512;
-        int32_t              chunks      = 1;
-        int32_t              chunks_done = 0;
-        int32_t              processed   = 0;
-        int32_t              steps       = 0;
-        double               service_ms  = 0.0;
-        double               longest_ms  = 0.0;
+        bool                  active      = false;
+        bool                  cancel      = false;
+        std::vector<int32_t>  full;
+        std::vector<img_span> images;
+        int32_t               from        = 0;
+        int32_t               done        = 0;
+        int32_t               total       = 0;
+        int32_t               chunk_size  = 512;
+        int32_t               chunks      = 1;
+        int32_t               chunks_done = 0;
+        int32_t               processed   = 0;
+        int32_t               steps       = 0;
+        double                service_ms  = 0.0;
+        double                longest_ms  = 0.0;
     };
 
     struct slot_ctx {
@@ -113,6 +131,7 @@ struct engine::impl {
         uint64_t                  rng_u64 = 0x9e3779b97f4a7c15ULL;
 
         std::vector<int32_t> tokens;
+        std::vector<img_id>  slot_images;
         int32_t              pos             = 0;
         int32_t              pending         = -1;
         int32_t              budget          = 0;
@@ -120,6 +139,44 @@ struct engine::impl {
         bool                 mtp_in_sync     = false;
         bool                 physical_desync = false;
         read_job             rj;
+
+        int32_t clamp_reuse_for_images(int32_t n_reuse, const std::vector<img_span> & incoming) const {
+            int32_t limit = n_reuse;
+            for (const auto & sp : incoming) {
+                if (sp.offset >= limit) continue;
+                bool matched = false;
+                for (const auto & e : slot_images) {
+                    if (e.offset == sp.offset && e.n_tok == sp.n_tok && e.hash == sp.hash) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) limit = std::min(limit, sp.offset);
+            }
+            for (const auto & e : slot_images) {
+                if (e.offset >= limit) continue;
+                bool matched = false;
+                for (const auto & sp : incoming) {
+                    if (sp.offset == e.offset && sp.n_tok == e.n_tok && sp.hash == e.hash) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) limit = std::min(limit, e.offset);
+            }
+            return std::max<int32_t>(0, limit);
+        }
+
+        void record_slot_images_up_to(const std::vector<img_span> & imgs, int32_t end_pos) {
+            slot_images.clear();
+            // Retain every image intersecting [0, end_pos), including partially-prefilled images
+            // after mid-image cancellation so checkpoints inside them stay bound to their digest.
+            for (const auto & sp : imgs) {
+                if (sp.offset < end_pos) {
+                    slot_images.push_back({sp.offset, sp.n_tok, sp.hash});
+                }
+            }
+        }
     };
 
     std::vector<slot_ctx> slots;
@@ -135,6 +192,7 @@ struct engine::impl {
         nc.reset_slot(slot);
         slot_ctx & s = slot_at(slot);
         s.tokens.clear();
+        s.slot_images.clear();
         s.pos             = 0;
         s.pending         = -1;
         s.budget          = 0;
@@ -142,6 +200,107 @@ struct engine::impl {
         s.mtp_in_sync     = false;
         s.physical_desync = false;
         s.rj              = read_job{};
+    }
+
+    static std::vector<NemochonkEngine::ImageEmbedSpan> to_nc_spans(const std::vector<img_span> & imgs) {
+        std::vector<NemochonkEngine::ImageEmbedSpan> out;
+        out.reserve(imgs.size());
+        for (const auto & sp : imgs) {
+            out.push_back({sp.offset, sp.n_tok, sp.embeds.data()});
+        }
+        return out;
+    }
+
+    bool build_img_spans(const int32_t * image_offsets, const float * const * image_embeds,
+                         const int32_t * image_n_tokens, int32_t n_images,
+                         const std::vector<int32_t> & full, bool require_img_tokens,
+                         std::vector<img_span> & out, std::string & err) const {
+        out.clear();
+        if (n_images <= 0) return true;
+        if (image_offsets == nullptr || image_embeds == nullptr || image_n_tokens == nullptr) {
+            err = "nemochonk: null image arrays";
+            return false;
+        }
+        const int32_t total = static_cast<int32_t>(full.size());
+        out.reserve(static_cast<size_t>(n_images));
+        for (int32_t k = 0; k < n_images; ++k) {
+            const int32_t off = image_offsets[k];
+            const int32_t nt  = image_n_tokens[k];
+            if (off < 0 || nt <= 0 || image_embeds[k] == nullptr) {
+                err = "nemochonk: invalid image span";
+                return false;
+            }
+            if (off >= total || nt > total - off) {
+                err = "nemochonk: image span exceeds prompt length";
+                return false;
+            }
+            if (require_img_tokens) {
+                for (int32_t i = 0; i < nt; ++i) {
+                    if (full[static_cast<size_t>(off + i)] != fn::vision::pixtral::k_img_token_id) {
+                        err = "nemochonk: image span covers non-[IMG] token at cell " + std::to_string(off + i);
+                        return false;
+                    }
+                }
+            }
+            img_span sp;
+            sp.offset = off;
+            sp.n_tok  = nt;
+            sp.embeds.assign(image_embeds[k], image_embeds[k] + static_cast<size_t>(nt) * static_cast<size_t>(cfg.n_embd));
+            sp.hash = fn::runtime::hash_vision_patch_rows(sp.embeds.data(), sp.embeds.size());
+            out.push_back(std::move(sp));
+        }
+        std::sort(out.begin(), out.end(), [](const img_span & a, const img_span & b) { return a.offset < b.offset; });
+        for (size_t i = 1; i < out.size(); ++i) {
+            if (out[i - 1].offset + out[i - 1].n_tok > out[i].offset) {
+                err = "nemochonk: overlapping image spans";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool encode_pixtral_images(const int64_t * image_cells, const std::shared_ptr<const void> * image_handles,
+                               int32_t n_images, std::vector<int32_t> & offs, std::vector<int32_t> & ntoks,
+                               std::vector<std::shared_ptr<const std::vector<float>>> & owned,
+                               std::vector<const float *> & ptrs, fnfl_status & fail_st, std::string & err) const {
+        if (!vision || !vision->ready()) {
+            err     = "nemochonk: vision projector (--mmproj) is not loaded";
+            fail_st = FNFL_BAD_REQUEST;
+            return false;
+        }
+        offs.resize(static_cast<size_t>(n_images));
+        ntoks.resize(static_cast<size_t>(n_images));
+        owned.resize(static_cast<size_t>(n_images));
+        ptrs.resize(static_cast<size_t>(n_images));
+        for (int32_t k = 0; k < n_images; ++k) {
+            if (image_cells[k] < 0 || image_cells[k] > INT32_MAX || image_handles[k] == nullptr) {
+                err     = "nemochonk: invalid image handle or cell offset";
+                fail_st = FNFL_BAD_REQUEST;
+                return false;
+            }
+            auto prep = std::static_pointer_cast<const fn::vision::pixtral::prepared_image>(image_handles[k]);
+            if (prep->n_tokens <= 0) {
+                err     = "nemochonk: prepared image has zero tokens";
+                fail_st = FNFL_BAD_REQUEST;
+                return false;
+            }
+            std::shared_ptr<const std::vector<float>> emb;
+            if (!vision->encode(*prep, emb, err)) {
+                fail_st = FNFL_ERROR;
+                return false;
+            }
+            const size_t expected = static_cast<size_t>(prep->n_tokens) * static_cast<size_t>(cfg.n_embd);
+            if (!emb || emb->size() != expected) {
+                err     = "nemochonk: encoded vision embedding size mismatch";
+                fail_st = FNFL_ERROR;
+                return false;
+            }
+            offs[static_cast<size_t>(k)]  = static_cast<int32_t>(image_cells[k]);
+            ntoks[static_cast<size_t>(k)] = prep->n_tokens;
+            owned[static_cast<size_t>(k)] = std::move(emb);
+            ptrs[static_cast<size_t>(k)]  = owned[static_cast<size_t>(k)]->data();
+        }
+        return true;
     }
 
     int32_t sample_current_logits(slot_ctx & s, int32_t greedy_tok, const std::vector<int32_t> & hist,
@@ -183,7 +342,8 @@ struct engine::impl {
         return std::max(1, free_after_open + 1);
     }
 
-    fnfl_status run_full_prefill(int32_t slot, std::vector<int32_t> && full, int32_t * n_processed,
+    fnfl_status run_full_prefill(int32_t slot, std::vector<int32_t> && full, int32_t n_reuse,
+                                 const std::vector<img_span> & imgs, int32_t * n_processed,
                                  fnfl_progress progress, void * user, std::string & err) {
         slot_ctx & s = slot_at(slot);
         const int32_t total = static_cast<int32_t>(full.size());
@@ -200,8 +360,12 @@ struct engine::impl {
         nc.set_active_slot(slot);
         if (s.physical_desync) {
             nc.reset_slot(slot);
+            s.slot_images.clear();
             s.physical_desync = false;
         }
+
+        const int32_t max_reuse = s.clamp_reuse_for_images(n_reuse, imgs);
+        const auto nc_imgs = to_nc_spans(imgs);
 
         int reused = 0;
         bool cancelled = false;
@@ -211,7 +375,10 @@ struct engine::impl {
             full.data(), total, &reused,
             progress != nullptr ? &prefill_progress_trampoline : nullptr,
             progress != nullptr ? &pb : nullptr,
-            &cancelled, &prefill_err);
+            &cancelled, &prefill_err,
+            nc_imgs.empty() ? nullptr : nc_imgs.data(),
+            static_cast<int>(nc_imgs.size()),
+            max_reuse);
 
         if (prefill_err) {
             reset_slot_state(slot);
@@ -224,6 +391,7 @@ struct engine::impl {
             // FNFL_CANCELLED reports the total prompt prefix retained in the slot.
             if (n_processed != nullptr) *n_processed = kept;
             s.tokens.assign(full.begin(), full.begin() + kept);
+            s.record_slot_images_up_to(imgs, kept);
             s.pos             = kept;
             s.pending         = -1;
             s.bootstrap       = false;
@@ -238,6 +406,7 @@ struct engine::impl {
 
         const int32_t first_tok = sample_current_logits(s, greedy_first, full);
         s.tokens          = std::move(full);
+        s.record_slot_images_up_to(imgs, total);
         s.pos             = total;
         s.pending         = first_tok;
         s.bootstrap       = true;
@@ -388,6 +557,24 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     p_->nc.set_splitkv(false);
     p_->nc.set_overlap_allreduce(true);
 
+    if (!params.config.mmproj.empty()) {
+        p_->vision = std::make_unique<fn::vision::pixtral::host_encoder>();
+        if (!p_->vision->load(params.config.mmproj,
+                              params.config.vision_host_threads,
+                              params.config.vision_host_cpus,
+                              params.config.vision_host_cache_mb,
+                              err)) {
+            p_->vision.reset();
+            return false;
+        }
+        if (p_->vision->proj_dim() != p_->cfg.n_embd) {
+            err = "nemochonk: mmproj projection_dim (" + std::to_string(p_->vision->proj_dim()) +
+                  ") does not match model n_embd (" + std::to_string(p_->cfg.n_embd) + ")";
+            p_->vision.reset();
+            return false;
+        }
+    }
+
     p_->eog.clear();
     for (int32_t id : params.eog_ids) p_->eog.insert(id);
     for (int32_t id : params.config.test_eog) p_->eog.insert(id);
@@ -425,9 +612,9 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
 
     std::fprintf(stderr,
 #ifdef FNFL_HIP
-                 "FNFL nemochonk: ready on %dx HIP Wave32 (TP=%d, P2P=%s, slots=%d, ctx_slot=%d, total_ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s, %s)\n",
+                 "FNFL nemochonk: ready on %dx HIP Wave32 (TP=%d, P2P=%s, slots=%d, ctx_slot=%d, total_ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s, vision=%s, %s)\n",
 #else
-                 "FNFL nemochonk: ready on %dx Volta (TP=%d, P2P=%s, slots=%d, ctx_slot=%d, total_ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s, %s)\n",
+                 "FNFL nemochonk: ready on %dx Volta (TP=%d, P2P=%s, slots=%d, ctx_slot=%d, total_ctx=%d, mtp=%s, draft_k=%d, lookup=%d, adaptive=%s, vision=%s, %s)\n",
 #endif
                  p_->nc.num_cards(),
                  p_->nc.num_cards(),
@@ -439,6 +626,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
                  p_->draft_k,
                  lookup_n,
                  params.config.adaptive_d ? "ON" : "OFF",
+                 has_vision() ? "ON" : "OFF",
                  p_->nc.residency_summary().c_str());
     return true;
 }
@@ -490,6 +678,14 @@ fnfl_status engine::set_sampling(int32_t slot, const fnfl_sampling & params, std
 
 fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
                             int32_t * n_processed, fnfl_progress progress, void * user) {
+    return prefill_with_embeds(slot, tokens, n_tokens, n_reuse, nullptr, nullptr, nullptr, 0,
+                               n_processed, progress, user);
+}
+
+fnfl_status engine::prefill_with_embeds(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
+                                        const int32_t * image_offsets, const float * const * image_embeds,
+                                        const int32_t * image_n_tokens, int32_t n_images,
+                                        int32_t * n_processed, fnfl_progress progress, void * user) {
     if (!p_->valid_slot(slot)) {
         p_->last_err = "nemochonk: invalid slot";
         return FNFL_BAD_REQUEST;
@@ -511,8 +707,16 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
         full.insert(full.end(), tokens, tokens + n_tokens);
     }
 
+    std::vector<impl::img_span> imgs;
+    std::string ierr;
+    if (!p_->build_img_spans(image_offsets, image_embeds, image_n_tokens, n_images,
+                             full, true, imgs, ierr)) {
+        p_->last_err = ierr;
+        return FNFL_BAD_REQUEST;
+    }
+
     std::string perr;
-    const fnfl_status st = p_->run_full_prefill(slot, std::move(full), n_processed, progress, user, perr);
+    const fnfl_status st = p_->run_full_prefill(slot, std::move(full), n_reuse, imgs, n_processed, progress, user, perr);
     if (st != FNFL_OK && !perr.empty()) p_->last_err = perr;
     return st;
 }
@@ -693,6 +897,12 @@ fnfl_status engine::truncate(int32_t slot, int32_t n_keep) {
     if (n_keep < static_cast<int32_t>(s.tokens.size())) {
         s.tokens.resize(static_cast<size_t>(n_keep));
     }
+    // Retain any image span intersecting [0, n_keep) so mid-image truncation keeps its digest bound
+    // to any checkpoints inside [0, n_keep) until a subsequent prefill rewrites or clears them.
+    s.slot_images.erase(
+        std::remove_if(s.slot_images.begin(), s.slot_images.end(),
+                       [n_keep](const impl::img_id & e) { return e.offset >= n_keep; }),
+        s.slot_images.end());
     // Recurrent GDP states cannot be arbitrarily sliced; prefill_cached will restore the nearest checkpoint <= n_keep.
     s.pos             = static_cast<int32_t>(s.tokens.size());
     s.pending         = -1;
@@ -733,6 +943,13 @@ bool engine::resident_tp() const { return p_->nc.num_cards() == 2 && !p_->nc.off
 
 fnfl_status engine::read_begin(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
                                int32_t * n_processed, std::string & err) {
+    return read_begin_with_embeds(slot, tokens, n_tokens, n_reuse, nullptr, nullptr, nullptr, 0, n_processed, err);
+}
+
+fnfl_status engine::read_begin_with_embeds(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
+                                           const int32_t * image_offsets, const float * const * image_embeds,
+                                           const int32_t * image_n_tokens, int32_t n_images,
+                                           int32_t * n_processed, std::string & err) {
     if (!p_->valid_slot(slot)) {
         err = "nemochonk: invalid slot";
         return FNFL_BAD_REQUEST;
@@ -761,17 +978,26 @@ fnfl_status engine::read_begin(int32_t slot, const int32_t * tokens, int32_t n_t
         full.insert(full.end(), tokens, tokens + n_tokens);
     }
 
+    std::vector<impl::img_span> imgs;
+    if (!p_->build_img_spans(image_offsets, image_embeds, image_n_tokens, n_images, full, true, imgs, err)) {
+        p_->last_err = err;
+        return FNFL_BAD_REQUEST;
+    }
+
     p_->nc.set_active_slot(slot);
     if (s.physical_desync) {
         p_->nc.reset_slot(slot);
+        s.slot_images.clear();
         s.physical_desync = false;
     }
-    const int32_t reused = p_->nc.prepare_prefill_cached(full.data(), total);
+    const int32_t max_reuse = s.clamp_reuse_for_images(n_reuse, imgs);
+    const int32_t reused = p_->nc.prepare_prefill_cached(full.data(), total, max_reuse);
     const int32_t chunk_sz = std::max(64, p_->nc.prefill_chunk_size());
 
     s.rj             = impl::read_job{};
     s.rj.active      = true;
     s.rj.full        = std::move(full);
+    s.rj.images      = std::move(imgs);
     s.rj.from        = reused;
     s.rj.done        = reused;
     s.rj.total       = total;
@@ -781,6 +1007,7 @@ fnfl_status engine::read_begin(int32_t slot, const int32_t * tokens, int32_t n_t
     s.rj.processed   = std::max(0, total - reused);
 
     s.tokens.assign(s.rj.full.begin(), s.rj.full.begin() + reused);
+    s.record_slot_images_up_to(s.rj.images, reused);
     s.pos         = reused;
     s.pending     = -1;
     s.bootstrap   = false;
@@ -803,6 +1030,7 @@ fnfl_read_status engine::read_step(int32_t slot, int32_t /*n_groups*/) {
             p_->nc.abort_prefill_cache();
         }
         s.tokens.assign(s.rj.full.begin(), s.rj.full.begin() + s.rj.done);
+        s.record_slot_images_up_to(s.rj.images, s.rj.done);
         s.pos             = s.rj.done;
         s.pending         = -1;
         s.bootstrap       = false;
@@ -817,9 +1045,11 @@ fnfl_read_status engine::read_step(int32_t slot, int32_t /*n_groups*/) {
     const int32_t B = std::min(s.rj.chunk_size, s.rj.total - s.rj.done);
     const bool is_last = (s.rj.done + B == s.rj.total);
     const bool save_cp_if_full = (s.rj.done + B + s.rj.chunk_size > s.rj.total);
+    const auto nc_imgs = impl::to_nc_spans(s.rj.images);
     bool chunk_err = false;
     const int32_t greedy_first = p_->nc.prefill_chunk(
-        s.rj.full.data() + s.rj.done, B, s.rj.done, is_last, &chunk_err, save_cp_if_full);
+        s.rj.full.data() + s.rj.done, B, s.rj.done, is_last, &chunk_err, save_cp_if_full,
+        nc_imgs.empty() ? nullptr : nc_imgs.data(), static_cast<int>(nc_imgs.size()));
     const double dt = ms_since(ts0);
 
     if (chunk_err) {
@@ -835,6 +1065,7 @@ fnfl_read_status engine::read_step(int32_t slot, int32_t /*n_groups*/) {
     s.rj.longest_ms   = std::max(s.rj.longest_ms, dt);
     s.pos             = s.rj.done;
     s.tokens.assign(s.rj.full.begin(), s.rj.full.begin() + s.rj.done);
+    s.record_slot_images_up_to(s.rj.images, s.rj.done);
 
     if (!is_last) {
         return FNFL_READ_CHUNK_DONE;
@@ -843,6 +1074,7 @@ fnfl_read_status engine::read_step(int32_t slot, int32_t /*n_groups*/) {
     p_->nc.commit_prefill_tokens(s.rj.full.data(), s.rj.total);
     const int32_t first_tok = p_->sample_current_logits(s, greedy_first, s.rj.full);
     s.tokens          = std::move(s.rj.full);
+    s.record_slot_images_up_to(s.rj.images, s.rj.total);
     s.pos             = s.rj.total;
     s.pending         = first_tok;
     s.bootstrap       = true;
@@ -895,9 +1127,56 @@ fnfl_status engine::state_adopt(int32_t /*slot*/, const void * /*src*/, int64_t 
     return FNFL_NOT_BUILT;
 }
 
+bool engine::has_vision() const {
+    return p_->vision && p_->vision->ready();
+}
+
+int32_t engine::image_token() const {
+    return fn::vision::pixtral::k_img_token_id;
+}
+
+const char * engine::image_start_tag() const {
+    return fn::vision::pixtral::k_image_start;
+}
+
+const char * engine::image_end_tag() const {
+    return fn::vision::pixtral::k_image_end;
+}
+
+bool engine::prepare_image(const uint8_t * data, size_t n, const fnfl_image_limits & limits,
+                           fnfl_image_info & info, std::shared_ptr<const void> & out_handle,
+                           std::string & err) const {
+    if (!has_vision()) {
+        err = "nemochonk: vision projector (--mmproj) is not loaded";
+        return false;
+    }
+    fn::vision::limits lim;
+    lim.max_bytes   = limits.max_bytes;
+    lim.max_decoded = limits.max_decoded;
+    lim.max_side    = limits.max_side;
+    lim.max_images  = limits.max_images;
+
+    auto prep = std::make_shared<fn::vision::pixtral::prepared_image>();
+    const fn::vision::status st = p_->vision->prepare_image(data, n, lim, *prep);
+    if (st != fn::vision::status::ok) {
+        err = std::string("nemochonk vision prepare failed: ") + fn::vision::status_text(st);
+        return false;
+    }
+    info.width     = prep->src.w;
+    info.height    = prep->src.h;
+    info.resized_w = prep->size.w;
+    info.resized_h = prep->size.h;
+    // Pixtral splices [IMG_BREAK] after each row except the last, so total image tokens = nx * ny + (ny - 1).
+    // Report (n_tokens, 1) so tokenize_with_images emits the exact run of [IMG] tokens followed by [IMG_END].
+    info.nx        = prep->n_tokens;
+    info.ny        = 1;
+    out_handle     = std::move(prep);
+    return true;
+}
+
 fnfl_status engine::prefill_images(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
-                                   const int64_t * /*image_cells*/,
-                                   const std::shared_ptr<const void> * /*image_handles*/, int32_t n_images,
+                                   const int64_t * image_cells,
+                                   const std::shared_ptr<const void> * image_handles, int32_t n_images,
                                    int32_t * n_processed, fnfl_progress progress, void * user, std::string & err) {
     if (n_images < 0) {
         err = "nemochonk: invalid negative image count";
@@ -906,13 +1185,43 @@ fnfl_status engine::prefill_images(int32_t slot, const int32_t * tokens, int32_t
     if (n_images == 0) {
         return prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
     }
-    err = "nemochonk: image input is not supported yet";
-    return FNFL_BAD_REQUEST;
+    if (image_cells == nullptr || image_handles == nullptr) {
+        err = "nemochonk: null image arrays";
+        return FNFL_BAD_REQUEST;
+    }
+    if (!p_->valid_slot(slot)) {
+        err = "nemochonk: invalid slot";
+        return FNFL_BAD_REQUEST;
+    }
+    auto & s = p_->slot_at(slot);
+    if (n_tokens < 0 || (n_tokens > 0 && tokens == nullptr) || n_reuse < 0 ||
+        n_reuse > static_cast<int32_t>(s.tokens.size()) || (static_cast<int64_t>(n_reuse) + n_tokens) <= 0) {
+        err = "nemochonk: invalid prompt arguments";
+        return FNFL_BAD_REQUEST;
+    }
+    if (static_cast<int64_t>(n_reuse) + n_tokens >= p_->n_ctx_slot) {
+        err = "nemochonk: prompt length (" + std::to_string(static_cast<int64_t>(n_reuse) + n_tokens) +
+              ") exceeds per-slot context (" + std::to_string(p_->n_ctx_slot) + ")";
+        return FNFL_NO_CONTEXT;
+    }
+    std::vector<int32_t>                                   offs;
+    std::vector<int32_t>                                   ntoks;
+    std::vector<std::shared_ptr<const std::vector<float>>> owned;
+    std::vector<const float *>                             ptrs;
+    fnfl_status                                            fail_st = FNFL_ERROR;
+    if (!p_->encode_pixtral_images(image_cells, image_handles, n_images,
+                                   offs, ntoks, owned, ptrs, fail_st, err)) {
+        p_->last_err = err;
+        return fail_st;
+    }
+    return prefill_with_embeds(slot, tokens, n_tokens, n_reuse,
+                               offs.data(), ptrs.data(), ntoks.data(), n_images,
+                               n_processed, progress, user);
 }
 
 fnfl_status engine::read_begin_images(int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
-                                      const int64_t * /*image_cells*/,
-                                      const std::shared_ptr<const void> * /*image_handles*/, int32_t n_images,
+                                      const int64_t * image_cells,
+                                      const std::shared_ptr<const void> * image_handles, int32_t n_images,
                                       int32_t * n_processed, std::string & err) {
     if (n_images < 0) {
         err = "nemochonk: invalid negative image count";
@@ -921,8 +1230,38 @@ fnfl_status engine::read_begin_images(int32_t slot, const int32_t * tokens, int3
     if (n_images == 0) {
         return read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err);
     }
-    err = "nemochonk: image input is not supported";
-    return FNFL_BAD_REQUEST;
+    if (image_cells == nullptr || image_handles == nullptr) {
+        err = "nemochonk: null image arrays";
+        return FNFL_BAD_REQUEST;
+    }
+    if (!p_->valid_slot(slot)) {
+        err = "nemochonk: invalid slot";
+        return FNFL_BAD_REQUEST;
+    }
+    auto & s = p_->slot_at(slot);
+    if (n_tokens < 0 || (n_tokens > 0 && tokens == nullptr) || n_reuse < 0 ||
+        n_reuse > static_cast<int32_t>(s.tokens.size()) || (static_cast<int64_t>(n_reuse) + n_tokens) <= 0) {
+        err = "nemochonk: invalid prompt arguments";
+        return FNFL_BAD_REQUEST;
+    }
+    if (static_cast<int64_t>(n_reuse) + n_tokens >= p_->n_ctx_slot) {
+        err = "nemochonk: prompt length (" + std::to_string(static_cast<int64_t>(n_reuse) + n_tokens) +
+              ") exceeds per-slot context (" + std::to_string(p_->n_ctx_slot) + ")";
+        return FNFL_NO_CONTEXT;
+    }
+    std::vector<int32_t>                                   offs;
+    std::vector<int32_t>                                   ntoks;
+    std::vector<std::shared_ptr<const std::vector<float>>> owned;
+    std::vector<const float *>                             ptrs;
+    fnfl_status                                            fail_st = FNFL_ERROR;
+    if (!p_->encode_pixtral_images(image_cells, image_handles, n_images,
+                                   offs, ntoks, owned, ptrs, fail_st, err)) {
+        p_->last_err = err;
+        return fail_st;
+    }
+    return read_begin_with_embeds(slot, tokens, n_tokens, n_reuse,
+                                  offs.data(), ptrs.data(), ntoks.data(), n_images,
+                                  n_processed, err);
 }
 
 bool engine::pool(fnfl_pool_report & out) const {

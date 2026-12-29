@@ -23,7 +23,7 @@ void launch_mtp_enorm_hnorm_concat_dev(
     int D, float rms_eps, cudaStream_t stream);
 
 // Batched MTP input fusion for prompt prefill:
-// For token b=0..B-1: e = tok_embd[d_tokens[b]], h = (b==0 ? pending_h : h_trunk[(b-1)*D])
+// For token b=0..B-1: e = (embd_f32 ? embd_f32[b*D..] : tok_embd[d_tokens[b]]), h = (b==0 ? pending_h : h_trunk[(b-1)*D])
 void launch_mtp_enorm_hnorm_concat_batch(
     const BlockQ8_0 * tok_embd,
     const int32_t * d_tokens,         // [B]
@@ -32,7 +32,8 @@ void launch_mtp_enorm_hnorm_concat_batch(
     const float * enorm_w,            // [D]
     const float * hnorm_w,            // [D]
     float * eh_out_batch,             // [B, 2*D]
-    int B, int D, float rms_eps, cudaStream_t stream);
+    int B, int D, float rms_eps, cudaStream_t stream,
+    const float * embd_f32 = nullptr);
 
 // Standard single-vector / batched RMSNorm & residual add
 void launch_rmsnorm_f32(

@@ -1328,6 +1328,7 @@ struct NemochonkEngine::Impl {
         std::vector<int32_t> cached_tokens;
         std::vector<RecurrentCheckpoint> checkpoints;
         std::vector<int32_t> pf_exp_counts_acc;
+        int first_image_pos = -1; // earliest prompt pos containing an image overlay in this slot
     };
     int n_slots = 1;
     int cur_slot_id = 0;
@@ -3930,6 +3931,7 @@ void NemochonkEngine::reset_slot(int slot_id) {
     hs.checkpoints.clear();
     hs.tok_hist.clear();
     hs.pf_exp_counts_acc.clear();
+    hs.first_image_pos = -1;
     hs.adapt_k = 3;
     hs.adapt_probe = 0;
 }
@@ -3990,12 +3992,24 @@ void NemochonkEngine::compute_last_logits(std::vector<float> & out_logits) {
 
 
 int32_t NemochonkEngine::prefill_chunk(const int32_t * tokens, int B, int cur_pos0, bool is_final,
-                                       bool * out_error, bool save_cp_if_full) {
+                                       bool * out_error, bool save_cp_if_full,
+                                       const ImageEmbedSpan * images, int n_images) {
     if (out_error) *out_error = false;
     if (B <= 0) return 0;
     if (B > impl_->pf_max_b) {
         if (out_error) *out_error = true;
         return -1;
+    }
+    bool has_img_overlap = false;
+    if (images != nullptr && n_images > 0) {
+        const int chunk_end = cur_pos0 + B;
+        for (int k = 0; k < n_images; ++k) {
+            if (images[k].embeds != nullptr && images[k].n_tokens > 0 &&
+                images[k].offset < chunk_end && (images[k].offset + images[k].n_tokens) > cur_pos0) {
+                has_img_overlap = true;
+                break;
+            }
+        }
     }
     auto & th = impl_->hslot().tok_hist;
     if (cur_pos0 <= (int) th.size()) {
@@ -4003,7 +4017,7 @@ int32_t NemochonkEngine::prefill_chunk(const int32_t * tokens, int B, int cur_po
         th.insert(th.end(), tokens, tokens + B);
     }
     const int n_cards = impl_->n_cards;
-    if (B == 1 && cur_pos0 == 0 && is_final) {
+    if (B == 1 && cur_pos0 == 0 && is_final && !has_img_overlap) {
         int32_t nxt = step_greedy(tokens[0], cur_pos0);
         if (nxt < 0) {
             if (out_error) *out_error = true;
@@ -4050,12 +4064,54 @@ int32_t NemochonkEngine::prefill_chunk(const int32_t * tokens, int B, int cur_po
                         impl_->cards[0].stream);
     }
 
-    // 1. Upload tokens + batched embed + 3-stream static HC init
+    if (has_img_overlap) {
+        auto & hs = impl_->hslot();
+        for (int k = 0; k < n_images; ++k) {
+            const auto & im = images[k];
+            if (im.embeds == nullptr || im.n_tokens <= 0) continue;
+            if (im.offset + im.n_tokens > cur_pos0 && im.offset < cur_pos0 + B) {
+                if (hs.first_image_pos < 0 || im.offset < hs.first_image_pos) {
+                    hs.first_image_pos = im.offset;
+                }
+            }
+        }
+    }
+
+    auto overlay_images = [&](CardContext & cc, float * dst_f32, int pos_start, int count) -> bool {
+        if (!has_img_overlap || count <= 0) return true;
+        const int pos_end = pos_start + count;
+        for (int k = 0; k < n_images; ++k) {
+            const auto & im = images[k];
+            if (im.embeds == nullptr || im.n_tokens <= 0) continue;
+            const int ov0 = std::max(pos_start, im.offset);
+            const int ov1 = std::min(pos_end, im.offset + im.n_tokens);
+            if (ov0 >= ov1) continue;
+            const float * src_ptr = im.embeds + (size_t)(ov0 - im.offset) * D;
+            float *       dst_ptr = dst_f32 + (size_t)(ov0 - pos_start) * D;
+            const size_t  nbytes  = (size_t)(ov1 - ov0) * (size_t) D * sizeof(float);
+            cudaError_t e = cudaMemcpyAsync(dst_ptr, src_ptr, nbytes, cudaMemcpyHostToDevice, cc.stream);
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "[nemochonk] image embed H2D failed on rank %d: %s\n", cc.rank, cudaGetErrorString(e));
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // 1. Upload tokens + batched embed + optional vision embedding overlay + 3-stream static HC init
     for (int r = 0; r < n_cards; ++r) {
         auto & cc = impl_->cards[r];
         cudaSetDevice(cc.dev_id);
         cudaMemcpyAsync(cc.d_pf_tokens, tokens, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, cc.stream);
         launch_q8_0_embed_lookup_batch(cc.tok_embd, cc.d_pf_tokens, cc.d_pf_cur, B, D, cc.stream);
+        if (!overlay_images(cc, cc.d_pf_cur, cur_pos0, B)) {
+            for (int r2 = 0; r2 < n_cards; ++r2) {
+                cudaSetDevice(impl_->cards[r2].dev_id);
+                cudaStreamSynchronize(impl_->cards[r2].stream);
+            }
+            if (out_error) *out_error = true;
+            return -1;
+        }
         launch_hc_init_streams_batch(cc.d_pf_cur, cc.d_pf_streams, B, D, cc.stream);
     }
 
@@ -4340,8 +4396,24 @@ int32_t NemochonkEngine::prefill_chunk(const int32_t * tokens, int B, int cur_po
                     const int32_t * toks_mtp = skip_bos ? (cc.d_pf_tokens + 1) : cc.d_pf_tokens;
                     const float * pend_h     = skip_bos ? cc.d_pf_cur : ss.d_mtp_pending_h;
                     const float * trunk_h    = skip_bos ? (cc.d_pf_cur + D) : cc.d_pf_cur;
+                    const float * embd_mtp   = nullptr;
+                    if (has_img_overlap) {
+                        // Reuse d_pf_ar_attn ([PF_MAX_B, D], idle during MTP prefill) for overlaid F32 embeddings.
+                        const int mtp_tok_pos0 = skip_bos ? (cur_pos0 + 1) : cur_pos0;
+                        launch_q8_0_embed_lookup_batch(cc.tok_embd, toks_mtp, cc.d_pf_ar_attn, B_mtp, D, cc.stream);
+                        if (!overlay_images(cc, cc.d_pf_ar_attn, mtp_tok_pos0, B_mtp)) {
+                            for (int r2 = 0; r2 < n_cards; ++r2) {
+                                cudaSetDevice(impl_->cards[r2].dev_id);
+                                cudaStreamSynchronize(impl_->cards[r2].stream);
+                            }
+                            if (out_error) *out_error = true;
+                            return -1;
+                        }
+                        embd_mtp = cc.d_pf_ar_attn;
+                    }
                     launch_mtp_enorm_hnorm_concat_batch(cc.tok_embd, toks_mtp, pend_h, trunk_h,
-                                                        mw.enorm, mw.hnorm, cc.d_pf_mtp_eh, B_mtp, D, c.rms_eps, cc.stream);
+                                                        mw.enorm, mw.hnorm, cc.d_pf_mtp_eh, B_mtp, D, c.rms_eps, cc.stream,
+                                                        embd_mtp);
                     impl_->gemm_q8_tc(cc, mw.eh_proj, cc.d_pf_mtp_eh, cc.d_pf_mtp_x, B_mtp, D, 2 * D, 0.0f);
                     launch_rmsnorm_batch(cc.d_pf_mtp_x, lw.attn_norm, cc.d_pf_mtp_res, B_mtp, D, c.rms_eps, cc.stream);
                     impl_->gemm_q8_tc(cc, lw.mqa_w_qkvi, cc.d_pf_mtp_res, cc.d_pf_dsa_proj, B_mtp, dsa_rows, D, 0.0f);
@@ -4425,7 +4497,8 @@ int32_t NemochonkEngine::prefill_chunk(const int32_t * tokens, int B, int cur_po
 
 int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int pos0,
                                        PrefillProgressFn progress, void * user,
-                                       bool * out_cancelled, bool * out_error) {
+                                       bool * out_cancelled, bool * out_error,
+                                       const ImageEmbedSpan * images, int n_images) {
     if (out_cancelled) *out_cancelled = false;
     if (out_error) *out_error = false;
     if (n_tokens <= 0) return 0;
@@ -4438,7 +4511,8 @@ int32_t NemochonkEngine::prefill_batch(const int32_t * tokens, int n_tokens, int
         const bool is_last_chunk = (done + B == n_tokens);
         const bool is_last_full = (done + B + impl_->pf_max_b > n_tokens);
         bool chunk_err = false;
-        const int32_t tok = prefill_chunk(tokens + done, B, cur_pos0, is_last_chunk, &chunk_err, is_last_full);
+        const int32_t tok = prefill_chunk(tokens + done, B, cur_pos0, is_last_chunk, &chunk_err, is_last_full,
+                                          images, n_images);
         if (chunk_err) {
             if (out_error) *out_error = true;
             return -1;
@@ -4473,11 +4547,12 @@ void NemochonkEngine::enable_prefix_cache(bool on, int checkpoint_stride) {
         for (auto & hs : impl_->host_slots) {
             hs.cached_tokens.clear();
             hs.checkpoints.clear();
+            hs.first_image_pos = -1;
         }
     }
 }
 
-int NemochonkEngine::prepare_prefill_cached(const int32_t * tokens, int n_tokens) {
+int NemochonkEngine::prepare_prefill_cached(const int32_t * tokens, int n_tokens, int max_reuse) {
     if (n_tokens <= 0) return 0;
     auto & hs = impl_->hslot();
     hs.pf_exp_counts_acc.clear();
@@ -4487,7 +4562,14 @@ int NemochonkEngine::prepare_prefill_cached(const int32_t * tokens, int n_tokens
     }
 
     int lcp = 0;
-    const int max_lcp = std::min(n_tokens, (int) hs.cached_tokens.size());
+    int max_lcp = std::min(n_tokens, (int) hs.cached_tokens.size());
+    if (max_reuse >= 0) {
+        max_lcp = std::min(max_lcp, max_reuse);
+    } else if (hs.first_image_pos >= 0) {
+        // Without a caller-validated image-aware reuse bound, never reuse checkpoints at or past
+        // a prior image overlay (prevents literal [IMG] text prompts from restoring image state).
+        max_lcp = std::min(max_lcp, hs.first_image_pos);
+    }
     while (lcp < max_lcp && hs.cached_tokens[(size_t) lcp] == tokens[lcp]) {
         ++lcp;
     }
@@ -4506,6 +4588,9 @@ int NemochonkEngine::prepare_prefill_cached(const int32_t * tokens, int n_tokens
         impl_->restore_checkpoint(hs.checkpoints[(size_t) best_idx]);
         hs.checkpoints.resize((size_t) best_idx + 1);
         hs.cached_tokens.resize((size_t) start_pos);
+        if (hs.first_image_pos >= 0 && start_pos <= hs.first_image_pos) {
+            hs.first_image_pos = -1;
+        }
         return start_pos;
     }
     reset();
@@ -4522,22 +4607,28 @@ void NemochonkEngine::abort_prefill_cache() {
     hs.cached_tokens.clear();
     hs.checkpoints.clear();
     hs.pf_exp_counts_acc.clear();
+    hs.first_image_pos = -1;
 }
 
 int32_t NemochonkEngine::prefill_cached(const int32_t * tokens, int n_tokens, int * out_reused_tokens,
                                         PrefillProgressFn progress, void * user,
-                                        bool * out_cancelled, bool * out_error) {
+                                        bool * out_cancelled, bool * out_error,
+                                        const ImageEmbedSpan * images, int n_images,
+                                        int max_reuse) {
     if (out_reused_tokens) *out_reused_tokens = 0;
     if (out_cancelled) *out_cancelled = false;
     if (out_error) *out_error = false;
     if (n_tokens <= 0) return 0;
 
-    const int start_pos = prepare_prefill_cached(tokens, n_tokens);
+    // Require an explicit validated reuse bound when image spans are supplied so direct callers
+    // cannot accidentally reuse token-only checkpoints across different image contents.
+    const int eff_max_reuse = (images != nullptr && n_images > 0 && max_reuse < 0) ? 0 : max_reuse;
+    const int start_pos = prepare_prefill_cached(tokens, n_tokens, eff_max_reuse);
     if (out_reused_tokens) *out_reused_tokens = start_pos;
     bool cancelled = false;
     bool batch_err = false;
     int32_t next_tok = prefill_batch(tokens + start_pos, n_tokens - start_pos, start_pos,
-                                     progress, user, &cancelled, &batch_err);
+                                     progress, user, &cancelled, &batch_err, images, n_images);
     if (batch_err) {
         if (out_error) *out_error = true;
         abort_prefill_cache();

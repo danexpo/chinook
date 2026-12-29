@@ -339,6 +339,16 @@ fng_t fng_norm(fng_g_t g, fng_t a, float eps) {
     return (fng_t)ggml_norm(g->gctx, (struct ggml_tensor *)a, eps);
 }
 
+fng_t fng_rms_norm(fng_g_t g, fng_t a, float eps) {
+    OP(g)
+    return (fng_t)ggml_rms_norm(g->gctx, (struct ggml_tensor *)a, eps);
+}
+
+fng_t fng_silu(fng_g_t g, fng_t a) {
+    OP(g)
+    return (fng_t)ggml_unary(g->gctx, (struct ggml_tensor *)a, GGML_UNARY_OP_SILU);
+}
+
 fng_t fng_gelu(fng_g_t g, fng_t a) {
     OP(g)
     // FNFL's oracle is the tanh approximation (fn/vision/vision_ref.cpp uses tanh). Which ggml unary op

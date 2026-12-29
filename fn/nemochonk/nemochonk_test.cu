@@ -12,6 +12,7 @@
 #include "fn/nemochonk/nemochonk_mtp.cuh"
 #include "fn/quant/decode.h"
 #include "fn/runtime/expert_policy.h"
+#include "fn/vision/pixtral_vision.h"
 #include "nemochonk_prefill.cuh"
 
 #include <cuda_fp16.h>
@@ -2966,6 +2967,79 @@ static bool test_phase2c_tp1_full_width() {
     return ok;
 }
 
+static bool test_phase4_pixtral_vision() {
+    std::printf("\n[11] Phase 4 Host-CPU Pixtral Vision Self-Test & MTP F32 Overlay Parity\n");
+    bool ok = true;
+
+    // 11a. Host-CPU Pixtral resize/cap, 2D RoPE, 2x2 unfold, [IMG_BREAK] splice vs FP64 reference
+    {
+        std::string verr;
+        const bool p = fn::vision::pixtral::host_encoder::self_test(verr);
+        std::printf("  [11a] Pixtral ViT host self-test (resize/cap + 2D RoPE + 2x2 unfold + IMG_BREAK): [%s]%s%s\n",
+                    p ? "PASS" : "FAIL", p ? "" : " ", p ? "" : verr.c_str());
+        ok = ok && p;
+    }
+
+    // 11b. GPU MTP enorm/hnorm concat with embd_f32 overlay vs Q8_0 tok_embd (bit-exact)
+    {
+        const int B = 8, D = 3072, nb = D / 32, n_vocab = 16;
+        std::mt19937 rng(4110);
+        std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+        std::vector<BlockQ8_0> h_emb(n_vocab * nb);
+        for (size_t i = 0; i < h_emb.size(); ++i) {
+            h_emb[i].d_f16 = __half_as_ushort(__float2half(0.02f + 0.001f * (i & 31)));
+            for (int j = 0; j < 32; ++j) h_emb[i].qs[j] = (int8_t)((i * 7 + j * 11) % 201 - 100);
+        }
+        std::vector<int32_t> h_toks(B);
+        for (int b = 0; b < B; ++b) h_toks[b] = (b * 3 + 1) % n_vocab;
+        std::vector<float> h_pend(D), h_trunk(B * D), h_en(D), h_hn(D);
+        for (auto & v : h_pend)  v = ud(rng);
+        for (auto & v : h_trunk) v = ud(rng);
+        for (auto & v : h_en)    v = 0.7f + 0.3f * ud(rng);
+        for (auto & v : h_hn)    v = 0.7f + 0.3f * ud(rng);
+
+        BlockQ8_0 * d_emb = nullptr;
+        int32_t * d_toks = nullptr;
+        float * d_pend = nullptr, * d_trunk = nullptr, * d_en = nullptr, * d_hn = nullptr;
+        float * d_emb_f32 = nullptr, * d_out_q8 = nullptr, * d_out_f32 = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_emb,     h_emb.size() * sizeof(BlockQ8_0)));
+        CUDA_CHECK(cudaMalloc(&d_toks,    B * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_pend,    D * 4));
+        CUDA_CHECK(cudaMalloc(&d_trunk,   B * D * 4));
+        CUDA_CHECK(cudaMalloc(&d_en,      D * 4));
+        CUDA_CHECK(cudaMalloc(&d_hn,      D * 4));
+        CUDA_CHECK(cudaMalloc(&d_emb_f32, B * D * 4));
+        CUDA_CHECK(cudaMalloc(&d_out_q8,  B * 2 * D * 4));
+        CUDA_CHECK(cudaMalloc(&d_out_f32, B * 2 * D * 4));
+        CUDA_CHECK(cudaMemcpy(d_emb,   h_emb.data(),   h_emb.size() * sizeof(BlockQ8_0), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_toks,  h_toks.data(),  B * sizeof(int32_t),              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pend,  h_pend.data(),  D * 4,                            cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_trunk, h_trunk.data(), B * D * 4,                        cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_en,    h_en.data(),    D * 4,                            cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_hn,    h_hn.data(),    D * 4,                            cudaMemcpyHostToDevice));
+
+        launch_q8_0_embed_lookup_batch(d_emb, d_toks, d_emb_f32, B, D, 0);
+        launch_mtp_enorm_hnorm_concat_batch(d_emb, d_toks, d_pend, d_trunk, d_en, d_hn, d_out_q8,  B, D, 1e-5f, 0, nullptr);
+        launch_mtp_enorm_hnorm_concat_batch(d_emb, d_toks, d_pend, d_trunk, d_en, d_hn, d_out_f32, B, D, 1e-5f, 0, d_emb_f32);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> ho_q8(B * 2 * D), ho_f32(B * 2 * D);
+        CUDA_CHECK(cudaMemcpy(ho_q8.data(),  d_out_q8,  ho_q8.size() * 4,  cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ho_f32.data(), d_out_f32, ho_f32.size() * 4, cudaMemcpyDeviceToHost));
+        bool fin = true;
+        for (float v : ho_f32) if (!std::isfinite(v)) { fin = false; break; }
+        const bool exact = fin && (std::memcmp(ho_q8.data(), ho_f32.data(), ho_q8.size() * 4) == 0);
+        std::printf("  [11b] MTP enorm_hnorm_concat embd_f32 vs Q8_0 (memcmp): [%s]\n",
+                    exact ? "BIT-EXACT PASS" : "FAIL");
+        ok = ok && exact;
+
+        cudaFree(d_emb); cudaFree(d_toks); cudaFree(d_pend); cudaFree(d_trunk);
+        cudaFree(d_en); cudaFree(d_hn); cudaFree(d_emb_f32); cudaFree(d_out_q8); cudaFree(d_out_f32);
+    }
+
+    return ok;
+}
+
 int main() {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
@@ -3000,7 +3074,8 @@ int main() {
     bool ok8 = test_phase2a_offload_and_policy();
     bool ok9 = test_phase2b_iq_moe();
     bool ok10 = test_phase2c_tp1_full_width();
-    bool all = ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10;
+    bool ok11 = test_phase4_pixtral_vision();
+    bool all = ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11;
     // [5f] Compare _dev vs non-_dev kernels bit-exactness
     {
         int32_t * d_args = nullptr;
