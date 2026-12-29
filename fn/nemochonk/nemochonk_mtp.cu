@@ -752,8 +752,7 @@ __global__ void k_idx_scores4_dev(
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int t = t0 + warp;
-    if (t > max_pos) return;
+    for (int t = t0 + warp; t <= max_pos; t += gridDim.x * 8) {
 
     const half * kt = idx_k_cache + (size_t) t * d_idx;
     const uint2 ku = __ldg((const uint2 *)(kt + lane * 4));
@@ -776,6 +775,7 @@ __global__ void k_idx_scores4_dev(
             }
             if (lane == 0) scores_batch[(size_t) b * max_ctx + t] = total;
         }
+    }
     }
 }
 
@@ -1100,7 +1100,9 @@ void launch_idx_scores_topk4_dev(
         const half * idx_k_cache, float * scores_batch, int32_t * topk_batch,
         uint32_t * d_topk_scratch, const int32_t * d_verify_args,
         int n_idx_heads, int d_idx, int top_k, int max_ctx, cudaStream_t stream) {
-    k_idx_scores4_dev<<<(max_ctx + 7) / 8, 256, 0, stream>>>(
+    int nbk = (max_ctx + 7) / 8;
+    if (nbk > 1024) nbk = 1024;
+    k_idx_scores4_dev<<<nbk, 256, 0, stream>>>(
         idx_q_batch, idx_w_batch, idx_k_cache, scores_batch, d_verify_args, n_idx_heads, d_idx, max_ctx);
     launch_indexer_topk_mblk_dev(scores_batch, topk_batch, d_verify_args, d_topk_scratch, 4, max_ctx, top_k, 4, 1, stream);
 }
