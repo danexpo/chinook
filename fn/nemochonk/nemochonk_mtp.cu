@@ -1335,14 +1335,22 @@ __device__ __forceinline__ float e8m0_to_fp32_half_v4(uint8_t e) {
     return __uint_as_float(bits);
 }
 
-__global__ void k_mxfp4_v4_up_tiled(
+// Map a sorted (token, expert) slot to its expert; only the first slot of each
+// expert does work, so the grid is sized by the 40 routed slots, not 512 experts.
+__device__ __forceinline__ int v4_slot_expert(const int32_t * __restrict__ exp_off, int slot, int n_expert) {
+    int lo = 0, hi = n_expert - 1;
+    while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (exp_off[mid] <= slot) lo = mid; else hi = mid - 1; }
+    return exp_off[lo] == slot ? lo : -1;
+}
+__global__ void k_mxfp4_v4_up_tiled_s(
         const uint4 * __restrict__ up_qs, const uint8_t * __restrict__ up_e,
         const BlockQ8_1 * __restrict__ qx,
         const int32_t * __restrict__ exp_off,
         const int32_t * __restrict__ sort_tok,
         BlockQ8_1 * __restrict__ qh,
-        int F_loc, float relu_clamp) {
-    const int e = blockIdx.y;
+        int F_loc, float relu_clamp, int n_expert) {
+    const int e = v4_slot_expert(exp_off, blockIdx.y, n_expert);
+    if (e < 0) return;
     const int beg = exp_off[e];
     const int end = exp_off[e + 1];
     const int cnt = end - beg;
@@ -1463,7 +1471,7 @@ __global__ void k_mxfp4_v4_up_tiled(
     }
 }
 
-__global__ void k_mxfp4_v4_dn_tiled(
+__global__ void k_mxfp4_v4_dn_tiled_s(
         const uint4 * __restrict__ dn_qs, const uint8_t * __restrict__ dn_e,
         const BlockQ8_1 * __restrict__ qh,
         const int32_t * __restrict__ exp_off,
@@ -1471,8 +1479,9 @@ __global__ void k_mxfp4_v4_dn_tiled(
         const int32_t * __restrict__ sort_slot,
         const float * __restrict__ sort_w,
         float * __restrict__ partials,
-        int top_k, int D_lat, int F_loc) {
-    const int e = blockIdx.y;
+        int top_k, int D_lat, int F_loc, int n_expert) {
+    const int e = v4_slot_expert(exp_off, blockIdx.y, n_expert);
+    if (e < 0) return;
     const int beg = exp_off[e];
     const int end = exp_off[e + 1];
     const int cnt = end - beg;
@@ -1506,7 +1515,9 @@ __global__ void k_mxfp4_v4_dn_tiled(
             const int32_t ml1 = decode_4_mxfp4_lo_v4(w.y), mh1 = decode_4_mxfp4_lo_v4(w.y >> 4);
             const int32_t ml2 = decode_4_mxfp4_lo_v4(w.z), mh2 = decode_4_mxfp4_lo_v4(w.z >> 4);
             const int32_t ml3 = decode_4_mxfp4_lo_v4(w.w), mh3 = decode_4_mxfp4_lo_v4(w.w >> 4);
-            for (int ti = 0; ti < n_t; ++ti) {
+            #pragma unroll
+            for (int ti = 0; ti < 4; ++ti) {
+                if (ti >= n_t) break;
                 const BlockQ8_1 & hb = s_qh[ti][blk];
                 int32_t id = 0;
                 id = __dp4a(ml0, hb.q_lo[0], id); id = __dp4a(mh0, hb.q_hi[0], id);
@@ -1516,7 +1527,9 @@ __global__ void k_mxfp4_v4_dn_tiled(
                 acc[ti] = fmaf((float) id, dw * hb.d, acc[ti]);
             }
         }
-        for (int ti = 0; ti < n_t; ++ti) {
+        #pragma unroll
+        for (int ti = 0; ti < 4; ++ti) {
+            if (ti >= n_t) break;
             float v = warp_sum(acc[ti]);
             if (lane == 0) {
                 int tok = sort_tok[beg + ti];
@@ -1547,10 +1560,10 @@ void launch_mxfp4_grouped_moe_verify4(
         int top_k, int n_expert, int D_lat, int F_loc,
         float relu_clamp, cudaStream_t stream) {
     launch_quant_q8_1_batch4(lat_in, qx, D_lat, stream);
-    k_mxfp4_v4_up_tiled<<<dim3(8, n_expert), 256, 0, stream>>>(
-        up_qs, up_e, qx, exp_off, sort_tok, qh, F_loc, relu_clamp);
-    k_mxfp4_v4_dn_tiled<<<dim3(8, n_expert), 128, 0, stream>>>(
-        dn_qs, dn_e, qh, exp_off, sort_tok, sort_slot, sort_w, partials, top_k, D_lat, F_loc);
+    k_mxfp4_v4_up_tiled_s<<<dim3(16, 4 * top_k), 256, 0, stream>>>(
+        up_qs, up_e, qx, exp_off, sort_tok, qh, F_loc, relu_clamp, n_expert);
+    k_mxfp4_v4_dn_tiled_s<<<dim3(16, 4 * top_k), 128, 0, stream>>>(
+        dn_qs, dn_e, qh, exp_off, sort_tok, sort_slot, sort_w, partials, top_k, D_lat, F_loc, n_expert);
     k_mxfp4_v4_reduce_partials<<<dim3((D_lat + 255) / 256, 4), 256, 0, stream>>>(
         partials, out, top_k, D_lat);
 }
