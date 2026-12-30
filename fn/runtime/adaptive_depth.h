@@ -71,6 +71,10 @@ struct adaptive_depth {
     // d=5: 13.40 ms (+1.19), d=6: 14.62 ms (+1.22), d=7: 15.67 ms (+1.05).
     static constexpr int64_t k_delta_ms_dflash2[13] = {0, 0, 890, 760, 1180, 1190, 1220, 1050,
                                                        1050, 1050, 1050, 1050, 1050};
+    // Measured Qwen4-35B-A3B NVFP4 DFlash2 marginal verify row costs on 2x V100 PCIe:
+    // d=1: 6.143 ms, d=2: +0.776, d=3: +0.542, d=4: +0.897, d=5: +0.923, d=6: +0.952, d=7: +0.703.
+    static constexpr int64_t k_delta_ms_dflash2_nvfp4[13] = {0, 0, 776, 542, 897, 923, 952, 703,
+                                                             703, 703, 703, 703, 703};
     // Expert-cache proportional row cost (per-mille of step wall that scales with verify batch size B = j + 1):
     // when expert cache misses dominate step wall time, each extra verify row adds ~(row_frac_pm / (1000 * (j + 1)))
     // of step wall rather than a fixed resident HBM latency. 0 disables (resident GPUs stay bit-identical).

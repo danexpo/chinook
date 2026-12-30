@@ -419,6 +419,7 @@ class target {
     bool restored(int64_t n, const std::vector<int32_t> & tokens, int32_t gdn_steps, std::string & err);
     bool mtp_on() const { return o_.draft.on; }
     bool dflash2_on() const { return o_.dflash2 != nullptr && o_.dflash2->ready(); }
+    bool nvfp4_experts() const { return nvfp4_ex_; }
     bool hybrid_on() const { return mtp_on() && dflash2_on(); }
     bool draft_on() const { return mtp_on() || dflash2_on(); }
     fn::dflash2::engine * dflash2() const { return o_.dflash2; }
@@ -503,6 +504,12 @@ class target {
     };
     const submissions & submitted() const { return sub_; }
     const ple_params & ple() const { return ple_; }
+
+    // Batched multi-slot DFlash2 draft (greedy and sampled): runs the 5-layer batched block pass (or each slot's
+    // cached block graph back-to-back on stream 0), then one shared lm_head + top16 + GPU/host selector walk.
+    static bool dflash2_joint_fits(target * const dt[], int32_t nm, int32_t dd);
+    static bool dflash2_step_joint(target * const dt[], int32_t nm, int32_t dd,
+                                   round_result rr[], bool ok[], std::string why[], std::string & err);
 
   private:
     bool round(int32_t kind, int32_t rows, bool upload_e, bool timed, round_result & r, std::string & err,
@@ -613,6 +620,8 @@ class target {
     std::unique_ptr<model::kv_tier> tier_; // ME1 (--kv-host)
     model::pass_record_layer df2_recs_[2][fn::dflash2::max_taps];
     uint64_t df2_rng_ = 0x5eed1234abcd9876ULL;
+    bool     nvfp4_ex_ = false;
+    float    df2_ema_vbase_ms_ = 7.75f;
     bool dflash2_step(int32_t d, round_result & r, std::string & err, bool allow_trunc = true);
     bool dflash2_catchup(int32_t rows, round_result & r, std::string & err);
 };

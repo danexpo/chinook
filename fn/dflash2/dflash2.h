@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+namespace fn::samp { struct qlist; }
+
 namespace fn::dflash2 {
 
 constexpr int32_t max_taps      = 8;
@@ -276,6 +278,25 @@ public:
     bool draft_block_hidden(int32_t slot, int64_t pos, int32_t d_want, void * stream0, std::string & err,
                             bool copy_hp_to_host = true);
 
+    // Multi-slot joint DFlash2 draft helpers: run a slot's cached block graph and copy its [d_want] hidden and
+    // selector-projection rows into contiguous row offset `row_off` of joint_hidden_dev() / joint_hp_dev().
+    bool run_block_joint_slot(int32_t slot, int64_t pos, int32_t d_want, int32_t row_off,
+                              void * stream0, std::string & err);
+    // Batched multi-slot DFlash2 block forward (2..4 slots in one 5-layer Tensor Core pass on Card 0).
+    // Sets used_batched = false (returns true) when unsupported so the caller can fall back to run_block_joint_slot.
+    bool run_block_joint_batched(int32_t nm, const int32_t * slots, const int64_t * positions,
+                                 const int32_t * anchor_toks, int32_t dd,
+                                 const uint8_t * embd0, const uint8_t * embd1,
+                                 void * stream0, void * stream1, bool & used_batched, std::string & err);
+    float * joint_hidden_dev() const;
+    float * joint_hp_dev() const;
+
+    bool merge_and_select_greedy_gpu_joint(int32_t nm, const int32_t * anchor_toks, int32_t dd, bool two_cards,
+                                           const float * top16_v0_dev, const int32_t * top16_i0_dev,
+                                           const float * top16_v1_dev, const int32_t * top16_i1_dev,
+                                           void * stream0, void * stream1,
+                                           int32_t * prop_out, float * probs_out, std::string & err) const;
+
     // Host-side candidate selector (greedy argmax chain).
     bool select_tokens(int32_t anchor_tok, int32_t d_want, const float * hp_host,
                        const float * top16_vals_host, const int32_t * top16_ids_host,
@@ -287,7 +308,8 @@ public:
     bool select_tokens_sampled(int32_t anchor_tok, int32_t d_want, const float * hp_host,
                                const float * top16_vals_host, const int32_t * top16_ids_host,
                                float temp, float top_p, float min_p, uint64_t & rng_state,
-                               int32_t * prop_out, int32_t * q_ids_out, float * q_probs_out, int32_t * q_n_out = nullptr) const;
+                               int32_t * prop_out, int32_t * q_ids_out, float * q_probs_out,
+                               int32_t * q_n_out = nullptr, int32_t top_k = 0) const;
 
     // Utility: merge two cards' local top-K lists [d_want][K] into one global top-K [d_want][K].
     static void merge_top_k(int32_t d_want, int32_t k,
@@ -333,6 +355,27 @@ public:
                                   const float * top16_vals_dev, const int32_t * top16_ids_dev,
                                   void * stream0, int32_t * prop_out, float * probs_out, std::string & err) const;
 
+    // GPU sampled CandidateSelector walk (path::topk): writes exact q_list directly on Card 0, P2P-unpacks compact
+    // top-16 packets into Card 1's q_list on stream1, and returns sampled proposals + selected probabilities.
+    bool merge_and_select_sampled_gpu(int32_t anchor_tok, int32_t d_want, bool two_cards,
+                                      const float * top16_v0_dev, const int32_t * top16_i0_dev,
+                                      const float * top16_v1_dev, const int32_t * top16_i1_dev,
+                                      float temp, float top_p, float min_p, uint64_t & rng_state,
+                                      fn::samp::qlist * q_list_c0, fn::samp::qlist * q_list_c1,
+                                      void * stream0, void * stream1,
+                                      int32_t * prop_out, float * probs_out, std::string & err,
+                                      int32_t top_k = 0) const;
+    bool merge_and_select_sampled_gpu_joint(int32_t nm, const int32_t * anchor_toks, int32_t dd, bool two_cards,
+                                            const bool * slot_sampled,
+                                            const float * temp, const float * top_p, const float * min_p,
+                                            uint64_t * const * rng_states,
+                                            fn::samp::qlist * const * q_list_c0, fn::samp::qlist * const * q_list_c1,
+                                            const float * top16_v0_dev, const int32_t * top16_i0_dev,
+                                            const float * top16_v1_dev, const int32_t * top16_i1_dev,
+                                            void * stream0, void * stream1,
+                                            int32_t * prop_out, float * probs_out, std::string & err,
+                                            const int32_t * top_k = nullptr) const;
+
     // Qwen4 only: gather 1 full token embedding [2048] F32 onto Card 0 dst_dev from Card 0 & Card 1 Q8_0 halves.
     bool gather_full_embd_q8(const uint8_t * embd0, const uint8_t * embd1, int32_t tok, float * dst_dev0,
                              void * stream0, void * stream1, std::string & err);
@@ -345,6 +388,8 @@ public:
     float *   lm_x_scales(int32_t card) const; // [max_draft_out][hidden_size/32][2] F32 on card
     float *   lm_top16_v(int32_t card) const;  // [max_draft_out][16] F32 on card
     int32_t * lm_top16_id(int32_t card) const; // [max_draft_out][16] I32 on card
+    float *   lm_top16_v_pinned(int32_t card) const;  // [max_draft_out][16] pinned host
+    int32_t * lm_top16_id_pinned(int32_t card) const; // [max_draft_out][16] pinned host
     void *    sync_event_c0() const;           // cudaEvent_t on dev0
     void *    sync_event_c1() const;           // cudaEvent_t on dev1
     float *   hp_pinned_host() const;          // [max_draft_out][selector_rank] pinned host buffer

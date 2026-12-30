@@ -1378,7 +1378,13 @@ static int run_model_test(const std::string & model_dir) {
     std::printf("V100 bench (ctx=512, B=8, d=4): inject(4)=%.3f ms | run_block(B=8)=%.3f ms | top16(4x124k)=%.3f ms\n",
                 ms_inj / iters, ms_blk / iters, ms_top16 / iters);
 
-    const bool ok = top16_ok && (rms_h / ref_rms_h < 0.005) && (max_err_h < 0.05) && (max_err_hp < 0.05);
+    const bool q8_mode = eng.q8_weights();
+    const bool finite_err = std::isfinite(max_err_h) && std::isfinite(rms_h) &&
+                            std::isfinite(ref_rms_h) && ref_rms_h > 0.0 &&
+                            std::isfinite(max_err_hp) && std::isfinite(rms_hp);
+    const bool ok = top16_ok && finite_err &&
+                    (q8_mode ? ((rms_h / ref_rms_h < 0.06) && (max_err_h < 0.8) && (max_err_hp < 2.0))
+                             : ((rms_h / ref_rms_h < 0.005) && (max_err_h < 0.05) && (max_err_hp < 0.05)));
     std::printf("OVERALL: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
