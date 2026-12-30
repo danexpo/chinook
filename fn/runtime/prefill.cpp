@@ -55,6 +55,23 @@ double since(clk::time_point t0) {
     return std::chrono::duration<double>(clk::now() - t0).count();
 }
 
+bool tail_forced_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("CHINOOK_TAIL_FORCED");
+        return e == nullptr || *e == '\0' || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
+bool can_tail_forced_chunk(const model::model & m, target & t, const model::prompt_path & pp,
+                           const std::vector<pf_chunk> & plan, int64_t to) {
+    return tail_forced_enabled() && !m.single && m.win.whole() && m.win.head &&
+           t.graph_executor() && t.captures() > 0 &&
+           t.card(0).c.ex_service == nullptr && t.images().empty() &&
+           !pp.has_test_hidden() && !checkpoint_due(to, to) &&
+           plan.size() >= 2 && plan.back().rows == 1 && plan.back().start + 1 == to;
+}
+
 } // namespace
 
 uint64_t token_key(const int32_t * tok, int64_t n) {
@@ -1005,14 +1022,16 @@ bool prefiller::run_bulk(target & t, pf_run_stats & s, const std::vector<pf_chun
         return false;
     }
     model::prompt_chunk last;
-    for (size_t k = 0; k < plan.size(); ++k) {
+    const bool tail_forced = can_tail_forced_chunk(*m_, t, *pp_, plan, to);
+    const size_t bulk_n = tail_forced ? plan.size() - 1 : plan.size();
+    for (size_t k = 0; k < bulk_n; ++k) {
         const pf_chunk & ch = plan[k];
         const int32_t    sl = static_cast<int32_t>(k % 2);
         pf_chunk_stats   cs;
         cs.c         = ch;
         cs.gather_s = gather_s_;
         const bool ple     = m_->win.ple();  // TTTS1: a back stage stages no PLE rows
-        bool       next_up = k + 1 >= plan.size() || !ple;
+        bool       next_up = k + 1 >= bulk_n || !ple;
         if (!next_up) {
             for (int32_t c = 0; c < nc; ++c) {
                 if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
@@ -1109,7 +1128,33 @@ bool prefiller::run_bulk(target & t, pf_run_stats & s, const std::vector<pf_chun
     }
     // the handoff (FC-PF2): the last row's head (its logits retained), every row processed, the draft at N; TTTS1: a
     // front stage's ledger only (the head is the back's)
-    if (m_->win.head ? !pp_->head_input(last, err) || !t.prompt_head(err) : !t.front_prompt_handoff(err)) {
+    if (tail_forced) {
+        const auto tc = clk::now();
+        for (int32_t c = 0; c < 2; ++c) {
+            if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
+                !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(t.stream(c))), "tail forced sync", err)) {
+                return false;
+            }
+        }
+        if (!m_->rings->reset_all()) {
+            return fail(err, "prefill: tail forced rings reset");
+        }
+        round_result rr;
+        if (!t.forced(1, rr, err)) {
+            return false;
+        }
+        ++s.rounds;
+        if (t.draft_on()) {
+            if (!t.draft_catchup(1, rr, err)) {
+                return false;
+            }
+            ++s.catchups;
+        }
+        pf_chunk_stats cs;
+        cs.c         = plan.back();
+        cs.compute_s = since(tc);
+        s.chunks.push_back(cs);
+    } else if (m_->win.head ? !pp_->head_input(last, err) || !t.prompt_head(err) : !t.front_prompt_handoff(err)) {
         return false;
     }
     const ledger & e = t.slot();
@@ -1300,8 +1345,9 @@ bool prefiller::prefetch_rows(target & t, const pf_job * now, const pf_job * nex
         ++k;
     }
     if (k >= next->plan.size() || next->plan[k].rows > chunk_rows_ || staged(next->id, int64_t(k)) >= 0 ||
-        (gather_tag_job_ == next->id && gather_tag_chunk_ == int64_t(k)) || gather_.joinable()) {
-        return true; // nothing to stage, staged, being gathered, or the staging thread busy (a later call)
+        (gather_tag_job_ == next->id && gather_tag_chunk_ == int64_t(k)) || gather_.joinable() ||
+        (k + 1 == next->plan.size() && can_tail_forced_chunk(*m_, t, *pp_, next->plan, next->to))) {
+        return true; // nothing to stage, staged, being gathered, tail handled by forced(1), or staging thread busy
     }
     // the slot: not the lane-0 chunk's in progress, not the one holding the current turn's chunk about to start; an
     // empty one first
@@ -1542,8 +1588,10 @@ bool prefiller::job_start(target &      t,
     }
     // FMU1 (resident TP): only while this job is the one to follow its turn (prefetch), and not over a running gather
     // (it stages another job's chunk in the other slot)
+    const bool skip_tail_gather =
+        j.chunk + 2 == j.plan.size() && can_tail_forced_chunk(*m_, t, *pp_, j.plan, j.to);
     const bool ahead = !res || ((want_job_ < 0 || want_job_ == j.id) && !gather_.joinable());
-    if (lane == 0 && m_->win.ple() && j.chunk + 1 < j.plan.size() && ahead &&
+    if (lane == 0 && m_->win.ple() && j.chunk + 1 < j.plan.size() && !skip_tail_gather && ahead &&
         !(gather_tag_job_ == j.id && gather_tag_chunk_ == int64_t(j.chunk + 1))) {
         // the job's next chunk's rows gathered on the staging thread while this chunk computes (run_bulk's pipeline)
         const int32_t sl = 1 - j.stage;
@@ -2110,6 +2158,78 @@ pf_step prefiller::job_step(target &          t,
             j.chunks_done = static_cast<int32_t>(j.plan.size());
             j.committed = j.to;
             j.checkpoints = j.stats.checkpoints;
+            return pf_step::done;
+        }
+        if (j.chunk + 1 == j.plan.size() && held_job_ < 0 &&
+            !(j.cancel && j.cancel_at <= int64_t(j.plan.size())) &&
+            can_tail_forced_chunk(*m_, t, *pp_, j.plan, j.to)) {
+            // Resident 1-token prompt-end tail after the to-1 BG3 checkpoint: execute via the captured B=1 decode
+            // graph (~6.4 ms) instead of a 40-layer bulk prefill chunk (~61 ms).
+            for (int32_t c = 0; c < 2; ++c) {
+                if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
+                    !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(t.stream(c))), "tail forced sync", err)) {
+                    job_abandon(t, j);
+                    return pf_step::error;
+                }
+            }
+            if (gather_tag_job_ == j.id && gather_tag_chunk_ == int64_t(j.chunk)) {
+                join();
+                gather_tag_job_ = gather_tag_chunk_ = -1;
+            }
+            if (!m_->rings->reset_all()) {
+                err = "prefill: tail forced rings reset";
+                job_abandon(t, j);
+                return pf_step::error;
+            }
+            round_result rr;
+            bool ok = t.forced(1, rr, err);
+            if (ok && t.draft_on()) {
+                ok = t.draft_catchup(1, rr, err);
+                if (ok) {
+                    ++j.stats.catchups;
+                }
+            }
+            if (ok) {
+                // Join both card streams so async DFlash2 catch-up completes before pf_step::done.
+                for (int32_t c = 0; c < 2; ++c) {
+                    if (!cuda_ok(cudaSetDevice(m_->device[c]), "device", err) ||
+                        !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(t.stream(c))), "tail forced done", err)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok) {
+                const ledger & e = t.slot();
+                if (e.n != j.to || e.u != 0 || !e.retained || e.o != 0 || (t.draft_on() && t.draft_n() != j.to)) {
+                    err = "prefill: tail forced handoff state is not N = L, U = 0, retained, O = 0 and the draft at N";
+                    ok = false;
+                }
+            }
+            const double dt = since(t0);
+            ++j.steps;
+            j.service_s += dt;
+            j.longest_step_s = std::max(j.longest_step_s, dt);
+            j.stats.wall_s = j.service_s;
+            if (!ok) {
+                job_abandon(t, j);
+                return pf_step::error;
+            }
+            pf_chunk_stats cs;
+            cs.c = j.plan[j.chunk];
+            cs.compute_s = dt;
+            j.stats.chunks.push_back(cs);
+            ++j.stats.rounds;
+            j.chunk = j.plan.size();
+            ++j.chunks_done;
+            j.committed = j.to;
+            if (j.cancel_due()) {
+                if (!job_release(t, err)) {
+                    job_abandon(t, j);
+                    return pf_step::error;
+                }
+                return pf_step::cancelled;
+            }
             return pf_step::done;
         }
         if (j.chunk >= j.plan.size() ||
