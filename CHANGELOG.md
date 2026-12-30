@@ -3,6 +3,32 @@
 All notable changes to **Chinook** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-30
+
+### Added
+- **Native NVFP4 routed MoE expert support** (`fn/quant/`, `fn/kernels/experts/`, `fn/loader/`, `fn/glue/fnfl_glue.cpp`, `fn/model/`) (#61).
+  - Supports native FP4 E2M1 weights with UE4M3 block scales and per-expert F32 companion `.scale` tensors (ignoring `.input_scale` metadata) across decode, prefill, and ladder kernels, plus GGUF packing, placement verification, synthetic fixtures, and unit tests.
+  - Verified on resident 2x NVIDIA Tesla V100 32GB PCIe (`sm_70`, CUDA 12.9). Expert-cache NVFP4 is explicitly rejected on admission; ROCm HIP and Pascal (`sm_61`) runtime execution of NVFP4 checkpoints remain **experimental**.
+
+### Performance
+- **Volta+ `HMMA.884` Q8_0-weight x FP16-activation DFlash-2 drafter** (`fn/dflash2/dflash2.cu`, `fn/dflash2/dflash2_test.cpp`) (#61): register int8-to-FP16 unpack (`LOP3`/`PRMT`/`HSUB2`/`HMUL2`, zero `I2F`/`CVT`) feeding `mma.sync.aligned.m8n8k4` with FP32 accumulation, fused QKV/GLU/inject kernels, 16-row `TWO_N` multi-slot batching, and small-M FP16 HMMA (`M <= 1024`). Guarded off HIP and Pascal (`cc_maj >= 7`). Cuts single-slot Qwen4 DFlash-2 draft step median from `2.21 ms` to `1.43 ms` (`-35.5%`) with `0.000%` acceptance drop and bitwise-exact target output.
+- **Striped 16-token tile-softmax DFlash-2 GQA attention, kernel fusions, and VRAM codebooks** (`fn/dflash2/dflash2.cu`) (#61): 16 single-slot / 8 multi-slot striped splits (`ctx=512` `run_block(B=8)` `1.629 -> 0.875 ms`), fused Q+K RoPE, fused `conv(side=1) + residual + next RMSNorm` (saving 9 launches and 9 global round trips per draft), auto-VRAM selector codebooks and `far_pos` with leak-free rollback to mapped host memory, and parallel multi-slot GPU selector walks.
+- **Batched multi-slot DFlash-2 drafting & GPU sampled top-16 selector** (`fn/dflash2/dflash2.cu`, `fn/runtime/target.cpp`, `fn/runtime/runtime.cpp`) (#61): single batched 5-layer draft pass across active slots, GPU sampled top-16 proposal generation with duplicate-ID consolidation, and CUDA NVFP4 joint depth cap of `2` (leaving `UD-Q4_K_XL`, `UD-Q8_K_XL`, and HIP unchanged).
+- **Fused X-A peer half send** (`fn/kernels/dense/`, `fn/kernels/experts/`, `fn/model/layer.cpp`) (#61): folds single-slot split dense output and routed expert down peer writes (`CHINOOK_FUSED_SEND`), bitwise equal to separate `send_half`.
+- **V100 Qwen4 prefill ladder, fast forced-1 prompt tail, and smart evict-dump skip** (`fn/model/ladder*`, `fn/runtime/prefill.cpp`, `tools/server/server-context.cpp`) (#61): measured V100 dense/HC ladder entries (excluded on HIP/Pascal and BLAS prefill), captured B=1 decode tail after `to-1` checkpoints (preserving 8,192-token checkpoints and late-cancel handling), and skipping redundant prompt-cache evict dumps on near-extension turns (Turn 900 at 30K context: `0.63 s -> 0.36 s`).
+
+### Fixed
+- **Unbiased sampled EV truncation & NVFP4 calibration** (`fn/runtime/adaptive_depth.h`, `fn/runtime/target.cpp`, `fn/dflash2/dflash2.cu`) (#61): GPU and host selectors now report pre-draw mode probability `probs[0]` (independent of the drawn token `x_j`), stop strictly causally on the first non-improving row, and use deterministic pre-draw NVFP4 wall constants when `temp > 0` so speculative sampling is mathematically unbiased and fixed-seed reproducible.
+
+### Verification and compatibility
+- **NVIDIA CUDA Volta (`sm_70`, 2x Tesla V100 32GB PCIe, 200W, CUDA 12.9):**
+  - `fnfl-dflash2-test` (default Q8+HMMA and `CHINOOK_DFLASH2_Q8=0`, full with far-KV): `FAR-KV: PASS`, `ENGINE A/B: PASS`, `OVERALL: PASS`.
+  - `fnfl-drive ex-test 0 1,2,3,4,5 q4`: **PASS (1,676 checks)**; `fnfl-drive ladder-test`: **PASS**.
+  - Bitwise greedy parity: Qwen4-35B-A3B NVFP4+DFlash-2 matched NVFP4+MTP bitwise (cold and warm) and Q8+HMMA matched FP16 (`CHINOOK_DFLASH2_Q8=0`) bitwise.
+  - 2-pass Qwen4-35B-A3B benchmarks (NVFP4 + DFlash-2, initial -> v0.18.0): Read 32K `5,631 -> 5,812 t/s`, Read 120K `5,848 -> 5,872 t/s`, Turn 900 @ 30K `0.63 -> 0.36 s`, 1K Prose/Code/Reasoning (greedy) `201/234/400 -> 226/271/428 t/s`, 1K Reasoning (`T=1.0`, unbiased) `362 -> 431 t/s`, 30K Reasoning (`T=1.0`) `350 -> 391 t/s`, Together 1/2/4 `178/207/320 -> 212/263/399 t/s`.
+  - Zero regressions on NVFP4+MTP (Read 120K `5,946 t/s`, Together 1/2/4 `232/305/444 t/s`) and `UD-Q4_K_XL`+MTP (Read 120K `6,034 t/s`, Turn 900 `0.34 s`, Together 1/2/4 `229/307/425 t/s`).
+- **AMD ROCm HIP (`gfx1030`) & Flash-Next / Coder compile checks:** `python3 fn/tools/check-includes.py .` passes; `hipcc` (`gfx1030`) and `g++` syntax checks pass across Qwen4, Flash-Next, and Coder. Live ROCm HIP and Pascal (`sm_61`) runtime execution of NVFP4 checkpoints remain **experimental**.
+
 ## [0.17.0] - 2026-12-29
 
 ### Added
