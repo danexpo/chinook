@@ -230,16 +230,38 @@ __device__ __forceinline__ void finish(const launch_desc & L, const mat_desc & m
     }
     __threadfence();
     if (!glu) {
-        const int32_t rr = lane >> 2, bb = lane & 3, row2 = rows_tile * tile + rr;
-        if (rr < rows_tile && bb < B && row2 < md.m) {
-            const float s = sum_parts(part + tile * md.split * part_slot + lane, md.split, part_slot);
-            md.out[bb * md.m + row2] = scaled(md, bb, s);
-        }
-        if constexpr (B > 4) { // rows 4..B-1: same (rr, bb) layout in L.part4
-            if (rr < rows_tile && (4 + bb) < B && row2 < md.m) {
-                const float s4 = sum_parts(L.part4 + md.part_off + tile * md.split * part4_slot + lane,
-                                           md.split, part4_slot);
-                md.out[(4 + bb) * md.m + row2] = scaled(md, 4 + bb, s4);
+        constexpr int32_t hw = fn::xchg::words_half;
+        if (L.peer != nullptr && &md == L.mats && rows_tile * tile / hw == L.peer_half) {
+            // Coalesced 8-row peer store (32 B PCIe burst per batch row) alongside local partial write
+            const int32_t rr = lane & 7, bb = lane >> 3, row2 = rows_tile * tile + rr;
+            const int32_t col = rows_tile * tile - L.peer_half * hw;
+            if (rr < rows_tile && bb < B && row2 < md.m) {
+                const float s = sum_parts(part + tile * md.split * part_slot + rr * 4 + bb, md.split, part_slot);
+                const float v = scaled(md, bb, s);
+                md.out[bb * md.m + row2] = v;
+                L.peer[bb * hw + col + rr] = fn::xchg::canonical(v);
+            }
+            if constexpr (B > 4) {
+                if (rr < rows_tile && (4 + bb) < B && row2 < md.m) {
+                    const float s4 = sum_parts(L.part4 + md.part_off + tile * md.split * part4_slot + rr * 4 + bb,
+                                               md.split, part4_slot);
+                    const float v4 = scaled(md, 4 + bb, s4);
+                    md.out[(4 + bb) * md.m + row2] = v4;
+                    L.peer[(4 + bb) * hw + col + rr] = fn::xchg::canonical(v4);
+                }
+            }
+        } else {
+            const int32_t rr = lane >> 2, bb = lane & 3, row2 = rows_tile * tile + rr;
+            if (rr < rows_tile && bb < B && row2 < md.m) {
+                const float s = sum_parts(part + tile * md.split * part_slot + lane, md.split, part_slot);
+                md.out[bb * md.m + row2] = scaled(md, bb, s);
+            }
+            if constexpr (B > 4) { // rows 4..B-1: same (rr, bb) layout in L.part4
+                if (rr < rows_tile && (4 + bb) < B && row2 < md.m) {
+                    const float s4 = sum_parts(L.part4 + md.part_off + tile * md.split * part4_slot + lane,
+                                               md.split, part4_slot);
+                    md.out[(4 + bb) * md.m + row2] = scaled(md, 4 + bb, s4);
+                }
             }
         }
     } else {

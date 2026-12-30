@@ -34,9 +34,9 @@ constexpr int32_t NE = fn::n_expert;      // 512
 
 fn::quant::wfmt to_quant(fmt f) {
     using fn::quant::wfmt;
-    static const wfmt q[13] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s,
+    static const wfmt q[14] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s,
                                wfmt::q2_0,    wfmt::iq4_nl, wfmt::q8_0,  wfmt::q4_k,    wfmt::q5_k,
-                               wfmt::q5_1,    wfmt::q6_k,   wfmt::iq4_xs}; // fmt's order
+                               wfmt::q5_1,    wfmt::q6_k,   wfmt::iq4_xs, wfmt::nvfp4}; // fmt's order
     return q[static_cast<int32_t>(f)];
 }
 
@@ -140,39 +140,40 @@ struct case_cfg {
 };
 const case_cfg k_cases[] = {{128, 5, 100, 1, 0}, {128, 5, 100, 1, 1}, {512, 17, 1000, 4, 0}, {1536, 33, 2000, 8, 0}};
 
-// the deployed formats ("all"), then ME1's Q4 candidate + Q6_K / IQ4_XS / Q4_K / IQ3_S ("q4")
-const fmt k_gu[9] = {fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s, fmt::iq3_xxs, fmt::iq3_s,
-                     fmt::q4_k,    fmt::q5_k,   fmt::q6_k,  fmt::iq4_xs};
-const fmt k_dn[7] = {fmt::q2_0, fmt::iq4_nl, fmt::q5_1, fmt::q8_0, fmt::iq3_s, fmt::q4_k, fmt::iq4_xs};
-constexpr int32_t n_fmt = 13;
+// the deployed formats ("all"), then ME1's Q4 candidate + Q6_K / IQ4_XS / Q4_K / IQ3_S / NVFP4 ("q4")
+const fmt k_gu[10] = {fmt::iq2_xxs, fmt::iq2_xs, fmt::iq2_s, fmt::iq3_xxs, fmt::iq3_s,
+                      fmt::q4_k,    fmt::q5_k,   fmt::q6_k,  fmt::iq4_xs,  fmt::nvfp4};
+const fmt k_dn[8] = {fmt::q2_0, fmt::iq4_nl, fmt::q5_1, fmt::q8_0, fmt::iq3_s, fmt::q4_k, fmt::iq4_xs, fmt::nvfp4};
+constexpr int32_t n_fmt = 14;
 
 int32_t syn_key(fmt f, bool dn) {
     return static_cast<int32_t>(f) + (dn ? 64 : 0);
 }
 
 bool is_q4_gu(fmt f) {
-    return f == fmt::q4_k || f == fmt::q5_k || f == fmt::q6_k || f == fmt::iq4_xs;
+    return f == fmt::q4_k || f == fmt::q5_k || f == fmt::q6_k || f == fmt::iq4_xs || f == fmt::nvfp4;
 }
 bool is_dn256(fmt f) {
     return f == fmt::iq3_s || f == fmt::q4_k || f == fmt::iq4_xs;
 }
 bool is_q4_dn(fmt f) {
-    return f == fmt::q5_1 || f == fmt::q8_0 || (is_dn256(f) && n_ff_card % 256 == 0);
+    return f == fmt::q5_1 || f == fmt::q8_0 || f == fmt::nvfp4 || (is_dn256(f) && n_ff_card % 256 == 0);
 }
 // f's index in k_dn
 int32_t dn_index(fmt f) {
-    return f == fmt::q2_0    ? 0
-           : f == fmt::iq4_nl ? 1
-           : f == fmt::q5_1   ? 2
-           : f == fmt::q8_0   ? 3
-           : f == fmt::iq3_s  ? 4
-           : f == fmt::q4_k   ? 5
-                              : 6;
+    return f == fmt::q2_0      ? 0
+           : f == fmt::iq4_nl  ? 1
+           : f == fmt::q5_1    ? 2
+           : f == fmt::q8_0    ? 3
+           : f == fmt::iq3_s   ? 4
+           : f == fmt::q4_k    ? 5
+           : f == fmt::iq4_xs  ? 6
+                               : 7;
 }
 
 const char * lname(fmt f) {
     static const char * names[n_fmt] = {"iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "q2_0",  "iq4_nl",
-                                        "q8_0",    "q4_k",   "q5_k",  "q5_1",    "q6_k",  "iq4_xs"};
+                                        "q8_0",    "q4_k",   "q5_k",  "q5_1",    "q6_k",  "iq4_xs", "nvfp4"};
     return names[static_cast<int32_t>(f)];
 }
 
@@ -368,8 +369,8 @@ int fnfl_ep_prep(const char * dir, const char * syn_dir, const char * routes, co
         const case_in c = make_inputs(fr, cfg, false);
         printf("ep-prep: R %d card %d: layer %d rows %d.., %d experts touched (most rows %d), %d sampled pairs\n",
                cfg.rows, cfg.card, cfg.layer, cfg.start, c.touched, c.max_rows, c.n_sp());
-        std::vector<float> wdn[7];
-        for (int32_t d = 0; d < 7; ++d) {
+        std::vector<float> wdn[8];
+        for (int32_t d = 0; d < 8; ++d) {
             if ((!is_dn256(k_dn[d]) || n_ff_card % 256 == 0) && is_q4_dn(k_dn[d]) == q4) {
                 wdn[d] = dequant_card(syn[syn_key(k_dn[d], true)], cfg.card);
             }
@@ -401,7 +402,7 @@ int fnfl_ep_prep(const char * dir, const char * syn_dir, const char * routes, co
             for (size_t i = 0; i < g16.size(); ++i) {
                 in[i] = f16_to_double(g16[i]);
             }
-            for (int32_t d = 0; d < 7; ++d) {
+            for (int32_t d = 0; d < 8; ++d) {
                 if ((!is_dn256(k_dn[d]) || n_ff_card % 256 == 0) && is_q4_dn(k_dn[d]) == q4) {
                     std::vector<float> p4;
                     std::vector<double> sum;

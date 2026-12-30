@@ -27,9 +27,10 @@ enum class wfmt : int32_t {
     f32,
     q5_1, // ME1: the Unsloth Q4 candidate's routed down (not in the deployed model)
     q5_0, // ggml-org Qwen4 Q4_K_M: the host PLE table (per_layer_token_embd), decoded on the host
+    nvfp4, // GGML_TYPE_NVFP4 (40): 64 values, 4 UE4M3 sub-block scales + 32 B E2M1 nibbles (per-expert F32 .scale)
 };
 
-constexpr int32_t n_wfmt = 17;
+constexpr int32_t n_wfmt = 18;
 
 struct wfmt_info {
     const char * name;    // "iq2_xxs", ..., "f32"

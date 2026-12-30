@@ -177,6 +177,8 @@ struct tensor_source {
     // TTTS1 (split-test, fn/loader fill_weights_synth): the tensor's whole GGUF bytes in host memory, read in place of
     // the mapping while set (no model data); null: the mapping
     const uint8_t *     synth     = nullptr;
+    // Per-expert F32 tensor scales (e.g. NVFP4 companion *.scale tensor [n_expert]); empty means 1.0f
+    std::vector<float>  exp_scales;
 
     const uint8_t * data() const {
         if (synth != nullptr) return synth;

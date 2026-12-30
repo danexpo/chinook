@@ -94,6 +94,8 @@ struct launch_desc {
     float * part4; // SP2: row 4's partials (B = 5 launches; work_layout::part4_floats), last so the fields above keep
                    // their places
     int32_t route_norm_k; // Eq. 4: the router's weights over the top route_norm_k mass (dense.h; 0: plain)
+    uint32_t * peer;      // fused lone X-A peer half send (null: none)
+    int32_t peer_half;
 };
 
 

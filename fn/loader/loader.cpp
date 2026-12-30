@@ -420,7 +420,7 @@ bool ex1_fmt(const char * name, experts::fmt & f) {
         {"IQ3_XXS", experts::fmt::iq3_xxs}, {"IQ3_S", experts::fmt::iq3_s},   {"Q2_0", experts::fmt::q2_0},
         {"IQ4_NL", experts::fmt::iq4_nl},   {"Q8_0", experts::fmt::q8_0},     {"Q4_K", experts::fmt::q4_k},
         {"Q5_K", experts::fmt::q5_k},       {"Q5_1", experts::fmt::q5_1}, {"Q6_K", experts::fmt::q6_k},
-        {"IQ4_XS", experts::fmt::iq4_xs}, // ME1 + Qwen4 UD-Q4_K_XL / UD-IQ4_XS / GSQ-RCO
+        {"IQ4_XS", experts::fmt::iq4_xs},   {"NVFP4", experts::fmt::nvfp4}, // ME1 + Qwen4 UD-Q4_K_XL / UD-IQ4_XS / GSQ-RCO / NVFP4
     };
     for (const auto & e : table) {
         if (std::strcmp(e.first, name) == 0) {
@@ -659,6 +659,8 @@ bool fill_unit(const model::model & m, int32_t card, const unit & u, uint8_t * h
             experts::fmt f{};
             ex1_fmt(m.tp(rg.members[0]).format, f);
             const slice_info g = info_of(m, rg.members[0], card), up = info_of(m, rg.members[1], card);
+            const auto & g_scales = m.sources[rg.members[0]].exp_scales;
+            const auto & u_scales = m.sources[rg.members[1]].exp_scales;
             const int64_t pe = experts::gate_up_bytes(f);
             repack = true;
             if (g.conv != model::src_conv::none || up.conv != model::src_conv::none) {
@@ -668,18 +670,23 @@ bool fill_unit(const model::model & m, int32_t card, const unit & u, uint8_t * h
                 for (int64_t e = u.a; e < u.b; ++e) {
                     const uint8_t * gsrc = g.base + e * g.matrix_bytes + g.rows[0].first * g.row_bytes;
                     const uint8_t * usrc = up.base + e * up.matrix_bytes + up.rows[0].first * up.row_bytes;
+                    const float gs = g_scales.empty() ? 1.0f : g_scales[size_t(e)];
+                    const float us = u_scales.empty() ? 1.0f : u_scales[size_t(e)];
                     if (convert_run(g.conv, gsrc, n_rows * g.row_bytes, gt.data()) != n_rows * g.row_out ||
                         convert_run(up.conv, usrc, n_rows * up.row_bytes, ut.data()) != n_rows * up.row_out ||
-                        !experts::pack_gate_up(f, gt.data(), ut.data(), (size_t)g.row_out, h + (e - u.a) * pe)) {
+                        !experts::pack_gate_up(f, gt.data(), ut.data(), (size_t)g.row_out, h + (e - u.a) * pe, gs,
+                                               us)) {
                         return false;
                     }
                 }
                 return true;
             }
             for (int64_t e = u.a; e < u.b; ++e) {
+                const float gs = g_scales.empty() ? 1.0f : g_scales[size_t(e)];
+                const float us = u_scales.empty() ? 1.0f : u_scales[size_t(e)];
                 if (!experts::pack_gate_up(f, g.base + e * g.matrix_bytes + g.rows[0].first * g.row_bytes,
                                            up.base + e * up.matrix_bytes + up.rows[0].first * up.row_bytes,
-                                           (size_t)g.row_bytes, h + (e - u.a) * pe)) {
+                                           (size_t)g.row_bytes, h + (e - u.a) * pe, gs, us)) {
                     return false;
                 }
             }
@@ -689,6 +696,7 @@ bool fill_unit(const model::model & m, int32_t card, const unit & u, uint8_t * h
             experts::fmt f{};
             ex1_fmt(m.tp(rg.members[0]).format, f);
             const slice_info s = info_of(m, rg.members[0], card);
+            const auto & d_scales = m.sources[rg.members[0]].exp_scales;
             const int64_t pe = experts::down_bytes(f);
             repack = true;
             if (s.conv != model::src_conv::none) {
@@ -697,20 +705,22 @@ bool fill_unit(const model::model & m, int32_t card, const unit & u, uint8_t * h
                 const int64_t src_len = s.cols[0].count / s.blk * s.bb;
                 std::vector<uint8_t> dt(size_t(n_rows * s.row_out));
                 for (int64_t e = u.a; e < u.b; ++e) {
+                    const float ds = d_scales.empty() ? 1.0f : d_scales[size_t(e)];
                     for (int64_t r = 0; r < n_rows; ++r) {
                         if (convert_run(s.conv, s.at(e, s.rows[0].first + r, 0), src_len, dt.data() + r * s.row_out) != s.row_out) {
                             return false;
                         }
                     }
-                    if (!experts::pack_down(f, dt.data(), (size_t)s.row_out, h + (e - u.a) * pe)) {
+                    if (!experts::pack_down(f, dt.data(), (size_t)s.row_out, h + (e - u.a) * pe, ds)) {
                         return false;
                     }
                 }
                 return true;
             }
             for (int64_t e = u.a; e < u.b; ++e) {
+                const float ds = d_scales.empty() ? 1.0f : d_scales[size_t(e)];
                 if (!experts::pack_down(f, s.base + e * s.matrix_bytes + s.cols[0].first / s.blk * s.bb,
-                                        (size_t)s.row_bytes, h + (e - u.a) * pe)) {
+                                        (size_t)s.row_bytes, h + (e - u.a) * pe, ds)) {
                     return false;
                 }
             }
@@ -982,7 +992,8 @@ const char * format_name(const std::string & g) {
         "F32",    "F16",    "BF16",  "Q8_0",    "Q4_K",    "Q5_K",   "Q6_K",  "Q5_1",
         "IQ4_NL", "IQ4_XS", "IQ3_S", "IQ3_XXS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_0",
         "Q5_0",  // ggml-org Q4_K_M: the PLE table (read in place) and the PLE key / value (converted to Q8_0)
-        "IQ1_S", "IQ1_M"  // GSQ-RCO's 1-bit routed experts, converted to Q8_0 at load (no IQ1 codec)
+        "IQ1_S", "IQ1_M", // GSQ-RCO's 1-bit routed experts, converted to Q8_0 at load (no IQ1 codec)
+        "NVFP4"  // native NVFP4 routed experts (with optional companion F32 *.scale tensor)
     };
     for (const char * n : names) {
         if (strcasecmp(n, g.c_str()) == 0) {
@@ -1077,6 +1088,9 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
             }
             break;
         case layout::gguf:
+            if (std::strcmp(gf, "NVFP4") == 0) {
+                return refuse("NVFP4 is taken for routed experts only");
+            }
             if (f32 && placed_bf16) {
                 res = "BF16", rblk = 1, rbb = 2, src.conv = model::src_conv::f32_bf16;
             } else if (bf16 && placed_q8) {
@@ -1197,6 +1211,9 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                     // lossy: proposals only, verify keeps outputs). Auto-enabled under expert cache unless =0.
                     res = "Q5_K", rblk = 256, rbb = 176, src.conv = model::src_conv::q8_0_q5_k;
                     break;
+                }
+                if (is_draft && std::strcmp(gf, "NVFP4") == 0) {
+                    return refuse("NVFP4 routed experts are not supported in the MTP draft block; use --spec-type none / --fnfl-spec-d 0 or -md <draft.gguf>");
                 }
                 experts::fmt f{};
                 if (!ex1_fmt(gf, f)) {
@@ -1488,6 +1505,44 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
             if (has_ple_override && g.name == "per_layer_token_embd.weight") {
                 continue; // standalone --fnfl-ple-gguf supplies per_layer_token_embd.weight
             }
+            if (g.name.size() > 12 && g.name.compare(g.name.size() - 12, 12, ".input_scale") == 0) {
+                continue; // optional activation quantization hint (not used by W4A16/W4A8 kernels)
+            }
+            if (g.name.size() > 6 && g.name.compare(g.name.size() - 6, 6, ".scale") == 0) {
+                const std::string wname = g.name.substr(0, g.name.size() - 6) + ".weight";
+                const auto wit = index.find(wname);
+                if (wit != index.end()) {
+                    const model::tensor_place & wtp = m.tp(wit->second);
+                    const bool per_exp = g.ne[0] == wtp.ne[2] && g.bytes == uint64_t(wtp.ne[2]) * 4;
+                    const bool scalar  = g.ne[0] == 1 && g.bytes == 4;
+                    if (strcasecmp(g.type_name.c_str(), "F32") != 0 || (!per_exp && !scalar) || g.ne[1] != 1 ||
+                        g.ne[2] != 1 || g.ne[3] != 1 || g.offset > f->size() || g.bytes > f->size() - g.offset) {
+                        err = "GGUF scale tensor '" + g.name + "' has unexpected type, shape, or bounds";
+                        return false;
+                    }
+                    auto & sc = m.sources[wit->second].exp_scales;
+                    if (!sc.empty()) {
+                        err = "GGUF scale tensor '" + g.name + "' appears twice";
+                        return false;
+                    }
+                    sc.resize(size_t(wtp.ne[2]));
+                    if (per_exp) {
+                        std::memcpy(sc.data(), f->data() + g.offset, size_t(g.bytes));
+                    } else {
+                        float sv = 0.0f;
+                        std::memcpy(&sv, f->data() + g.offset, 4);
+                        std::fill(sc.begin(), sc.end(), sv);
+                    }
+                    for (float v : sc) {
+                        if (!std::isfinite(v)) {
+                            err = "GGUF scale tensor '" + g.name + "' contains a non-finite value";
+                            return false;
+                        }
+                    }
+                    used_from_file = true;
+                    continue;
+                }
+            }
             const auto it = index.find(g.name);
             if (it == index.end()) {
                 err = "GGUF tensor '" + g.name + "' in '" + path + "' has no placement";
@@ -1637,6 +1692,15 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
         if (!check_shapes(m, t2, err)) {
             return false;
         }
+        if (!m.sources[size_t(t2)].exp_scales.empty()) {
+            const model::tensor_place & tp2 = m.tp(t2);
+            const bool is_ex1 = tp2.lay == layout::ex1_gate || tp2.lay == layout::ex1_up || tp2.lay == layout::ex1_down;
+            if (!is_ex1 || std::strcmp(tp2.format, "NVFP4") != 0 || m.sources[size_t(t2)].conv != model::src_conv::none) {
+                err = std::string("GGUF companion .scale tensor for '") + tp2.name +
+                      "' is only supported on native NVFP4 routed experts (resolved " + tp2.format + ")";
+                return false;
+            }
+        }
     }
     if (!check_hc_formats(m, err) || !own_host_table(m, err)) {
         return false;
@@ -1681,6 +1745,10 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
             model::tensor_source & s = m.sources[size_t(t2)];
             if (s.file == nullptr) {
                 err = std::string("LoRA target '") + tp.name + "' has no mapped base tensor";
+                return false;
+            }
+            if (!s.exp_scales.empty()) {
+                err = std::string("LoRA merge on externally scaled NVFP4 tensor '") + tp.name + "' is not supported";
                 return false;
             }
             // Merge directly from file_type -> F32 + delta -> resident tp.format (single quant pass, avoids f32_bf16 exactness check)

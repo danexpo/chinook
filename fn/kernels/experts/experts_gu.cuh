@@ -575,6 +575,7 @@ using gu_q5_k   = gu_family<fmt::q5_k>;
 using gu_q8_0   = gu_family<fmt::q8_0>;
 using gu_iq4_xs = gu_family<fmt::iq4_xs>;
 using gu_q6_k   = gu_family<fmt::q6_k>;
+using gu_nvfp4  = gu_family<fmt::nvfp4>;
 static_assert(gu_iq2::table == gu_u_table && gu_iq3::table == gu_u3_table && gu_iq2::b_min == 1 && gu_iq3::b_min == 4,
               "the IQ bodies' table regions and B");
 // the IQ bodies' pair switches (experts_gu_u_body.inc) list exactly their profiles' pairs, in order
@@ -1019,7 +1020,13 @@ __global__ void __launch_bounds__(gu_threads, 1) gate_up_kernel(gate_up_args a) 
                     }
                     // the d chunk: rows 0..7's d, converted where the chunk is taken (XB2 (c))
                     if (q == 0) {
-                        take_d(v, dh8);
+                        if constexpr (F == fmt::nvfp4) {
+                            const float gs = __uint_as_float(v.x), us = __uint_as_float(v.y);
+                            dh8[0] = dh8[1] = dh8[2] = dh8[3] = gs;
+                            dh8[4] = dh8[5] = dh8[6] = dh8[7] = us;
+                        } else {
+                            take_d(v, dh8);
+                        }
                         continue;
                     }
                     // the aux chunk (IQ2_XS, IQ3_S): the aux8 bytes (x, y) and sc8 bytes (z, w) of rows 0..7
@@ -2159,7 +2166,7 @@ template <fmt F> bool gate_up_for(dfmt fg, dfmt fu, int32_t rows, const gate_up_
         FN_EXPERTS_DRAFT_Q2_GATE_UP_INSTANCES(FN_EXPERTS_GU_CASE)
 #undef FN_EXPERTS_GU_CASE
         return false;
-    } else if constexpr (is_kq(F) || F == fmt::iq4_xs || F == fmt::q6_k) {
+    } else if constexpr (is_kq(F) || F == fmt::iq4_xs || F == fmt::q6_k || F == fmt::nvfp4) {
 #define FN_EXPERTS_GU_CASE(rf, sgf, suf, layer)                                                                        \
     if constexpr (F == fmt::rf) {                                                                                      \
         if (fg == dfmt::sgf && fu == dfmt::suf) {                                                                      \

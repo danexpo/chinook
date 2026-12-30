@@ -533,6 +533,7 @@ add_library(fnfl-kernels-experts STATIC
     kernels/experts/experts_gu_q5_k.cu
     kernels/experts/experts_gu_q6_k.cu
     kernels/experts/experts_gu_iq4_xs.cu
+    kernels/experts/experts_gu_nvfp4.cu
     kernels/experts/experts_gu_body_q4_k.cu
     kernels/experts/experts_gu_body_q5_k.cu
     kernels/experts/experts_inst.h
@@ -553,6 +554,7 @@ add_library(fnfl-kernels-experts STATIC
     kernels/experts/experts_prompt_gu_q6_k.cu
     kernels/experts/experts_prompt_gu_q8_0.cu
     kernels/experts/experts_prompt_gu_iq4_xs.cu
+    kernels/experts/experts_prompt_gu_nvfp4.cu
     kernels/experts/experts_prompt_dn_q2_0.cu
     kernels/experts/experts_prompt_dn_iq4_nl.cu
     kernels/experts/experts_prompt_dn_q5_1.cu
@@ -562,6 +564,7 @@ add_library(fnfl-kernels-experts STATIC
     kernels/experts/experts_prompt_dn_q8_0.cu
     kernels/experts/experts_prompt_dn_iq3_s.cu
     kernels/experts/experts_prompt_dn_iq4_xs.cu
+    kernels/experts/experts_prompt_dn_nvfp4.cu
     kernels/experts/experts_share.cu
     kernels/experts/experts_share.h
     kernels/experts/experts_cpu.cpp

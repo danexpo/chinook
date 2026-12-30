@@ -2,6 +2,7 @@
 
 #include "fn/kernels/experts/grids.h"
 
+#include <cmath>
 #include <cstring>
 
 namespace fn::quant {
@@ -494,6 +495,32 @@ void decode_iq1_m(const uint8_t * b, float * y) {
     }
 }
 
+// NVFP4 (ggml-common.h block_nvfp4, ggml-quants.c dequantize_row_nvfp4): 64 values, 4 UE4M3 scales (1 per 16) + 32 B
+// of E2M1 nibbles (sub-block s: qs[8*s + j] low nibble = y[16*s + j], high nibble = y[16*s + j + 8]).
+float ue4m3_to_fp32(uint8_t x) {
+    if (x == 0 || x == 0x7fu) {
+        return 0.0f;
+    }
+    const int32_t exp = (x >> 3) & 0xf;
+    const int32_t man = x & 0x7;
+    const float   raw = exp == 0 ? std::ldexp(static_cast<float>(man), -9)
+                                 : std::ldexp(1.0f + static_cast<float>(man) * 0.125f, exp - 7);
+    return raw * 0.5f;
+}
+
+void decode_nvfp4(const uint8_t * b, float * y) {
+    static constexpr int8_t kvalues_fp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    for (int32_t s = 0; s < 4; ++s) {
+        const float     d  = ue4m3_to_fp32(b[s]);
+        const uint8_t * qs = b + 4 + 8 * s;
+        float *         yb = y + 16 * s;
+        for (int32_t j = 0; j < 8; ++j) {
+            yb[j]     = static_cast<float>(kvalues_fp4[qs[j] & 0x0fu]) * d;
+            yb[j + 8] = static_cast<float>(kvalues_fp4[qs[j] >> 4]) * d;
+        }
+    }
+}
+
 } // namespace
 
 // BF16, F16 and F32: ggml/src/ggml.c lines 469-487 (ggml_fp16_to_fp32_row, ggml_bf16_to_fp32_row) and ggml-impl.h
@@ -541,6 +568,9 @@ void decode_block(wfmt f, const uint8_t * block, float * out) {
             return;
         case wfmt::q5_0:
             decode_q5_0(block, out);
+            return;
+        case wfmt::nvfp4:
+            decode_nvfp4(block, out);
             return;
         case wfmt::bf16:
             *out = bf16_to_f32(u16_at(block));

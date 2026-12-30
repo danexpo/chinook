@@ -46,11 +46,11 @@ static_assert(sizeof(dn_d_q5k) == 24, "Q5_K down d entry is 24 bytes");
 
 template <fmt F> struct dn_slot {
     uint4 c[down_chunks(F)];
-    // FP16 d (Q2_0: low half; IQ4_NL, Q8_0, IQ4_XS: 4 B); Q5_1/IQ3_S: uint4; Q5_K: dn_d_q5k (24 B); Q6_K/Q4_K: uint2
+    // FP16 d (Q2_0: low half; IQ4_NL, Q8_0, IQ4_XS: 4 B); Q5_1/IQ3_S: uint4; Q5_K: dn_d_q5k (24 B); Q6_K/Q4_K/NVFP4: uint2
     std::conditional_t<
         F == fmt::q5_1 || F == fmt::iq3_s, uint4,
         std::conditional_t<F == fmt::q5_k, dn_d_q5k,
-                           std::conditional_t<F == fmt::q6_k || F == fmt::q4_k, uint2, uint32_t>>>
+                           std::conditional_t<F == fmt::q6_k || F == fmt::q4_k || F == fmt::nvfp4, uint2, uint32_t>>>
         d;
 };
 
@@ -657,6 +657,87 @@ template <> struct dn_codec<fmt::iq4_xs> {
     }
 };
 
+__device__ __forceinline__ uint32_t prmt_dn_nvfp4(uint32_t a, uint32_t b, uint32_t s) {
+#ifdef FNFL_HIP
+    return __byte_perm(a, b, s);
+#else
+    uint32_t out;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(s));
+    return out;
+#endif
+}
+
+__device__ __forceinline__ void table16_nvfp4(uint32_t q, const uint32_t (&t)[4], uint32_t & lo, uint32_t & hi) {
+    const uint32_t q7  = q & 0x77777777u;
+    const uint32_t sel = 0x32103210u | ((q & 0x88888888u) >> 1);
+    const uint32_t l0  = prmt_dn_nvfp4(t[0], t[1], q7),       h0 = prmt_dn_nvfp4(t[2], t[3], q7);
+    const uint32_t l1  = prmt_dn_nvfp4(t[0], t[1], q7 >> 16), h1 = prmt_dn_nvfp4(t[2], t[3], q7 >> 16);
+    const uint32_t x0  = prmt_dn_nvfp4(l0, h0, sel),          x1 = prmt_dn_nvfp4(l1, h1, sel >> 16);
+    lo = __byte_perm(x0, x1, 0x6420);
+    hi = __byte_perm(x0, x1, 0x7531);
+}
+
+// NVFP4: 2 split-16 nibble chunks (weights 0..31 and 32..63) + 8 B d entry (uint2: d.x = 4 UE4M3 scales, d.y = F32 global scale)
+template <> struct dn_codec<fmt::nvfp4> {
+    static constexpr fmt     f      = fmt::nvfp4;
+    static constexpr int32_t chunks = 2, d_bytes = 8, threads = dn_fixed_threads, depth = 2;
+    static constexpr int64_t expert_bytes = int64_t(n_item_k) * (chunks * 16 + d_bytes) * D;
+    static constexpr bool    strided = false, transposed = false, kvalues = false;
+    static constexpr bool    lanes = true;
+    using slot_t                   = dn_slot<f>;
+
+    static __device__ __forceinline__ slot_t load(const uint8_t * pc, const uint8_t * pd, uint32_t z) {
+        slot_t v;
+#pragma unroll
+        for (int32_t c = 0; c < chunks; ++c) {
+            v.c[c] = __ldcs(reinterpret_cast<const uint4 *>(pc + c * D * 16 + z));
+        }
+        v.d = __ldcs(reinterpret_cast<const uint2 *>(pd + z));
+        return v;
+    }
+
+    template <int B, bool ALL, typename S>
+    static __device__ __forceinline__ void item(S &            s,
+                                                const slot_t & v,
+                                                int32_t        j5,
+                                                int32_t        n,
+                                                uint32_t       mask,
+                                                int32_t        slot,
+                                                [[maybe_unused]] const uint32_t (&kv)[4],
+                                                [[maybe_unused]] const uint32_t * iq3s_g) {
+        const int32_t      kb      = 2 * j5;
+        constexpr uint32_t kfp4[4] = { 0x03020100u, 0x0c080604u, 0xfdfeff00u, 0xf4f8fafcu };
+        uint32_t           lo[8], hi[8];
+#pragma unroll
+        for (int32_t c = 0; c < 2; ++c) {
+#pragma unroll
+            for (int32_t wi = 0; wi < 4; ++wi) {
+                table16_nvfp4(word_of(v.c[c], wi), kfp4, lo[4 * c + wi], hi[4 * c + wi]);
+            }
+        }
+        const float exp_s = __uint_as_float(v.d.y);
+        const float d0    = exp_s * nvfp4_ue4m3_to_f32(v.d.x & 0xffu);
+        const float d1    = exp_s * nvfp4_ue4m3_to_f32((v.d.x >> 8) & 0xffu);
+        const float d2    = exp_s * nvfp4_ue4m3_to_f32((v.d.x >> 16) & 0xffu);
+        const float d3    = exp_s * nvfp4_ue4m3_to_f32(v.d.x >> 24);
+        dn_rows<B, ALL>(mask, slot, [&](int32_t slot) {
+            const uint4 * ap = reinterpret_cast<const uint4 *>(s.act + slot * act_stride + j5 * 64);
+            int32_t       is0 = 0, is1 = 0, is2 = 0, is3 = 0;
+            const uint4   a0 = ap[0], a1 = ap[1], a2 = ap[2], a3 = ap[3];
+#pragma unroll
+            for (int32_t wi = 0; wi < 4; ++wi) {
+                is0 = __dp4a(static_cast<int32_t>(lo[wi]), static_cast<int32_t>(word_of(a0, wi)), is0);
+                is1 = __dp4a(static_cast<int32_t>(hi[wi]), static_cast<int32_t>(word_of(a1, wi)), is1);
+                is2 = __dp4a(static_cast<int32_t>(lo[4 + wi]), static_cast<int32_t>(word_of(a2, wi)), is2);
+                is3 = __dp4a(static_cast<int32_t>(hi[4 + wi]), static_cast<int32_t>(word_of(a3, wi)), is3);
+            }
+            const float p0      = s.da[slot][kb] * (d0 * static_cast<float>(is0) + d1 * static_cast<float>(is1));
+            const float p1      = s.da[slot][kb + 1] * (d2 * static_cast<float>(is2) + d3 * static_cast<float>(is3));
+            s.part[slot][j5][n] = p0 + p1;
+        });
+    }
+};
+
 template <fmt F> constexpr bool dn_codec_ok() {
     using C = dn_codec<F>;
     return C::chunks == down_chunks(F) && C::d_bytes == down_d_bytes(F) &&
@@ -665,7 +746,8 @@ template <fmt F> constexpr bool dn_codec_ok() {
 
 static_assert(dn_codec_ok<fmt::iq4_nl>() && dn_codec_ok<fmt::q2_0>() && dn_codec_ok<fmt::q8_0>() &&
                   dn_codec_ok<fmt::q5_1>() && dn_codec_ok<fmt::q4_k>() && dn_codec_ok<fmt::q5_k>() &&
-                  dn_codec_ok<fmt::q6_k>() && dn_codec_ok<fmt::iq3_s>() && dn_codec_ok<fmt::iq4_xs>(),
+                  dn_codec_ok<fmt::q6_k>() && dn_codec_ok<fmt::iq3_s>() && dn_codec_ok<fmt::iq4_xs>() &&
+                  dn_codec_ok<fmt::nvfp4>(),
               "the down codecs' bytes are the packed layout's");
 
 // routed down format f has a lanes form (its codec's lanes), for the host's checks: one switch over the codecs
@@ -689,6 +771,8 @@ constexpr bool dn_lanes(fmt f) {
             return dn_codec<fmt::iq3_s>::lanes;
         case fmt::iq4_xs:
             return dn_codec<fmt::iq4_xs>::lanes;
+        case fmt::nvfp4:
+            return dn_codec<fmt::nvfp4>::lanes;
         default:
             return false;
     }

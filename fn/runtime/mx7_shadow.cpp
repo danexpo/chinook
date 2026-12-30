@@ -23,9 +23,9 @@ constexpr int32_t sample_every = 16;
 
 fn::quant::wfmt wfmt_of(fn::experts::fmt f) {
     using fn::quant::wfmt;
-    static const wfmt q[13] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s,
+    static const wfmt q[14] = {wfmt::iq2_xxs, wfmt::iq2_xs, wfmt::iq2_s, wfmt::iq3_xxs, wfmt::iq3_s,
                                wfmt::q2_0,    wfmt::iq4_nl, wfmt::q8_0,  wfmt::q4_k,    wfmt::q5_k,
-                               wfmt::q5_1,    wfmt::q6_k,   wfmt::iq4_xs}; // fmt's order
+                               wfmt::q5_1,    wfmt::q6_k,   wfmt::iq4_xs, wfmt::nvfp4}; // fmt's order
     return q[static_cast<int32_t>(f)];
 }
 

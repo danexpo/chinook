@@ -172,6 +172,9 @@ struct product_args {
     // stage_steps_of, once a site); the instance stages only those.
     bool                q8    = false;
     const stage_steps * steps = nullptr;
+    // Fused X-A peer half send (single-slot split output product): matrix 0's peer half also stored canonical to peer
+    uint32_t * peer = nullptr;
+    int32_t peer_half = 0;
 };
 
 // Sets every split left at 0: the largest divisor of a matrix's K steps that keeps the launch's units within one

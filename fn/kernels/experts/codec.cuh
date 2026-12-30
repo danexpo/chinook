@@ -43,7 +43,7 @@ struct row_dec {
 // and the three IQ2 formats (item 2, their selector tables)
 __host__ __device__ constexpr bool signed_words(fmt f) {
     return f == fmt::iq3_s || f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s || f == fmt::iq4_xs ||
-           f == fmt::q6_k;
+           f == fmt::q6_k || f == fmt::nvfp4;
 }
 
 // A row's integer sums over its sub-block: lo over words 0..3 and hi over 4..7 (SPLIT), or lo over all 8. SGN: rd.g
@@ -227,6 +227,36 @@ dec_iq4_xs(row_dec & rd, const uint4 & v, uint32_t ls, float dh, const uint32_t 
         rd.g[4 + k]        = __byte_perm(x0, x1, 0x7531);
     }
     rd.dw0 = dh * static_cast<float>(static_cast<int32_t>(ls) - 32);
+}
+
+__device__ __forceinline__ uint32_t prmt_nvfp4(uint32_t a, uint32_t b, uint32_t s) {
+#ifdef FNFL_HIP
+    return __byte_perm(a, b, s);
+#else
+    uint32_t out;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(s));
+    return out;
+#endif
+}
+
+// NVFP4: 16 split-16 nibble bytes (byte t = weight t low nibble, t + 16 high nibble), 2 UE4M3 scales (sc0 for 0..15,
+// sc1 for 16..31), and F32 global expert scale dh. kvalues_fp4 = {0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12}.
+__device__ __forceinline__ void
+dec_nvfp4(row_dec & rd, const uint4 & v, uint32_t sc0, uint32_t sc1, float dh) {
+    constexpr uint32_t t0 = 0x03020100u, t1 = 0x0c080604u, t2 = 0xfdfeff00u, t3 = 0xf4f8fafcu;
+#pragma unroll
+    for (int32_t k = 0; k < 4; ++k) {
+        const uint32_t q   = word_of(v, k);
+        const uint32_t q7  = q & 0x77777777u;
+        const uint32_t sel = 0x32103210u | ((q & 0x88888888u) >> 1);
+        const uint32_t l0  = prmt_nvfp4(t0, t1, q7),       h0 = prmt_nvfp4(t2, t3, q7);
+        const uint32_t l1  = prmt_nvfp4(t0, t1, q7 >> 16), h1 = prmt_nvfp4(t2, t3, q7 >> 16);
+        const uint32_t x0  = prmt_nvfp4(l0, h0, sel),      x1 = prmt_nvfp4(l1, h1, sel >> 16);
+        rd.g[k]            = __byte_perm(x0, x1, 0x6420);
+        rd.g[4 + k]        = __byte_perm(x0, x1, 0x7531);
+    }
+    rd.dw0 = dh * nvfp4_ue4m3_to_f32(sc0);
+    rd.dw1 = dh * nvfp4_ue4m3_to_f32(sc1);
 }
 
 // Q6_K: 16 ql bytes (byte t = weight t low nibble, t + 16 high nibble), qhl/qhh packed 2-bit high parts,
@@ -968,6 +998,56 @@ template <fmt F> __host__ __device__ constexpr gu_layout gu_layout_c() {
     return gu_layout{ C::block_bytes, C::chunks, C::aux8, C::sc8, C::grid_off, C::grid_len };
 }
 
+// NVFP4: chunk 0 = 16 UE4M3 scale bytes (2 per row: byte 2*m = sub-block lo, 2*m+1 = sub-block hi);
+// chunks 1..8 = row m's 16 split-16 nibble bytes; d [sb][rs] of 16 B holds F32 {gate_scale, up_scale, 0, 0} (146 B/256).
+template <> struct gu_codec<fmt::nvfp4> {
+    static constexpr fmt     f           = fmt::nvfp4;
+    static constexpr int32_t block_bytes = 146, chunks = 9, grid_off = 0, grid_len = 0;
+    static constexpr bool    aux8 = false, sc8 = false, kq = false;
+    static constexpr int32_t NA = 0, CC = 1 + NA + chunks;
+    static constexpr int64_t T = int64_t(gu_threads) * block_bytes, aux8_off = int64_t(chunks) * gu_threads * 16,
+                             sc8_off = aux8_off, d_off = sc8_off;
+    static constexpr bool    split = true, sgn = true, int_rows = false, code_sums = false, b4_two_copies = false;
+    static constexpr int32_t max_b  = 8;
+    static constexpr int32_t body_b = 1;
+    using row                       = row_dec;
+
+    static __device__ __forceinline__ int64_t chunk_off(int32_t q, int32_t rec, int32_t j, int32_t, int32_t rs) {
+        return q == 0 ? d_off + ((j >> 3) * 8 + rs) * 16 : (int64_t(q - 1 - NA) * gu_threads + rec) * 16;
+    }
+
+    static __device__ __forceinline__ uint4
+    load(const uint8_t * tl, int32_t q, uint32_t z, int32_t rec, int32_t j, int32_t sb, int32_t rs) {
+        return __ldcs(reinterpret_cast<const uint4 *>(tl + chunk_off(q, rec, j, sb, rs) + z));
+    }
+
+    template <typename O>
+    static __device__ __forceinline__ void take(int32_t       q,
+                                                const uint4 & v,
+                                                float (&dh8)[8],
+                                                float (&)[8],
+                                                bytes8 &,
+                                                bytes8 &,
+                                                uint4 &       held,
+                                                row_dec &     rd,
+                                                const uint32_t *,
+                                                int32_t,
+                                                int32_t       rs,
+                                                O &&          out) {
+        if (q == 1) {
+            held = v;
+            return;
+        }
+        const int32_t  mrow = q - 2;
+        const uint32_t sw   = word_of(held, mrow >> 1);
+        const uint32_t sh   = 16u * static_cast<uint32_t>(mrow & 1);
+        const uint32_t sc0  = (sw >> sh) & 0xffu;
+        const uint32_t sc1  = (sw >> (sh + 8u)) & 0xffu;
+        dec_nvfp4(rd, v, sc0, sc1, dh8[mrow]);
+        out(rd, rs + 8 * mrow);
+    }
+};
+
 // a run-time format's layout: the deployed formats' chain, whose run-time form the IQ bodies take for their table
 // (more arms in it changed their SASS); the K-quants and Q2_0 are out of it (gu_layout_k)
 __host__ __device__ constexpr gu_layout gu_layout_of(fmt f) {
@@ -990,6 +1070,7 @@ __host__ __device__ constexpr gu_layout gu_layout_k(fmt f) {
            f == fmt::q2_0   ? gu_layout_c<fmt::q2_0>() :
            f == fmt::iq4_xs ? gu_layout_c<fmt::iq4_xs>() :
            f == fmt::q6_k   ? gu_layout_c<fmt::q6_k>() :
+           f == fmt::nvfp4  ? gu_layout_c<fmt::nvfp4>() :
                               gu_layout_of(f);
 }
 
@@ -1036,7 +1117,7 @@ template <fmt F> constexpr bool gu_codec_ok() {
 static_assert(gu_codec_ok<fmt::iq2_xxs>() && gu_codec_ok<fmt::iq2_xs>() && gu_codec_ok<fmt::iq2_s>() &&
                   gu_codec_ok<fmt::iq3_xxs>() && gu_codec_ok<fmt::iq3_s>() && gu_codec_ok<fmt::q8_0>() &&
                   gu_codec_ok<fmt::q2_0>() && gu_codec_ok<fmt::q4_k>() && gu_codec_ok<fmt::q5_k>() &&
-                  gu_codec_ok<fmt::iq4_xs>() && gu_codec_ok<fmt::q6_k>(),
+                  gu_codec_ok<fmt::iq4_xs>() && gu_codec_ok<fmt::q6_k>() && gu_codec_ok<fmt::nvfp4>(),
               "the codecs' offsets are the layout's");
 static_assert(d_off(fmt::iq2_xxs) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::iq2_xxs), "IQ2_XXS tile bytes");
 static_assert(d_off(fmt::iq2_xs) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::iq2_xs), "IQ2_XS tile bytes");
@@ -1050,6 +1131,7 @@ static_assert(d_off(fmt::q2_0) + (n_sub / 2) * 8 * 16 == tile_bytes(fmt::q2_0) &
 static_assert(dmin_off(fmt::q5_k) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::q5_k), "Q5_K tile bytes");
 static_assert(d_off(fmt::iq4_xs) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::iq4_xs), "IQ4_XS tile bytes");
 static_assert(d_off(fmt::q6_k) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::q6_k), "Q6_K tile bytes");
+static_assert(d_off(fmt::nvfp4) + (n_sub / 8) * 8 * 16 == tile_bytes(fmt::nvfp4), "NVFP4 tile bytes");
 
 // routed format f's family body's smallest B (its codec's body_b; 0: no family body, so no lanes), for the host's
 // checks: one switch over the codecs
@@ -1077,6 +1159,8 @@ constexpr int32_t gu_body_b(fmt f) {
             return gu_codec<fmt::iq4_xs>::body_b;
         case fmt::q6_k:
             return gu_codec<fmt::q6_k>::body_b;
+        case fmt::nvfp4:
+            return gu_codec<fmt::nvfp4>::body_b;
         default:
             return 0;
     }
