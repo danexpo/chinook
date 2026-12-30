@@ -329,6 +329,8 @@ class prompt_path {
         test_h_rows_ = n_rows;
     }
 
+    bool has_test_hidden() const { return test_h_ != nullptr; }
+
     // TEST ONLY (SP2 Amendment 1, vcheck's sparse form): when set, each card's draft half copies its FP16 mixed rows
     // (the K, V and index-key products' operand) into rows [pos0, pos0 + n) of host[card] (pinned, [n_rows][2560]
     // FP16 by absolute position); null: none

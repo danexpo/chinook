@@ -2,6 +2,7 @@
 
 #include "fn/kernels/act/act.h"
 #include "fn/kernels/dense/dense.h"
+#include "fn/kernels/dense/dense_steps.h"
 #include "fn/kernels/draft/draft.h"
 #include "fn/kernels/experts/experts.h"
 #include "fn/kernels/gdn/gdn.h"
@@ -11,6 +12,7 @@
 #include "fn/kernels/round/version.h"
 #include "fn/model/kv_tier.h"
 #include "fn/model/layer.h"
+#include "fn/runtime/adaptive_depth.h"
 #include "fn/runtime/graph_launch.h"
 #include "fn/runtime/nvtx.h"
 #include "fn/xchg/slow.h"
@@ -43,6 +45,24 @@ using clock_t_ = std::chrono::steady_clock;
 bool fail(std::string & err, const std::string & what) {
     err = what;
     return false;
+}
+
+const fn::dense::stage_steps * lm_head_q8_steps() {
+    static const struct cached_steps {
+        fn::dense::stage_steps s;
+        bool ok = false;
+        cached_steps() {
+            fn::dense::product_args pa;
+            pa.k           = fn::n_embd;
+            pa.n_mats      = 1;
+            pa.mats[0].f   = fn::dense::fmt::q8_0;
+            pa.mats[0].m   = fn::head::n_vocab_card;
+            pa.mats[0].e   = fn::dense::epi::f32;
+            fn::dense::choose_splits(pa);
+            ok = fn::dense::stage_steps_of(pa, s);
+        }
+    } st;
+    return st.ok ? &st.s : nullptr;
 }
 
 std::string format_error_word(int32_t idx, uint32_t word) {
@@ -137,6 +157,15 @@ fn::samp::path sp_path(const fn::samp::options & o) {
 // SV1: the decision variant of the options: 0 without the sampler or on its greedy path, 1 on its other paths
 int32_t variant_of(const target_options & o) {
     return !o.sample || sp_path(o.sampling) == fn::samp::path::greedy ? 0 : 1;
+}
+
+uint64_t seed_df2_rng(uint64_t seed, uint64_t request, int32_t slot) {
+    uint64_t z = seed ^ (request * 0x9e3779b97f4a7c15ULL) ^
+                 (static_cast<uint64_t>(slot + 1) * 0xbf58476d1ce4e5b9ULL) ^ 0x5eed1234abcd9876ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z = z ^ (z >> 31);
+    return z != 0 ? z : 0x5eed1234abcd9876ULL;
 }
 
 constexpr int32_t step_kind = static_cast<int32_t>(fn::round::kind::draft_step);
@@ -359,6 +388,15 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
             dc_[c].sampled = o_.sample && fn::samp::path_of(o_.sampling) == fn::samp::path::topk;
         }
     }
+    nvfp4_ex_ = (fn::n_layer > 0);
+    for (int32_t l = 0; l < fn::n_layer; ++l) {
+        if (p_[0].w[l].ex_gu_fmt != static_cast<int32_t>(fn::experts::fmt::nvfp4) ||
+            p_[0].w[l].ex_down_fmt != static_cast<int32_t>(fn::experts::fmt::nvfp4)) {
+            nvfp4_ex_ = false;
+            break;
+        }
+    }
+    df2_ema_vbase_ms_ = nvfp4_ex_ ? 6.15f : 7.75f;
     // ME12: one device's target HC is the paired cooperative launch (hc::pair, head_pair): its support and every
     // instance's residency on this device, before any capture
     if (m.single && (!cuda_ok(cudaSetDevice(m.device[0]), "cudaSetDevice", err) || !fn::hc::pair_prepare())) {
@@ -377,6 +415,7 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
                 return err.empty() ? fail(err, "sampler params") : false;
             }
         }
+        df2_rng_ = seed_df2_rng(o_.sampling.seed, o_.sampling.request, o_.slot);
     }
     sparse_built_ = o.draft.on && o.draft.attention == "sparse"; // SP2
     if (m.kv_host) {
@@ -877,6 +916,7 @@ bool target::set_sampling(const fn::samp::options & o, std::string & err) {
         }
     }
     o_.sampling = o;
+    df2_rng_ = seed_df2_rng(o.seed, o.request, o_.slot);
     var_ = v;
     force_ = -1; // write_params wrote the params whole, the force cleared
     set_pick(v);
@@ -1129,7 +1169,7 @@ bool target::restored(int64_t n, const std::vector<int32_t> & tokens, int32_t gd
     l_.n = n;
     l_.u = static_cast<int64_t>(tokens.size()) - n;
     slot_versions::settle(l_); // the summaries of the whole blocks below n are the checkpoint's prefix's, unchanged
-    draft_n_ = o_.draft.on ? n : 0;
+    draft_n_ = draft_on() ? n : 0;
     index_n_ = std::min(index_n_, draft_n_); // SP2
     batch_start_ = n; // the next target round starts at n; its first catch-up reads the restored retained carry
     carry_save_n_ = -1;
@@ -1215,6 +1255,7 @@ bool target::clear_slot(bool zero_state, std::string & err) {
         }
     }
     invalid_ = false;
+    df2_ema_vbase_ms_ = nvfp4_ex_ ? 6.15f : 7.75f;
     lookup_.reset();
     sym_.reset();
     return v_.reset(l_, err); // the ledger emptied and cur 0 on both cards
@@ -1782,6 +1823,7 @@ bool target::verify(int32_t d, const int32_t * prop, int32_t budget, round_resul
     verify_extra_ = d;
     const int32_t tf = test_fail_verify_;
     test_fail_verify_ = 0;
+    const auto tv0 = clock_t_::now();
     const bool ok = round(static_cast<int32_t>(fn::round::kind::verify), d + 1, true, timed, r, err, 0, tf, budget);
     if (verify_extra_ > 0) {
         l_.tok.resize(len);
@@ -1789,6 +1831,15 @@ bool target::verify(int32_t d, const int32_t * prop, int32_t budget, round_resul
     }
     if (!ok) {
         return false;
+    }
+    if (nvfp4_ex_ && d >= 1 && d <= 7) {
+        float extra_ms = 0.0f;
+        for (int32_t j = 2; j <= d; ++j) {
+            extra_ms += static_cast<float>(adaptive_depth::k_delta_ms_dflash2_nvfp4[j]) * 1e-3f;
+        }
+        const float v_ms = static_cast<float>(seconds(tv0, clock_t_::now()) * 1000.0);
+        const float vbase_obs = std::clamp(v_ms - extra_ms, 4.0f, 60.0f);
+        df2_ema_vbase_ms_ = 0.85f * df2_ema_vbase_ms_ + 0.15f * vbase_obs;
     }
     return verify_accept(prop, r, err);
 }
@@ -2615,6 +2666,13 @@ bool target::init_dflash2_mask(std::string & err) {
         return fail(err, "dflash2: target token_embd must be Q8_0");
     }
     fn::dflash2::engine & df2 = *o_.dflash2;
+    if (df2.cfg().hidden_size != fn::n_embd) {
+        return fail(err, "dflash2: drafter hidden_size (" + std::to_string(df2.cfg().hidden_size) +
+                             ") does not match target n_embd (" + std::to_string(fn::n_embd) + ")");
+    }
+    if (df2.cfg().mask_token_id < 0 || df2.cfg().mask_token_id >= fn::head::n_vocab) {
+        return fail(err, "dflash2: mask_token_id out of target vocab range");
+    }
     if (!df2.gather_full_embd_q8(p_[0].token_embd, p_[1].token_embd, df2.cfg().mask_token_id,
                                  df2.mask_embd_dev(), st_[0], st_[1], err)) {
         return false;
@@ -2676,7 +2734,10 @@ bool target::dflash2_catchup_only(int32_t rows, int64_t pos0, std::string & err,
 bool target::dflash2_catchup(int32_t rows, round_result & r, std::string & err) {
     r = round_result();
     const int64_t pos0 = l_.n - rows;
-    if (!dflash2_catchup_only(rows, pos0, err, true)) {
+    // Shared engine streams (own_streams_ == false) serialize catchup ahead of the next draft/verify step on GPU
+    // without needing a blocking host wait. Keep the sync for standalone targets that own private streams.
+    const bool need_sync = own_streams_;
+    if (!dflash2_catchup_only(rows, pos0, err, need_sync)) {
         return false;
     }
     draft_n_ = l_.n;
@@ -2684,13 +2745,358 @@ bool target::dflash2_catchup(int32_t rows, round_result & r, std::string & err) 
     return true;
 }
 
+bool target::dflash2_joint_fits(target * const dt[], int32_t nm, int32_t dd) {
+    if (dt == nullptr || nm < 2 || nm > fn::xchg::max_lanes || dd < 1 ||
+        nm > fn::dflash2::max_draft_out / dd) {
+        return false;
+    }
+    const target * t0 = dt[0];
+    if (t0 == nullptr || !t0->dflash2_on() ||
+        t0->o_.dflash2->cfg().hidden_size != fn::n_embd ||
+        dd >= t0->o_.dflash2->cfg().block_size ||
+        !t0->p_[0].embd_q8 || !t0->p_[1].embd_q8 ||
+        (t0->m_->single && t0->st_[0] != t0->st_[1])) {
+        return false;
+    }
+    const bool use_q4 = t0->o_.dflash2->draft_lm_head_ready();
+    if (!use_q4 && (nm > fn::dense::max_rows / dd || nm > fn::round::max_rows / dd ||
+                    t0->p_[0].out_w == nullptr || t0->p_[1].out_w == nullptr)) {
+        return false;
+    }
+    bool any_sampled = false;
+    for (int32_t i = 0; i < nm; ++i) {
+        const target * ti = dt[i];
+        if (ti == nullptr || !ti->dflash2_on() || ti->o_.dflash2 != t0->o_.dflash2 ||
+            ti->m_ != t0->m_ || ti->st_[0] != t0->st_[0] || ti->st_[1] != t0->st_[1] ||
+            ti->l_.u != 1 || ti->l_.pending < 0 || ti->l_.pending >= t0->o_.dflash2->cfg().vocab_size) {
+            return false;
+        }
+        if (ti->o_.sample && ti->o_.sampling.temp > 0.0f) {
+            any_sampled = true;
+            const bool is_topk = fn::samp::path_of(ti->o_.sampling) == fn::samp::path::topk;
+            for (int32_t c = 0; c < 2; ++c) {
+                if (is_topk ? (ti->p_[c].samp.q_list == nullptr) : (ti->p_[c].samp.q_shard == nullptr)) {
+                    return false;
+                }
+            }
+        }
+        for (int32_t j = 0; j < i; ++j) {
+            if (ti->o_.slot == dt[j]->o_.slot) {
+                return false;
+            }
+        }
+    }
+    if (any_sampled) {
+        return t0->o_.dflash2->cfg().selector_rank <= 256 &&
+               t0->o_.dflash2->hp_pinned_host() != nullptr &&
+               t0->o_.dflash2->joint_hp_dev() != nullptr;
+    }
+    return t0->o_.dflash2->gpu_selector_ready();
+}
+
+bool target::dflash2_step_joint(target * const dt[], int32_t nm, int32_t dd,
+                                round_result rr[], bool ok[], std::string why[], std::string & err) {
+    if (!dflash2_joint_fits(dt, nm, dd)) {
+        return fail(err, "dflash2_step_joint: preconditions not met");
+    }
+    target & t0 = *dt[0];
+    fn::dflash2::engine & df2 = *t0.o_.dflash2;
+    const int32_t D   = df2.cfg().hidden_size;
+    const int32_t R   = df2.cfg().selector_rank;
+    const int32_t K   = df2.cfg().selector_top_k;
+    const int32_t tot = nm * dd;
+    cudaStream_t s0   = static_cast<cudaStream_t>(t0.st_[0]);
+    cudaStream_t s1   = static_cast<cudaStream_t>(t0.st_[1]);
+
+    bool any_sampled = false;
+    bool all_sampled_topk = true;
+    bool slot_sampled[fn::xchg::max_lanes] = {};
+    int32_t anchors[fn::xchg::max_lanes] = {};
+    int32_t slot_ids[fn::xchg::max_lanes] = {};
+    int64_t slot_pos[fn::xchg::max_lanes] = {};
+    for (int32_t i = 0; i < nm; ++i) {
+        rr[i] = round_result();
+        ok[i] = false;
+        why[i].clear();
+        anchors[i]      = dt[i]->l_.pending;
+        slot_ids[i]     = dt[i]->o_.slot;
+        slot_pos[i]     = dt[i]->l_.n;
+        slot_sampled[i] = dt[i]->o_.sample && dt[i]->o_.sampling.temp > 0.0f;
+        any_sampled     = any_sampled || slot_sampled[i];
+        if (slot_sampled[i] && fn::samp::path_of(dt[i]->o_.sampling) != fn::samp::path::topk) {
+            all_sampled_topk = false;
+        }
+    }
+
+    bool used_batched = false;
+    if (!df2.run_block_joint_batched(nm, slot_ids, slot_pos, anchors, dd,
+                                     t0.p_[0].token_embd, t0.p_[1].token_embd,
+                                     s0, s1, used_batched, err)) {
+        return false;
+    }
+    if (!used_batched) {
+        for (int32_t i = 0; i < nm; ++i) {
+            if (i > 0 && !t0.m_->single) {
+                // Wait for Card 0's previous slot block to finish reading shared d_anchor_embd before Card 1 overwrites it.
+                if (!cuda_ok(cudaSetDevice(t0.m_->device[1]), "setDevice c1 anchor wait", err) ||
+                    !cuda_ok(cudaStreamWaitEvent(s1, static_cast<cudaEvent_t>(df2.sync_event_c0()), 0),
+                             "s1 wait ev_c0 anchor", err)) {
+                    return false;
+                }
+            }
+            if (!df2.gather_full_embd_q8(t0.p_[0].token_embd, t0.p_[1].token_embd, anchors[i],
+                                         df2.anchor_embd_dev(), s0, s1, err) ||
+                !df2.run_block_joint_slot(slot_ids[i], slot_pos[i], dd, i * dd, s0, err)) {
+                return false;
+            }
+            if (i + 1 < nm && !t0.m_->single) {
+                if (!cuda_ok(cudaSetDevice(t0.m_->device[0]), "setDevice c0 anchor rec", err) ||
+                    !cuda_ok(cudaEventRecord(static_cast<cudaEvent_t>(df2.sync_event_c0()), s0),
+                             "ev_c0 record anchor", err)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    const bool use_gsel_sampled = any_sampled && all_sampled_topk && df2.gpu_selector_ready();
+    const bool need_host_sel    = any_sampled && !use_gsel_sampled;
+
+    if (!cuda_ok(cudaSetDevice(t0.m_->device[0]), "setDevice c0", err)) return false;
+    if (need_host_sel) {
+        if (!cuda_ok(cudaMemcpyAsync(df2.hp_pinned_host(), df2.joint_hp_dev(),
+                                     static_cast<size_t>(tot) * R * sizeof(float),
+                                     cudaMemcpyDeviceToHost, s0), "joint hp D2H", err)) {
+            return false;
+        }
+    }
+    const fn::act::out_view qv = { df2.lm_x_codes(0), df2.lm_x_scales(0), tot, D };
+    if (!fn::act::quantize(df2.joint_hidden_dev(), qv, s0)) {
+        return fail(err, "dflash2_step_joint: act::quantize failed");
+    }
+    const size_t c_bytes = fn::act::codes_bytes(tot, D);
+    const size_t s_bytes = fn::act::scales_bytes(tot, D);
+    if (t0.m_->single) {
+        if (!cuda_ok(cudaMemcpyAsync(df2.lm_x_codes(1), df2.lm_x_codes(0), c_bytes, cudaMemcpyDeviceToDevice, s0), "lm codes D2D", err) ||
+            !cuda_ok(cudaMemcpyAsync(df2.lm_x_scales(1), df2.lm_x_scales(0), s_bytes, cudaMemcpyDeviceToDevice, s0), "lm scales D2D", err)) {
+            return false;
+        }
+    } else {
+        if (!cuda_ok(cudaMemcpyPeerAsync(df2.lm_x_codes(1), t0.m_->device[1], df2.lm_x_codes(0), t0.m_->device[0], c_bytes, s0), "lm codes P2P", err) ||
+            !cuda_ok(cudaMemcpyPeerAsync(df2.lm_x_scales(1), t0.m_->device[1], df2.lm_x_scales(0), t0.m_->device[0], s_bytes, s0), "lm scales P2P", err) ||
+            !cuda_ok(cudaEventRecord(static_cast<cudaEvent_t>(df2.sync_event_c0()), s0), "ev_c0 record", err)) {
+            return false;
+        }
+    }
+
+    const bool use_q4 = df2.draft_lm_head_ready();
+    // Launch both cards' lm_head + top-16 before any D2H so Card 0 and Card 1 overlap cleanly.
+    for (int32_t c = 0; c < 2; ++c) {
+        cudaStream_t sc = static_cast<cudaStream_t>(t0.st_[c]);
+        if (!cuda_ok(cudaSetDevice(t0.m_->device[c]), "setDevice lm", err)) return false;
+        if (c == 1 && !t0.m_->single) {
+            if (!cuda_ok(cudaStreamWaitEvent(sc, static_cast<cudaEvent_t>(df2.sync_event_c0()), 0), "wait ev_c0", err)) {
+                return false;
+            }
+        }
+        if (use_q4) {
+            if (!df2.draft_lm_head_top16(c, tot, df2.lm_x_codes(c), df2.lm_x_scales(c),
+                                         c * fn::head::n_vocab_card,
+                                         df2.lm_top16_v(c), df2.lm_top16_id(c), sc, err)) {
+                return false;
+            }
+        } else {
+            fn::dense::product_args pa;
+            pa.k           = D;
+            pa.n_mats      = 1;
+            pa.mats[0].f   = t0.p_[c].out_q8 ? fn::dense::fmt::q8_0 : t0.p_[c].out_q6_k ? fn::dense::fmt::q6_k : fn::dense::fmt::q5_k;
+            pa.mats[0].m   = fn::head::n_vocab_card;
+            pa.mats[0].w   = t0.p_[c].out_w;
+            pa.mats[0].out = t0.p_[c].logits;
+            pa.mats[0].e   = fn::dense::epi::f32;
+            pa.x_codes     = df2.lm_x_codes(c);
+            pa.x_scales    = df2.lm_x_scales(c);
+            if (t0.p_[c].out_q8) {
+                pa.steps = lm_head_q8_steps();
+                pa.q8    = (pa.steps != nullptr);
+            }
+            fn::dense::choose_splits(pa);
+            if (!fn::dense::product(tot, pa, sc)) {
+                return fail(err, "dflash2_step_joint: lm_head dense::product failed");
+            }
+            if (!fn::dflash2::engine::top16_reduce(t0.p_[c].logits, tot, fn::head::n_vocab_card,
+                                                   c * fn::head::n_vocab_card,
+                                                   df2.lm_top16_v(c), df2.lm_top16_id(c), sc, err)) {
+                return false;
+            }
+        }
+    }
+
+    int32_t prop_all[fn::dflash2::max_draft_out] = {};
+    if (!any_sampled) {
+        if (!df2.merge_and_select_greedy_gpu_joint(nm, anchors, dd, true,
+                                                   df2.lm_top16_v(0), df2.lm_top16_id(0),
+                                                   df2.lm_top16_v(1), df2.lm_top16_id(1),
+                                                   s0, s1, prop_all, nullptr, err)) {
+            return false;
+        }
+    } else if (use_gsel_sampled) {
+        float            temps[fn::xchg::max_lanes]  = {};
+        float            top_ps[fn::xchg::max_lanes] = {};
+        float            min_ps[fn::xchg::max_lanes] = {};
+        int32_t          top_ks[fn::xchg::max_lanes] = {};
+        uint64_t       * rngs[fn::xchg::max_lanes]   = {};
+        fn::samp::qlist * ql0[fn::xchg::max_lanes]   = {};
+        fn::samp::qlist * ql1[fn::xchg::max_lanes]   = {};
+        for (int32_t i = 0; i < nm; ++i) {
+            temps[i]  = dt[i]->o_.sampling.temp;
+            top_ps[i] = dt[i]->o_.sampling.top_p;
+            min_ps[i] = dt[i]->o_.sampling.min_p;
+            top_ks[i] = dt[i]->o_.sampling.top_k;
+            rngs[i]   = &dt[i]->df2_rng_;
+            ql0[i]    = slot_sampled[i] ? dt[i]->p_[0].samp.q_list : nullptr;
+            ql1[i]    = slot_sampled[i] ? dt[i]->p_[1].samp.q_list : nullptr;
+        }
+        if (!df2.merge_and_select_sampled_gpu_joint(nm, anchors, dd, true, slot_sampled,
+                                                    temps, top_ps, min_ps, rngs, ql0, ql1,
+                                                    df2.lm_top16_v(0), df2.lm_top16_id(0),
+                                                    df2.lm_top16_v(1), df2.lm_top16_id(1),
+                                                    s0, s1, prop_all, nullptr, err, top_ks)) {
+            return false;
+        }
+    } else {
+        for (int32_t c = 0; c < 2; ++c) {
+            cudaStream_t sc = static_cast<cudaStream_t>(t0.st_[c]);
+            if (!cuda_ok(cudaSetDevice(t0.m_->device[c]), "setDevice top16 D2H", err) ||
+                !cuda_ok(cudaMemcpyAsync(df2.lm_top16_v_pinned(c), df2.lm_top16_v(c),
+                                         static_cast<size_t>(tot) * K * sizeof(float),
+                                         cudaMemcpyDeviceToHost, sc), "joint top16 v D2H", err) ||
+                !cuda_ok(cudaMemcpyAsync(df2.lm_top16_id_pinned(c), df2.lm_top16_id(c),
+                                         static_cast<size_t>(tot) * K * sizeof(int32_t),
+                                         cudaMemcpyDeviceToHost, sc), "joint top16 id D2H", err)) {
+                return false;
+            }
+        }
+        for (int32_t c = 0; c < 2; ++c) {
+            if (!cuda_ok(cudaSetDevice(t0.m_->device[c]), "setDevice sync", err) ||
+                !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(t0.st_[c])), "joint top16 sync", err)) {
+                return false;
+            }
+        }
+        const float   * h_v0    = df2.lm_top16_v_pinned(0);
+        const int32_t * h_i0    = df2.lm_top16_id_pinned(0);
+        const float   * h_v1    = df2.lm_top16_v_pinned(1);
+        const int32_t * h_i1    = df2.lm_top16_id_pinned(1);
+        const float   * hp_host = df2.hp_pinned_host();
+        fn::samp::qlist ql_all[fn::xchg::max_lanes][fn::dflash2::max_draft_out];
+        int32_t q_ids_all[fn::xchg::max_lanes][fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+        float   q_probs_all[fn::xchg::max_lanes][fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+        int32_t q_n_all[fn::xchg::max_lanes][fn::dflash2::max_draft_out] = {};
+
+        uint64_t rng_stage[fn::xchg::max_lanes] = {};
+        for (int32_t i = 0; i < nm; ++i) {
+            rng_stage[i] = dt[i]->df2_rng_;
+            float   merged_v[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+            int32_t merged_i[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+            const size_t off_k = static_cast<size_t>(i) * dd * K;
+            fn::dflash2::engine::merge_top_k(dd, K, h_v0 + off_k, h_i0 + off_k,
+                                             h_v1 + off_k, h_i1 + off_k, merged_v, merged_i);
+            const float * hp_i   = hp_host + static_cast<size_t>(i) * dd * R;
+            int32_t     * prop_i = prop_all + i * dd;
+            if (!slot_sampled[i]) {
+                if (!df2.select_tokens(anchors[i], dd, hp_i, merged_v, merged_i, prop_i, nullptr)) {
+                    return fail(err, "dflash2_step_joint: select_tokens failed");
+                }
+            } else {
+                if (!df2.select_tokens_sampled(anchors[i], dd, hp_i, merged_v, merged_i,
+                                               dt[i]->o_.sampling.temp, dt[i]->o_.sampling.top_p,
+                                               dt[i]->o_.sampling.min_p, rng_stage[i],
+                                               prop_i, q_ids_all[i], q_probs_all[i], q_n_all[i],
+                                               dt[i]->o_.sampling.top_k)) {
+                    return fail(err, "dflash2_step_joint: select_tokens_sampled failed");
+                }
+                if (fn::samp::path_of(dt[i]->o_.sampling) == fn::samp::path::topk) {
+                    for (int32_t j = 0; j < dd; ++j) {
+                        std::memset(&ql_all[i][j], 0, sizeof(ql_all[i][j]));
+                        ql_all[i][j].n = q_n_all[i][j];
+                        for (int32_t k = 0; k < q_n_all[i][j]; ++k) {
+                            ql_all[i][j].id[k] = q_ids_all[i][j * K + k];
+                            ql_all[i][j].q[k]  = q_probs_all[i][j * K + k];
+                        }
+                    }
+                }
+            }
+        }
+        // Upload exact per-slot top-16 proposal distributions for lossless speculative verification
+        for (int32_t c = 0; c < 2; ++c) {
+            cudaStream_t sc = static_cast<cudaStream_t>(t0.st_[c]);
+            if (!cuda_ok(cudaSetDevice(t0.m_->device[c]), "setDevice q joint", err)) return false;
+            const int32_t id_lo = c * fn::samp::n_card;
+            const int32_t id_hi = id_lo + fn::samp::n_card;
+            for (int32_t i = 0; i < nm; ++i) {
+                if (!slot_sampled[i]) continue;
+                if (fn::samp::path_of(dt[i]->o_.sampling) == fn::samp::path::topk) {
+                    if (!cuda_ok(cudaMemcpyAsync(dt[i]->p_[c].samp.q_list, ql_all[i],
+                                                 static_cast<size_t>(dd) * sizeof(fn::samp::qlist),
+                                                 cudaMemcpyHostToDevice, sc), "dflash2 joint q_list", err)) {
+                        return false;
+                    }
+                } else {
+                    if (!cuda_ok(cudaMemsetAsync(dt[i]->p_[c].samp.q_shard, 0,
+                                                 static_cast<size_t>(dd) * fn::samp::n_card * sizeof(float), sc),
+                                 "dflash2 joint q_shard zero", err)) {
+                        return false;
+                    }
+                    for (int32_t j = 0; j < dd; ++j) {
+                        float * row_dst = dt[i]->p_[c].samp.q_shard + static_cast<size_t>(j) * fn::samp::n_card;
+                        for (int32_t k = 0; k < q_n_all[i][j]; ++k) {
+                            const int32_t gid = q_ids_all[i][j * K + k];
+                            if (gid >= id_lo && gid < id_hi) {
+                                if (!cuda_ok(cudaMemcpyAsync(row_dst + (gid - id_lo),
+                                                             &q_probs_all[i][j * K + k], sizeof(float),
+                                                             cudaMemcpyHostToDevice, sc),
+                                             "dflash2 joint q_shard entry", err)) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (int32_t c = 0; c < 2; ++c) {
+            if (!cuda_ok(cudaSetDevice(t0.m_->device[c]), "setDevice q joint sync", err) ||
+                !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(t0.st_[c])), "dflash2 joint q sync", err)) {
+                return false;
+            }
+        }
+        for (int32_t i = 0; i < nm; ++i) {
+            if (slot_sampled[i]) {
+                dt[i]->df2_rng_ = rng_stage[i];
+            }
+        }
+    }
+    const double t_done = std::chrono::duration<double>(clock_t_::now().time_since_epoch()).count();
+    for (int32_t i = 0; i < nm; ++i) {
+        rr[i].t_done_s = t_done;
+        rr[i].n_out    = dd;
+        for (int32_t j = 0; j < dd; ++j) {
+            rr[i].argmax[0][j] = prop_all[i * dd + j];
+            rr[i].argmax[1][j] = prop_all[i * dd + j];
+        }
+        ok[i] = true;
+    }
+    return true;
+}
+
 bool target::dflash2_step(int32_t d, round_result & r, std::string & err, bool allow_trunc) {
+    const auto t_df2_0 = clock_t_::now();
     r = round_result();
     if (d < 1 || d > fn::round::max_rows - 1) {
         return fail(err, "dflash2 step: d out of range: " + std::to_string(d));
     }
-    if (l_.u != 1 || l_.pending < 0) {
-        return fail(err, "dflash2 step: no pending anchor token");
+    if (l_.u != 1 || l_.pending < 0 || l_.pending >= o_.dflash2->cfg().vocab_size) {
+        return fail(err, "dflash2 step: no valid pending anchor token");
     }
     if (!p_[0].embd_q8 || !p_[1].embd_q8) {
         return fail(err, "dflash2 step: target token_embd must be Q8_0");
@@ -2708,13 +3114,20 @@ bool target::dflash2_step(int32_t d, round_result & r, std::string & err, bool a
         return false;
     }
 
-    // 2. Run 5-layer b=8 DFlash2 block on Card 0 -> hidden [d][2048] on Card 0 + hp_host [d][256]
+    // 2. Run 5-layer b=8 DFlash2 block on Card 0 -> hidden [d][2048] on Card 0 + optional hp_host [d][256]
+    const bool sampled          = o_.sample && o_.sampling.temp > 0.0f;
+    const bool is_topk          = fn::samp::path_of(o_.sampling) == fn::samp::path::topk;
+    const bool use_q4           = df2.draft_lm_head_ready();
+    const bool use_gsel_greedy  = !sampled && df2.gpu_selector_ready();
+    const bool use_gsel_sampled = sampled && is_topk && df2.gpu_selector_ready() &&
+                                  p_[0].samp.q_list != nullptr && p_[1].samp.q_list != nullptr;
+    const bool use_gsel         = use_gsel_greedy || use_gsel_sampled;
     float * hp_host = df2.hp_pinned_host();
-    if (R > 256 || hp_host == nullptr) {
+    if (R > 256 || (!use_gsel && hp_host == nullptr)) {
         return fail(err, "dflash2 step: selector_rank > 256 or hp_pinned null");
     }
     if (!df2.run_block(o_.slot, l_.n, df2.anchor_embd_dev(), df2.mask_embd_dev(),
-                       d, df2.draft_hidden_dev(), hp_host, s0, err)) {
+                       d, df2.draft_hidden_dev(), use_gsel ? nullptr : hp_host, s0, err)) {
         return false;
     }
 
@@ -2739,15 +3152,7 @@ bool target::dflash2_step(int32_t d, round_result & r, std::string & err, bool a
         }
     }
 
-    // 4. Parallel draft lm_head + top-16 reduction on Card 0 & Card 1.
-    //    Uses draft-only Q4_0 lm_head + fused top-16 when available (100% lossless: target verification always runs
-    //    the exact target lm_head p_[c].out_w), falling back to target dense::product + top16_reduce otherwise.
-    const bool sampled  = o_.sample && o_.sampling.temp > 0.0f;
-    const bool use_q4   = df2.draft_lm_head_ready();
-    const bool use_gsel = !sampled && df2.gpu_selector_ready();
-
-    float   h_v[2][fn::dflash2::max_draft_out * fn::dflash2::selector_k];
-    int32_t h_i[2][fn::dflash2::max_draft_out * fn::dflash2::selector_k];
+    // 4. Parallel draft lm_head + top-16 reduction on Card 0 & Card 1 (no D2H inside this loop so both cards overlap).
     for (int32_t c = 0; c < 2; ++c) {
         cudaStream_t sc = static_cast<cudaStream_t>(st_[c]);
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "setDevice lm", err)) return false;
@@ -2773,6 +3178,10 @@ bool target::dflash2_step(int32_t d, round_result & r, std::string & err, bool a
             pa.mats[0].e   = fn::dense::epi::f32;
             pa.x_codes  = df2.lm_x_codes(c);
             pa.x_scales = df2.lm_x_scales(c);
+            if (p_[c].out_q8) {
+                pa.steps = lm_head_q8_steps();
+                pa.q8    = (pa.steps != nullptr);
+            }
             fn::dense::choose_splits(pa);
             if (!fn::dense::product(d, pa, sc)) {
                 return fail(err, "dflash2: lm_head dense::product failed");
@@ -2780,14 +3189,6 @@ bool target::dflash2_step(int32_t d, round_result & r, std::string & err, bool a
             if (!fn::dflash2::engine::top16_reduce(p_[c].logits, d, fn::head::n_vocab_card,
                                                    c * fn::head::n_vocab_card,
                                                    df2.lm_top16_v(c), df2.lm_top16_id(c), sc, err)) {
-                return false;
-            }
-        }
-        if (!use_gsel) {
-            if (!cuda_ok(cudaMemcpyAsync(h_v[c], df2.lm_top16_v(c), static_cast<size_t>(d) * K * sizeof(float),
-                                         cudaMemcpyDeviceToHost, sc), "top16 v D2H", err) ||
-                !cuda_ok(cudaMemcpyAsync(h_i[c], df2.lm_top16_id(c), static_cast<size_t>(d) * K * sizeof(int32_t),
-                                         cudaMemcpyDeviceToHost, sc), "top16 id D2H", err)) {
                 return false;
             }
         }
@@ -2799,7 +3200,7 @@ bool target::dflash2_step(int32_t d, round_result & r, std::string & err, bool a
     float   q_probs[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
     int32_t q_n[fn::dflash2::max_draft_out] = {};
 
-    if (use_gsel) {
+    if (use_gsel_greedy) {
         // 5. GPU TP2 top-16 merge + zero-VRAM pinned-mapped CandidateSelector greedy walk on Card 0
         if (!df2.merge_and_select_greedy_gpu(l_.pending, d, true,
                                              df2.lm_top16_v(0), df2.lm_top16_id(0),
@@ -2807,7 +3208,29 @@ bool target::dflash2_step(int32_t d, round_result & r, std::string & err, bool a
                                              s0, s1, prop, sel_probs, err)) {
             return false;
         }
+    } else if (use_gsel_sampled) {
+        // 5. GPU TP2 top-16 merge + sampled CandidateSelector walk on Card 0 + direct q_list write & Card 1 unpack
+        if (!df2.merge_and_select_sampled_gpu(l_.pending, d, true,
+                                              df2.lm_top16_v(0), df2.lm_top16_id(0),
+                                              df2.lm_top16_v(1), df2.lm_top16_id(1),
+                                              o_.sampling.temp, o_.sampling.top_p, o_.sampling.min_p, df2_rng_,
+                                              p_[0].samp.q_list, p_[1].samp.q_list,
+                                              s0, s1, prop, sel_probs, err, o_.sampling.top_k)) {
+            return false;
+        }
     } else {
+        for (int32_t c = 0; c < 2; ++c) {
+            cudaStream_t sc = static_cast<cudaStream_t>(st_[c]);
+            if (!cuda_ok(cudaSetDevice(m_->device[c]), "setDevice top16 D2H", err) ||
+                !cuda_ok(cudaMemcpyAsync(df2.lm_top16_v_pinned(c), df2.lm_top16_v(c),
+                                         static_cast<size_t>(d) * K * sizeof(float),
+                                         cudaMemcpyDeviceToHost, sc), "top16 v D2H", err) ||
+                !cuda_ok(cudaMemcpyAsync(df2.lm_top16_id_pinned(c), df2.lm_top16_id(c),
+                                         static_cast<size_t>(d) * K * sizeof(int32_t),
+                                         cudaMemcpyDeviceToHost, sc), "top16 id D2H", err)) {
+                return false;
+            }
+        }
         for (int32_t c = 0; c < 2; ++c) {
             if (!cuda_ok(cudaSetDevice(m_->device[c]), "setDevice sync", err) ||
                 !cuda_ok(cudaStreamSynchronize(static_cast<cudaStream_t>(st_[c])), "top16 sync", err)) {
@@ -2818,7 +3241,8 @@ bool target::dflash2_step(int32_t d, round_result & r, std::string & err, bool a
         // 5. Merge global top-16 and run host-side DFlash2 candidate selector
         float   merged_v[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
         int32_t merged_i[fn::dflash2::max_draft_out * fn::dflash2::selector_k];
-        fn::dflash2::engine::merge_top_k(d, K, h_v[0], h_i[0], h_v[1], h_i[1], merged_v, merged_i);
+        fn::dflash2::engine::merge_top_k(d, K, df2.lm_top16_v_pinned(0), df2.lm_top16_id_pinned(0),
+                                         df2.lm_top16_v_pinned(1), df2.lm_top16_id_pinned(1), merged_v, merged_i);
 
         if (!sampled) {
             if (!df2.select_tokens(l_.pending, d, hp_host, merged_v, merged_i, prop, sel_probs)) {
@@ -2827,18 +3251,13 @@ bool target::dflash2_step(int32_t d, round_result & r, std::string & err, bool a
         } else {
             if (!df2.select_tokens_sampled(l_.pending, d, hp_host, merged_v, merged_i,
                                            o_.sampling.temp, o_.sampling.top_p, o_.sampling.min_p,
-                                           df2_rng_, prop, q_ids, q_probs, q_n)) {
+                                           df2_rng_, prop, q_ids, q_probs, q_n, o_.sampling.top_k)) {
                 return fail(err, "dflash2: select_tokens_sampled failed");
             }
             for (int32_t j = 0; j < d; ++j) {
-                float p_ch = 0.0f;
-                for (int32_t k = 0; k < q_n[j]; ++k) {
-                    if (q_ids[j * K + k] == prop[j]) {
-                        p_ch = q_probs[j * K + k];
-                        break;
-                    }
-                }
-                sel_probs[j] = p_ch;
+                // Pre-draw mode probability probs[0] (sorted descending by score): independent of the drawn token
+                // prop[j], keeping causal EV truncation mathematically unbiased under temperature > 0.
+                sel_probs[j] = (q_n[j] > 0) ? q_probs[j * K + 0] : 0.0f;
             }
         }
     }
@@ -2854,36 +3273,66 @@ bool target::dflash2_step(int32_t d, round_result & r, std::string & err, bool a
                 d_eff = j + 1;
             }
         } else {
-            // V100-calibrated expected-throughput maximization over k in 1..d
-            static constexpr float k_delta_ms[8] = {0.f, 0.f, 0.89f, 0.76f, 1.18f, 1.19f, 1.22f, 1.05f};
-            const float scale = -o_.dflash2_tau;
+            // Expected-throughput truncation over k in 1..d (single source of truth in adaptive_depth.h).
+            // For sampled mode (temp > 0), use deterministic pre-draw NVFP4 wall constants instead of post-walk
+            // wall-clock timing so stopping is both 100% strictly causal (zero timing leak from x_j) and reproducible.
+            const int64_t * delta_mm = nvfp4_ex_ ? adaptive_depth::k_delta_ms_dflash2_nvfp4
+                                                 : adaptive_depth::k_delta_ms_dflash2;
+            const float     scale    = -o_.dflash2_tau;
             float wall = 9.39f + 0.047f * float(d - 1);
-            float surv = 1.0f;
-            float etok = 1.0f;
-            float best_rate = -1.0f;
-            int32_t best_k = 1;
-            for (int32_t k = 1; k <= d; ++k) {
-                if (k >= 2) {
-                    wall += k_delta_ms[k];
-                }
-                float pk = sel_probs[k - 1] * scale;
-                if (pk > 1.0f) pk = 1.0f;
-                if (pk < 0.0f) pk = 0.0f;
-                surv *= pk;
-                etok += surv;
-                const float rate = etok / wall;
-                if (rate > best_rate) {
-                    best_rate = rate;
-                    best_k = k;
+            if (nvfp4_ex_) {
+                if (sampled) {
+                    wall = 7.65f + 0.019f * float(d - 1); // measured NVFP4 d=1 verify (~6.15) + draft (~1.50)
+                } else {
+                    const float draft_ms_now = std::clamp(
+                        static_cast<float>(seconds(t_df2_0, clock_t_::now()) * 1000.0), 0.5f, 15.0f);
+                    wall = draft_ms_now + df2_ema_vbase_ms_;
                 }
             }
-            d_eff = best_k;
+            if (sampled) {
+                // Strictly causal stopping rule for temp > 0: decide row k from pre-draw sel_probs[0..k-1] only and
+                // stop on the first non-improving row so later positions (which depend on x_{k-1}) cannot leak back.
+                const float p0 = std::clamp(sel_probs[0] * scale, 0.0f, 1.0f);
+                float surv = p0;
+                float etok = 1.0f + surv;
+                d_eff = 1;
+                for (int32_t k = 2; k <= d; ++k) {
+                    const float dk_ms = static_cast<float>(delta_mm[k]) * 1e-3f;
+                    const float pk = std::clamp(sel_probs[k - 1] * scale, 0.0f, 1.0f);
+                    const float next_surv = surv * pk;
+                    if (next_surv * wall <= etok * dk_ms) {
+                        break;
+                    }
+                    surv = next_surv;
+                    etok += surv;
+                    wall += dk_ms;
+                    d_eff = k;
+                }
+            } else {
+                float surv = 1.0f;
+                float etok = 1.0f;
+                float best_rate = -1.0f;
+                int32_t best_k = 1;
+                for (int32_t k = 1; k <= d; ++k) {
+                    if (k >= 2) {
+                        wall += static_cast<float>(delta_mm[k]) * 1e-3f;
+                    }
+                    const float pk = std::clamp(sel_probs[k - 1] * scale, 0.0f, 1.0f);
+                    surv *= pk;
+                    etok += surv;
+                    const float rate = etok / wall;
+                    if (rate > best_rate) {
+                        best_rate = rate;
+                        best_k = k;
+                    }
+                }
+                d_eff = best_k;
+            }
         }
     }
 
-    if (sampled) {
+    if (sampled && !use_gsel_sampled) {
         // Upload exact top-16 proposal distribution into FNFL's target sampler (q_list for top-k, q_shard for full)
-        const bool is_topk = fn::samp::path_of(o_.sampling) == fn::samp::path::topk;
         for (int32_t c = 0; c < 2; ++c) {
             cudaStream_t sc = static_cast<cudaStream_t>(st_[c]);
             if (!cuda_ok(cudaSetDevice(m_->device[c]), "setDevice q", err)) return false;

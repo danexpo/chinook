@@ -389,8 +389,8 @@ template <fmt F, int DEPTH, int NT, int C> struct dn_strided_walk_x : dn_strided
 // ME3: X, the cache's instantiation: the CPU's slots (ext_slots, or the word ext_slots_d names, written before the
 // launch) run no items and take no term (the combine adds their products after this launch); the resident one (X
 // false) is 412ecbd's kernel.
-template <bool X, fmt F, fmt FS, int B, int DEPTH, int NT>
-__global__ void __launch_bounds__(NT, 1) down_kernel(down_args a) {
+template <bool X, bool SEND, fmt F, fmt FS, int B, int DEPTH, int NT>
+__device__ __forceinline__ void down_kernel_body(const down_args & a, uint32_t * peer, int32_t peer_half) {
     static_assert(NT == dn_threads_strided ||
                       (3 * n_item_k * max_rows_block <= NT && 4 * n_item_k * (max_rows_block - 1) > NT),
                   "three groups of 5 R item threads fit, and the threads past them are fewer than a group");
@@ -432,14 +432,27 @@ __global__ void __launch_bounds__(NT, 1) down_kernel(down_args a) {
     }
     __syncthreads();
     const meta_c<C> & m = s.m;
+    const int32_t n0 = static_cast<int32_t>((int64_t(D) * blockIdx.x) / n_sm);
+    const int32_t R = static_cast<int32_t>((int64_t(D) * (blockIdx.x + 1)) / n_sm) - n0;
+    constexpr int32_t hw = fn::xchg::words_half;
+    if constexpr (SEND) {
+        static_assert(D == 2 * hw && (int64_t(D) * (n_sm / 2)) / n_sm == hw, "the halves split at a whole block");
+    }
     if (m.bad != 0) {
         if (tid == 0 && blockIdx.x == 0 && a.status != nullptr) {
             *a.status = 1u;
         }
+        if constexpr (SEND) {
+            if (n0 / hw == peer_half) {
+                for (int32_t t = tid; t < B * R; t += NT) {
+                    const int32_t b = t / R;
+                    const int32_t q = n0 - peer_half * hw + t - b * R;
+                    peer[b * hw + q] = 0u;
+                }
+            }
+        }
         return;
     }
-    const int32_t n0 = static_cast<int32_t>((int64_t(D) * blockIdx.x) / n_sm);
-    const int32_t R = static_cast<int32_t>((int64_t(D) * (blockIdx.x + 1)) / n_sm) - n0;
 
     const uint64_t ext = X ? (a.ext_slots_d != nullptr ? __ldg(a.ext_slots_d) : a.ext_slots) : 0u;
     using walk_r = std::conditional_t<NT == dn_threads, dn_fixed_walk<F, DEPTH, C>, dn_strided_walk<F, DEPTH, NT, C>>;
@@ -506,6 +519,7 @@ __global__ void __launch_bounds__(NT, 1) down_kernel(down_args a) {
     __syncthreads();
 
     // the weighted sum, route order, then the shared expert's term; ME3: without the CPU's slots (X)
+    const bool do_send = SEND && (n0 / hw == peer_half);
     for (int32_t t = tid; t < B * R; t += NT) {
         const int32_t b = t / R;
         const int32_t n = t - b * R;
@@ -529,9 +543,33 @@ __global__ void __launch_bounds__(NT, 1) down_kernel(down_args a) {
         for (int32_t j5 = 1; j5 < n_item_k; ++j5) {
             dsh += s.part[ss][j5][n];
         }
-        a.out[b * D + n0 + n] = fmaf(s.sg[b], dsh, acc);
+        const float y = fmaf(s.sg[b], dsh, acc);
+        a.out[b * D + n0 + n] = y;
+        if constexpr (SEND) {
+            if (do_send) {
+                peer[b * hw + (n0 - peer_half * hw + n)] = fn::xchg::canonical(y);
+            }
+        }
     }
 }
+
+template <bool X, fmt F, fmt FS, int B, int DEPTH, int NT>
+__global__ void __launch_bounds__(NT, 1) down_kernel(down_args a) {
+    down_kernel_body<X, false, F, FS, B, DEPTH, NT>(a, nullptr, 0);
+}
+
+#if !defined(FNFL_MODEL_FN) && !defined(FNFL_PASCAL)
+struct down_send_kargs {
+    down_args  a;
+    uint32_t * peer;
+    int32_t    peer_half;
+};
+
+template <fmt F, fmt FS, int B, int DEPTH, int NT>
+__global__ void __launch_bounds__(NT, 1) down_send_kernel(down_send_kargs p) {
+    down_kernel_body<false, true, F, FS, B, DEPTH, NT>(p.a, p.peer, p.peer_half);
+}
+#endif
 
 // down_kernel_lanes's staging of a lane's GLU slots (raw_v, loaded at entry): stored, then converted, as down_kernel
 // stores and converts them
@@ -1086,6 +1124,40 @@ template <fmt F, fmt FS> bool down_rows(int32_t rows, const down_args & a, cudaS
     }
 }
 
+#if !defined(FNFL_MODEL_FN) && !defined(FNFL_PASCAL)
+template <fmt F, fmt FS, int B> bool launch_down_send(const down_send_kargs & p, cudaStream_t st) {
+    constexpr int32_t depth = dn_codec<F>::depth;
+    constexpr int32_t smem  = static_cast<int32_t>(sizeof(dn_smem<cap_of(B)>));
+    if constexpr (fn::n_expert_used > fn::n_expert_used_train && smem > 96 * 1024) {
+        return false;
+    } else {
+        static_assert(smem <= 96 * 1024, "one block's shared memory");
+        static std::atomic<uint32_t> attr_done{0u};
+        constexpr int32_t            nt = dn_codec<F>::threads;
+        if (!detail::smem_attr_once(attr_done, reinterpret_cast<const void *>(down_send_kernel<F, FS, B, depth, nt>),
+                                    smem)) {
+            return false;
+        }
+        down_send_kernel<F, FS, B, depth, nt><<<n_sm, nt, smem, st>>>(p);
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
+}
+
+template <fmt F, fmt FS> bool down_send_rows(int32_t rows, const down_send_kargs & p, cudaStream_t st) {
+    switch (rows) {
+        case 1: return launch_down_send<F, FS, 1>(p, st);
+        case 2: return launch_down_send<F, FS, 2>(p, st);
+        case 3: return launch_down_send<F, FS, 3>(p, st);
+        case 4: return launch_down_send<F, FS, 4>(p, st);
+        case 5: return launch_down_send<F, FS, 5>(p, st);
+        case 6: return launch_down_send<F, FS, 6>(p, st);
+        case 7: return launch_down_send<F, FS, 7>(p, st);
+        case 8: return launch_down_send<F, FS, 8>(p, st);
+        default: return false;
+    }
+}
+#endif
+
 struct gu_entry {
     fmt f;
     fn::dense::fmt fg, fu;
@@ -1138,7 +1210,7 @@ static_assert(sizeof(q2d_dn_table) / sizeof(q2d_dn_table[0]) == n_draft_q2_down_
 
 // GGUF's bytes of 256 weights (the packed layout's but for the K-quants, whose scales are unpacked)
 int32_t gguf_block_bytes(fmt f) {
-    return f == fmt::q4_k ? 144 : f == fmt::q5_k ? 176 : f == fmt::iq4_xs ? 136 : gu_layout_k(f).block_bytes;
+    return f == fmt::q4_k ? 144 : f == fmt::q5_k ? 176 : f == fmt::iq4_xs ? 136 : f == fmt::nvfp4 ? 144 : gu_layout_k(f).block_bytes;
 }
 // get_scale_min_k4 (ggml-quants.c): sub-block j's 6-bit scale and min from a K-quant superblock's 12 scale bytes
 void scale_min_k4(int32_t j, const uint8_t * q, uint8_t & sc, uint8_t & mn) {
@@ -1186,6 +1258,8 @@ const char * fmt_name(fmt f) {
             return "Q6_K";
         case fmt::iq4_xs:
             return "IQ4_XS";
+        case fmt::nvfp4:
+            return "NVFP4";
     }
     return "?";
 }
@@ -1221,6 +1295,7 @@ int64_t down_bytes(fmt f) {
            f == fmt::q6_k   ? (n_ff_card % 256 == 0 ? dn_codec<fmt::q6_k>::expert_bytes : 0) :
            f == fmt::iq3_s  ? (n_ff_card % 256 == 0 ? dn_codec<fmt::iq3_s>::expert_bytes : 0) :
            f == fmt::iq4_xs ? (n_ff_card % 256 == 0 ? dn_codec<fmt::iq4_xs>::expert_bytes : 0) :
+           f == fmt::nvfp4  ? dn_codec<fmt::nvfp4>::expert_bytes :
                               0;
 }
 
@@ -1254,7 +1329,8 @@ bool grid_table(const void * const src[6], const size_t src_bytes[6], uint8_t * 
     return off == grid_bytes;
 }
 
-bool pack_gate_up(fmt f, const uint8_t * gate, const uint8_t * up, size_t row_bytes, uint8_t * dst) {
+bool pack_gate_up(fmt f, const uint8_t * gate, const uint8_t * up, size_t row_bytes, uint8_t * dst, float gate_scale,
+                  float up_scale) {
     const gu_layout L = gu_layout_k(f);
     const int32_t bb = gguf_block_bytes(f);
     if (L.block_bytes == 0 || gate == nullptr || up == nullptr || dst == nullptr || row_bytes < size_t(n_sub / 8) * bb) {
@@ -1407,10 +1483,31 @@ bool pack_gate_up(fmt f, const uint8_t * gate, const uint8_t * up, size_t row_by
                         }
                         break;
                     }
+                    case fmt::nvfp4: {
+                        // GGUF block_nvfp4 (36 B, 64 weights): 4 blocks per 256-weight superblock;
+                        // sub-block ib (0..7) is half h = ib & 1 of block ib >> 1.
+                        const uint8_t * b64  = blk + 36 * (ib >> 1);
+                        const int32_t   h    = ib & 1;
+                        const uint8_t * qs16 = b64 + 4 + 16 * h;
+                        uint8_t         packed[16];
+                        for (int32_t t = 0; t < 8; ++t) {
+                            packed[t]     = static_cast<uint8_t>((qs16[t] & 0x0fu) | ((qs16[8 + t] & 0x0fu) << 4));
+                            packed[8 + t] = static_cast<uint8_t>((qs16[t] >> 4) | (qs16[8 + t] & 0xf0u));
+                        }
+                        put(mc(0, 2 * mrow), b64 + 2 * h, 2);
+                        put(mc(1 + mrow, 0), packed, 16);
+                        if (ib == 0 && mrow == 0) {
+                            uint32_t ds[4] = {};
+                            std::memcpy(&ds[0], &gate_scale, 4);
+                            std::memcpy(&ds[1], &up_scale, 4);
+                            put(tile + d_off(f) + (sbk * 8 + rs) * 16, reinterpret_cast<const uint8_t *>(ds), 16);
+                        }
+                        break;
+                    }
                     default:
                         return false;
                 }
-                if (ib == 0 && f != fmt::q8_0 && f != fmt::q2_0 && f != fmt::q6_k) {
+                if (ib == 0 && f != fmt::q8_0 && f != fmt::q2_0 && f != fmt::q6_k && f != fmt::nvfp4) {
                     put(tile + d_off(f) + (sbk * 8 + rs) * 16 + 2 * mrow, blk, 2); // d
                 }
             }
@@ -1419,7 +1516,35 @@ bool pack_gate_up(fmt f, const uint8_t * gate, const uint8_t * up, size_t row_by
     return true;
 }
 
-bool pack_down(fmt f, const uint8_t * down_rows_, size_t row_bytes, uint8_t * dst) {
+bool pack_down(fmt f, const uint8_t * down_rows_, size_t row_bytes, uint8_t * dst, float down_scale) {
+    if (f == fmt::nvfp4) {
+        if (down_rows_ == nullptr || dst == nullptr || row_bytes < size_t(n_item_k) * 36) {
+            return false;
+        }
+        const int64_t d_plane = int64_t(n_item_k) * 2 * D * 16;
+        uint32_t ds_bits = 0;
+        std::memcpy(&ds_bits, &down_scale, 4);
+        for (int32_t n = 0; n < D; ++n) {
+            const uint8_t * row = down_rows_ + size_t(n) * row_bytes;
+            for (int32_t j5 = 0; j5 < n_item_k; ++j5) {
+                const uint8_t * blk = row + size_t(j5) * 36;
+                uint8_t c0[16], c1[16];
+                for (int32_t t = 0; t < 8; ++t) {
+                    c0[t]     = static_cast<uint8_t>((blk[4 + t] & 0x0fu) | ((blk[12 + t] & 0x0fu) << 4));
+                    c0[8 + t] = static_cast<uint8_t>((blk[4 + t] >> 4) | (blk[12 + t] & 0xf0u));
+                    c1[t]     = static_cast<uint8_t>((blk[20 + t] & 0x0fu) | ((blk[28 + t] & 0x0fu) << 4));
+                    c1[8 + t] = static_cast<uint8_t>((blk[20 + t] >> 4) | (blk[28 + t] & 0xf0u));
+                }
+                uint8_t de[8];
+                std::memcpy(de, blk, 4);
+                std::memcpy(de + 4, &ds_bits, 4);
+                put(dst + ((int64_t(j5) * 2 + 0) * D + n) * 16, c0, 16);
+                put(dst + ((int64_t(j5) * 2 + 1) * D + n) * 16, c1, 16);
+                put(dst + d_plane + (int64_t(j5) * D + n) * 8, de, 8);
+            }
+        }
+        return true;
+    }
     if (f == fmt::iq3_s) {
         if constexpr (n_ff_card % 256 != 0) {
             return false;
@@ -1851,6 +1976,8 @@ bool gate_up_lanes(fmt                        f,
             return detail::gate_up_lanes_iq4_xs(f, fg, fu, lanes, rows, a, st);
         case fmt::q6_k:
             return detail::gate_up_lanes_q6_k(f, fg, fu, lanes, rows, a, st);
+        case fmt::nvfp4:
+            return detail::gate_up_lanes_nvfp4(f, fg, fu, lanes, rows, a, st);
         default:
             return detail::gate_up_lanes_iq2(f, fg, fu, lanes, rows, a, st);
     }
@@ -1885,6 +2012,8 @@ bool gate_up(fmt f, fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const ga
             return detail::gate_up_iq4_xs(fg, fu, rows, a, st);
         case fmt::q6_k:
             return detail::gate_up_q6_k(fg, fu, rows, a, st);
+        case fmt::nvfp4:
+            return detail::gate_up_nvfp4(fg, fu, rows, a, st);
         default:
             return false;
     }
@@ -2042,6 +2171,32 @@ bool down(fmt f, fmt fs, int32_t rows, const down_args & a, void * stream) {
     FN_EXPERTS_DRAFT_Q2_DOWN_INSTANCES(FN_EXPERTS_DN_CASE) // ME7: the Q2 draft's
 #undef FN_EXPERTS_DN_CASE
     return false;
+}
+
+bool down_send(fmt f, fmt fs, int32_t rows, const down_args & a, uint32_t * peer, int32_t peer_half, void * stream) {
+#if defined(FNFL_MODEL_FN) || defined(FNFL_PASCAL)
+    (void) f; (void) fs; (void) rows; (void) a; (void) peer; (void) peer_half; (void) stream;
+    return false;
+#else
+    if (rows < 1 || rows > max_rows || !aligned16(a.w) || !aligned16(a.sh_w) || !aligned16(a.grids) ||
+        !act_ok(a.glu, glu_slots, n_ff_card) || !aligned4(a.ids) || !aligned16(a.meta) || !aligned4(a.wts) ||
+        !aligned4(a.sg) || !aligned4(a.out) || stream == nullptr || (a.status != nullptr && !aligned4(a.status)) ||
+        a.wt != nullptr || a.ext_slots != 0 || a.ext_slots_d != nullptr ||
+        !aligned16(peer) || (peer_half != 0 && peer_half != 1)) {
+        return false;
+    }
+    const down_send_kargs p = {a, peer, peer_half};
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+#define FN_EXPERTS_DNS_CASE(rf, sf, layer)                                                                             \
+    if (f == fmt::rf && fs == fmt::sf) {                                                                               \
+        return down_send_rows<fmt::rf, fmt::sf>(rows, p, st);                                                          \
+    }
+    FN_EXPERTS_DOWN_INSTANCES(FN_EXPERTS_DNS_CASE)
+    FN_EXPERTS_Q4_DOWN_INSTANCES(FN_EXPERTS_DNS_CASE)
+    FN_EXPERTS_DRAFT_Q2_DOWN_INSTANCES(FN_EXPERTS_DNS_CASE)
+#undef FN_EXPERTS_DNS_CASE
+    return false;
+#endif
 }
 
 namespace {

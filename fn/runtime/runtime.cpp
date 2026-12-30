@@ -549,9 +549,11 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         const bool df2_only = df2_ != nullptr && !c_.hybrid;
         const bool arm_adapt = c_.spec_d > 0 && c_.adaptive_d && !(df2_only && c_.dflash2_tau != 0.0f);
         const int64_t row_frac_pm = (!df2_only && c_.experts) ? adaptive_depth::k_cached_row_frac_pm : 0;
+        const int64_t * df2_tbl = s_[size_t(i)].t->nvfp4_experts() ? adaptive_depth::k_delta_ms_dflash2_nvfp4
+                                                                   : adaptive_depth::k_delta_ms_dflash2;
         fnfl_arm_adaptive(s_[size_t(i)].adapt_d, unused_c, arm_adapt, c_.adaptive_window,
                           c_.adaptive_cooldown, c_.adaptive_margin, false,
-                          df2_only ? adaptive_depth::k_delta_ms_dflash2 : adaptive_depth::k_delta_ms_qwen4,
+                          df2_only ? df2_tbl : adaptive_depth::k_delta_ms_qwen4,
                           df2_only ? max_spec_d_eff : model::draft_max_steps, row_frac_pm);
     }
     target * const t0 = s_[0].t.get();
@@ -1316,9 +1318,11 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
         x.adapt_d.cooldown != c_.adaptive_cooldown || x.adapt_d.margin != c_.adaptive_margin ||
         x.adapt_d.row_frac_pm != row_frac_pm) {
         adaptive_cascade unused_c;
+        const int64_t * df2_tbl = x.t->nvfp4_experts() ? adaptive_depth::k_delta_ms_dflash2_nvfp4
+                                                       : adaptive_depth::k_delta_ms_dflash2;
         fnfl_arm_adaptive(x.adapt_d, unused_c, arm_adapt, c_.adaptive_window,
                           c_.adaptive_cooldown, c_.adaptive_margin, false,
-                          df2_only ? adaptive_depth::k_delta_ms_dflash2 : adaptive_depth::k_delta_ms_qwen4,
+                          df2_only ? df2_tbl : adaptive_depth::k_delta_ms_qwen4,
                           df2_only ? max_spec_d_eff : model::draft_max_steps, row_frac_pm);
     }
     int32_t prefer_drafter = 0;
@@ -1526,6 +1530,21 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
     // the slots whose step can be a joint round's lane: a speculative step at d = 4 on the frame's executor
     std::vector<int32_t> mem, alone; // indices into slots
     int32_t b[fn::xchg::max_lanes] = {};
+    const auto df2_joint_cap = []() -> int32_t {
+        static const int32_t cap = [] {
+            const char * e = std::getenv("CHINOOK_JOINT_DF2_MAX_D");
+            if (e == nullptr || *e == '\0') {
+                return -1;
+            }
+            char * end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end == e || *end != '\0' || v < 0) {
+                return -1;
+            }
+            return static_cast<int32_t>(v);
+        }();
+        return cap;
+    };
     for (int32_t k = 0; k < n; ++k) {
         bool dup = false;
         for (int32_t q = 0; q < k; ++q) {
@@ -1545,8 +1564,23 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
         const target & t  = *xk.t;
         const bool     joint_df2 = (df2_ != nullptr && !c_.hybrid);
         const int32_t  mtp_base  = c_.hybrid ? std::min(c_.spec_d, hybrid_mtp_max_d) : c_.spec_d;
-        const int32_t  dk = joint_df2 ? std::min(c_.spec_d, model::joint_lane_rows - 1)
+        int32_t        dk = joint_df2 ? std::min(c_.spec_d, model::joint_lane_rows - 1)
                                       : xk.adapt_d.depth_or(mtp_base);  // J12 (off: c_.spec_d exactly)
+        if (joint_df2) {
+            const int32_t cap = df2_joint_cap();
+            if (cap > 0) {
+                dk = std::min(dk, cap);
+            } else if (cap < 0) {
+#ifndef FNFL_HIP
+                if (t.nvfp4_experts()) {
+                    dk = std::min(dk, 2);
+                }
+#endif
+            }
+            if (t.verify_max_d() > 0) {
+                dk = std::min(dk, t.verify_max_d());
+            }
+        }
         const bool     lane = dk > 0 && joint_ != nullptr && !joint_off_ && t.graph_executor() != joint_->eager() &&
                               t.slot().u != 0 && b[k] >= 2 &&
                               std::min(dk, b[k] - 1) == dk;  // FMS13: the round's full d, any d in 1 .. 4
@@ -1575,6 +1609,28 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
             // multi-slot MTP joint verify: d=2 avoids MoE verify saturation on 2x V100 (and is the fastest of 1 .. 4 on
             // 2x RX 6900 XT: 224 / 247 / 236 / 221 t/s over two slots)
             dd = std::min(dd, 2);
+        } else if (joint_df2 && mem.size() >= 2) {
+            // multi-slot DFlash2 joint verify: cap depth to 2 on CUDA NVFP4 to avoid MoE verify saturation
+            // (2 slots: d=2 -> 6 verify rows; 3..4 slots: d=2 -> 9/12 verify rows); keep Q4/Q8/HIP at HEAD default.
+            const int32_t cap = df2_joint_cap();
+            if (cap > 0) {
+                dd = std::min(dd, cap);
+            } else if (cap < 0) {
+#ifndef FNFL_HIP
+                bool all_nvfp4 = true;
+                for (size_t i = 0; i < mem.size(); ++i) {
+                    if (!s_[size_t(slots[mem[i]])].t->nvfp4_experts()) {
+                        all_nvfp4 = false;
+                        break;
+                    }
+                }
+                if (all_nvfp4) {
+                    dd = std::min(dd, 2);
+                }
+#endif
+            }
+            const int32_t max_tot = df2_->draft_lm_head_ready() ? fn::dflash2::max_draft_out : fn::round::max_rows;
+            dd = std::min(dd, std::max(1, max_tot / static_cast<int32_t>(mem.size())));
         }
         for (size_t i = 0; i < mem.size(); ++i) {
             slot_rt & xm = s_[size_t(slots[mem[i]])];
@@ -1585,6 +1641,9 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
                 dd = std::min(dd, xm.adapt_d.depth_or(mtp_base));
             } else {
                 dd = std::min(dd, c_.spec_d);
+                if (dt[i]->verify_max_d() > 0) {
+                    dd = std::min(dd, dt[i]->verify_max_d());
+                }
             }
         }
         const int32_t nm = static_cast<int32_t>(mem.size());
@@ -1596,6 +1655,29 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
             drafted = joint_->draft(dt, nm, dd, rr, dok, dwhy, derr);
             if (!drafted) {
                 fprintf(stderr, "FNFL joint: %s; these slots draft alone\n", derr.c_str());
+            }
+            for (int32_t i = 0; i < nm && drafted; ++i) {
+                const int32_t k = mem[size_t(i)];
+                if (!dok[i]) {
+                    err_ = dwhy[i];
+                    leave(k, false, s[k]);
+                    continue;
+                }
+                s[k].to_draft_s = after(t0, rr[i].t_done_s);
+                s[k].kind = 2;
+                s[k].d = dd;
+                for (int32_t j = 0; j < dd; ++j) {
+                    s[k].prop[j] = rr[i].argmax[0][j];
+                }
+                go.push_back(k);
+            }
+        } else if (joint_df2 && target::dflash2_joint_fits(dt, nm, dd)) {
+            round_result rr[fn::xchg::max_lanes];
+            bool dok[fn::xchg::max_lanes] = {};
+            std::string dwhy[fn::xchg::max_lanes], derr;
+            drafted = target::dflash2_step_joint(dt, nm, dd, rr, dok, dwhy, derr);
+            if (!drafted) {
+                fprintf(stderr, "FNFL joint dflash2: %s; these slots draft alone\n", derr.c_str());
             }
             for (int32_t i = 0; i < nm && drafted; ++i) {
                 const int32_t k = mem[size_t(i)];

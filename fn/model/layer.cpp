@@ -20,6 +20,7 @@
 #include <array>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <string>
@@ -115,7 +116,8 @@ constexpr struct {
     { "Q5_K",    fn::experts::fmt::q5_k    }, // TTTS2: UD-Q4_K_XL
     { "Q5_1",    fn::experts::fmt::q5_1    },
     { "Q6_K",    fn::experts::fmt::q6_k    },
-    { "IQ4_XS",  fn::experts::fmt::iq4_xs  }
+    { "IQ4_XS",  fn::experts::fmt::iq4_xs  },
+    { "NVFP4",   fn::experts::fmt::nvfp4   }
 };
 
 bool expert_fmt(const char * f, int32_t & out) {
@@ -535,14 +537,34 @@ fn::dense::mat bmat(const uint16_t * w, int32_t rows, float * out) {
     return m;
 }
 
+bool fused_send_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("CHINOOK_FUSED_SEND");
+        return e == nullptr || *e == '\0' || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
 // DP2's launch with the card's grid table in its site's work region, its layout checked against the site's
 bool dense_launch(card_ctx & c, fn::dense::product_args a, int32_t rows, dense_site site, const char * piece,
-                  std::string & err) {
+                  std::string & err, bool * sent = nullptr) {
     a.grids = c.dense_grids;
     a.steps = &c.dense_steps[size_t(site)];  // TTTS6 item 2 (read with q8 only)
+    if (a.peer != nullptr) {
+        fn::dense::choose_splits(a);
+        const bool ok_peer = a.n_mats >= 1 && a.mats[0].split >= 2 &&
+                             a.mats[0].e == fn::dense::epi::f32 &&
+                             a.mats[0].f != fn::dense::fmt::bf16 && a.mats[0].f != fn::dense::fmt::f32;
+        if (!ok_peer) {
+            a.peer = nullptr; // unsplit (e.g. Pascal) or non-quantized product leaves X-A to send_half
+        }
+    }
     std::string why;
     if (!dense_site_launch(c.dense_work, c.dense_sites, site, a, rows, c.stream, why)) {
         return fail(err, std::string(piece) + ": " + why);
+    }
+    if (sent != nullptr) {
+        *sent = (a.peer != nullptr);
     }
     note(c, piece);
     return true;
@@ -558,7 +580,7 @@ void acquire_input(fn::dense::product_args & a, const card_ctx & c, const use_co
 // GDN: DP2's input launch (qkv with the convolution epilogue, z, alpha, beta; it acquires X-HMIX), GD1's gdn_core,
 // DP2's ssm_out into the X-A partial
 bool gdn_body(card_ctx & c, const layer_weights & w, const layer_state & st, int32_t rows, const use_counters & u,
-              std::string & err) {
+              std::string & err, bool * sent = nullptr) {
     layer_ws & ws = c.ws;
     fn::dense::product_args in;
     in.k = D;
@@ -600,14 +622,18 @@ bool gdn_body(card_ctx & c, const layer_weights & w, const layer_state & st, int
     out.mats[0] = qmat(w.ssm_out, ws.partial);
     out.x_codes = ws.mid_codes;
     out.x_scales = ws.mid_scales;
-    return dense_launch(c, out, rows, dense_site::gdn_out, "gdn.out", err);
+    if (sent != nullptr && fused_send_enabled() && c.rings != nullptr) {
+        out.peer = reinterpret_cast<uint32_t *>(c.rings->slot(1 - c.card, fn::xchg::msg::a, use_slot(u, u.a, u.graph_a)));
+        out.peer_half = 1 - c.card;
+    }
+    return dense_launch(c, out, rows, dense_site::gdn_out, "gdn.out", err, sent);
 }
 
 // QSA: DP2's input launch (q with its gate, k, v; the index query and key on the index owner); on the owner
 // summary_update with the raw index-key write, select and X-SELECT to the peer, on the peer the X-SELECT receive; QA2's
 // attend on both cards; DP2's wo into the X-A partial
 bool qsa_body(card_ctx & c, const layer_weights & w, const layer_state & st, int32_t rows, const use_counters & u,
-              std::string & err) {
+              std::string & err, bool * sent = nullptr) {
     layer_ws & ws = c.ws;
     const int32_t r = c.card;
     const bool owner = r == w.index_owner;
@@ -721,7 +747,11 @@ bool qsa_body(card_ctx & c, const layer_weights & w, const layer_state & st, int
     out.mats[0] = qmat(w.wo, ws.partial);
     out.x_codes = ws.mid_codes;
     out.x_scales = ws.mid_scales;
-    return dense_launch(c, out, rows, dense_site::qsa_out, "qsa.out", err);
+    if (sent != nullptr && fused_send_enabled() && c.rings != nullptr) {
+        out.peer = reinterpret_cast<uint32_t *>(c.rings->slot(1 - c.card, fn::xchg::msg::a, use_slot(u, u.a, u.graph_a)));
+        out.peer_half = 1 - c.card;
+    }
+    return dense_launch(c, out, rows, dense_site::qsa_out, "qsa.out", err, sent);
 }
 
 // FFN on each card (XP1's V2): DP2's router with its top-10 epilogue and the shared gate's sigmoid, then EX2's experts:
@@ -783,7 +813,7 @@ route_view route_of(const card_ctx & c) {
 // reader) each acquire X-HMIX (HC3).
 // ME8: the experts of the body alone, on rv's routing (null: c's own router's)
 bool ffn_experts(card_ctx & c, const layer_weights & w, int32_t rows, const use_counters & u, const route_view * rv,
-                 std::string & err) {
+                 std::string & err, bool * sent = nullptr) {
     fn::experts::gate_up_args ga;
     fn::experts::down_args da;
     expert_args(c, w, rows, u, ga, da, rv);
@@ -795,16 +825,30 @@ bool ffn_experts(card_ctx & c, const layer_weights & w, int32_t rows, const use_
         return fail(err, "experts gate_up");
     }
     note(c, "ffn.ex_gate_up");
-    if (!fn::experts::down(static_cast<fn::experts::fmt>(w.ex_down_fmt),
-                           static_cast<fn::experts::fmt>(w.ex_sh_down_fmt), rows, da, c.stream)) {
-        return fail(err, "experts down");
+    bool did_send = false;
+    if (sent != nullptr && fused_send_enabled() && c.rings != nullptr) {
+        uint32_t * peer = reinterpret_cast<uint32_t *>(
+            c.rings->slot(1 - c.card, fn::xchg::msg::f, use_slot(u, u.f, u.graph_f)));
+        did_send = fn::experts::down_send(static_cast<fn::experts::fmt>(w.ex_down_fmt),
+                                          static_cast<fn::experts::fmt>(w.ex_sh_down_fmt), rows, da, peer, 1 - c.card,
+                                          c.stream);
+    }
+    if (!did_send) {
+        if (!fn::experts::down(static_cast<fn::experts::fmt>(w.ex_down_fmt),
+                               static_cast<fn::experts::fmt>(w.ex_sh_down_fmt), rows, da, c.stream)) {
+            return fail(err, "experts down");
+        }
+    }
+    if (sent != nullptr) {
+        *sent = did_send;
     }
     note(c, "ffn.ex_down");
     return true;
 }
 
-bool ffn_body(card_ctx & c, const layer_weights & w, int32_t rows, const use_counters & u, std::string & err) {
-    return ffn_router(c, w, rows, u, err) && ffn_experts(c, w, rows, u, nullptr, err);
+bool ffn_body(card_ctx & c, const layer_weights & w, int32_t rows, const use_counters & u, std::string & err,
+              bool * sent = nullptr) {
+    return ffn_router(c, w, rows, u, err) && ffn_experts(c, w, rows, u, nullptr, err, sent);
 }
 
 // ME1: both cards' FFN bodies through the expert cache: both routers, then the service's launches. ME8: on one device
@@ -850,7 +894,7 @@ step_status ffn_pair_resident(card_ctx * const c[2], const layer_weights * const
 
 // a sublayer's body; not_built while a piece is unbuilt
 step_status run_body(body b, card_ctx & c, const layer_weights & w, const layer_state & st, int32_t rows,
-                     const use_counters & u, std::string & err) {
+                     const use_counters & u, std::string & err, bool * sent = nullptr) {
     const std::vector<std::string> missing = body_unbuilt(b);
     if (!missing.empty()) {
         err = std::string(b == body::gdn ? "gdn" : b == body::qsa ? "qsa" : "ffn") + " body not built:";
@@ -859,9 +903,9 @@ step_status run_body(body b, card_ctx & c, const layer_weights & w, const layer_
         }
         return step_status::not_built;
     }
-    const bool ok = (b == body::gdn   ? gdn_body(c, w, st, rows, u, err)
-                     : b == body::qsa ? qsa_body(c, w, st, rows, u, err)
-                                      : ffn_body(c, w, rows, u, err)) &&
+    const bool ok = (b == body::gdn   ? gdn_body(c, w, st, rows, u, err, sent)
+                     : b == body::qsa ? qsa_body(c, w, st, rows, u, err, sent)
+                                      : ffn_body(c, w, rows, u, err, sent)) &&
                     record_mixed(c, b == body::ffn ? 1 : 0, rows, u, err);
     return ok ? step_status::ok : step_status::failed;
 }
@@ -1758,7 +1802,8 @@ step_status of(bool ok) {
 // one phase of sublayer sub (0 attention, 1 FFN) on one card
 // fused: the per-card graphs' single HC launch (layer_card_step); the pair order runs HC's two phases (HC4, ME3)
 step_status run_phase(card_ctx & c, const layer_weights & w, const layer_state & st, const layer_input & in,
-                      int32_t sub, phase ph, int32_t rows, const use_counters & u, bool fused, std::string & err) {
+                      int32_t sub, phase ph, int32_t rows, const use_counters & u, bool fused, std::string & err,
+                      bool * sent = nullptr) {
     if (!cuda_ok(cudaSetDevice(c.device), "cudaSetDevice", err)) {
         return step_status::failed;
     }
@@ -1769,7 +1814,7 @@ step_status run_phase(card_ctx & c, const layer_weights & w, const layer_state &
         case phase::up:
             return of(hc_phase(c, hm, sub, hi.hres, hi.hpost, hi.hx, rows, u, static_cast<int32_t>(ph), fused, err));
         case phase::body:
-            return run_body(sub == 1 ? body::ffn : w.gdn ? body::gdn : body::qsa, c, w, st, rows, u, err);
+            return run_body(sub == 1 ? body::ffn : w.gdn ? body::gdn : body::qsa, c, w, st, rows, u, err, sent);
         case phase::send:
         case phase::recv:
             return of(exchange_half(c, sub, rows, sub == 0 ? use_slot(u, u.a, u.graph_a) : use_slot(u, u.f, u.graph_f),
@@ -1877,8 +1922,13 @@ step_status layer_card_step(card_ctx & c, const layer_weights & w, const layer_s
         return step_status::failed;
     }
     for (int32_t sub = 0; sub < 2; ++sub) {
+        bool sent = false;
         for (const phase ph : {phase::down, phase::up, phase::body, phase::send, phase::recv}) {
-            const step_status ps = run_phase(c, w, st, in, sub, ph, rows, u, true, err);
+            if (ph == phase::send && sent) {
+                continue;
+            }
+            const step_status ps =
+                run_phase(c, w, st, in, sub, ph, rows, u, true, err, ph == phase::body ? &sent : nullptr);
             if (ps != step_status::ok) {
                 return ps;
             }

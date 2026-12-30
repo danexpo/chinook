@@ -247,9 +247,15 @@
                         const uint32_t z = order_after(v.x, mz);
                         rg.s[sl] = qn < C::CC ? load_chunk(fc, tile, qn, z) : load_chunk(fc, tile_next, qn - C::CC, z);
                         if (q == 0) {
+                            if constexpr (C::f == fmt::nvfp4) {
+                                const float gs = __uint_as_float(v.x), us = __uint_as_float(v.y);
+                                dh8[0] = dh8[1] = dh8[2] = dh8[3] = gs;
+                                dh8[4] = dh8[5] = dh8[6] = dh8[7] = us;
+                            } else {
 #pragma unroll
-                            for (int32_t mr = 0; mr < 8; ++mr) {
-                                dh8[mr] = (mr & 1) ? half_hi(word_of(v, mr >> 1)) : half_lo(word_of(v, mr >> 1));
+                                for (int32_t mr = 0; mr < 8; ++mr) {
+                                    dh8[mr] = (mr & 1) ? half_hi(word_of(v, mr >> 1)) : half_lo(word_of(v, mr >> 1));
+                                }
                             }
                             continue;
                         }
@@ -389,14 +395,42 @@
                     float da1;
                     row_act(b0, act1, da1);
                     if constexpr (B >= 4) {
-                        // SP4 H2: b0 by row_out1, then the unit's other routed rows (the mask without b0, bit b: row
-                        // b) through row_out_c's one compact loop, at every decoded row
-                        float * red1 = red_buf + b0 * 64 * red_stride;
-                        const uint32_t rest = mask & (mask - 1u);
-                        chunks([&](const row_dec & rd, int32_t r) {
-                            row_out1<SPLIT, SGN>(rd, act1, da1, red1, r, w, lane);
-                            row_out_c<SPLIT, SGN>(rd, sv.xs, sv.xm, j, rest, red_buf, r, w, lane);
-                        });
+#ifndef FNFL_MODEL_FN
+                        if constexpr (C::f == fmt::nvfp4) {
+                            // Qwen4 512-thread block has 128 regs/thread: cache a second routed row b1 in registers
+                            // once per unit, eliminating SMEM reloads for the common popcount(mask) == 2 case.
+                            float * red1 = red_buf + b0 * 64 * red_stride;
+                            const uint32_t rest1 = mask & (mask - 1u);
+                            const int32_t  b1    = rest1 != 0u ? (__ffs(static_cast<int32_t>(rest1)) - 1) : -1;
+                            uint32_t       act2[8];
+                            float          da2   = 0.0f;
+                            float *        red2  = nullptr;
+                            if (b1 >= 0) {
+                                row_act(b1, act2, da2);
+                                red2 = red_buf + b1 * 64 * red_stride;
+                            }
+                            const uint32_t rest2 = rest1 & (rest1 - 1u);
+                            chunks([&](const row_dec & rd, int32_t r) {
+                                row_out1<SPLIT, SGN>(rd, act1, da1, red1, r, w, lane);
+                                if (b1 >= 0) {
+                                    row_out1<SPLIT, SGN>(rd, act2, da2, red2, r, w, lane);
+                                }
+                                if (rest2 != 0u) {
+                                    row_out_c<SPLIT, SGN>(rd, sv.xs, sv.xm, j, rest2, red_buf, r, w, lane);
+                                }
+                            });
+                        } else
+#endif
+                        {
+                            // SP4 H2: b0 by row_out1, then the unit's other routed rows (the mask without b0, bit b: row
+                            // b) through row_out_c's one compact loop, at every decoded row
+                            float * red1 = red_buf + b0 * 64 * red_stride;
+                            const uint32_t rest = mask & (mask - 1u);
+                            chunks([&](const row_dec & rd, int32_t r) {
+                                row_out1<SPLIT, SGN>(rd, act1, da1, red1, r, w, lane);
+                                row_out_c<SPLIT, SGN>(rd, sv.xs, sv.xm, j, rest, red_buf, r, w, lane);
+                            });
+                        }
                     } else {
                         float * red1 = red_buf + b0 * 64 * red_stride;
                         const uint32_t rest = mask & (mask - 1u);

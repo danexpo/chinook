@@ -73,6 +73,14 @@ template <fmt F> struct el_gu_b {
             for (int32_t l = 0; l < 4; ++l) {
                 fn::tc::detail::sts128(sb + fn::tc::lsw(c, l), q8_chunk(x.r, l));
             }
+        } else if constexpr (F == fmt::nvfp4) {
+            uint4 c0, c1, c2, c3;
+            nvfp4_chunks(x.r, 0, c0, c2);
+            nvfp4_chunks(x.r, 1, c1, c3);
+            fn::tc::detail::sts128(sb + fn::tc::lsw(c, 0), c0);
+            fn::tc::detail::sts128(sb + fn::tc::lsw(c, 1), c1);
+            fn::tc::detail::sts128(sb + fn::tc::lsw(c, 2), c2);
+            fn::tc::detail::sts128(sb + fn::tc::lsw(c, 3), c3);
         } else {
             const gu_scale sc = kq_scale(x.r);
 #pragma unroll
@@ -259,11 +267,11 @@ int32_t el_rows(int32_t tile) {
 }
 
 bool el_takes_gate_up(fmt f) {
-    return f == fmt::q4_k || f == fmt::q5_k || f == fmt::q8_0;
+    return f == fmt::q4_k || f == fmt::q5_k || f == fmt::q8_0 || f == fmt::nvfp4;
 }
 
 bool el_takes_down(fmt f) {
-    return f == fmt::q5_1 || f == fmt::q8_0;
+    return f == fmt::q5_1 || f == fmt::q8_0 || f == fmt::nvfp4;
 }
 
 bool ep_gate_up_ladder(fmt                     f,
@@ -285,6 +293,8 @@ bool ep_gate_up_ladder(fmt                     f,
             el_gate_up_launch<fmt::q4_k, BM><<<1, 1, 0, s>>>(a, tasks, count);
         } else if (f == fmt::q5_k) {
             el_gate_up_launch<fmt::q5_k, BM><<<1, 1, 0, s>>>(a, tasks, count);
+        } else if (f == fmt::nvfp4) {
+            el_gate_up_launch<fmt::nvfp4, BM><<<1, 1, 0, s>>>(a, tasks, count);
         } else {
             el_gate_up_launch<fmt::q8_0, BM><<<1, 1, 0, s>>>(a, tasks, count);
         }
@@ -310,6 +320,8 @@ bool ep_down_ladder(fmt                  f,
         constexpr int32_t BM = decltype(bm)::value;
         if (f == fmt::q5_1) {
             el_down_launch<fmt::q5_1, BM><<<1, 1, 0, s>>>(a, tasks, count);
+        } else if (f == fmt::nvfp4) {
+            el_down_launch<fmt::nvfp4, BM><<<1, 1, 0, s>>>(a, tasks, count);
         } else {
             el_down_launch<fmt::q8_0, BM><<<1, 1, 0, s>>>(a, tasks, count);
         }
@@ -325,12 +337,14 @@ bool el_resources(int32_t product, fmt f, int32_t t, fn::tc::lad_resources & r) 
         constexpr int32_t BM   = decltype(bm)::value;
         const void *      kern = nullptr;
         if (product == 0) {
-            kern = f == fmt::q4_k ? reinterpret_cast<const void *>(el_gate_up_kernel<fmt::q4_k, BM>) :
-                   f == fmt::q5_k ? reinterpret_cast<const void *>(el_gate_up_kernel<fmt::q5_k, BM>) :
-                                    reinterpret_cast<const void *>(el_gate_up_kernel<fmt::q8_0, BM>);
+            kern = f == fmt::q4_k  ? reinterpret_cast<const void *>(el_gate_up_kernel<fmt::q4_k, BM>) :
+                   f == fmt::q5_k  ? reinterpret_cast<const void *>(el_gate_up_kernel<fmt::q5_k, BM>) :
+                   f == fmt::nvfp4 ? reinterpret_cast<const void *>(el_gate_up_kernel<fmt::nvfp4, BM>) :
+                                     reinterpret_cast<const void *>(el_gate_up_kernel<fmt::q8_0, BM>);
         } else {
-            kern = f == fmt::q5_1 ? reinterpret_cast<const void *>(el_down_kernel<fmt::q5_1, BM>) :
-                                    reinterpret_cast<const void *>(el_down_kernel<fmt::q8_0, BM>);
+            kern = f == fmt::q5_1  ? reinterpret_cast<const void *>(el_down_kernel<fmt::q5_1, BM>) :
+                   f == fmt::nvfp4 ? reinterpret_cast<const void *>(el_down_kernel<fmt::nvfp4, BM>) :
+                                     reinterpret_cast<const void *>(el_down_kernel<fmt::q8_0, BM>);
         }
         cudaFuncAttributes at = {};
         int32_t            n  = 0;

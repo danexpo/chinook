@@ -58,6 +58,7 @@ constexpr d_range deployed[] = {
     {wfmt::q8_0, iq4_w_lo / 127, iq4_w_hi / 127},
     {wfmt::q6_k, iq4_w_lo / (128 * 32), iq4_w_hi / (128 * 32)},
     {wfmt::iq4_xs, iq4_w_lo / (32 * 127), iq4_w_hi / (32 * 127)},
+    {wfmt::nvfp4, iq4_w_lo / 12.0, iq4_w_hi / 12.0},
 };
 
 // an F16 scale: magnitude log-uniform in [lo_v, hi_v], rounded to F16 (Amendment 1's range is always a normal F16
@@ -137,6 +138,44 @@ bool fill_blocks(wfmt f, uint64_t seed, int64_t n_blocks, uint8_t * dst, double 
                 put_u16(b, scale_f16(r, false, lo, hi));
                 put_u16(b + 2, scale_f16(r, false, lo2, hi2));
                 break;
+            case wfmt::nvfp4: {
+                // 4 UE4M3 scales sampled log-uniformly in [lo, hi] (encoding 2*mag into E4M3FN since ue4m3_to_fp32 halves)
+                const double l0 = std::log(std::max(lo, 1.0 / 1024.0));
+                const double l1 = std::log(std::min(hi, 224.0));
+                for (int32_t s = 0; s < 4; ++s) {
+                    float x = static_cast<float>(2.0 * std::exp(l0 + (l1 - l0) * r.unit()));
+                    if (x > 448.0f) x = 448.0f;
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, &x, 4);
+                    const int32_t fexp = static_cast<int32_t>((bits >> 23) & 0xffu) - 127;
+                    const int32_t fman = static_cast<int32_t>((bits >> 20) & 0x7u);
+                    int32_t uexp = fexp + 7;
+                    uint8_t ue = 0;
+                    if (uexp <= 0) {
+                        int32_t man = static_cast<int32_t>(x * 512.0f + 0.5f);
+                        if (man > 7) man = 7;
+                        if (man < 1) man = 1;
+                        ue = static_cast<uint8_t>(man);
+                    } else if (uexp >= 15) {
+                        ue = 0x7eu;
+                    } else {
+                        int32_t uman = fman + static_cast<int32_t>((bits >> 19) & 1u);
+                        if (uman > 7) {
+                            uman = 0;
+                            ++uexp;
+                            if (uexp >= 15) {
+                                ue = 0x7eu;
+                            } else {
+                                ue = static_cast<uint8_t>((uexp << 3) | uman);
+                            }
+                        } else {
+                            ue = static_cast<uint8_t>((uexp << 3) | uman);
+                        }
+                    }
+                    b[s] = ue;
+                }
+                break;
+            }
             case wfmt::bf16:
             case wfmt::f16:
             case wfmt::f32:

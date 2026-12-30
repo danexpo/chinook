@@ -236,6 +236,16 @@ bool describe(int32_t rows, const product_args & a, launch_desc & L) {
     L.conv_w = n_conv > 0 ? a.conv.w : nullptr;
     L.conv_hist = n_conv > 0 ? a.conv.hist : nullptr;
     L.conv_cur = n_conv > 0 ? a.conv.cur : nullptr;
+    L.peer = nullptr;
+    L.peer_half = 0;
+    if (a.peer != nullptr) {
+        if (a.n_mats < 1 || a.mats[0].e != epi::f32 || a.mats[0].m != fn::n_embd || a.mats[0].split < 2 ||
+            !is_q(a.mats[0].f) || !aligned(a.peer, 16) || (a.peer_half != 0 && a.peer_half != 1)) {
+            return reject("peer: requires split >= 2 quantized matrix 0 of M = n_embd, 16-byte aligned peer, half 0 or 1", 0);
+        }
+        L.peer = a.peer;
+        L.peer_half = a.peer_half;
+    }
     return true;
 }
 

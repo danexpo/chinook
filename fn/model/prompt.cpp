@@ -543,7 +543,8 @@ double lad_b_bytes(const std::string & f) {
         { "IQ3_S",      110.0 / 256 },
         { "IQ4_NL/EX1", 18.0 / 32   },
         { "Q2_0/EX1",   10.0 / 32   },
-        { "Q5_1",       24.0 / 32   }
+        { "Q5_1",       24.0 / 32   },
+        { "NVFP4",      36.0 / 64   }
     };
     for (const auto & [n, b] : t) {
         if (f == n) {
@@ -645,9 +646,9 @@ fn::model::lad_cfg prompt_path::lad_route(const fn::model::lad_key & key, int32_
             fn::model::lad_rank(key.fam, std::max(1, rows), key.k, key.n, lad_model_of(key));
         return r.ranked.empty() ? fn::model::lad_cfg{} : r.ranked.front().cfg;
     }
-    // the table is the UD-Q4_K_XL file's (prompt-tune's calibration): another file (IQ3_XXS) runs the retained routes
-    // wherever its keys would match. The pick at the rung, the retained route where its split does not fit the
-    // workspace at these rows
+    // the table covers Volta (sm_70) files with Q8_0 dense weights (Flash-Next D=2560 and Qwen4 D=2048 keys are
+    // disjoint): other files (IQ3_XXS) and BLAS-prefill devices (HIP, Pascal, sm_75+) run the retained routes.
+    // The pick at the rung, falling back to retained where its tile or split workspace does not fit.
     return lad_on_ ? fn::model::lad_lookup(key, rows, lad_model_of(key)) : fn::model::lad_cfg{};
 }
 
@@ -1004,9 +1005,14 @@ bool prompt_path::loan_check(const std::vector<byte_span> & need, std::string & 
 bool prompt_path::init(model & m, pass_card * const p[2], draft_card * const d[2], std::string & err,
                        const char * arena_class, int32_t rc_max, int32_t rh_max) {
     m_ = &m;
-    // APF2: whether the measured table applies, once: dense_q8_of scans the tensor table 336 times, far too slow for
-    // every route lookup (about a second a read)
-    lad_on_ = dense_q8_of(m);
+    // APF2: the measured table in ladder_table.inc is calibrated for Volta (sm_70) with Q8_0 dense weights
+    // (Flash-Next D=2560 and Qwen4 D=2048 keys are disjoint). Skip the V100 table on devices that route
+    // prefill through hipBLAS/cuBLAS (ROCm HIP, Pascal, sm_75+).
+    const bool blas_pf = fn::dense::blas_prefill_enabled(m.device[0]) ||
+                         fn::dense::blas_prefill_enabled(m.device[1]) ||
+                         fn::hc::blas_prefill_enabled(m.device[0]) ||
+                         fn::hc::blas_prefill_enabled(m.device[1]);
+    lad_on_ = !blas_pf && dense_q8_of(m);
     a_.assign(2, card_arena());
     if (rc_max < 1 || rc_max > RC || rh_max < 1 || rh_max > RH) {
         return fail(err, "prompt: an arena layout outside " + std::to_string(RC) + " rows in halves of " +

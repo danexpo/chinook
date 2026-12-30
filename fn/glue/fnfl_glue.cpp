@@ -602,9 +602,15 @@ int64_t core_tensor_device_bytes(const fnfl_gguf_tensor & t, bool is_draft, bool
     const bool is_shexp     = ends_with(t.name, ".ffn_gate_shexp.weight") ||
                               ends_with(t.name, ".ffn_up_shexp.weight") ||
                               ends_with(t.name, ".ffn_down_shexp.weight");
+    if (ends_with(t.name, ".scale") || ends_with(t.name, ".input_scale")) {
+        return 0;
+    }
     if (is_down) {
         if (ty == "q2_0" || ty == "iq4_nl" || ty == "q5_1") {
             return int64_t(t.bytes);
+        }
+        if (ty == "nvfp4") {
+            return !is_draft ? (n / 64) * 40 : (n / 32) * 34;
         }
         if (ty == "q8_0") {
             if (is_draft && draft_q5k && dn256_ok && t.ne[0] % 256 == 0) {
@@ -647,6 +653,9 @@ int64_t core_tensor_device_bytes(const fnfl_gguf_tensor & t, bool is_draft, bool
         }
         if (ty == "iq4_xs") {
             return !is_draft ? (n / 256) * 138 : (n / 32) * 34;
+        }
+        if (ty == "nvfp4") {
+            return !is_draft ? (n / 256) * 146 : (n / 32) * 34;
         }
         if (iq1 || ty == "bf16") {
             return (n / 32) * 34;
@@ -830,8 +839,13 @@ int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t 
         }
         for (const fnfl_gguf_tensor & t : dir.tensors) {
             if (t.name.rfind("blk.", 0) != 0 || t.name.rfind(draft_pfx, 0) == 0 ||
-                t.name.find("_exps.") == std::string::npos) {
+                t.name.find("_exps.") == std::string::npos ||
+                t.name.size() < 7 || t.name.compare(t.name.size() - 7, 7, ".weight") != 0) {
                 continue;
+            }
+            if (t.type_name == "nvfp4") {
+                err = "NVFP4 routed experts are not yet supported with the expert cache; use resident 2-GPU TP or --fnfl-single-resident 1";
+                return -1;
             }
             const bool down = t.name.find("ffn_down_exps") != std::string::npos;
             const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
@@ -860,6 +874,10 @@ int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t 
             } else if (!down && (t.type_name == "q4_K" || t.type_name == "q5_K")) {
                 // Packed Q4_K / Q5_K gate/up adds 4 bytes per 256-weight super-block (unpacked scales)
                 backing += int64_t(t.bytes) + (n / 256) * 4;
+            } else if (down && t.type_name == "nvfp4") {
+                backing += (n / 64) * 40;
+            } else if (!down && t.type_name == "nvfp4") {
+                backing += (n / 256) * 146;
             } else if (!down && t.type_name == "iq4_xs") {
                 // Packed IQ4_XS gate/up adds 2 bytes per 256-weight super-block
                 backing += int64_t(t.bytes) + (n / 256) * 2;

@@ -35,13 +35,19 @@ namespace {
 
 namespace md = fn::model;
 
-constexpr int32_t D         = 2560;
-constexpr int32_t NE        = 512;
-constexpr int32_t NU        = 10;
+constexpr int32_t D         = fn::n_embd;
+constexpr int32_t NE        = fn::n_expert;
+constexpr int32_t NU        = fn::n_expert_used;
+constexpr int32_t FFS       = fn::experts::n_ff_card;
+constexpr int32_t HC_LOW    = fn::n_hc_lowrank;
+constexpr int32_t GDN_HC    = fn::ssm_dt_rank / 2;
+constexpr int32_t GDN_IN    = fn::ssm_d_inner / 2;
+constexpr int32_t QSA_IN    = (fn::n_head / 2) * fn::n_embd_head;
+constexpr int32_t OUT_MAX   = 4 * D;
 constexpr int32_t warm      = 5;
 constexpr int32_t timed     = 20;
 constexpr int32_t max_rows  = 4096;  // a piece's rows (prompt_half_rows)
-constexpr int32_t max_erung = 64;    // routed rows an expert of a 4,096-row piece: 80, rung 64
+constexpr int32_t max_erung = max_rows * NU / NE; // routed rows per expert in a 4,096-row piece
 
 bool cuda_ok(cudaError_t e, const char * what) {
     if (e != cudaSuccess) {
@@ -176,8 +182,8 @@ void hc_prods(std::vector<product> & ps, const md::hc_module & h0, const md::hc_
 
 // every key of the window's layers (both cards: the index owner's products) and the draft, prompt_ladder_keys' order
 std::vector<product> products_of(const md::layer_weights (&w)[2][4],
-                                 const md::draft_weights &       dw,
-                                 const md::draft_index_weights & di) {
+                                 const md::draft_weights *       dw,
+                                 const md::draft_index_weights * di) {
     std::vector<product> ps;
     for (int32_t l = 0; l < 4; ++l) {
         const md::layer_weights & a   = w[0][l];
@@ -185,11 +191,11 @@ std::vector<product> products_of(const md::layer_weights (&w)[2][4],
         hc_prods(ps, w[0][l].hc_attn, w[1][l].hc_attn);
         if (gdn) {
             dense_runs(ps, { &a.qkv, &a.z }, D, fn::dense::pd_layout::dp2);
-            bf16_prod(ps, a.alpha, 24, a.beta, 24, 48);
-            dense_runs(ps, { &a.ssm_out }, 3072, fn::dense::pd_layout::dp2);
+            bf16_prod(ps, a.alpha, GDN_HC, a.beta, GDN_HC, 2 * GDN_HC);
+            dense_runs(ps, { &a.ssm_out }, GDN_IN, fn::dense::pd_layout::dp2);
         } else {
             dense_runs(ps, { &a.wq, &a.wk, &a.wv }, D, fn::dense::pd_layout::dp2);
-            dense_runs(ps, { &a.wo }, 3072, fn::dense::pd_layout::dp2);
+            dense_runs(ps, { &a.wo }, QSA_IN, fn::dense::pd_layout::dp2);
             const md::layer_weights & o = w[a.index_owner][l];
             bf16_prod(ps, o.idx_q, 512, o.idx_k, 128, 640);
         }
@@ -199,9 +205,9 @@ std::vector<product> products_of(const md::layer_weights (&w)[2][4],
         md::dense_weight sd;
         sd.w     = a.ex_sh_down;
         sd.fmt   = static_cast<int32_t>(dense_of(a.ex_sh_down_fmt));
-        sd.k     = 320;
+        sd.k     = FFS;
         sd.n_out = D;
-        dense_runs(ps, { &sd }, 320, fn::dense::pd_layout::ex1_down);
+        dense_runs(ps, { &sd }, FFS, fn::dense::pd_layout::ex1_down);
         for (const bool down : { false, true }) {
             const auto f = static_cast<fn::experts::fmt>(down ? a.ex_down_fmt : a.ex_gu_fmt);
             if (down ? fn::experts::el_takes_down(f) : fn::experts::el_takes_gate_up(f)) {
@@ -215,10 +221,12 @@ std::vector<product> products_of(const md::layer_weights (&w)[2][4],
             }
         }
     }
-    dense_runs(ps, { &dw.eh }, 2 * D, fn::dense::pd_layout::dp2);
-    dense_runs(ps, { &dw.wk }, D, fn::dense::pd_layout::dp2);
-    if (di.k_proj != nullptr) {
-        bf16_prod(ps, di.k_proj, 128, nullptr, 0, 128);
+    if (dw != nullptr) {
+        dense_runs(ps, { &dw->eh }, 2 * D, fn::dense::pd_layout::dp2);
+        dense_runs(ps, { &dw->wk }, D, fn::dense::pd_layout::dp2);
+    }
+    if (di != nullptr && di->k_proj != nullptr) {
+        bf16_prod(ps, di->k_proj, 128, nullptr, 0, 128);
     }
     return ps;
 }
@@ -332,19 +340,19 @@ bool setup(bench & b, const md::lad_model & dm) {
     const size_t R = max_rows;
     b.ws_floats    = std::max<int64_t>(dm.ws_floats, 1);
     b.ws_count_len = std::max(dm.ws_count, 1);
-    bool ok = b.t.init() && b.x16.reset(R * 2 * D * 2) && b.out.reset(R * 10240 * 4) &&
-              b.w16.reset(size_t(10240) * 2 * D * 2) && b.prep.reset(size_t(1024) * 4) && b.hx.reset(R * 4 * D * 4) &&
-              b.mom.reset(R * fn::hc::hcp_mom * 4) && b.low.reset(R * 320 * 4) && b.rinv.reset(R * 16) &&
+    bool ok = b.t.init() && b.x16.reset(R * 2 * D * 2) && b.out.reset(R * OUT_MAX * 4) &&
+              b.w16.reset(size_t(OUT_MAX) * 2 * D * 2) && b.prep.reset(size_t(1024) * 4) && b.hx.reset(R * 4 * D * 4) &&
+              b.mom.reset(R * fn::hc::hcp_mom * 4) && b.low.reset(R * HC_LOW * 4) && b.rinv.reset(R * 16) &&
               b.inj.reset(R * 16) && b.m16.reset(R * D * 2) && b.err.reset(256) &&
               b.hct.reset(size_t(fn::hc::hct_weight_bytes())) && b.hcs.reset(size_t(fn::hc::hct_scale_bytes())) &&
               b.scr.reset(size_t(fn::hc::hct_scratch_bytes(max_rows))) && b.ws_part.reset(size_t(b.ws_floats) * 4) &&
               b.ws_count.reset(size_t(b.ws_count_len) * 4) && b.grids.reset(fn::experts::grid_bytes) &&
               b.dgrids.reset(fn::dense::grid_bytes);
-    // the experts: ids [R][10], the route, the grouped lists, the GLU and the partials of every pair
+    // the experts: ids [R][NU], the route, the grouped lists, the GLU and the partials of every pair
     const size_t pairs = size_t(fn::experts::ep_max_pairs);
-    ok = ok && b.ids.reset(pairs * 4) && b.offsets.reset(size_t(513) * 4) && b.sorted.reset(pairs * 4) &&
+    ok = ok && b.ids.reset(pairs * 4) && b.offsets.reset(size_t(NE + 1) * 4) && b.sorted.reset(pairs * 4) &&
          b.pos.reset(pairs * 4) && b.tasks.reset(size_t(fn::experts::ep_max_tasks) * 16) && b.counters.reset(64) &&
-         b.lists.reset(size_t(2) * fn::experts::ep_max_ltasks * 16) && b.glu.reset(pairs * 320 * 2) &&
+         b.lists.reset(size_t(2) * fn::experts::ep_max_ltasks * 16) && b.glu.reset(pairs * FFS * 2) &&
          b.part.reset(pairs * D * 4) && b.ex_x.reset(R * D * 2);
     if (!ok) {
         return false;
@@ -748,11 +756,12 @@ bool write_table(const std::string &             path,
 
 int fnfl_prompt_tune(int argc, char ** argv) {
     if (argc < 5) {
-        fprintf(stderr, "prompt-tune: MODEL DRAFT OUT [DEVICE]\n");
+        fprintf(stderr, "prompt-tune: MODEL DRAFT OUT [DEVICE [PLE_GGUF]]\n");
         return 2;
     }
     const std::string model = argv[2], draft = argv[3], out = argv[4];
     const int32_t     device = argc >= 6 ? atoi(argv[5]) : 0;
+    const std::string ple_gguf = argc >= 7 ? argv[6] : std::string();
     std::error_code   ec;
     std::filesystem::create_directories(out, ec);
     if (ec) {
@@ -766,10 +775,14 @@ int fnfl_prompt_tune(int argc, char ** argv) {
     if (!cuda_ok(cudaGetDeviceProperties(&prop, device), "properties")) {
         return 1;
     }
-    // one load: layers 0 .. 3 and the head with the draft, both cards' halves on the one device
+    const bool has_draft = !draft.empty() && draft != "none" && draft != "-";
+    const bool has_ple   = !ple_gguf.empty() && ple_gguf != "none" && ple_gguf != "-";
+    // one load: layers 0 .. 3 and optionally the draft, both cards' halves on the one device
     fn::loader::load_params lp;
     lp.model_path            = model;
-    lp.draft_path            = draft;
+    lp.draft_path            = has_draft ? draft : std::string();
+    lp.ple_gguf              = has_ple ? ple_gguf : std::string();
+    lp.skip_draft            = !has_draft;
     lp.device[0]             = device;
     lp.device[1]             = device;
     lp.expert_cache          = false;
@@ -794,7 +807,7 @@ int fnfl_prompt_tune(int argc, char ** argv) {
             return 1;
         }
     }
-    if (!md::pack_draft(*m, err)) {
+    if (has_draft && !md::pack_draft(*m, err)) {
         fprintf(stderr, "prompt-tune: pack the draft: %s\n", err.c_str());
         return 1;
     }
@@ -806,20 +819,22 @@ int fnfl_prompt_tune(int argc, char ** argv) {
             }
         }
     }
-    if (!md::resolve_draft_weights(*m, 0, dw, err) || !md::resolve_draft_index_weights(*m, di, err)) {
+    if (has_draft && (!md::resolve_draft_weights(*m, 0, dw, err) || !md::resolve_draft_index_weights(*m, di, err))) {
         fprintf(stderr, "prompt-tune: the draft: %s\n", err.c_str());
         return 1;
     }
+#ifdef FNFL_MODEL_FN
     if (!md::dense_q8_of(*m)) {
         fprintf(stderr, "prompt-tune: the table is UD-Q4_K_XL's (dense Q8_0); %s is another file\n", model.c_str());
         return 1;
     }
+#endif
     if (!fn::dense::pl_attributes() || !fn::hc::hcl_attributes() || !fn::experts::ep_prompt_attributes() ||
         !fn::dense::pq_tc_attributes()) {
         fprintf(stderr, "prompt-tune: the kernels' shared memory opt-ins\n");
         return 1;
     }
-    const std::vector<product> ps = products_of(w, dw, di);
+    const std::vector<product> ps = products_of(w, has_draft ? &dw : nullptr, has_draft ? &di : nullptr);
     printf("prompt-tune: %s (draft %s) on device %d (%s): %zu ladder keys\n", model.c_str(), draft.c_str(), device,
            prop.name, ps.size());
     md::lad_model dm;

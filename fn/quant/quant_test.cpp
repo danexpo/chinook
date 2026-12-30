@@ -122,6 +122,10 @@ int fnfl_decode_check(const char * dir) {
             printf("decode-check %-8s not in the deployed dump (ggml-org Q4_K_M PLE table format)\n", fn::quant::info(f).name);
             continue;
         }
+        if (f == wfmt::nvfp4 && !ft.loaded) {
+            printf("decode-check %-8s not in the deployed dump (NVFP4 routed expert format)\n", fn::quant::info(f).name);
+            continue;
+        }
         const size_t need_tensors = f == wfmt::f16 ? 1 : 2;
         const bool all_read = ft.blocks_at == ft.blocks_raw.size() && ft.f32_at == ft.f32_raw.size();
         const bool ok =
@@ -189,6 +193,8 @@ int fnfl_synth_check() {
                 scale_at = {0, 2};
                 positive = false;
                 break;
+            case wfmt::nvfp4:
+                break;
             case wfmt::bf16:
             case wfmt::f16:
             case wfmt::f32:
@@ -210,7 +216,7 @@ int fnfl_synth_check() {
         }
         if (in.block_values > 1) {
             for (size_t at = 0; at < bb; ++at) {
-                bool is_scale = false;
+                bool is_scale = (f == wfmt::nvfp4 && at < 4);
                 for (size_t s : scale_at) {
                     is_scale = is_scale || at == s || at == s + 1;
                 }

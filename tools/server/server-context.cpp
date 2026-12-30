@@ -129,6 +129,9 @@ struct server_slot {
     bool    pc_cont      = false; // TU: STARTED again for the read's next phase (sampling, headers, stats kept)
     bool    pc_retarget  = false; // TU: the read was cancelled to stop at pc_targets.front() (a coalesced arrival)
     int32_t pc_best_skipped_ram = 0; // observability: deepest eligible RAM blob skipped due to <= n_slot_held
+    // Last completed turn's prompt length and generated count (persisted across reset(), cleared on prompt_clear/adopt)
+    size_t  pc_last_prompt_n = 0;
+    size_t  pc_last_gen_n    = 0;
 
     server_slot_stats stats;
 
@@ -230,6 +233,14 @@ struct server_slot {
             state = SLOT_STATE_IDLE;
 
             callback_on_reset(*this);
+
+            if (task && stats.n_gen > 0) {
+                pc_last_prompt_n = task->tokens.size();
+                pc_last_gen_n    = size_t(stats.n_gen);
+            } else {
+                pc_last_prompt_n = 0;
+                pc_last_gen_n    = 0;
+            }
 
             reset();
 
@@ -652,6 +663,8 @@ private:
                     slot.answers.clear();
                     slot.tu_prefix           = (int32_t) n_disk;
                     slot.pc_best_skipped_ram = 0;
+                    slot.pc_last_prompt_n    = 0;
+                    slot.pc_last_gen_n       = 0;
                     metrics.fnfl_pc.disk_adopts++;
                     metrics.fnfl_pc.disk_adopt_tokens += uint64_t(n_disk);
                     metrics.fnfl_pc.disk_upload_bytes += uint64_t(disk_bytes);
@@ -694,6 +707,8 @@ private:
         slot.answers.clear();
         slot.tu_prefix           = (int32_t) pfx.size(); // computed at launch from the prompt this replaced
         slot.pc_best_skipped_ram = 0;
+        slot.pc_last_prompt_n    = 0;
+        slot.pc_last_gen_n       = 0;
         metrics.fnfl_pc.ram_adopts++;
         metrics.fnfl_pc.ram_adopt_tokens += uint64_t(pfx.size());
         metrics.fnfl_pc.ram_upload_bytes += uint64_t(fnfl_pc[pick].blob->size());
@@ -1943,7 +1958,28 @@ private:
         // first unless the task extends it (checked after validation and splice_answers)
         if (params_base.fnfl.prompt_cache && !slot.prompt.tokens.empty()
                 && fnfl_slot_held(engine, slot.id) > 0) {
-            if (slot.prompt.tokens.get_common_prefix(task.tokens) < slot.prompt.tokens.size()) {
+            const size_t held_n = slot.prompt.tokens.size();
+            const size_t lcp    = task.params.cache_prompt ? slot.prompt.tokens.get_common_prefix(task.tokens) : 0;
+            // Skip blocking evict dumps on same-conversation near-extensions that only drop a short
+            // generated suffix (e.g. a stripped <think> block) without cutting below the previous
+            // prompt-end boundary. Preserve eviction dumps in evict-only mode, when cache_prompt is
+            // disabled, or on conversation switches that cut into an earlier prompt turn.
+            static const bool evict_all = [] {
+                const char * e = std::getenv("CHINOOK_PC_EVICT_ALL");
+                return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
+            }();
+            const size_t prev_gen      = slot.pc_last_gen_n;
+            const size_t prev_prompt_n = slot.pc_last_prompt_n;
+            const size_t drop_n        = lcp < held_n ? (held_n - lcp) : 0;
+            const bool   near_ext      = !evict_all &&
+                                         task.params.cache_prompt &&
+                                         prev_gen > 0 &&
+                                         prev_prompt_n <= held_n &&
+                                         lcp >= prev_prompt_n &&
+                                         lcp >= size_t(std::max(1, params_base.fnfl.prompt_cache_min_tokens)) &&
+                                         drop_n <= 1024 &&
+                                         lcp * 10 >= held_n * 9;
+            if (lcp < held_n && !near_ext) {
                 fnfl_pc_dump(slot, "evict");
             }
         }
@@ -2655,6 +2691,8 @@ private:
         fnfl_truncate(engine, slot.id, 0);
         slot.prompt.clear();
         slot.answers.clear();
+        slot.pc_last_prompt_n = 0;
+        slot.pc_last_gen_n    = 0;
     }
 
     // an engine call failed: the request gets the engine's reason, and the slot is released

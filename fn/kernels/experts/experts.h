@@ -88,8 +88,10 @@
 
 namespace fn::experts {
 
-// q8_0: gate/up and down. ME1: q4_k, q5_k (gate/up) and q5_1 (down); Qwen4 adds q5_k, q6_k, iq3_s down and iq4_xs gate/up
-enum class fmt : int32_t { iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, q2_0, iq4_nl, q8_0, q4_k, q5_k, q5_1, q6_k, iq4_xs };
+// q8_0: gate/up and down. ME1: q4_k, q5_k (gate/up) and q5_1 (down); Qwen4 adds q5_k, q6_k, iq3_s down, iq4_xs, nvfp4
+enum class fmt : int32_t {
+    iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, q2_0, iq4_nl, q8_0, q4_k, q5_k, q5_1, q6_k, iq4_xs, nvfp4
+};
 
 constexpr int32_t n_ff_card = fn::n_ff_expert / 2; // channels a card owns per expert (320 FN, 256 Qwen4)
 #ifdef FNFL_MODEL_FN
@@ -188,8 +190,10 @@ bool grid_table(const void * const src[6], const size_t src_bytes[6], uint8_t * 
 
 // Load-time repack of one expert's card half. gate and up: 320 GGUF rows of 2560 weights each (row_bytes apart);
 // down: 2560 GGUF rows, of which this card's 320 columns start at down + (n * row_bytes) for row n.
-bool pack_gate_up(fmt f, const uint8_t * gate, const uint8_t * up, size_t row_bytes, uint8_t * dst);
-bool pack_down(fmt f, const uint8_t * down, size_t row_bytes, uint8_t * dst);
+// gate_scale/up_scale/down_scale: optional per-expert F32 global scales for NVFP4 (.scale tensor; 1.0f otherwise).
+bool pack_gate_up(fmt f, const uint8_t * gate, const uint8_t * up, size_t row_bytes, uint8_t * dst,
+                  float gate_scale = 1.0f, float up_scale = 1.0f);
+bool pack_down(fmt f, const uint8_t * down, size_t row_bytes, uint8_t * dst, float down_scale = 1.0f);
 
 struct gate_up_args {
     const uint8_t * w;       // [512][gate_up_bytes(f)] packed
@@ -284,6 +288,9 @@ bool gate_up(fmt f, fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const ga
 // Largest B in 1..max_rows whose gate/up shared memory fits this build's per-block limit for (f, fg, fu).
 int32_t gate_up_max_rows(fmt f, fn::dense::fmt fg, fn::dense::fmt fu);
 bool down(fmt f, fmt fs, int32_t rows, const down_args & a, void * stream);
+// Resident single-slot down with fused X-F peer half send (canonical F32 words to peer, zeros on bad routing).
+// Returns false (nothing enqueued) if unsupported (e.g. Pascal, Flash-Next, cached wt != nullptr, or misaligned peer).
+bool down_send(fmt f, fmt fs, int32_t rows, const down_args & a, uint32_t * peer, int32_t peer_half, void * stream);
 
 // ME10: one device and stream: both logical shards' gate/up of one cache pass in one launch, 72 blocks, 36 a shard.
 // Block i runs shard k = i / 36's arguments s[k] as its block i % 36 of 36 (the unit deal over 36 blocks) with
@@ -355,8 +362,8 @@ constexpr int32_t n_down_inst = 5;
 bool gate_up_inst(int32_t i, fmt & f, fn::dense::fmt & fg, fn::dense::fmt & fu, int32_t & first_layer);
 bool down_inst(int32_t i, fmt & f, fmt & fs, int32_t & first_layer);
 // ME1: the Q4 candidate's instantiations (experts_inst.h FN_EXPERTS_Q4_*), not deployed: the tests' list
-constexpr int32_t n_q4_gate_up_inst = 4;
-constexpr int32_t n_q4_down_inst = 7;
+constexpr int32_t n_q4_gate_up_inst = 5;
+constexpr int32_t n_q4_down_inst = 8;
 bool q4_gate_up_inst(int32_t i, fmt & f, fn::dense::fmt & fg, fn::dense::fmt & fu, int32_t & first_layer);
 bool q4_down_inst(int32_t i, fmt & f, fmt & fs, int32_t & first_layer);
 // ME7: the Q2 draft's instantiations (experts_inst.h FN_EXPERTS_DRAFT_Q2_*), opt-in: the tests' list

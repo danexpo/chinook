@@ -106,7 +106,17 @@ __host__ __device__ constexpr int32_t down_chunks(fmt f) {
 }
 // bytes of item j5's d entry of one output row
 __host__ __device__ constexpr int32_t down_d_bytes(fmt f) {
-    return f == fmt::q2_0 ? 2 : f == fmt::q5_1 || f == fmt::iq3_s ? 16 : f == fmt::q5_k ? 24 : f == fmt::q6_k || f == fmt::q4_k ? 8 : 4;
+    return f == fmt::q2_0 ? 2 : f == fmt::q5_1 || f == fmt::iq3_s ? 16 : f == fmt::q5_k ? 24 : f == fmt::q6_k || f == fmt::q4_k || f == fmt::nvfp4 ? 8 : 4;
+}
+
+// UE4M3 scale byte -> F32 * 0.5 (bit-exact ggml_ue4m3_to_fp32 for 2 * E2M1 kvalues_fp4)
+__device__ __forceinline__ float nvfp4_ue4m3_to_f32(uint32_t x) {
+    const uint32_t b      = x & 0xffu;
+    const uint32_t mag    = b & 0x7fu;
+    const float    f_norm = __uint_as_float((mag << 20) + (119u << 23));
+    const float    f_sub  = __uint_as_float(0x3c000000u | (mag << 20)) - (1.0f / 128.0f);
+    const float    v      = (mag >= 8u) ? f_norm : f_sub;
+    return (b == 0x7fu) ? 0.0f : v;
 }
 
 // ---- the distinct experts of the launch (both kernels): experts_meta.cuh's meta, read at entry (XB2) ----------
@@ -266,6 +276,7 @@ bool gate_up_q4_k(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate
 bool gate_up_q5_k(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 bool gate_up_iq4_xs(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 bool gate_up_q6_k(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
+bool gate_up_nvfp4(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 // ME10: the pair launches (gate_up_pair) of the IQ2 and IQ3 bodies at B = 4 and 5; the caller checked the arguments
 bool gate_up_pair_iq2(fmt f, fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_pair_args & a,
                       cudaStream_t st);
@@ -295,6 +306,7 @@ bool gate_up_body_q5_k(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const
 bool gate_up_body_q8_0(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 bool gate_up_body_iq4_xs(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 bool gate_up_body_q6_k(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
+bool gate_up_body_nvfp4(fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, cudaStream_t st);
 bool gate_up_lanes_q4_k(fmt                        f,
                         fn::dense::fmt             fg,
                         fn::dense::fmt             fu,
@@ -330,5 +342,12 @@ bool gate_up_lanes_q6_k(fmt                        f,
                         int32_t                    rows,
                         const gate_up_lanes_args & a,
                         cudaStream_t               st);
+bool gate_up_lanes_nvfp4(fmt                        f,
+                         fn::dense::fmt             fg,
+                         fn::dense::fmt             fu,
+                         int32_t                    lanes,
+                         int32_t                    rows,
+                         const gate_up_lanes_args & a,
+                         cudaStream_t               st);
 
 } // namespace fn::experts::detail

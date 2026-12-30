@@ -199,7 +199,16 @@ lad_cfg lad_pick(const lad_key & key, int32_t rows) {
 }
 
 bool lad_fits(const lad_cfg & c, int32_t rows, int32_t n, const lad_model & m) {
-    if (c.retained() || c.splits <= 1 || m.ws_floats <= 0) {
+    if (c.retained()) {
+        return true;
+    }
+    if (c.tile < 0 || c.tile >= fn::tc::lad_n_tiles) {
+        return false;
+    }
+    if (m.sm_count > 0 && m.ctas[c.tile] < 1) {
+        return false;
+    }
+    if (c.splits <= 1 || m.ws_floats <= 0) {
         return true;
     }
     const fn::tc::lad_tile & tl    = fn::tc::lad_tiles[c.tile];
